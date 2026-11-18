@@ -1,7 +1,7 @@
 import { describe as group, expect, test } from "bun:test";
 import { checkS3, hardDenyBash } from "../src/harddeny.ts";
 import { parseCommand } from "../src/parse.ts";
-import { conflicts, contains, describe, globContains, matches, overlaps, parseRule, type Rule, type Subject } from "../src/rules.ts";
+import { conflicts, contains, describe, globContains, globMatch, matches, overlaps, parseRule, type Rule, type Subject } from "../src/rules.ts";
 
 const env = { root: "/home/dev/proj", home: "/home/dev" };
 const ROOT = env.root;
@@ -176,6 +176,13 @@ group("holes the Z3 oracle found (test/z3.test.ts)", () => {
 		expect(matches({ effect: "allow", tool: "edit", pathGlob: "/x/*" }, ed(p), env)).toBe(true);
 		expect(matches({ effect: "allow", tool: "edit", pathGlob: "/x/**" }, ed(p), env)).toBe(true);
 		expect(globContains("/x/**", "/x/*")).toBe(true);
+	});
+
+	test("? matches one character even outside the BMP, as the Dafny model reads strings (found by the differential test)", () => {
+		const p = "/x/" + String.fromCodePoint(0x1f600) + ".ts";
+		expect(matches({ effect: "deny", tool: "edit", pathGlob: "/x/?.ts" }, ed(p), env)).toBe(true);
+		expect(globMatch("/x/?", "/x/" + String.fromCodePoint(0x1f600))).toBe(true);
+		expect(globMatch("/x/?", "/x/ab")).toBe(false);
 	});
 
 	test("flags are read as getopt reads them: long-option prefixes and short clusters (found modelling U3)", () => {

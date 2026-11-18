@@ -63,7 +63,8 @@ function globRe(glob: string): RegExp {
 		else re += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
 	}
 	// "s": "**" must cross a newline, as "*" and "?" ("[^/]") do, or dir/** would not contain dir/*.
-	return new RegExp(`^${re}$`, "s");
+	// "u": "?" and "[^/]" read one code point, as the Dafny model and the Z3 encoding do, not half a surrogate pair.
+	return new RegExp(`^${re}$`, "su");
 }
 
 export function globMatch(glob: string, p: string): boolean {
