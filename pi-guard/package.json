@@ -1,0 +1,30 @@
+{
+  "name": "pi-guard",
+  "version": "0.1.0",
+  "description": "Proof-of-concept pi guard: parsed shell rules, persistent sound approvals, trace monitor, Jev with rich context.",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "keywords": ["pi-package", "pi-extension"],
+  "pi": {
+    "extensions": ["./extensions/guard.ts"]
+  },
+  "scripts": {
+    "test": "bun test test",
+    "bench:latency": "bun bench/latency.ts",
+    "bench:match": "bun bench/match.ts",
+    "bench:jev": "bun bench/jev.ts",
+    "bench:e2e": "bun bench/e2e.ts"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  },
+  "dependencies": {
+    "sh-syntax": "^0.8.7"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.4",
+    "typescript": "^7.0.2"
+  }
+}

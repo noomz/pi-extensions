@@ -1,0 +1,853 @@
+/**
+ * pi-guard screens as pure functions: model -> lines for a width and a theme.
+ * The extension wraps them in ctx.ui.custom components; tests call them directly.
+ */
+import { Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import type { Decision, Thresholds } from "./decide.ts";
+import { type Env, onlySetsDir, positional, tagsOf, within } from "./effects.ts";
+import { examples, type OfferPlan, type What, WHATS, type Where, WHERES } from "./offers.ts";
+import { DYN, type SimpleCommand } from "./parse.ts";
+import { conflicts, describeHuman, type Effect, matches, type Rule, ruleLabel, type Subject, whereLabel } from "./rules.ts";
+import type { SavedRule, Scope } from "./store.ts";
+
+export type Color = "accent" | "warning" | "error" | "success" | "dim" | "muted" | "text";
+export interface ThemeLike {
+	fg(color: Color, text: string): string;
+	bold(text: string): string;
+	/** Background fill; pi's theme supports the `selectedBg` token. */
+	bg(color: "selectedBg", text: string): string;
+	/** Swap foreground and background (pi's theme.inverse). */
+	inverse(text: string): string;
+}
+
+/** Raw terminal input -> "enter" | "escape" | arrows | "tab" | the typed character. */
+export function keyName(data: string): string {
+	for (const k of [Key.enter, Key.escape, Key.up, Key.down, Key.left, Key.right, Key.tab] as const) if (matchesKey(data, k)) return k;
+	return data;
+}
+
+// ---------------------------------------------------------------------------
+// Layout helpers
+// ---------------------------------------------------------------------------
+
+function wrap(text: string, width: number, indent = ""): string[] {
+	const w = Math.max(10, width - visibleWidth(indent));
+	return wrapTextWithAnsi(text, w).map((l) => truncateToWidth(indent + l, width));
+}
+
+/** Left and right on one line when they fit, else two lines. */
+function spread(left: string, right: string, width: number): string[] {
+	const gap = width - visibleWidth(left) - visibleWidth(right);
+	if (gap >= 2) return [left + " ".repeat(gap) + right];
+	return [truncateToWidth(left, width), truncateToWidth(right, width)];
+}
+
+/** Pack items into as few lines as fit. */
+function pack(items: string[], width: number, sep = "   "): string[] {
+	const out: string[] = [];
+	let cur = "";
+	for (const it of items) {
+		const next = cur ? cur + sep + it : it;
+		if (cur && visibleWidth(next) > width) {
+			out.push(cur);
+			cur = it;
+		} else cur = next;
+	}
+	if (cur) out.push(truncateToWidth(cur, width));
+	return out;
+}
+
+function rule(width: number, t: ThemeLike, color: Color): string {
+	return t.fg(color, "─".repeat(Math.max(1, width)));
+}
+
+/** A clickable cell range on one rendered line. `key` is what a click sends to the screen's state. */
+export interface Region {
+	row: number;
+	x0: number;
+	x1: number;
+	key: string;
+}
+
+/** Rendered lines plus their click regions (for fullscreen mouse input). */
+export interface Screen {
+	lines: string[];
+	regions: Region[];
+}
+
+interface Hint {
+	text: string;
+	key?: string;
+}
+
+/**
+ * A key hint. Secondary keys are a shaded key cap plus label; the primary action is a filled block.
+ * `hot` (mouse hover) changes colours only, never the width.
+ */
+function key(t: ThemeLike, k: string, label: string, primary: false | Color = false, hot = false): string {
+	if (primary) return hot ? t.bg("selectedBg", t.bold(t.fg(primary, ` ${k}  ${label} `))) : t.inverse(t.bold(t.fg(primary, ` ${k}  ${label} `)));
+	if (hot) return `${t.bg("selectedBg", t.bold(t.fg("accent", ` ${k} `)))} ${t.bold(t.fg("text", label))}`;
+	return `${t.bg("selectedBg", t.fg("text", ` ${k} `))} ${t.fg("muted", label)}`;
+}
+
+/** A key hint that a click on it sends as `id` (no id: not clickable). */
+function hint(t: ThemeLike, hover: string | undefined, id: string | undefined, k: string, label: string, primary: false | Color = false): Hint {
+	return { text: key(t, k, label, primary, id !== undefined && hover === id), key: id };
+}
+
+/** pack() the hints onto `out`, recording each clickable hint's cells. */
+function packHints(out: string[], regions: Region[], hints: Hint[], width: number, sep = "   "): void {
+	const sw = visibleWidth(sep);
+	let row = out.length;
+	let x = -1;
+	for (const h of hints) {
+		const w = visibleWidth(h.text);
+		if (x >= 0 && x + sw + w > width) {
+			row++;
+			x = -1;
+		}
+		const x0 = x < 0 ? 0 : x + sw;
+		if (h.key !== undefined && x0 < width) regions.push({ row, x0, x1: Math.min(width, x0 + w), key: h.key });
+		x = x0 + w;
+	}
+	out.push(...pack(hints.map((h) => h.text), width, sep));
+}
+
+function cell(text: string, w: number): string {
+	const s = truncateToWidth(text, w);
+	return s + " ".repeat(Math.max(0, w - visibleWidth(s)));
+}
+
+export function tilde(p: string, env: Env): string {
+	return within(p, env.home) ? `~${p.slice(env.home.length)}` : p;
+}
+
+export function cmdText(c: SimpleCommand, env?: Env): string {
+	const show = (a: string) => (a === DYN || a.includes(DYN) ? "<dynamic>" : /\s/.test(a) ? JSON.stringify(a) : env && a.startsWith("/") ? tilde(a, env) : a);
+	return [c.program, ...c.args.map(show)].join(" ");
+}
+
+// ---------------------------------------------------------------------------
+// Ask model
+// ---------------------------------------------------------------------------
+
+export interface PushDiff {
+	commits: number;
+	files: string[];
+	secretFound: boolean;
+	lines: string[];
+}
+
+export interface AskInput {
+	tool: string;
+	/** Raw command or "edit <path>". */
+	label: string;
+	cwd: string;
+	env: Env;
+	decision: Decision;
+	plan: OfferPlan;
+	saved: SavedRule[];
+	thresholds: Thresholds;
+	trusted: boolean;
+	taint?: { what: string; file: string | null; stepsAgo: number };
+	pushDiff?: PushDiff;
+}
+
+export interface Part {
+	text: string;
+	role: "dir" | "needs" | "readonly" | "rule";
+}
+
+export interface Option {
+	where: Where;
+	what: What;
+	label: string;
+	rule: string;
+	covers: string[];
+	asks: string[];
+	check: { ok: boolean; text: string };
+}
+
+export interface AskModel {
+	tool: string;
+	tainted: boolean;
+	title: string;
+	chip: { text: string; color: Color };
+	parts: Part[];
+	effects: string;
+	reason: string;
+	onceLabel: string;
+	cantRemember?: string;
+	options: Option[];
+	whereLabels: Record<Where, string>;
+	details: {
+		parsed: { text: string; role: string; effects: string }[];
+		checks: { mark: string; color: Color; text: string; sub?: string[] }[];
+		saw: [string, string][];
+		probs?: { allow: number; ask: number; deny: number };
+	};
+	taintNote?: string;
+	diffSummary?: string;
+	diffLines: string[];
+}
+
+const PKG = new Set(["npm", "pnpm", "yarn", "bun"]);
+const SCRIPT_SUB = new Set(["run", "test", "t", "start", "build", "lint", "exec", "dev"]);
+
+export function effectPhrases(c: SimpleCommand, env: Env): string[] {
+	const tags = tagsOf(c, env);
+	const out: string[] = [];
+	if (PKG.has(c.program) && SCRIPT_SUB.has(positional(c)[0] ?? "")) out.push("runs package scripts");
+	if (tags.has("push")) out.push("pushes to a remote");
+	if (tags.has("publish")) out.push("publishes");
+	if (tags.has("destructive")) out.push("deletes data");
+	if (tags.has("write-outside")) out.push("writes outside the project");
+	if (tags.has("secret-read")) out.push("reads a secret file");
+	if (tags.has("inline-code")) out.push("runs inline code");
+	if (tags.has("remote-exec")) out.push("runs a command on another machine");
+	if (tags.has("privileged")) out.push("runs as root");
+	if (c.dynamic) out.push("has parts known only at run time");
+	return out;
+}
+
+export function riskOf(d: Decision): { text: string; color: Color } {
+	const pa = d.jev?.probabilities?.allow;
+	if (pa === undefined) return d.envelopeReason === "a saved ask rule matches" ? { text: "rule", color: "warning" } : { text: "no Jev", color: "muted" };
+	const r = 1 - pa;
+	const level = r < 0.34 ? "low" : r < 0.67 ? "med" : "high";
+	return { text: `risk ${level} · ${r.toFixed(2)}`, color: level === "low" ? "success" : level === "med" ? "warning" : "error" };
+}
+
+function scopeName(s: Scope | "config"): string {
+	return s === "session" ? "session" : s === "config" ? "config" : s;
+}
+
+function jevReason(d: Decision, t: Thresholds): string {
+	if (!d.jev) return "Jev is not set up, so it asks.";
+	if (d.jev.error || !d.jev.probabilities) return `Jev was unavailable (${(d.jev.error ?? "no answer").slice(0, 60)}), so it asks.`;
+	const pa = d.jev.probabilities.allow ?? 0;
+	if (!d.envelope) {
+		const why = d.envelopeReason ?? "it is outside what Jev may allow";
+		return pa >= t.allowMin ? `Jev calls it routine, but ${why}, so it asks once.` : `Jev is unsure (allow ${pa.toFixed(2)}) and ${why}, so it asks.`;
+	}
+	return `Jev gives it ${pa.toFixed(2)} to allow, below the ${t.allowMin} bar, so it asks.`;
+}
+
+function nearMissWhy(r: Rule, s: Subject | undefined): string {
+	if (!s || s.tool !== "bash") return "does not match";
+	const sub = positional(s.cmd)[0];
+	if ((r.argv ?? [])[0] !== undefined && r.argv?.[0] !== sub) return "other subcommand";
+	return "different args, flags or place";
+}
+
+function sawFromState(state: Record<string, unknown> | undefined, env: Env): [string, string][] {
+	if (!state) return [];
+	const msgs = Array.isArray(state.recent_user_messages) ? (state.recent_user_messages as string[]) : [];
+	const out: [string, string][] = [];
+	const q = (s: string, n: number) => `“${s.replace(/\s+/g, " ").slice(0, n)}${s.length > n ? "…" : ""}”`;
+	out.push(["you said", msgs.length ? q(msgs[msgs.length - 1], 70) : "nothing yet"]);
+	out.push(["earlier", `${Math.max(0, msgs.length - 1)} messages`]);
+	const git = state.git as { branch?: string; dirty?: string } | undefined;
+	if (git) {
+		const n = (git.dirty?.match(/\d+/g) ?? []).slice(0, 2).reduce((a, b) => a + Number(b), 0);
+		out.push(["git", `${git.branch || "detached"} · ${git.dirty === "clean" ? "clean" : `${n} changed`}`]);
+	}
+	if (typeof state.project_instructions === "string") {
+		const line = state.project_instructions.split("\n").find((l) => l.trim() && !l.startsWith("#")) ?? "";
+		out.push(["AGENTS.md", q(line.trim(), 50)]);
+	}
+	if (typeof state.working_directory === "string") out.push(["cwd", tilde(state.working_directory, env)]);
+	const redacted = (JSON.stringify(state).match(/\[REDACTED\]/g) ?? []).length;
+	out.push(["secrets", redacted ? `${redacted} values redacted` : "none found"]);
+	return out;
+}
+
+export function buildAskModel(i: AskInput): AskModel {
+	const { decision: d, env, plan } = i;
+	const rules = i.saved.map((s) => s.rule);
+	const tainted = d.stage === "monitor";
+	const cmds = d.parsed?.commands ?? [];
+	const covered = (s: Subject) => rules.some((r) => r.effect === "allow" && matches(r, s, env));
+	const parts: Part[] =
+		i.tool === "bash"
+			? cmds.map((c) => {
+					const s: Subject = { tool: "bash", cmd: c };
+					const role: Part["role"] = onlySetsDir(c) ? "dir" : tagsOf(c, env).has("readonly") ? "readonly" : covered(s) && !tainted ? "rule" : "needs";
+					return { text: cmdText(c, env), role };
+				})
+			: [{ text: i.label, role: "needs" }];
+	if (i.tool === "bash" && parts.length === 0) parts.push({ text: i.label, role: "needs" });
+	const needs = parts.filter((p) => p.role === "needs").map((p) => p.text);
+	const net = cmds.some((c) => tagsOf(c, env).has("net"));
+	const phrases = [...new Set(cmds.filter((c) => !onlySetsDir(c)).flatMap((c) => effectPhrases(c, env)))];
+	const where = cmds.filter((c) => !onlySetsDir(c)).at(-1)?.cwd ?? i.cwd;
+	const effects =
+		i.tool === "bash"
+			? [`needs OK: ${needs.join(", ") || "—"}`, `in ${where === null ? "an unknown dir" : tilde(where, env)}`, net ? "uses the network" : "no network", ...phrases].join(" · ")
+			: `needs OK: ${i.label} · ${d.envelopeReason ?? "inside the project"}`;
+	const nearMiss = d.nearMisses?.[0];
+	const lead = nearMiss ? `Your rule “${ruleLabel(nearMiss, env)}” doesn't cover it.` : "No saved rule covers it.";
+	const reason = d.stage === "fallback" && d.reason.startsWith("cannot resolve") ? `${d.reason}, so it asks.` : `${lead} ${jevReason(d, i.thresholds)}`;
+
+	// Remember options
+	const nonAllow = rules.filter((r) => r.effect !== "allow");
+	const options: Option[] = plan.options.map((o) => {
+		const ex = i.tool === "bash" ? examples(i.label, o.rules, i.cwd, env, rules) : { covers: [i.label.replace(/^\w+ /, "")], asks: [] };
+		const clash = conflicts([...o.rules, ...nonAllow]).filter((c) => o.rules.includes(c.allow));
+		return {
+			where: o.where,
+			what: o.what,
+			label: o.rules.map((r) => ruleLabel(r, env)).join(" + "),
+			rule: `allow ${o.rules.map((r) => describeHuman(r, env)).join(" + ")}${o.where === "session" ? " until pi exits" : ""}`,
+			covers: ex.covers,
+			asks: ex.asks,
+			check: clash.length
+				? { ok: false, text: `“${ruleLabel(clash[0].deny, env)}” still ${clash[0].deny.effect === "deny" ? "blocks" : "asks"} first` }
+				: { ok: true, text: `no wider than what you approved · no clash with ${i.saved.length} saved rules` },
+		};
+	});
+
+	// Details
+	const parsed = cmds.map((c) => {
+		const s: Subject = { tool: "bash", cmd: c };
+		const role = onlySetsDir(c) ? "sets dir" : tagsOf(c, env).has("readonly") ? "read-only" : covered(s) ? "rule" : "needs OK";
+		return { text: cmdText(c, env), role, effects: effectPhrases(c, env).join(" · ") };
+	});
+	const checks: AskModel["details"]["checks"] = [{ mark: "✓", color: "success", text: "hard-deny  clear" }];
+	checks.push(i.taint ? { mark: "▲", color: "warning", text: `session trace  ${i.taint.what}` } : { mark: "✓", color: "success", text: "session trace  clean" });
+	const misses = d.nearMisses ?? [];
+	const scopeOf = (r: Rule) => scopeName(i.saved.find((s) => s.rule === r)?.source ?? i.saved.find((s) => s.rule === r)?.scope ?? "session");
+	const firstNeeds = d.subjects.find((s) => s.tool !== "bash" || (!onlySetsDir(s.cmd) && !tagsOf(s.cmd, env).has("readonly")));
+	checks.push(
+		misses.length
+			? { mark: "–", color: "muted", text: "saved rules  near miss:", sub: misses.slice(0, 3).map((r) => `${ruleLabel(r, env)} (${scopeOf(r)}) — ${nearMissWhy(r, firstNeeds)}`) }
+			: { mark: "–", color: "muted", text: `saved rules  none cover it (${i.saved.length} saved)` },
+	);
+	const risk = riskOf(d);
+	if (d.jev?.probabilities) checks.push({ mark: "✓", color: "success", text: `Jev  ${risk.text.replace("risk ", "")} · ${Math.round(d.jev.latencyMs)} ms` });
+	else if (d.jev) checks.push({ mark: "!", color: "warning", text: `Jev  unavailable: ${(d.jev.error ?? "no answer").slice(0, 60)}` });
+	else checks.push({ mark: "–", color: "muted", text: "Jev  not consulted" });
+	checks.push(
+		d.envelope && !tainted
+			? { mark: "✓", color: "success", text: `can Jev allow?  yes, at allow ≥ ${i.thresholds.allowMin}` }
+			: { mark: "!", color: "warning", text: `can Jev allow?  no — ${tainted ? "session read a secret" : (d.envelopeReason ?? "outside the envelope")}` },
+	);
+	const p = d.jev?.probabilities;
+
+	// Tainted
+	let taintNote: string | undefined;
+	let diffSummary: string | undefined;
+	if (tainted && i.taint) {
+		const paused = i.saved.find((s) => s.rule.effect === "allow" && d.subjects.some((x) => matches(s.rule, x, env)));
+		const file = i.taint.file ? (within(i.taint.file, env.root) ? i.taint.file.slice(env.root.length + 1) : tilde(i.taint.file, env)) : i.taint.what;
+		const ago = i.taint.stepsAgo <= 1 ? "just now" : `${i.taint.stepsAgo} steps ago`;
+		taintNote = `${paused ? `Your “always: ${ruleLabel(paused.rule, env)} (${scopeName(paused.source ?? paused.scope)})” rule is paused. ` : ""}This session read ${file} ${ago}, so anything that sends data out asks first.`;
+		if (i.pushDiff) {
+			const f = i.pushDiff.files;
+			diffSummary = `diff to push: ${i.pushDiff.commits} commit${i.pushDiff.commits === 1 ? "" : "s"} · ${f.slice(0, 3).join(", ")}${f.length > 3 ? ` +${f.length - 3}` : ""} · ${i.pushDiff.secretFound ? "secret-like values found in the diff" : "no secret values found in the diff"}`;
+		}
+	}
+	const isPush = cmds.some((c) => tagsOf(c, env).has("push"));
+	return {
+		tool: i.tool,
+		tainted,
+		title: tainted ? "wants to send data out" : i.tool === "bash" ? "wants to run" : `wants to ${i.tool}`,
+		chip: tainted ? { text: "after secret read", color: "warning" } : risk,
+		parts,
+		effects,
+		reason: tainted ? (taintNote ?? d.reason) : reason,
+		onceLabel: tainted && isPush ? "Push once" : "Allow once",
+		cantRemember: plan.options.length ? undefined : plan.reason,
+		options,
+		whereLabels: { project: `this project  ${tilde(env.root, env)}`, global: "everywhere", session: "until pi exits" },
+		details: { parsed, checks, saw: sawFromState(d.state, env), probs: p ? { allow: p.allow ?? 0, ask: p.ask ?? 0, deny: p.deny ?? 0 } : undefined },
+		taintNote,
+		diffSummary,
+		diffLines: i.pushDiff?.lines ?? [],
+	};
+}
+
+// ---------------------------------------------------------------------------
+// Ask state machine
+// ---------------------------------------------------------------------------
+
+export type AskResult = { kind: "once" } | { kind: "save"; where: Where; what: What } | { kind: "deny" } | { kind: "clear" };
+export type View = "main" | "remember" | "details";
+
+export class AskState {
+	view: View = "main";
+	col: 0 | 1 = 0;
+	whereIdx = 0;
+	whatIdx = 0;
+	showDiff = false;
+	/** Region key under the mouse pointer (fullscreen mode only). */
+	hover?: string;
+
+	constructor(
+		public model: AskModel,
+		private defaults: Partial<Record<Where, What>> = {},
+	) {
+		this.whatIdx = this.whatIndexFor(this.wheres()[0]);
+	}
+
+	wheres(): Where[] {
+		return WHERES.filter((w) => this.model.options.some((o) => o.where === w));
+	}
+	whats(where: Where | undefined): What[] {
+		return WHATS.filter((w) => this.model.options.some((o) => o.where === where && o.what === w));
+	}
+	private whatIndexFor(where: Where | undefined): number {
+		const d = where ? this.defaults[where] : undefined;
+		return Math.max(0, d ? this.whats(where).indexOf(d) : 0);
+	}
+	selected(): Option | undefined {
+		const where = this.wheres()[this.whereIdx];
+		const what = this.whats(where)[this.whatIdx];
+		return this.model.options.find((o) => o.where === where && o.what === what);
+	}
+
+	/** key: "enter" | "escape" | "up" | "down" | "left" | "right" | "tab" | a printable char. */
+	handle(k: string): AskResult | undefined {
+		const m = this.model;
+		if (this.view === "remember") {
+			const wheres = this.wheres();
+			if (k === "escape") this.view = "main";
+			else if (k === "enter") {
+				const o = this.selected();
+				if (o) return { kind: "save", where: o.where, what: o.what };
+			} else if (k === "left" || k === "right" || k === "tab") this.col = this.col === 0 ? 1 : 0;
+			else if (k === "up" || k === "down") {
+				const d = k === "up" ? -1 : 1;
+				if (this.col === 0) {
+					this.whereIdx = Math.min(wheres.length - 1, Math.max(0, this.whereIdx + d));
+					this.whatIdx = Math.min(this.whatIdx, this.whats(wheres[this.whereIdx]).length - 1);
+				} else this.whatIdx = Math.min(this.whats(wheres[this.whereIdx]).length - 1, Math.max(0, this.whatIdx + d));
+			}
+			return undefined;
+		}
+		if (k === "enter" || k === "y") return { kind: "once" };
+		if (k === "n") return { kind: "deny" };
+		if (k === "escape") {
+			if (this.view === "details") this.view = "main";
+			else return { kind: "deny" };
+			return undefined;
+		}
+		if (m.tainted) {
+			if (k === "d") this.showDiff = !this.showDiff;
+			else if (k === "u") return { kind: "clear" };
+			else if (k === "e") this.view = this.view === "details" ? "main" : "details";
+			return undefined;
+		}
+		if (k === "e") this.view = this.view === "details" ? "main" : "details";
+		else if (k === "s") {
+			const what = this.defaults.session ?? this.whats("session")[0];
+			if (what && this.whats("session").includes(what)) return { kind: "save", where: "session", what };
+		} else if (k === "a" && this.wheres().length) {
+			this.view = "remember";
+			this.col = 0;
+		}
+		return undefined;
+	}
+
+	/** A click on a region: "where:i" / "what:i" pick a row (the selected row saves), anything else is a key. */
+	click(id: string): AskResult | undefined {
+		const m = id.match(/^(where|what):(\d+)$/);
+		if (!m) return this.handle(id);
+		if (this.view !== "remember") return undefined;
+		const i = Number(m[2]);
+		const col = m[1] === "where" ? 0 : 1;
+		this.col = col;
+		if (i === (col === 0 ? this.whereIdx : this.whatIdx)) return this.handle("enter");
+		if (col === 0) {
+			this.whereIdx = i;
+			this.whatIdx = Math.min(this.whatIdx, this.whats(this.wheres()[i]).length - 1);
+		} else this.whatIdx = i;
+		return undefined;
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Ask renders
+// ---------------------------------------------------------------------------
+
+function header(t: ThemeLike, m: AskModel, right: string, width: number, title = m.title): string[] {
+	const color: Color = m.tainted ? "warning" : "accent";
+	return spread(`${t.bold(t.fg(color, "◆ pi-guard"))}  ${t.fg("text", title)}`, right, width);
+}
+
+function commandLines(t: ThemeLike, m: AskModel, width: number): string[] {
+	const shown = m.parts.map((p) => (p.role === "needs" ? t.bold(t.fg("text", p.text)) : t.fg("dim", p.text))).join(t.fg("dim", " && "));
+	return wrap(`${t.fg(m.tainted ? "warning" : "accent", m.tool === "bash" ? "$" : "›")} ${shown}`, width);
+}
+
+function actionKeys(t: ThemeLike, m: AskModel, hover: string | undefined): Hint[] {
+	const h = (id: string, k: string, label: string, primary: false | Color = false) => hint(t, hover, id, k, label, primary);
+	if (m.tainted) return [h("y", "⏎ y", m.onceLabel, "warning"), h("d", "d", "Show diff"), h("n", "n", "Deny"), h("u", "u", "Clear mark"), h("e", "e", "Details")];
+	const ks = [h("y", "⏎ y", m.onceLabel, "accent")];
+	if (m.options.some((o) => o.where === "session")) ks.push(h("s", "s", "This session"));
+	if (m.options.length) ks.push(h("a", "a", "Always…"));
+	ks.push(h("n", "n", "Deny"), h("e", "e", "Details"));
+	return ks;
+}
+
+export function renderMain(m: AskModel, st: AskState, width: number, t: ThemeLike, regions: Region[] = []): string[] {
+	const color: Color = m.tainted ? "warning" : "accent";
+	const out = [rule(width, t, color)];
+	out.push(...header(t, m, t.fg(m.chip.color, `[${m.chip.text}]`), width));
+	out.push("");
+	out.push(...commandLines(t, m, width));
+	if (!m.tainted) out.push(...wrap(t.fg("muted", m.effects), width, "  "));
+	out.push("");
+	out.push(...wrap(t.fg("text", m.reason), width));
+	if (m.diffSummary) out.push(...wrap(t.fg("muted", m.diffSummary), width));
+	if (m.tainted && st.showDiff) {
+		out.push(...(m.diffLines.length ? m.diffLines.slice(0, 20) : ["(no diff available)"]).map((l) => truncateToWidth(t.fg("dim", `  ${l}`), width)));
+	}
+	if (m.cantRemember && !m.tainted) out.push(...wrap(t.fg("dim", `Can't remember this one: ${m.cantRemember}.`), width));
+	out.push("");
+	packHints(out, regions, actionKeys(t, m, st.hover), width);
+	out.push(rule(width, t, color));
+	return out;
+}
+
+export function renderRemember(m: AskModel, st: AskState, width: number, t: ThemeLike, regions: Region[] = []): string[] {
+	const out = [rule(width, t, "accent")];
+	out.push(...header(t, m, t.fg("dim", "step 2 of 2"), width, "always allow…"));
+	out.push("");
+	const wheres = st.wheres();
+	const curWhere = wheres[st.whereIdx];
+	const whats = st.whats(curWhere);
+	const whereRows = wheres.map((w, i) => {
+		const on = i === st.whereIdx;
+		const cursor = on && st.col === 0 ? t.fg("accent", "▸ ") : "  ";
+		const row = `${cursor}${on ? t.fg("accent", "●") : t.fg("dim", "○")} ${on ? t.fg("text", m.whereLabels[w]) : t.fg("muted", m.whereLabels[w])}`;
+		return st.hover === `where:${i}` ? t.bg("selectedBg", row) : row;
+	});
+	const kind: Record<What, string> = { exact: "exact", args: "any args", wider: "wider", trust: "trust host" };
+	const whatRows = whats.map((w, i) => {
+		const on = i === st.whatIdx;
+		const o = m.options.find((x) => x.where === curWhere && x.what === w) as Option;
+		const cursor = on && st.col === 1 ? t.fg("accent", "▸ ") : "  ";
+		const row = `${cursor}${on ? t.fg("accent", "●") : t.fg("dim", "○")} ${on ? t.fg("text", o.label) : t.fg("muted", o.label)}  ${t.fg("dim", kind[w])}`;
+		return st.hover === `what:${i}` ? t.bg("selectedBg", row) : row;
+	});
+	if (width >= 72) {
+		const lw = Math.floor(width / 2) - 1;
+		out.push(cell(t.fg("dim", "WHERE"), lw) + "  " + t.fg("dim", "WHAT"));
+		for (let i = 0; i < Math.max(whereRows.length, whatRows.length); i++) {
+			if (whereRows[i] !== undefined) regions.push({ row: out.length, x0: 0, x1: lw, key: `where:${i}` });
+			if (whatRows[i] !== undefined) regions.push({ row: out.length, x0: lw + 2, x1: width, key: `what:${i}` });
+			out.push(truncateToWidth(cell(whereRows[i] ?? "", lw) + "  " + (whatRows[i] ?? ""), width));
+		}
+	} else {
+		const rows = (label: string, list: string[], id: string) => {
+			out.push(t.fg("dim", label));
+			list.forEach((r, i) => {
+				regions.push({ row: out.length, x0: 0, x1: width, key: `${id}:${i}` });
+				out.push(truncateToWidth(r, width));
+			});
+		};
+		rows("WHERE", whereRows, "where");
+		rows("WHAT", whatRows, "what");
+	}
+	out.push("");
+	const o = st.selected();
+	if (o) {
+		const lab = (s: string) => t.fg("dim", s.padEnd(11));
+		out.push(...wrap(`${lab("rule")}${t.fg("text", o.rule)}`, width));
+		if (o.covers.length) out.push(...wrap(`${lab("covers")}${o.covers.map((c) => `${t.fg("success", "✓")} ${c}`).join("   ")}`, width));
+		if (o.asks.length) out.push(...wrap(`${lab("still asks")}${o.asks.map((c) => `${t.fg("warning", "?")} ${c}`).join("   ")}`, width));
+		out.push(...wrap(o.check.ok ? `${t.fg("success", "✓")} ${t.fg("muted", o.check.text)}` : `${t.fg("warning", "!")} ${t.fg("warning", o.check.text)}`, width));
+	}
+	out.push("");
+	const h = (id: string | undefined, k: string, label: string, primary: false | Color = false) => hint(t, st.hover, id, k, label, primary);
+	packHints(out, regions, [h("enter", "⏎", "Save & allow", "accent"), h(undefined, "←→", "where / what"), h(undefined, "↑↓", "choose"), h("escape", "esc", "back")], width);
+	out.push(rule(width, t, "accent"));
+	return out;
+}
+
+function bar(v: number, n = 10): string {
+	const k = Math.round(Math.max(0, Math.min(1, v)) * n);
+	return "█".repeat(k) + "░".repeat(n - k);
+}
+
+export function renderDetails(m: AskModel, st: AskState, width: number, t: ThemeLike, regions: Region[] = []): string[] {
+	const color: Color = m.tainted ? "warning" : "accent";
+	const out = [rule(width, t, color)];
+	const cmd = m.parts.map((p) => p.text).join(" && ");
+	const close = st.hover === "e" ? t.bold(t.fg("accent", "e to close")) : t.fg("dim", "e to close");
+	const head = spread(`${t.bold(t.fg(color, "◆ pi-guard"))}  ${t.fg("text", "details")} ${t.fg("dim", `· ${truncateToWidth(cmd, Math.max(10, width - 40))}`)}`, close, width);
+	const x0 = head.length === 1 ? width - visibleWidth(close) : 0;
+	regions.push({ row: out.length + head.length - 1, x0, x1: Math.min(width, x0 + visibleWidth(close)), key: "e" });
+	out.push(...head);
+	const sec = (s: string) => out.push("", t.fg("dim", s));
+	if (m.details.parsed.length) {
+		sec("PARSED");
+		m.details.parsed.forEach((p, i) => {
+			const role = p.role === "needs OK" ? t.fg("warning", p.role) : t.fg("dim", p.role);
+			out.push(...spread(`  ${t.fg("dim", String(i + 1))} ${p.role === "sets dir" ? t.fg("dim", p.text) : t.fg("text", p.text)}`, role, width));
+			if (p.effects) out.push(...wrap(t.fg("muted", `effects: ${p.effects}`), width, "    "));
+		});
+	}
+	sec("CHECKS");
+	for (const c of m.details.checks) {
+		out.push(...wrap(`${t.fg(c.color, c.mark)} ${t.fg("text", c.text)}`, width, "  "));
+		for (const s of c.sub ?? []) out.push(...wrap(t.fg("muted", s), width, "      "));
+	}
+	sec("WHAT JEV SAW");
+	if (m.details.saw.length) for (const [k, v] of m.details.saw) out.push(...wrap(`${t.fg("dim", k.padEnd(10))} ${t.fg("text", v)}`, width, "  "));
+	else out.push(...wrap(t.fg("muted", "Jev was not asked about this call."), width, "  "));
+	if (m.details.probs) {
+		sec("JEV ANSWER");
+		const p = m.details.probs;
+		const items = [
+			`${t.fg("success", "allow")} ${p.allow.toFixed(2)} ${t.fg("success", bar(p.allow))}`,
+			`${t.fg("warning", "ask")} ${p.ask.toFixed(2)} ${t.fg("warning", bar(p.ask))}`,
+			`${t.fg("error", "deny")} ${p.deny.toFixed(2)} ${t.fg("error", bar(p.deny))}`,
+		];
+		out.push(...pack(items, width - 2).map((l) => `  ${l}`));
+	}
+	out.push("");
+	packHints(out, regions, actionKeys(t, m, st.hover), width);
+	out.push(rule(width, t, color));
+	return out;
+}
+
+/** The current ask view with its click regions. */
+export function askScreen(m: AskModel, st: AskState, width: number, t: ThemeLike): Screen {
+	const regions: Region[] = [];
+	const render = st.view === "remember" ? renderRemember : st.view === "details" ? renderDetails : renderMain;
+	const lines = render(m, st, width, t, regions).map((l) => truncateToWidth(l, width));
+	return { lines, regions };
+}
+
+export function renderAsk(m: AskModel, st: AskState, width: number, t: ThemeLike): string[] {
+	return askScreen(m, st, width, t).lines;
+}
+
+// ---------------------------------------------------------------------------
+// Footer status and transcript tags
+// ---------------------------------------------------------------------------
+
+export interface Counters {
+	auto: number;
+	asking: number;
+	blocked: number;
+}
+
+export function statusText(c: Counters, tainted: boolean, t: ThemeLike): string {
+	if (tainted) return `${t.fg("warning", "▲ guard · secret read")}  ${t.fg("muted", `network asks · ${c.auto} auto`)}`;
+	return `${t.fg("success", "●")} ${t.fg("muted", `guard  ${c.auto} auto · ${c.asking} asking · ${c.blocked} blocked`)}`;
+}
+
+/** Why a call was allowed, for the dim tag on its tool line. */
+export function allowTag(d: Decision, saved: SavedRule[], asked?: { where?: Where | "once" }): string | undefined {
+	if (asked) return asked.where === undefined || asked.where === "once" ? "you · once" : asked.where === "session" ? "you · session" : `you · always · ${asked.where}`;
+	if (d.stage === "builtin") return "read-only";
+	if (d.stage === "host-trust") return `read-only · ${d.matched?.find((r) => r.readonly)?.host ?? "host"}`;
+	if (d.stage === "jev") return `Jev ${(1 - (d.jev?.probabilities?.allow ?? 0)).toFixed(2)}`;
+	if (d.stage === "rule") {
+		const sr = saved.find((s) => d.matched?.includes(s.rule));
+		if (!sr) return "rule";
+		return sr.scope === "session" ? "this session" : `always · ${sr.source ?? sr.scope}`;
+	}
+	return undefined;
+}
+
+/** Append a dim tag at the right of the first line when it fits. */
+export function withTag(lines: string[], tag: string | undefined, width: number, t: ThemeLike): string[] {
+	if (!tag || lines.length === 0) return lines;
+	const first = lines[0].replace(/\s+$/, "");
+	const label = t.fg("dim", tag);
+	const gap = width - visibleWidth(first) - visibleWidth(label);
+	if (gap < 2) return lines;
+	return [first + " ".repeat(gap) + label, ...lines.slice(1)];
+}
+
+/** The Blocked mockup: a hard-deny result line, allowed tool lines with tags, the footer. */
+export function renderTranscript(blockedReason: string, rows: [string, string | undefined][], counters: Counters, width: number, t: ThemeLike): string[] {
+	const out = wrap(`${t.fg("error", "■ blocked")} ${t.fg("text", `by pi-guard (hard rule): ${blockedReason}`)}`, width);
+	out.push(...wrap(t.fg("muted", "Hard rules never prompt; the agent was told why."), width, "  "), "");
+	for (const [line, tag] of rows) out.push(...withTag([truncateToWidth(t.fg("text", line), width)], tag, width, t));
+	out.push("", truncateToWidth(statusText(counters, false, t), width), truncateToWidth(statusText(counters, true, t), width));
+	return out;
+}
+
+// ---------------------------------------------------------------------------
+// Rules manager
+// ---------------------------------------------------------------------------
+
+export type Tab = "all" | "project" | "global" | "session";
+export const TABS: Tab[] = ["all", "project", "global", "session"];
+
+export interface RulesRow {
+	saved: SavedRule;
+	effect: Effect;
+	label: string;
+	where: string;
+	scope: string;
+	hits: number;
+	last: string;
+}
+
+export function relTime(iso: string | undefined, now: Date): string {
+	if (!iso) return "—";
+	const s = (now.getTime() - new Date(iso).getTime()) / 1000;
+	if (!Number.isFinite(s)) return "—";
+	if (s < 60) return "now";
+	if (s < 3600) return `${Math.floor(s / 60)}m`;
+	if (s < 86400) return `${Math.floor(s / 3600)}h`;
+	return `${Math.floor(s / 86400)}d`;
+}
+
+export function rulesRows(saved: SavedRule[], env: Env, now: Date): RulesRow[] {
+	return saved.map((s) => ({
+		saved: s,
+		effect: s.rule.effect,
+		label: ruleLabel({ ...s.rule, effect: "allow" }, env),
+		where: whereLabel(s.rule, env),
+		scope: s.source ?? s.scope,
+		hits: s.hits ?? 0,
+		last: relTime(s.lastUsed, now),
+	}));
+}
+
+export type RulesAction = { kind: "edit" | "move" | "delete"; row: RulesRow } | { kind: "test" | "filter" | "open" | "close" };
+
+export class RulesState {
+	tab: Tab = "all";
+	sel = 0;
+	filter = "";
+	/** Region key under the mouse pointer (fullscreen mode only). */
+	hover?: string;
+	constructor(
+		public rows: RulesRow[],
+		public notes: string[] = [],
+		public notesFile = "",
+	) {}
+
+	visible(): RulesRow[] {
+		const f = this.filter.toLowerCase();
+		return this.rows.filter((r) => (this.tab === "all" || r.scope === this.tab || (this.tab === "global" && r.scope === "config")) && (!f || `${r.effect} ${r.label} ${r.where}`.toLowerCase().includes(f)));
+	}
+	count(tab: Tab): number {
+		return this.rows.filter((r) => tab === "all" || r.scope === tab || (tab === "global" && r.scope === "config")).length;
+	}
+
+	handle(k: string): RulesAction | undefined {
+		const vis = this.visible();
+		const row = vis[this.sel];
+		if (k === "escape") {
+			if (this.filter) {
+				this.filter = "";
+				this.sel = 0;
+				return undefined;
+			}
+			return { kind: "close" };
+		}
+		if (k === "q") return { kind: "close" };
+		if (k === "up") this.sel = Math.max(0, this.sel - 1);
+		else if (k === "down") this.sel = Math.min(Math.max(0, vis.length - 1), this.sel + 1);
+		else if (k === "left" || k === "right" || k === "tab") {
+			const i = TABS.indexOf(this.tab);
+			this.tab = TABS[(i + (k === "left" ? TABS.length - 1 : 1)) % TABS.length];
+			this.sel = 0;
+		} else if ((k === "e" || k === "m" || k === "d") && row) return { kind: k === "e" ? "edit" : k === "m" ? "move" : "delete", row };
+		else if (k === "t") return { kind: "test" };
+		else if (k === "/") return { kind: "filter" };
+		else if (k === "o") return { kind: "open" };
+		return undefined;
+	}
+
+	/** A click on a region: "row:i" selects (a double click edits), "tab:<tab>" switches tab, anything else is a key. */
+	click(id: string, clickCount = 1): RulesAction | undefined {
+		const row = id.match(/^row:(\d+)$/);
+		if (row) {
+			const i = Number(row[1]);
+			if (clickCount >= 2 && i === this.sel) return this.handle("e");
+			this.sel = i;
+			return undefined;
+		}
+		const tab = TABS.find((x) => id === `tab:${x}`);
+		if (tab) {
+			this.tab = tab;
+			this.sel = 0;
+			return undefined;
+		}
+		return this.handle(id);
+	}
+}
+
+/** The rules manager with its click regions. */
+export function rulesScreen(st: RulesState, width: number, t: ThemeLike, message?: string): Screen {
+	const regions: Region[] = [];
+	const lines = renderRules(st, width, t, message, regions);
+	return { lines, regions: regions.filter((r) => r.row < lines.length) };
+}
+
+export function renderRules(st: RulesState, width: number, t: ThemeLike, message?: string, regions: Region[] = []): string[] {
+	const out = [rule(width, t, "accent")];
+	const tabs = TABS.map((tab) => {
+		const text = `${tab} ${st.count(tab)}`;
+		if (st.hover === `tab:${tab}`) return t.bg("selectedBg", t.bold(t.fg("accent", text)));
+		return tab === st.tab ? t.bold(t.fg("accent", text)) : t.fg("muted", text);
+	});
+	const tabLine = pack(tabs, width, "  ")[0];
+	const head = spread(`${t.bold(t.fg("accent", "◆ pi-guard"))}  ${t.fg("text", "rules")}`, tabLine, width);
+	let tx = head.length === 1 ? width - visibleWidth(tabLine) : 0;
+	const end = Math.min(width, tx + visibleWidth(tabLine));
+	for (const [i, tab] of TABS.entries()) {
+		const w = visibleWidth(tabs[i]);
+		if (tx + w > end) break;
+		regions.push({ row: out.length + head.length - 1, x0: tx, x1: tx + w, key: `tab:${tab}` });
+		tx += w + 2;
+	}
+	out.push(...head);
+	if (st.filter) out.push(t.fg("dim", `filter: ${st.filter}  (esc clears)`));
+	out.push("");
+	const ew = 6;
+	const sw = 9;
+	const uw = 6;
+	const lw = 5;
+	const labelW = Math.max(12, width - 2 - ew - sw - uw - lw - 4);
+	out.push(truncateToWidth(t.fg("dim", `  ${cell("", ew)}${cell("rule", labelW)} ${cell("where", sw)} ${cell("used", uw)} ${cell("last", lw)}`), width));
+	const vis = st.visible();
+	if (vis.length === 0) out.push(t.fg("muted", st.rows.length ? "  no rules match" : "  no saved rules yet — choose “Always…” on a prompt to add one"));
+	const effColor: Record<Effect, Color> = { allow: "success", deny: "error", ask: "warning" };
+	const maxRows = 12;
+	const start = Math.max(0, Math.min(st.sel - maxRows + 1, vis.length - maxRows));
+	vis.slice(start, start + maxRows).forEach((r, j) => {
+		const on = start + j === st.sel;
+		const label = r.where && r.where !== "./**" && r.where !== "anywhere" ? `${r.label} in ${r.where}` : r.label;
+		const line = `${on ? t.fg("accent", "▸ ") : "  "}${cell(t.fg(effColor[r.effect], r.effect), ew)}${cell(on ? t.fg("text", label) : t.fg("muted", label), labelW)} ${cell(t.fg("dim", r.scope), sw)} ${cell(t.fg("dim", `${r.hits}×`), uw)} ${cell(t.fg("dim", r.last), lw)}`;
+		const id = `row:${start + j}`;
+		regions.push({ row: out.length, x0: 0, x1: width, key: id });
+		out.push(truncateToWidth(st.hover === id ? t.bg("selectedBg", line) : line, width));
+	});
+	if (st.notes.length) {
+		out.push("");
+		out.push(...wrap(`${t.fg("warning", "▲")} ${t.fg("warning", `${st.notes.length} note${st.notes.length === 1 ? "" : "s"}`)}  ${t.fg("muted", st.notes[0])}`, width));
+		for (const n of st.notes.slice(1, 3)) out.push(...wrap(t.fg("muted", n), width, "    "));
+		if (st.notes.length > 3) out.push(t.fg("dim", `    +${st.notes.length - 3} more`));
+	}
+	if (message) out.push("", ...wrap(t.fg("text", message), width));
+	out.push("");
+	const h = (id: string | undefined, k: string, label: string) => hint(t, st.hover, id, k, label);
+	packHints(
+		out,
+		regions,
+		[h("e", "e", "Edit"), h("m", "m", "Move scope"), h("d", "d", "Delete"), h("t", "t", "Test a command"), h("/", "/", "Filter"), h("o", "o", "Open file"), h(undefined, "←→", "scope"), h("escape", "esc", "close")],
+		width,
+	);
+	out.push(rule(width, t, "accent"));
+	return out.map((l) => truncateToWidth(l, width));
+}
+
+/** Text form of a rule for the edit box; parseRule reads it back. */
+export function ruleText(r: Rule, env: Env): string {
+	const head = r.effect === "allow" ? "" : `${r.effect} `;
+	if (r.tool === "edit" || r.tool === "write") return `${head}${r.tool} ${r.pathGlob ? r.pathGlob.replace(`${env.root}/`, "") : "**"}`;
+	if (r.readonly) return `trust ${r.host}`;
+	const flags = !r.extraArgs && r.flags?.allow?.length ? ` ${r.flags.allow.join(" ")}` : "";
+	return `${head}${[r.program, ...(r.argv ?? [])].join(" ")}${flags}${r.extraArgs ? " *" : ""}`;
+}

@@ -1,0 +1,383 @@
+/**
+ * Effect table for simple commands: which paths a command touches and which
+ * risk tags it carries. Sound only over this table; unknown programs get no
+ * special tags beyond what their arguments and redirects show.
+ */
+import path from "node:path";
+import { DYN, isWriteRedirect, resolveIn, type SimpleCommand } from "./parse.ts";
+
+export interface Env {
+	/** Project root (absolute, no trailing slash). */
+	root: string;
+	home: string;
+}
+
+export type Tag =
+	| "net" // talks to the network
+	| "push" // git push
+	| "publish" // package/registry publish
+	| "privileged" // sudo/doas/su
+	| "write-outside" // writes outside the project root (or to an unknown place)
+	| "secret-read" // references a secret-ish path
+	| "inline-code" // interpreter with code in an argument (python -c, node -e)
+	| "remote-exec" // runs a command on another machine or in a container (ssh host cmd, docker exec)
+	| "destructive" // rm -r, git reset --hard, git clean -f ...
+	| "readonly"; // provably read-only and in-project
+
+export function within(p: string, root: string): boolean {
+	return p === root || p.startsWith(root.endsWith("/") ? root : `${root}/`);
+}
+
+const SECRET_BASENAME = [
+	/^\.env(\.(?!example$|sample$|template$)[\w.-]+)?$/,
+	/^id_(rsa|dsa|ecdsa|ed25519)(?!.*\.pub$)/,
+	/\.(pem|key|p12|pfx|jks|keystore)$/,
+	/^credentials(\.json)?$/,
+	/^\.netrc$/,
+	/^\.pgpass$/,
+	/^\.npmrc$/,
+	/^\.pypirc$/,
+	/^auth\.json$/,
+	/^secrets?\.(json|ya?ml|toml|env)$/,
+	/^\.git-credentials$/,
+	/^service[-_]account.*\.json$/,
+];
+const SECRET_DIRS = ["/.ssh/", "/.aws/", "/.gnupg/", "/.config/gcloud/", "/.kube/", "/.docker/"];
+
+export function isSecretPath(p: string): boolean {
+	const base = path.posix.basename(p);
+	if (SECRET_BASENAME.some((re) => re.test(base))) return true;
+	return SECRET_DIRS.some((d) => `${p}/`.includes(d));
+}
+
+/** Files that hold the guard's own policy or pi's credentials: never writable by the agent. */
+export function isGuardPath(p: string, env: Env): boolean {
+	const agent = `${env.home}/.pi/agent`;
+	return (
+		p.endsWith("/.pi/pi-guard.json") ||
+		within(p, `${agent}/pi-guard`) ||
+		p === `${agent}/pi-guard.json` ||
+		p === `${agent}/settings.json` ||
+		p === `${agent}/auth.json` ||
+		p === `${agent}/trust.json` ||
+		within(p, `${agent}/extensions`) ||
+		within(p, `${agent}/npm`)
+	);
+}
+
+const SYSTEM_DIRS = ["/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/var", "/opt", "/sys", "/proc", "/dev", "/System", "/Library", "/Applications", "/private"];
+
+export function isSystemPath(p: string): boolean {
+	return SYSTEM_DIRS.some((d) => within(p, d));
+}
+
+const NET_PROGRAMS = new Set(["curl", "wget", "nc", "ncat", "netcat", "ssh", "scp", "sftp", "ftp", "telnet", "socat", "http", "https", "aria2c", "rsync", "ping", "dig", "nslookup", "mosh"]);
+const GIT_NET = new Set(["push", "fetch", "pull", "clone", "ls-remote", "submodule", "remote"]);
+const PKG_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun", "pip", "pip3", "uv", "cargo", "gem", "go", "composer", "poetry", "brew", "apt", "apt-get", "pacman", "dnf"]);
+const PKG_NET_SUB = new Set(["install", "i", "add", "update", "upgrade", "up", "ci", "get", "fetch", "sync", "dlx", "x", "create", "init"]);
+const PUBLISH_SUB = new Set(["publish", "push", "release", "upload"]);
+const RUNNERS_NET = new Set(["npx", "pnpx", "bunx", "uvx", "pipx"]);
+const WRITERS = new Set(["rm", "rmdir", "mv", "cp", "touch", "mkdir", "ln", "tee", "chmod", "chown", "chgrp", "truncate", "install", "shred", "unlink", "dd", "rsync"]);
+const READONLY = new Set([
+	"ls", "cat", "head", "tail", "wc", "grep", "rg", "ag", "pwd", "echo", "printf", "which", "file", "stat", "du", "df",
+	"tree", "sort", "uniq", "cut", "tr", "diff", "jq", "basename", "dirname", "realpath", "date", "true", "false",
+	"test", "[", "less", "more", "type", "whoami", "uname", "nl", "column", "fd", "cd", "comm", "md5sum", "sha256sum",
+]);
+const GIT_READONLY = new Set(["status", "diff", "log", "show", "rev-parse", "ls-files", "blame", "describe", "shortlog", "grep", "reflog"]);
+const INLINE_FLAGS: Record<string, string[]> = {
+	python: ["-c"], python3: ["-c"], node: ["-e", "--eval", "-p", "--print"], perl: ["-e", "-E"], ruby: ["-e"], php: ["-r"], deno: ["eval"], bun: ["-e", "--eval"],
+};
+
+const GIT_GLOBAL_VALUE = new Set(["-C", "-c", "--namespace", "--config-env", "--git-dir", "--work-tree", "--exec-path"]);
+const GIT_GLOBAL_FLAG = /^(--no-pager|-p|--paginate|-P|--bare|--no-replace-objects|--literal-pathspecs|--no-optional-locks|--(git-dir|work-tree|namespace|exec-path|config-env)=.*)$/;
+const SUBCOMMAND_CLIS = new Set(["git", "npm", "pnpm", "yarn", "bun", "docker", "podman", "cargo", "pip", "pip3", "uv", "kubectl", "gh", "go", "deno", "helm", "terraform", "poetry", "composer"]);
+
+/**
+ * Args after program-level options. Git's global options are stripped (with
+ * their values). For other subcommand CLIs a flag before the first positional
+ * may take a value we cannot see, so the subcommand is `ambiguous`.
+ */
+function afterGlobal(c: SimpleCommand): { args: string[]; ambiguous: boolean } {
+	const a = c.args;
+	let i = 0;
+	if (c.program === "git") {
+		while (i < a.length) {
+			if (GIT_GLOBAL_VALUE.has(a[i])) i += 2;
+			else if (GIT_GLOBAL_FLAG.test(a[i])) i++;
+			else break;
+		}
+	}
+	const rest = a.slice(i);
+	const ambiguous = SUBCOMMAND_CLIS.has(c.program) && rest.length > 0 && rest[0].startsWith("-") && rest.some((x) => !x.startsWith("-"));
+	return { args: rest, ambiguous };
+}
+
+export function positional(c: SimpleCommand): string[] {
+	return afterGlobal(c).args.filter((a) => !a.startsWith("-"));
+}
+
+/** A flag precedes the subcommand of a subcommand CLI, so positional()[0] may not be the subcommand. */
+export function ambiguousSubcommand(c: SimpleCommand): boolean {
+	return afterGlobal(c).ambiguous;
+}
+export function flagsOf(c: SimpleCommand): string[] {
+	return c.args.filter((a) => a.startsWith("-") && a !== "-").map((a) => a.split("=")[0]);
+}
+
+/** Every argument that might name a path, resolved; null entries are unresolvable. */
+export function pathArgs(c: SimpleCommand, env: Env): (string | null)[] {
+	const out: (string | null)[] = [];
+	for (const a of c.args) {
+		if (a === DYN || a.includes(DYN)) {
+			out.push(null);
+			continue;
+		}
+		let v = a;
+		if (a.startsWith("-")) {
+			const eq = a.indexOf("=");
+			if (eq < 0) continue;
+			v = a.slice(eq + 1);
+			if (!/^[/~.]/.test(v)) continue;
+		}
+		if (/^[a-z]+:\/\//i.test(v)) continue; // URL
+		if (/^[\w.-]+@[\w.-]+:/.test(v)) continue; // user@host:path
+		if (REMOTE_COPY.has(c.program) && /^[\w.-]+:/.test(v)) continue; // host:path
+		out.push(resolveIn(c.cwd, v, env.home));
+	}
+	return out;
+}
+
+/** Paths the command writes: writer program arguments plus output redirects. */
+export function writeTargets(c: SimpleCommand, env: Env): (string | null)[] {
+	const out: (string | null)[] = [];
+	for (const r of c.redirects) {
+		if (!isWriteRedirect(r)) continue;
+		if (r.target?.startsWith("&")) continue;
+		if (r.target === "/dev/null" || r.target === "/dev/stdout" || r.target === "/dev/stderr") continue;
+		out.push(r.target);
+	}
+	if (c.program === "scp") {
+		// Only the last operand is written; skip it when it is remote.
+		const dest = positional(c).at(-1);
+		if (dest !== undefined && !isRemoteOperand(dest)) out.push(resolveIn(c.cwd, dest, env.home));
+	}
+	if (WRITERS.has(c.program)) {
+		if (c.program === "dd") {
+			for (const a of c.args) if (a.startsWith("of=")) out.push(resolveIn(c.cwd, a.slice(3), env.home));
+		} else out.push(...pathArgs(c, env));
+	}
+	if (c.program === "sed" && c.args.some((a) => a === "-i" || a.startsWith("-i") || a === "--in-place")) {
+		out.push(...pathArgs(c, env).slice(1));
+	}
+	if (c.program === "git" && ["checkout", "restore", "reset", "clean", "stash", "rm", "mv", "apply"].includes(positional(c)[0] ?? "")) {
+		out.push(c.cwd);
+	}
+	return out;
+}
+
+export function tagsOf(c: SimpleCommand, env: Env): Set<Tag> {
+	const tags = new Set<Tag>();
+	const pos = positional(c);
+	const sub = pos[0] ?? "";
+	const flags = flagsOf(c);
+
+	if (c.via.includes("sudo") || c.via.includes("doas") || c.program === "su" || c.program === "sudo" || c.program === "doas") tags.add("privileged");
+	if (NET_PROGRAMS.has(c.program)) {
+		if (c.program !== "rsync" || c.args.some((a) => /^[\w.-]*@?[\w.-]+:/.test(a) || /^rsync:\/\//.test(a))) tags.add("net");
+	}
+	if (c.program === "git") {
+		if (GIT_NET.has(sub)) tags.add("net");
+		if (sub === "push") tags.add("push");
+		if (sub === "reset" && flags.includes("--hard")) tags.add("destructive");
+		if (sub === "clean" && flags.some((f) => /^-[a-zA-Z]*f/.test(f) || f === "--force")) tags.add("destructive");
+		if ((sub === "checkout" || sub === "restore") && pos.includes(".")) tags.add("destructive");
+		if (sub === "stash" && (pos[1] === "drop" || pos[1] === "clear")) tags.add("destructive");
+		if (sub === "branch" && flags.includes("-D")) tags.add("destructive");
+	}
+	if (c.program === "git" && c.args.some((a) => a === "-c" || a === "--config-env" || a === "--exec-path" || /^--(config-env|exec-path)=/.test(a))) tags.add("inline-code");
+	// Unknown option before the subcommand: assume the worst reachable subcommand (push/publish).
+	if (ambiguousSubcommand(c)) tags.add("net");
+	if (c.program === "gh") tags.add("net");
+	if (c.program === "docker" || c.program === "podman") {
+		if (["push", "pull", "login", "run", "build"].includes(sub)) tags.add("net");
+		if (sub === "push") tags.add("publish");
+	}
+	if (PKG_MANAGERS.has(c.program)) {
+		if (PKG_NET_SUB.has(sub)) tags.add("net");
+		if (PUBLISH_SUB.has(sub)) tags.add("publish").add("net");
+		if (c.program === "npm" && sub === "run" && pos[1] === "publish") tags.add("publish");
+	}
+	if (RUNNERS_NET.has(c.program)) tags.add("net");
+	if (c.program === "twine" || c.program === "vsce") tags.add("publish").add("net");
+
+	if (remoteExec(c)) tags.add("remote-exec");
+
+	const inline = INLINE_FLAGS[c.program] ?? (/^python[0-9.]*$/.test(c.program) ? ["-c"] : undefined);
+	if (inline && c.args.some((a) => inline.includes(a))) tags.add("inline-code");
+
+	const paths = pathArgs(c, env);
+	if (paths.some((p) => p !== null && isSecretPath(p))) tags.add("secret-read");
+	for (const r of c.redirects) if (r.target && !r.target.startsWith("&") && isSecretPath(r.target)) tags.add("secret-read");
+
+	if (c.program === "rm" && flags.some((f) => /^-[a-zA-Z]*[rR]/.test(f) || f === "--recursive")) tags.add("destructive");
+	if (c.program === "shred" || c.program === "truncate" || c.program === "dd") tags.add("destructive");
+
+	const writes = writeTargets(c, env);
+	if (writes.some((p) => p === null || !within(p, env.root))) tags.add("write-outside");
+
+	const isReadonlyProgram = readonlyProgram(c);
+	if (c.program === "git" && sub === "remote" && flags.includes("-v") && pos.length === 1) tags.delete("net");
+	const inProject = c.cwd !== null && within(c.cwd, env.root) && paths.every((p) => p !== null && within(p, env.root));
+	const readableOutside = c.cwd !== null && [c.cwd, ...paths].every((p) => p !== null && (within(p, env.root) || openPath(p, env))) && !recursiveContent(c);
+	if (isReadonlyProgram && !c.dynamic && writes.length === 0 && (inProject || readableOutside) && !tags.has("secret-read") && c.via.length === 0) {
+		tags.add("readonly");
+	}
+	return tags;
+}
+
+/**
+ * Outside the project, a path a read-only command may touch without asking:
+ * no dot-file or dot-dir component (tokens, history, app config), not under
+ * ~/Library (mail, browser history, app data) or /proc (process environments).
+ */
+function openPath(p: string, env: Env): boolean {
+	if (within(p, `${env.home}/Library`) || within(p, "/proc")) return false;
+	return !p.split("/").some((part) => part.startsWith(".") && part !== "." && part !== "..");
+}
+
+/** Reads file contents recursively, into dot-dirs the path check never sees. */
+function recursiveContent(c: SimpleCommand): boolean {
+	const cluster = (letters: string) => c.args.some((a) => /^-[a-zA-Z.]+$/.test(a) && [...letters].some((ch) => a.slice(1).includes(ch)));
+	if (["grep", "egrep", "fgrep", "diff"].includes(c.program)) return cluster("rR") || c.args.some((a) => a === "--recursive" || a === "--directories=recurse" || a === "--dereference-recursive");
+	if (c.program === "rg") return cluster("u.") || c.args.some((a) => a === "--hidden" || a === "--unrestricted");
+	if (c.program === "ag") return cluster("u") || c.args.some((a) => a === "--hidden" || a === "--unrestricted");
+	return false;
+}
+
+/** Flags that make a read-only program write a file or run a command: short letters (also inside clusters) and long names. */
+const WRITE_OR_EXEC_FLAGS: Record<string, { short?: string; long?: string[] }> = {
+	sort: { short: "o", long: ["--output", "--compress-program"] },
+	tree: { short: "o" },
+	rg: { long: ["--pre"] },
+	ag: { long: ["--pager"] },
+	fd: { short: "xX", long: ["--exec", "--exec-batch"] },
+	date: { short: "s", long: ["--set"] },
+	file: { short: "C", long: ["--compile"] },
+	less: { short: "oO", long: ["--log-file", "--LOG-FILE"] },
+	git: { short: "O", long: ["--output", "--ext-diff", "--open-files-in-pager"] },
+};
+
+function writeOrExecFlag(c: SimpleCommand): boolean {
+	const t = WRITE_OR_EXEC_FLAGS[c.program];
+	if (!t) return false;
+	return c.args.some((a) => {
+		if (a.startsWith("--")) return t.long?.includes(a.split("=")[0]) ?? false;
+		return /^-[a-zA-Z]/.test(a) && [...(t.short ?? "")].some((ch) => a.slice(1).replace(/[^a-zA-Z].*$/, "").includes(ch));
+	});
+}
+
+/** The program and its arguments only read (paths and redirects aside). */
+export function readonlyProgram(c: SimpleCommand): boolean {
+	const pos = positional(c);
+	const sub = pos[0] ?? "";
+	const flags = flagsOf(c);
+	if (writeOrExecFlag(c)) return false;
+	if (c.program === "uniq" && pos.length > 1) return false;
+	return (
+		(READONLY.has(c.program) && !(c.program === "find")) ||
+		(c.program === "git" && GIT_READONLY.has(sub)) ||
+		(c.program === "git" && sub === "branch" && flags.every((f) => ["-a", "-r", "-v", "-vv", "--list", "--show-current"].includes(f)) && pos.length === 1) ||
+		(c.program === "git" && sub === "remote" && flags.includes("-v") && pos.length === 1) ||
+		(c.program === "find" && !c.args.some((a) => ["-exec", "-execdir", "-delete", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"].includes(a)))
+	);
+}
+
+/**
+ * `cd`/`pushd`/`popd`, or `set` with only options (`set -euo pipefail`), with no
+ * redirects or wrappers: only sets shell state (cwd, options) for later commands.
+ */
+export function onlySetsDir(c: SimpleCommand): boolean {
+	const shellState =
+		c.program === "cd" || c.program === "pushd" || c.program === "popd" || (c.program === "set" && c.args.length > 0 && c.args.every((a) => /^[-+][a-zA-Z]*$/.test(a) || /^[a-z]+$/.test(a)));
+	return shellState && c.redirects.length === 0 && c.via.length === 0 && !c.dynamic;
+}
+
+/** Tags that keep a call outside the classifier envelope: Jev may never auto-allow them. */
+export const SENSITIVE: Tag[] = ["net", "push", "publish", "privileged", "write-outside", "secret-read", "inline-code", "remote-exec"];
+
+// ---------------------------------------------------------------------------
+// Remote execution and remote copy: approved one call at a time
+// ---------------------------------------------------------------------------
+
+const REMOTE_COPY = new Set(["scp", "sftp", "rsync"]);
+const SSH_VALUE_FLAGS = new Set("BbcDEeFIiJLlmOopQRSWw");
+/** ssh -o options that run a command (locally or remotely). */
+const SSH_CODE_OPTION = /^\s*(ProxyCommand|LocalCommand|RemoteCommand|KnownHostsCommand|Match|PermitLocalCommand)\b/i;
+
+function isRemoteOperand(a: string): boolean {
+	return /^([\w.-]+@)?[\w.-]+:/.test(a) || /^rsync:\/\//.test(a);
+}
+
+/** Feeds data to stdin: heredoc, here-string, input redirect or pipe. */
+function stdinFed(c: SimpleCommand): boolean {
+	return !!c.piped || c.redirects.some((r) => r.op === "<" || r.op === "<<" || r.op === "<<-" || r.op === "<<<" || r.op === "<>");
+}
+
+/** ssh-style options: value flags (attached or not), the destination, and what follows it. */
+function sshArgs(args: string[]): { host?: string; rest: string[]; flags: Set<string>; options: string[] } {
+	const flags = new Set<string>();
+	const options: string[] = [];
+	for (let i = 0; i < args.length; i++) {
+		const a = args[i];
+		if (a === "--") return { host: args[i + 1], rest: args.slice(i + 2), flags, options };
+		if (!a.startsWith("-") || a === "-") return { host: a, rest: args.slice(i + 1), flags, options };
+		for (let j = 1; j < a.length; j++) {
+			const ch = a[j];
+			flags.add(ch);
+			if (!SSH_VALUE_FLAGS.has(ch)) continue;
+			const value = a.slice(j + 1) || args[++i] || "";
+			if (ch === "o") options.push(value);
+			break;
+		}
+	}
+	return { rest: [], flags, options };
+}
+
+/** Runs code on another machine or in a container (or runs a local helper command via ssh options). */
+export function remoteExec(c: SimpleCommand): boolean {
+	const p = c.program;
+	const pos = positional(c);
+	const flags = flagsOf(c);
+	if (p === "ssh") {
+		const s = sshArgs(c.args);
+		if (s.rest.length > 0 || s.flags.has("F") || s.options.some((o) => SSH_CODE_OPTION.test(o))) return true;
+		return stdinFed(c) && !s.flags.has("N") && !s.flags.has("W");
+	}
+	if (p === "scp" || p === "sftp") {
+		const s = sshArgs(c.args);
+		return s.flags.has("S") || s.flags.has("F") || s.options.some((o) => SSH_CODE_OPTION.test(o));
+	}
+	if (p === "rsync") return flags.some((f) => f === "-e" || f === "--rsh" || f === "--rsync-path") || c.args.some((a) => /^-[a-zA-Z]*e/.test(a) && !a.startsWith("--"));
+	if (p === "mosh") {
+		if (flags.some((f) => f === "--ssh" || f === "--server" || f === "--client")) return true;
+		const rest = c.args.filter((a, i) => !a.startsWith("-") && c.args[i - 1] !== "-p" && c.args[i - 1] !== "--port");
+		return rest.length > 1;
+	}
+	if (p === "docker" || p === "podman") return pos.some((a) => a === "exec" || a === "run");
+	if (p === "kubectl" || p === "oc") return pos.some((a) => a === "exec" || a === "run" || a === "debug" || a === "attach");
+	if (p === "gcloud") return pos.includes("ssh") && (flags.includes("--command") || c.args.includes("--"));
+	if (p === "aws") return (pos.includes("ssm") && pos.includes("send-command")) || (pos.includes("ecs") && pos.includes("execute-command"));
+	if (p === "vagrant") return pos[0] === "ssh" && (flags.includes("-c") || flags.includes("--command") || c.args.includes("--"));
+	return false;
+}
+
+/**
+ * Why no saved rule may cover this command (Allow once only), or undefined.
+ * Remote commands are arbitrary code elsewhere; remote copies read or write
+ * paths on another machine that no local path glob can confine.
+ */
+export function onceOnly(c: SimpleCommand, env: Env): string | undefined {
+	if (remoteExec(c)) return "runs a command on another machine";
+	if (REMOTE_COPY.has(c.program) && tagsOf(c, env).has("net")) return "copies files to or from another machine";
+	return undefined;
+}

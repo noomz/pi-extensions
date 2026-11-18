@@ -1,0 +1,479 @@
+/**
+ * pi-guard: gate bash/edit/write with parsed rules, persistent sound approvals,
+ * a trace monitor and Jev with rich context. See ../README.md.
+ */
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { Component, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
+import { type GitInfo, redact } from "../src/context.ts";
+import { analyse, type ClassifyFn, type Decision, DEFAULT_THRESHOLDS, decide, GATED_TOOLS, type Thresholds } from "../src/decide.ts";
+import { type Env, tagsOf } from "../src/effects.ts";
+import { TraceMonitor } from "../src/monitor.ts";
+import { defaultWhat, type OfferPlan, planOffers, type Where } from "../src/offers.ts";
+import { describe, parseRule, type Rule } from "../src/rules.ts";
+import { LOG_TYPE, logEntries, logEntry, statsText, type UserChoice, userChoice } from "../src/log.ts";
+import { RuleStore, type Scope } from "../src/store.ts";
+import {
+	type AskResult,
+	AskState,
+	allowTag,
+	askScreen,
+	buildAskModel,
+	type Counters,
+	keyName,
+	type PushDiff,
+	type RulesAction,
+	RulesState,
+	ruleText,
+	rulesRows,
+	rulesScreen,
+	type Screen,
+	statusText,
+	type ThemeLike,
+	withTag,
+} from "../src/ui.ts";
+
+const DEFAULT_MODEL = process.env.PI_GUARD_MODEL ?? "openrouter/~typesafe/jev-latest";
+
+function textOf(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content.map((b) => (b && typeof b === "object" && (b as { type?: string }).type === "text" ? String((b as { text?: string }).text ?? "") : "")).join("\n");
+}
+
+function recentUserMessages(ctx: ExtensionContext, n = 3): string[] {
+	const out: string[] = [];
+	try {
+		const branch = ctx.sessionManager.getBranch();
+		for (let i = branch.length - 1; i >= 0 && out.length < n; i--) {
+			const e = branch[i] as { type?: string; message?: { role?: string; content?: unknown } };
+			if (e.type !== "message" || e.message?.role !== "user") continue;
+			const t = textOf(e.message.content).trim();
+			if (t) out.unshift(t);
+		}
+	} catch {
+		// Context is best effort.
+	}
+	return out;
+}
+
+function readText(p: string): string | undefined {
+	try {
+		return fs.readFileSync(p, "utf8");
+	} catch {
+		return undefined;
+	}
+}
+
+async function gitInfo(pi: ExtensionAPI, cwd: string): Promise<GitInfo | undefined> {
+	try {
+		const b = await pi.exec("git", ["-C", cwd, "branch", "--show-current"], { timeout: 1500 });
+		if (b.code !== 0) return undefined;
+		const s = await pi.exec("git", ["-C", cwd, "status", "--porcelain"], { timeout: 1500 });
+		const lines = s.stdout.split("\n").filter(Boolean);
+		const mod = lines.filter((l) => !l.startsWith("??")).length;
+		const untracked = lines.length - mod;
+		const files = lines.slice(0, 8).map((l) => l.slice(3)).join(", ");
+		return { branch: b.stdout.trim(), dirty: lines.length ? `${mod} modified, ${untracked} untracked: ${files}` : "clean" };
+	} catch {
+		return undefined;
+	}
+}
+
+/** What `git push` would send: commits and files ahead of upstream, bounded. */
+async function pushDiff(pi: ExtensionAPI, cwd: string): Promise<PushDiff | undefined> {
+	try {
+		const log = await pi.exec("git", ["-C", cwd, "log", "--oneline", "-n", "20", "@{u}.."], { timeout: 1500 });
+		if (log.code !== 0) return undefined;
+		const stat = await pi.exec("git", ["-C", cwd, "diff", "--stat", "@{u}"], { timeout: 1500 });
+		const names = await pi.exec("git", ["-C", cwd, "diff", "--name-only", "@{u}"], { timeout: 1500 });
+		const body = await pi.exec("git", ["-C", cwd, "diff", "@{u}"], { timeout: 2000 });
+		const text = body.stdout.slice(0, 200_000);
+		const commits = log.stdout.split("\n").filter(Boolean);
+		return {
+			commits: commits.length,
+			files: names.stdout.split("\n").filter(Boolean),
+			secretFound: redact(text) !== text,
+			lines: [...commits, ...stat.stdout.split("\n").filter(Boolean)].slice(0, 30),
+		};
+	} catch {
+		return undefined;
+	}
+}
+
+/** Screen state that takes mouse input: the hovered region key and a click handler. */
+interface Pointer<T> {
+	hover?: string;
+	click(id: string, clickCount: number): T | undefined;
+}
+
+/**
+ * Show a pure render + key handler as a ctx.ui.custom component, caching the screen per width.
+ * In fullscreen mode, a left click on a region runs the same path as its key; moves update the hover.
+ */
+function show<T>(ctx: ExtensionContext, render: (width: number, theme: ThemeLike) => Screen, onKey: (k: string) => T | undefined, pointer: Pointer<T>): Promise<T> {
+	return ctx.ui.custom<T>((tui, theme, _kb, done) => {
+		let cache: { width: number; screen: Screen } | undefined;
+		const screen = (width: number) => {
+			if (cache?.width !== width) cache = { width, screen: render(width, theme) };
+			return cache.screen;
+		};
+		const finish = (r: T | undefined) => {
+			cache = undefined;
+			if (r !== undefined) done(r);
+			else tui.requestRender();
+		};
+		return {
+			render: (width: number) => screen(width).lines,
+			invalidate() {
+				cache = undefined;
+			},
+			handleInput(data: string) {
+				finish(onKey(keyName(data)));
+			},
+			handleMouse(ev: TuiMouseEvent): TuiMouseEventResult | undefined {
+				const hit = screen(ev.width).regions.find((r) => r.row === ev.y && ev.x >= r.x0 && ev.x < r.x1);
+				if (ev.type === "move") {
+					if (pointer.hover !== hit?.key) {
+						pointer.hover = hit?.key;
+						cache = undefined;
+						tui.requestRender();
+					}
+					return hit ? { handled: true, render: false } : undefined;
+				}
+				if (!hit || ev.button !== "left") return undefined;
+				if (ev.type === "click") finish(pointer.click(hit.key, ev.clickCount ?? 1));
+				// Consume press/release too, so the click is ours and no text selection starts.
+				return { handled: true, render: false };
+			},
+		};
+	});
+}
+
+export interface GuardOptions {
+	/** Home dir for the global store, user config and protected paths. Tests pass a temp dir (os.homedir() ignores HOME on macOS). */
+	home?: string;
+}
+
+export default function (pi: ExtensionAPI) {
+	createGuard(pi);
+}
+
+export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
+	const home = opts.home ?? os.homedir();
+	const CONFIG_FILE = path.join(home, ".pi", "agent", "pi-guard.json");
+	let store: RuleStore | undefined;
+	let monitor: TraceMonitor | undefined;
+	let env: Env | undefined;
+	const counters: Counters = { auto: 0, asking: 0, blocked: 0 };
+	/** Why each call was allowed, by toolCallId, for the transcript tag. */
+	const tags = new Map<string, string>();
+	/** Redraw hooks of tool rows, so a tag set after the first render shows at once. */
+	const redraw = new Map<string, () => void>();
+
+	function setup(ctx: ExtensionContext): { store: RuleStore; monitor: TraceMonitor; env: Env } {
+		if (!store || !monitor || !env || env.root !== ctx.cwd) {
+			env = { root: ctx.cwd, home };
+			store = new RuleStore({
+				env,
+				globalDir: path.join(home, ".pi", "agent", "pi-guard"),
+				projectFile: path.join(ctx.cwd, ".pi", "pi-guard.json"),
+				trusted: () => ctx.isProjectTrusted(),
+				configFile: CONFIG_FILE,
+			});
+			store.load();
+			monitor = new TraceMonitor(env);
+			if (ctx.hasUI) for (const w of store.warnings) ctx.ui.notify(`pi-guard: ${w}`, "warning");
+		}
+		return { store, monitor, env };
+	}
+
+	function thresholds(st: RuleStore): Thresholds {
+		const t = st.settings.thresholds;
+		return { allowMin: t?.allowMin ?? DEFAULT_THRESHOLDS.allowMin, denyMin: t?.denyMin ?? DEFAULT_THRESHOLDS.denyMin };
+	}
+
+	function refreshStatus(ctx: ExtensionContext): void {
+		if (!ctx.hasUI) return;
+		ctx.ui.setStatus("pi-guard", statusText(counters, Boolean(monitor?.taint), ctx.ui.theme));
+	}
+
+	function classifierFor(ctx: ExtensionContext, st: RuleStore): ClassifyFn | undefined {
+		const [provider, ...rest] = (st.settings.model ?? DEFAULT_MODEL).split("/");
+		const model = ctx.modelRegistry.findOfType("classifier", provider, rest.join("/"));
+		if (!model) return undefined;
+		return (state, questions, signal) =>
+			ctx.modelRegistry.classify(model, { state: state as never, questions: questions as never }, { signal }) as ReturnType<ClassifyFn>;
+	}
+
+	/** Outside the TUI (RPC): a plain select with the same choices. */
+	async function selectFallback(ctx: ExtensionContext, label: string, d: Decision, plan: OfferPlan): Promise<AskResult> {
+		const options = ["Allow once"];
+		const byLabel = new Map<string, AskResult>();
+		for (const where of ["session", "project", "global"] as Where[]) {
+			const what = defaultWhat(plan, where);
+			const o = plan.options.find((x) => x.where === where && x.what === what);
+			if (!o || !what) continue;
+			const text = `${where === "session" ? "This session" : `Always (${where})`}: ${o.rules.map((r) => describe(r)).join(" + ")}`;
+			options.push(text);
+			byLabel.set(text, { kind: "save", where, what });
+		}
+		options.push("Deny");
+		const choice = await ctx.ui.select(`pi-guard: ${label}\n\n${d.reason}`, options);
+		if (choice === "Allow once") return { kind: "once" };
+		return (choice && byLabel.get(choice)) || { kind: "deny" };
+	}
+
+	/** Ask the user. Returns whether to allow, the transcript tag, the choice and how long the card was open. */
+	async function ask(
+		ctx: ExtensionContext,
+		tool: string,
+		label: string,
+		d: Decision,
+		st: RuleStore,
+		mon: TraceMonitor,
+		e: Env,
+	): Promise<{ allowed: boolean; tag?: string; user: UserChoice; askMs: number }> {
+		const rules = st.all().map((r) => r.rule);
+		const tainted = d.stage === "monitor";
+		const plan: OfferPlan = tainted ? { uncovered: [], options: [] } : planOffers(d.subjects, d.parsed, rules, e, ctx.isProjectTrusted());
+		const isPush = (d.parsed?.commands ?? []).some((c) => tagsOf(c, e).has("push"));
+		const model = buildAskModel({
+			tool,
+			label,
+			cwd: ctx.cwd,
+			env: e,
+			decision: d,
+			plan,
+			saved: st.all(),
+			thresholds: thresholds(st),
+			trusted: ctx.isProjectTrusted(),
+			taint: mon.taint ? { what: mon.taint, file: mon.taintPath, stepsAgo: mon.stepsSinceTaint() } : undefined,
+			pushDiff: tainted && isPush ? await pushDiff(pi, ctx.cwd) : undefined,
+		});
+		const defaults = { project: defaultWhat(plan, "project"), global: defaultWhat(plan, "global"), session: defaultWhat(plan, "session") };
+		counters.asking++;
+		refreshStatus(ctx);
+		let r: AskResult | undefined;
+		const shown = performance.now();
+		try {
+			if (ctx.mode === "tui") {
+				const state = new AskState(model, defaults);
+				r = await show<AskResult>(ctx, (w, t) => askScreen(model, state, w, t), (k) => state.handle(k), state);
+			} else r = await selectFallback(ctx, label, d, plan);
+		} finally {
+			counters.asking--;
+		}
+		const out = { user: userChoice(r), askMs: performance.now() - shown };
+		if (!r || r.kind === "deny") return { ...out, allowed: false };
+		if (r.kind === "clear") {
+			mon.reset();
+			return { ...out, allowed: true, tag: "you · once" };
+		}
+		if (r.kind === "save") {
+			const { where, what } = r;
+			const o = plan.options.find((x) => x.where === where && x.what === what);
+			for (const [i, rule] of (o?.rules ?? []).entries()) {
+				// The shown rule is G; the saved rule must be contained in it (S2).
+				const res = st.save(where as Scope, rule, rule, plan.uncovered[i], label);
+				if (!res.ok) ctx.ui.notify(`pi-guard: not saved (${res.reason}); allowed once`, "warning");
+				for (const w of res.warnings) ctx.ui.notify(`pi-guard: ${w}`, "info");
+			}
+			return { ...out, allowed: true, tag: allowTag(d, st.all(), { where }) };
+		}
+		return { ...out, allowed: true, tag: allowTag(d, st.all(), { where: "once" }) };
+	}
+
+	pi.on("session_start", async (_event, ctx) => {
+		store = undefined;
+		counters.auto = counters.asking = counters.blocked = 0;
+		setup(ctx);
+		refreshStatus(ctx);
+	});
+
+	pi.on("tool_call", async (event, ctx) => {
+		const { store: st, monitor: mon, env: e } = setup(ctx);
+		const input = event.input as Record<string, unknown>;
+		if (event.toolName === "read") {
+			const p = typeof input.path === "string" ? path.resolve(ctx.cwd, input.path) : undefined;
+			const before = mon.taint;
+			mon.observe({ tool: "read", path: p });
+			if (mon.taint !== before) refreshStatus(ctx);
+			return undefined;
+		}
+		if (!GATED_TOOLS.has(event.toolName)) return undefined;
+		const started = performance.now();
+		const label = event.toolName === "bash" ? String(input.command ?? "") : `${event.toolName} ${String(input.path ?? "")}`;
+		const log: { d?: Decision; user?: UserChoice; askMs?: number; error?: string } = {};
+		let result: { block: true; reason: string } | undefined;
+		try {
+			result = await gate(event.toolName, event.toolCallId, input, label, log, ctx, st, mon, e);
+			return result;
+		} catch (err) {
+			log.error = String(err);
+			throw err;
+		} finally {
+			const outcome = result || log.error ? "block" : "allow";
+			pi.appendEntry(LOG_TYPE, logEntry({ tool: event.toolName, label, d: log.d, outcome, user: log.user, askMs: log.askMs, error: log.error, ms: performance.now() - started }));
+		}
+	});
+
+	async function gate(
+		tool: string,
+		toolCallId: string,
+		input: Record<string, unknown>,
+		label: string,
+		log: { d?: Decision; user?: UserChoice; askMs?: number },
+		ctx: ExtensionContext,
+		st: RuleStore,
+		mon: TraceMonitor,
+		e: Env,
+	): Promise<{ block: true; reason: string } | undefined> {
+		const agentsMd = readText(path.join(ctx.cwd, "AGENTS.md")) ?? readText(path.join(ctx.cwd, "CLAUDE.md"));
+		const d = await decide(
+			{ tool, input },
+			{
+				env: e,
+				cwd: ctx.cwd,
+				rules: st.all().map((r) => r.rule),
+				monitor: mon,
+				classify: classifierFor(ctx, st),
+				thresholds: thresholds(st),
+				userMessages: recentUserMessages(ctx),
+				agentsMd,
+				git: await gitInfo(pi, ctx.cwd),
+				readFile: readText,
+				signal: ctx.signal ?? undefined,
+			},
+		);
+		log.d = d;
+		if (d.matched?.length) st.recordHits(d.matched);
+		const block = (reason: string) => {
+			counters.blocked++;
+			refreshStatus(ctx);
+			return { block: true as const, reason };
+		};
+		let tag = allowTag(d, st.all());
+		if (d.stage === "hard-deny") return block(`■ blocked by pi-guard (hard rule): ${d.reason}. Hard rules never prompt; do this another way.`);
+		if (d.decision === "ask" || (d.stage === "monitor" && ctx.hasUI)) {
+			if (!ctx.hasUI) return block(`pi-guard: needs approval and no UI is available (${d.reason})`);
+			const res = await ask(ctx, tool, label, d, st, mon, e);
+			log.user = res.user;
+			log.askMs = res.askMs;
+			if (!res.allowed) return block("pi-guard: blocked by user");
+			tag = res.tag;
+		} else if (d.decision !== "allow") return block(`pi-guard: denied (${d.stage}): ${d.reason}`);
+		else counters.auto++;
+		if (tag) {
+			tags.set(toolCallId, tag);
+			redraw.get(toolCallId)?.();
+		}
+		if (tool === "bash" && d.parsed) mon.observe({ tool: "bash", parsed: d.parsed });
+		else mon.observe({ tool });
+		refreshStatus(ctx);
+		return undefined;
+	}
+
+	// Transcript: a dim "why allowed" tag at the right of bash/edit/write tool lines.
+	pi.registerToolRenderer((toolName, next) => {
+		const base = next();
+		const inner = base?.renderCall;
+		if (!GATED_TOOLS.has(toolName) || !base || !inner) return base;
+		return {
+			...base,
+			renderCall(args, theme, context) {
+				redraw.set(context.toolCallId, context.invalidate);
+				const prev = context.lastComponent as (Component & { inner?: Component }) | undefined;
+				const comp = inner(args, theme, { ...context, lastComponent: prev?.inner });
+				const wrapped: Component & { inner: Component } = {
+					inner: comp,
+					render: (width: number) => withTag(comp.render(width), tags.get(context.toolCallId), width, theme),
+					invalidate: () => comp.invalidate(),
+				};
+				return wrapped;
+			},
+		};
+	});
+
+	async function testCommand(ctx: ExtensionContext, st: RuleStore, mon: TraceMonitor, e: Env, text: string): Promise<string> {
+		const m = text.trim().match(/^(edit|write)\s+(.+)$/);
+		const call = m ? { tool: m[1], input: { path: m[2] } } : { tool: "bash", input: { command: text } };
+		const a = analyse(call, { env: e, cwd: ctx.cwd, rules: st.all().map((r) => r.rule), monitor: mon });
+		if (a.final) return `${text}\n→ ${a.final.decision} (${a.final.stage}): ${a.final.reason}`;
+		const p = a.pending as Decision;
+		return `${text}\n→ ask: ${p.reason}; Jev ${p.envelope ? "would be asked and may allow it" : `would be asked but can't allow it (${p.envelopeReason})`}`;
+	}
+
+	async function manager(ctx: ExtensionContext): Promise<void> {
+		const { store: st, monitor: mon, env: e } = setup(ctx);
+		const state = new RulesState([], [], CONFIG_FILE);
+		let message: string | undefined;
+		for (;;) {
+			state.rows = rulesRows(st.all(), e, new Date());
+			state.notes = st.warnings;
+			state.sel = Math.min(state.sel, Math.max(0, state.visible().length - 1));
+			const msg = message;
+			state.hover = undefined;
+			const act = await show<RulesAction>(ctx, (w, t) => rulesScreen(state, w, t, msg), (k) => state.handle(k), state);
+			message = undefined;
+			if (!act || act.kind === "close") return;
+			if (act.kind === "open") message = `config: ${CONFIG_FILE}\nglobal rules: ${st.globalFile}\nproject rules: ${path.join(ctx.cwd, ".pi", "pi-guard.json")}`;
+			else if (act.kind === "filter") state.filter = (await ctx.ui.input("Filter rules", state.filter || "text in the rule")) ?? state.filter;
+			else if (act.kind === "test") {
+				const cmd = await ctx.ui.input("Test a command (no Jev): what would pi-guard do?", "pnpm test");
+				if (cmd?.trim()) message = await testCommand(ctx, st, mon, e, cmd.trim());
+			} else if (act.kind === "delete") {
+				if (await ctx.ui.confirm("Delete rule?", `${act.row.effect} ${act.row.label} (${act.row.scope})`)) {
+					const r = st.remove(act.row.saved);
+					message = r.ok ? `deleted: ${act.row.label}` : `not deleted: ${r.reason}`;
+				}
+			} else if (act.kind === "move") {
+				const scopes = (["session", "project", "global"] as Scope[]).filter((s) => s !== act.row.saved.scope && (s !== "project" || ctx.isProjectTrusted()));
+				const to = await ctx.ui.select(`Move “${act.row.label}” to`, scopes);
+				if (to) {
+					const r = st.replace(act.row.saved, act.row.saved.rule, to as Scope);
+					message = r.ok ? `moved to ${to}${r.warnings.length ? ` (${r.warnings.join("; ")})` : ""}` : `not moved: ${r.reason}`;
+				}
+			} else if (act.kind === "edit") {
+				const old = act.row.saved.rule;
+				const current = ruleText(old, e);
+				const text = await ctx.ui.input(`Edit rule (now: ${current}). Examples: pnpm test *, deny git push, edit src/**`, current);
+				if (text?.trim()) {
+					const parsed = parseRule(text, e, { pathGlob: old.pathGlob, ...(old.net !== undefined ? { net: old.net } : {}), ...(old.host ? { host: old.host } : {}) });
+					let rule: Rule | undefined = parsed.rule;
+					if (rule && rule.extraArgs && rule.program === old.program && old.flags?.deny) rule = { ...rule, flags: { ...rule.flags, deny: old.flags.deny } };
+					if (!rule) message = `not saved: ${parsed.warnings.join("; ") || "could not read the rule"}`;
+					else {
+						const r = st.replace(act.row.saved, rule);
+						message = r.ok ? `saved: ${describe(rule)}${[...parsed.warnings, ...r.warnings].map((w) => `\n▲ ${w}`).join("")}` : `not saved: ${r.reason}`;
+					}
+				}
+			}
+		}
+	}
+
+	const command = {
+		description: "pi-guard rules: open the manager, or `reload` / `list` / `stats`",
+		handler: async (args: string, ctx: ExtensionContext) => {
+			const { store: st, monitor: mon } = setup(ctx);
+			if (args.trim() === "reload") {
+				st.load();
+				ctx.ui.notify(`pi-guard: reloaded ${st.all().length} rules${st.warnings.length ? `, ${st.warnings.length} warnings` : ""}`, "info");
+				return;
+			}
+			if (args.trim() === "stats") {
+				ctx.ui.notify(statsText(logEntries(ctx.sessionManager.getBranch())), "info");
+				return;
+			}
+			if (ctx.mode === "tui" && args.trim() !== "list") return manager(ctx);
+			const lines = st.all().map((r) => `[${r.source ?? r.scope}] ${describe(r.rule)}`);
+			if (mon.taint) lines.push(`session tainted: ${mon.taint}`);
+			lines.push(...st.warnings.map((w) => `warning: ${w}`));
+			ctx.ui.notify(lines.join("\n") || "pi-guard: no saved rules", "info");
+		},
+	};
+	pi.registerCommand("guard", command);
+	pi.registerCommand("pi-guard", { ...command, description: "Alias of /guard" });
+}

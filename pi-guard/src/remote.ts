@@ -1,0 +1,134 @@
+/**
+ * Commands run on another machine through a plain ssh call, read as if they
+ * ran there. Only forms every login shell (sh, bash, zsh, fish) reads the same
+ * way are expanded; anything else stays one opaque remote-exec call.
+ */
+import { type Env, readonlyProgram, SENSITIVE, tagsOf } from "./effects.ts";
+import { DYN, type ParseResult, parseCommand, type Redirect, type SimpleCommand } from "./parse.ts";
+import type { Subject } from "./rules.ts";
+
+/** Stand-in for the remote home and cwd: `~/.ssh` stays a secret path, local paths never match. */
+export const REMOTE_ENV: Env = { root: "/remote-home", home: "/remote-home" };
+
+/** Destination as typed: `host` or `user@host`. No ports, URLs or options. */
+const HOST = /^[A-Za-z0-9_][\w.-]*(@[A-Za-z0-9_][\w.-]*)?$/;
+/** ssh flags that change neither who we are, where we connect, nor what runs locally. */
+const BENIGN_FLAGS = new Set("qTtn46Cvxa");
+const BENIGN_OPTIONS = /^(ConnectTimeout|BatchMode|ServerAliveInterval|ServerAliveCountMax|LogLevel)=[\w.-]+$/i;
+/** Unquoted characters every login shell reads the same way: words, spaces, list and pipe operators. */
+const PORTABLE_CHAR = /[A-Za-z0-9_@+=:,./~* \t;&|-]/;
+
+/**
+ * sh, bash, zsh and fish read the script the same way: portable characters
+ * outside quotes, single quotes without a backslash (fish treats \\ and \' in
+ * them as escapes), double quotes without \ $ backtick ! (no expansion anywhere).
+ */
+function portable(script: string): boolean {
+	for (let i = 0; i < script.length; i++) {
+		const ch = script[i];
+		if (ch === "'" || ch === '"') {
+			const end = script.indexOf(ch, i + 1);
+			if (end < 0) return false;
+			const inner = script.slice(i + 1, end);
+			if (ch === "'" ? inner.includes("\\") : /[\\$`!]/.test(inner)) return false;
+			i = end;
+		} else if (!PORTABLE_CHAR.test(ch)) return false;
+	}
+	return true;
+}
+
+/** sh or bash by name or at a standard path. */
+const POSIX_SHELL = /^((\/usr)?\/bin\/)?(ba)?sh$/;
+
+export interface RemoteScript {
+	host: string;
+	script: string;
+}
+
+/**
+ * Split ssh argv the way OpenSSH does: options, destination, more options
+ * (ssh parses again after the host), then the command. Undefined unless every
+ * option is benign.
+ */
+function sshSplit(args: string[]): { host: string; command: string[] } | undefined {
+	let host: string | undefined;
+	let optionsDone = false;
+	for (let i = 0; i < args.length; i++) {
+		const a = args[i];
+		if (a.includes(DYN)) return undefined;
+		if (!optionsDone && a === "--") {
+			optionsDone = true;
+			continue;
+		}
+		if (!optionsDone && a.startsWith("-") && a !== "-") {
+			const value = a === "-o" ? args[++i] : a.startsWith("-o") ? a.slice(2) : undefined;
+			if (value !== undefined ? !BENIGN_OPTIONS.test(value) : ![...a.slice(1)].every((ch) => BENIGN_FLAGS.has(ch))) return undefined;
+			continue;
+		}
+		if (host !== undefined) return { host, command: args.slice(i) };
+		host = a;
+	}
+	return host === undefined ? undefined : { host, command: [] };
+}
+
+/** The destination and the script of a plain ssh call, or undefined. */
+export function remoteScript(c: SimpleCommand): RemoteScript | undefined {
+	if (c.program !== "ssh" || c.dynamic || c.via.length || c.assigns.length || c.piped) return undefined;
+	const s = sshSplit(c.args);
+	if (!s || !HOST.test(s.host)) return undefined;
+	const heredocs = c.redirects.filter((r) => r.op === "<<" || r.op === "<<-");
+	// Local output may only be merged or discarded (2>&1, 2>/dev/null); anything else is a local effect.
+	const harmless = (r: Redirect) => (r.op === ">" || r.op === ">&" || r.op === ">>") && (r.target === "/dev/null" || /^&[0-9]+$/.test(r.target ?? ""));
+	if (heredocs.length > 1 || c.redirects.some((r) => !heredocs.includes(r) && !harmless(r))) return undefined;
+	if (heredocs.length === 1) {
+		// Only sh or bash reading the script from stdin; a bare heredoc goes to the login shell.
+		const [sh, flag, ...more] = s.command;
+		const body = heredocs[0].body;
+		if (!POSIX_SHELL.test(sh ?? "") || (flag !== undefined && flag !== "-s") || more.length || body === undefined) return undefined;
+		return { host: s.host, script: body };
+	}
+	if (s.command.length === 0) return undefined;
+	const script = s.command.join(" ");
+	// zsh expands a word that starts with = to a program path.
+	if (!portable(script) || /(^|[\s;&|])=/.test(script)) return undefined;
+	return { host: s.host, script };
+}
+
+export interface Remote extends RemoteScript {
+	parsed: ParseResult;
+}
+
+/** Read the remote script of a plain ssh call, when it parses fully. */
+export function expandRemote(c: SimpleCommand): Remote | undefined {
+	const r = remoteScript(c);
+	if (!r) return undefined;
+	const parsed = parseCommand(r.script, REMOTE_ENV.root, REMOTE_ENV.home);
+	if (!parsed.ok || parsed.commands.length === 0) return undefined;
+	return { ...r, parsed };
+}
+
+/** A command on a trusted host that only reads: no writes, redirects, wrappers, secrets or sensitive effects. */
+export function remoteReadonly(c: SimpleCommand): boolean {
+	if (c.dynamic || c.via.length || c.assigns.length || c.redirects.length) return false;
+	if (!readonlyProgram(c)) return false;
+	// Dot-files hold tokens and history (~/.config/gh, ~/.zsh_history); only the secret patterns would stop them otherwise.
+	if (c.args.some((a) => a.split(/[/=]/).some((part) => part.startsWith(".") && part !== "." && part !== ".."))) return false;
+	const tags = tagsOf(c, REMOTE_ENV);
+	return !tags.has("destructive") && !SENSITIVE.some((t) => tags.has(t));
+}
+
+/** One subject per command; a plain ssh call becomes the commands it runs on its host. */
+export function bashSubjects(parsed: ParseResult): { subjects: Subject[]; remotes: Remote[] } {
+	const subjects: Subject[] = [];
+	const remotes: Remote[] = [];
+	for (const cmd of parsed.commands) {
+		const r = expandRemote(cmd);
+		if (!r) {
+			subjects.push({ tool: "bash", cmd });
+			continue;
+		}
+		remotes.push(r);
+		for (const rc of r.parsed.commands) subjects.push({ tool: "bash", cmd: rc, host: r.host });
+	}
+	return { subjects, remotes };
+}
