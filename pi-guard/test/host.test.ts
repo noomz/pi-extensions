@@ -120,6 +120,30 @@ describe("trusted host: never auto-allowed", () => {
 	});
 });
 
+describe("near misses name only rules that could cover the command", () => {
+	const HOST = "admin@192.168.64.6";
+	const near = (command: string, rules: Rule[]) => analyse({ tool: "bash", input: { command } }, { env, cwd: env.root, rules, monitor: new TraceMonitor(env) }).pending?.nearMisses;
+	const lsLocal = parseRule("ls *", env).rule as Rule;
+
+	test("a local rule is not a near miss for commands on a host", () => {
+		const cmd = `ssh -o BatchMode=yes ${HOST} "ls -a /tmp/x; ls /Library/x; swift test --help | grep -A2 build-system"`;
+		expect(near(cmd, [lsLocal])).toEqual([]);
+	});
+
+	test("a rule on the same host is a near miss, listed once", () => {
+		const swift = rule({ program: "swift", argv: ["build"], extraArgs: true, host: HOST });
+		const swiftElsewhere = rule({ program: "swift", argv: ["build"], extraArgs: true, host: "mbp14" });
+		const cmd = `ssh ${HOST} "swift test --help; swift test --list-tests"`;
+		expect(near(cmd, [lsLocal, swiftElsewhere, swift])).toEqual([swift]);
+	});
+
+	test("a local rule is still a near miss for local commands, listed once", () => {
+		const lint = parseRule("pnpm lint *", env).rule as Rule;
+		const onHost = rule({ program: "pnpm", argv: ["lint"], extraArgs: true, host: HOST });
+		expect(near("pnpm test && pnpm test --update", [lint, onHost])).toEqual([lint]);
+	});
+});
+
 describe("read-only programs with write or exec flags are not read-only", () => {
 	const cases = [
 		"rg --pre ./x.sh foo", "rg --pre=./x.sh foo", "fd . -x rm -rf", "fd -X rm", "fd --exec-batch rm", "sort -o out.txt in.txt",

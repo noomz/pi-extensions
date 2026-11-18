@@ -75,8 +75,9 @@ function withJev(command: string, store: RuleStore, probs: Record<string, number
 	return { ...pending, stage: "jev", state, jev: { probabilities: probs, choice: "allow", latencyMs: 412 } };
 }
 
-export function askSample(command: string, opts: { probs?: Record<string, number>; taint?: boolean; pushDiff?: PushDiff } = {}) {
+export function askSample(command: string, opts: { probs?: Record<string, number>; taint?: boolean; pushDiff?: PushDiff; rules?: Rule[] } = {}) {
 	const store = savedStore();
+	for (const rule of opts.rules ?? []) store.session.push({ rule, scope: "session", hits: 0, lastUsed: ago(H) } as SavedRule);
 	const monitor = new TraceMonitor(env);
 	if (opts.taint) {
 		monitor.observe({ tool: "read", path: `${ROOT}/.env.production` });

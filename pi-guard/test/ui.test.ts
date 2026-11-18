@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { ansiTheme as t, askSample, mainSample, rmSample, rulesSample, taintSample, transcriptSample } from "../bench/ui-samples.ts";
+import { ansiTheme as t, askSample, env, mainSample, rmSample, rulesSample, taintSample, transcriptSample } from "../bench/ui-samples.ts";
+import { parseRule, type Rule } from "../src/rules.ts";
 import { keyName, renderAsk, renderRules, renderTranscript, statusText, withTag } from "../src/ui.ts";
 
 const strip = (lines: string[]) => lines.map((l) => l.replace(/\x1b\[[0-9;]*m/g, ""));
@@ -107,6 +108,30 @@ describe("screen content", () => {
 		expect(r).toContain("▲ 5 notes");
 		expect(r).toContain('pi-guard.json rule 1: read prose "npm run * is fine in this project" as "npm run *"');
 		expect(r).toContain(" e  Edit    m  Move scope    d  Delete    t  Test a command    /  Filter    o  Open file");
+	});
+});
+
+describe("ask card lead for commands on a host", () => {
+	const HOST = "admin@192.168.64.6";
+	const lsLocal = parseRule("ls *", env).rule as Rule;
+	const card = (command: string, rules: Rule[]) => {
+		const { model, state } = askSample(command, { rules });
+		return strip(renderAsk(model, state, 160, t)).join("\n");
+	};
+	test("one host, no rule on it: the lead names the host, not a local rule", () => {
+		const c = card(`ssh -o BatchMode=yes ${HOST} "ls -a /tmp/x; ls /Library/x; swift test --help | grep -A2 build-system"`, [lsLocal]);
+		expect(c).toContain(`No rule covers commands on ${HOST}.`);
+		expect(c).not.toContain("Your rule");
+	});
+	test("several hosts: the lead names each", () => {
+		expect(card(`ssh ${HOST} swift build && ssh mbp14 swift build`, [lsLocal])).toContain(`No rule covers commands on ${HOST} or mbp14.`);
+	});
+	test("a rule on the same host is still named", () => {
+		const swift = parseRule({ program: "swift", argv: ["build"], extraArgs: true, host: HOST }, env).rule as Rule;
+		expect(card(`ssh ${HOST} swift test`, [swift])).toContain("Your rule “swift build …” doesn't cover it.");
+	});
+	test("local and host commands both uncovered: the general lead stays", () => {
+		expect(card(`make all && ssh ${HOST} swift build`, [])).toContain("No saved rule covers it.");
 	});
 });
 
