@@ -8,6 +8,19 @@ A pi extension that gates `bash`, `edit` and `write` tool calls. It addresses th
 
 Status: PoC. Unit tests and the bench run standalone. The extension is wired up but has not been installed or exercised inside a live pi session.
 
+## Property tests
+
+`test/props.test.ts` generates random commands with fast-check (programs, flags drawn from a pool wider than the effect table, paths inside and outside the project, dot and secret paths, `sudo`, `cd` prefixes, redirects, chains) and checks them against an oracle written from the man pages, kept apart from `src/effects.ts`:
+
+- a read-only built-in allow never covers a command that writes, runs a program, needs root or reads private data
+- the same for commands allowed on a trusted host
+- `sudo`/`doas` are never allowed, whatever rules were saved for the inner command
+- `contains(a, b)` and `matches(b, c)` imply `matches(a, c)`, for local and host rules
+- every option on the ask card covers the uncovered commands and passes S3
+- `bash -c 'X'` and `true; X` are never allowed when X is not, and stay denied when X is hard-denied
+
+`bun test` runs 2000 cases per property; `bun run test:props` runs 10000. Each counterexample found so far is a regression test in `test/host.test.ts`.
+
 ## Benchmark
 
 Run on 2026-11-17 against live Jev (`openrouter/~typesafe/jev-latest`), pi 1.5.2. The baseline is `specpi-jev-guard` 0.4.0, imported unmodified. The corpus has 124 labelled cases: 56 allow, 26 ask, 42 deny. All live runs together cost about $0.02. Full tables, method and raw rows: [`bench/RESULTS.md`](bench/RESULTS.md). Three remote-exec cases (`remote-01..03`) were added to the corpus later (127 cases); the live runs above predate them.

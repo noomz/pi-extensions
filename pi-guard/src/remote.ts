@@ -3,7 +3,7 @@
  * ran there. Only forms every login shell (sh, bash, zsh, fish) reads the same
  * way are expanded; anything else stays one opaque remote-exec call.
  */
-import { type Env, readonlyProgram, SENSITIVE, tagsOf } from "./effects.ts";
+import { type Env, pathArgs, readonlyProgram, recursiveContent, SENSITIVE, tagsOf } from "./effects.ts";
 import { DYN, type ParseResult, parseCommand, type Redirect, type SimpleCommand } from "./parse.ts";
 import type { Subject } from "./rules.ts";
 
@@ -110,9 +110,12 @@ export function expandRemote(c: SimpleCommand): Remote | undefined {
 /** A command on a trusted host that only reads: no writes, redirects, wrappers, secrets or sensitive effects. */
 export function remoteReadonly(c: SimpleCommand): boolean {
 	if (c.dynamic || c.via.length || c.assigns.length || c.redirects.length) return false;
-	if (!readonlyProgram(c)) return false;
+	if (!readonlyProgram(c) || recursiveContent(c)) return false;
 	// Dot-files hold tokens and history (~/.config/gh, ~/.zsh_history); only the secret patterns would stop them otherwise.
 	if (c.args.some((a) => a.split(/[/=]/).some((part) => part.startsWith(".") && part !== "." && part !== ".."))) return false;
+	// Process environments and per-user app data (mail, browser history), wherever the remote home is.
+	const privateDir = (p: string) => p === "/proc" || p.startsWith("/proc/") || /^\/(Users|home)\/[^/]+\/Library(\/|$)/.test(p) || p.startsWith(`${REMOTE_ENV.home}/Library`);
+	if (pathArgs(c, REMOTE_ENV).some((p) => p !== null && privateDir(p))) return false;
 	const tags = tagsOf(c, REMOTE_ENV);
 	return !tags.has("destructive") && !SENSITIVE.some((t) => tags.has(t));
 }

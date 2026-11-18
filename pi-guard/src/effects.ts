@@ -246,7 +246,7 @@ function openPath(p: string, env: Env): boolean {
 }
 
 /** Reads file contents recursively, into dot-dirs the path check never sees. */
-function recursiveContent(c: SimpleCommand): boolean {
+export function recursiveContent(c: SimpleCommand): boolean {
 	const cluster = (letters: string) => c.args.some((a) => /^-[a-zA-Z.]+$/.test(a) && [...letters].some((ch) => a.slice(1).includes(ch)));
 	if (["grep", "egrep", "fgrep", "diff"].includes(c.program)) return cluster("rR") || c.args.some((a) => a === "--recursive" || a === "--directories=recurse" || a === "--dereference-recursive");
 	if (c.program === "rg") return cluster("u.") || c.args.some((a) => a === "--hidden" || a === "--unrestricted");
