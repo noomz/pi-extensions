@@ -82,7 +82,8 @@ export function globContains(a: string, b: string): boolean {
 		const pre = literalPrefix(b);
 		if (pre.includes("..")) return false;
 		// A wildcard must start below dir: `dir*` also matches the sibling `dirX`.
-		return pre === b ? within(b, dir) : pre.startsWith(`${dir}/`);
+		// Exact: within() treats a dir ending in "/" as the directory, but the glob `/x//**` does not match `/x/foo`.
+		return pre === b ? b === dir || b.startsWith(`${dir}/`) : pre.startsWith(`${dir}/`);
 	}
 	if (!/[*?]/.test(b)) return globMatch(a, b);
 	return false;

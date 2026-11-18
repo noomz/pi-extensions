@@ -163,6 +163,13 @@ group("holes the Z3 oracle found (test/z3.test.ts)", () => {
 		expect(globContains(`${ROOT}/src/**`, `${ROOT}/src`)).toBe(true);
 	});
 
+	test("dir ending in a slash: /x//** does not contain /x/foo (found by the Dafny proof)", () => {
+		expect(matches({ effect: "allow", tool: "edit", pathGlob: "/x//**" }, ed("/x/foo"), env)).toBe(false);
+		expect(globContains("/x//**", "/x/foo")).toBe(false);
+		expect(globContains("/x//**", "/x//foo")).toBe(true);
+		expect(globContains("/**", "/any/path")).toBe(true);
+	});
+
 	test("a rule with argv: [] never matches an edit, so it does not contain an edit rule", () => {
 		const a: Rule = { effect: "allow", tool: "*", argv: [] };
 		const b: Rule = { effect: "allow", tool: "edit" };
