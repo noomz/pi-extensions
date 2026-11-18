@@ -289,7 +289,14 @@ export function buildAskModel(i: AskInput): AskModel {
 			? [`needs OK: ${needs.join(", ") || "—"}`, `in ${where === null ? "an unknown dir" : tilde(where, env)}`, net ? "uses the network" : "no network", ...phrases].join(" · ")
 			: `needs OK: ${i.label} · ${d.envelopeReason ?? "inside the project"}`;
 	const nearMiss = d.nearMisses?.[0];
-	const lead = nearMiss ? `Your rule “${ruleLabel(nearMiss, env)}” doesn't cover it.` : "No saved rule covers it.";
+	const uncovered = d.subjects.filter((s) => s.tool !== "bash" || (!(s.host === undefined && (onlySetsDir(s.cmd) || tagsOf(s.cmd, env).has("readonly"))) && !rules.some((r) => r.effect === "allow" && matches(r, s, env))));
+	const hosts = [...new Set(uncovered.map((s) => (s.tool === "bash" ? s.host : undefined)))];
+	const onHosts = hosts.length > 0 && hosts.every((h): h is string => h !== undefined);
+	const lead = nearMiss
+		? `Your rule “${ruleLabel(nearMiss, env)}” doesn't cover it.`
+		: onHosts
+			? `No rule covers commands on ${hosts.length === 1 ? hosts[0] : `${hosts.slice(0, -1).join(", ")} or ${hosts.at(-1)}`}.`
+			: "No saved rule covers it.";
 	const reason =
 		d.stage === "provenance"
 			? `${d.reason}. Saved rules don't apply to it; check the value before you allow it.`

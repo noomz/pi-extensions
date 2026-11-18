@@ -194,7 +194,9 @@ export function analyse(call: Call, deps: DecideDeps): Analysis {
 			continue;
 		}
 		allCovered = false;
-		if (s.tool === "bash") nearMisses.push(...deps.rules.filter((r) => r.effect === "allow" && r.program === s.cmd.program));
+		if (s.tool !== "bash") continue;
+		// An allow rule covers one host only, or only local commands, so a rule for another place can never cover s.
+		for (const r of deps.rules) if (r.effect === "allow" && r.program === s.cmd.program && r.host === s.host && !nearMisses.includes(r)) nearMisses.push(r);
 	}
 	if (allCovered && !forceAsk) {
 		const trust = matched.find((r) => r.readonly);
