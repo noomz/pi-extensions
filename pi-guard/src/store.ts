@@ -10,6 +10,7 @@
  *      drops deny rules, so the new allow set ⊆ old allow set ∪ G.
  */
 import fs from "node:fs";
+import type { ProvenanceConfig } from "./provenance.ts";
 import path from "node:path";
 import { ambiguousSubcommand, type Env, flagsOf, onceOnly, pathArgs, positional, tagsOf, within, writeTargets } from "./effects.ts";
 import { checkS3, dangerFlags } from "./harddeny.ts";
@@ -36,6 +37,7 @@ export interface SavedRule {
 export interface GuardConfig {
 	model?: string;
 	thresholds?: { allowMin?: number; denyMin?: number };
+	provenance?: ProvenanceConfig;
 }
 
 export interface FsLike {
@@ -245,7 +247,7 @@ export class RuleStore {
 			return [];
 		}
 		const o = data as Record<string, unknown>;
-		for (const k of Object.keys(o)) if (!["rules", "model", "thresholds", "version"].includes(k)) this.warnings.push(`${file}: unknown key "${k}" ignored`);
+		for (const k of Object.keys(o)) if (!["rules", "model", "thresholds", "version", "provenance"].includes(k)) this.warnings.push(`${file}: unknown key "${k}" ignored`);
 		if (typeof o.model === "string") this.settings.model = o.model;
 		else if (o.model !== undefined) this.warnings.push(`${file}: "model" should be a string; ignored`);
 		if (o.thresholds && typeof o.thresholds === "object") {
@@ -258,6 +260,17 @@ export class RuleStore {
 				return undefined;
 			};
 			this.settings.thresholds = { allowMin: num("allowMin"), denyMin: num("denyMin") };
+		}
+		if (o.provenance && typeof o.provenance === "object") {
+			const p = o.provenance as Record<string, unknown>;
+			const list = (k: string) => {
+				const v = p[k];
+				if (v === undefined) return undefined;
+				if (Array.isArray(v) && v.every((x) => typeof x === "string")) return v as string[];
+				this.warnings.push(`${file}: provenance.${k} should be a list of strings; ignored`);
+				return undefined;
+			};
+			this.settings.provenance = { untrustedTools: list("untrustedTools"), trustedTools: list("trustedTools"), ownOwners: list("ownOwners") };
 		}
 		if (o.rules === undefined) return [];
 		if (!Array.isArray(o.rules)) {

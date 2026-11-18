@@ -287,7 +287,12 @@ export function buildAskModel(i: AskInput): AskModel {
 			: `needs OK: ${i.label} · ${d.envelopeReason ?? "inside the project"}`;
 	const nearMiss = d.nearMisses?.[0];
 	const lead = nearMiss ? `Your rule “${ruleLabel(nearMiss, env)}” doesn't cover it.` : "No saved rule covers it.";
-	const reason = d.stage === "fallback" && d.reason.startsWith("cannot resolve") ? `${d.reason}, so it asks.` : `${lead} ${jevReason(d, i.thresholds)}`;
+	const reason =
+		d.stage === "provenance"
+			? `${d.reason}. Saved rules don't apply to it; check the value before you allow it.`
+			: d.stage === "fallback" && d.reason.startsWith("cannot resolve")
+				? `${d.reason}, so it asks.`
+				: `${lead} ${jevReason(d, i.thresholds)}`;
 
 	// Remember options
 	const nonAllow = rules.filter((r) => r.effect !== "allow");

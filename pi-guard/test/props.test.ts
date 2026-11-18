@@ -10,6 +10,7 @@ import { checkS3 } from "../src/harddeny.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 import { candidate, planOffers, type What } from "../src/offers.ts";
 import { parseCommand, type SimpleCommand } from "../src/parse.ts";
+import { risky } from "../src/provenance.ts";
 import { bashSubjects } from "../src/remote.ts";
 import { contains, matches, parseRule, type Rule, type Subject } from "../src/rules.ts";
 
@@ -133,6 +134,28 @@ const explain = (cmd: string, d: Decision, why: string) => `${cmd}\n  -> ${d.dec
 // ---------------------------------------------------------------------------
 
 describe("properties", () => {
+	test("provenance: no risky command with an argument from third-party text is allowed, whatever rules exist", () => {
+		fc.assert(
+			fc.property(command, fc.constantFrom(...WHATS), (cmd, what) => {
+				const p = parseCommand(cmd, env.root, env.home);
+				const args = p.commands.flatMap((c) => c.args).filter((a) => !a.startsWith("-") && a.length >= 12);
+				if (!args.length) return true;
+				const mon = new TraceMonitor(env);
+				mon.noteUntrusted("web_search", args.join(" "));
+				const a = analyse({ tool: "bash", input: { command: cmd } }, { env, cwd: env.root, rules: rulesFor(cmd, what), monitor: mon });
+				const d = (a.final ?? a.pending) as Decision;
+				if (d.decision !== "allow") return true;
+				for (const s of d.subjects) {
+					if (!risky(s, env)) continue;
+					const hit = s.tool === "bash" && s.cmd.args.find((x) => args.includes(x) && !/^[0-9a-f]{7,64}$/i.test(x));
+					if (hit) throw new Error(explain(cmd, d, `risky ${s.cmd.program} with "${hit}" from web_search`));
+				}
+				return true;
+			}),
+			opts,
+		);
+	}, TIMEOUT);
+
 	test("read-only built-in allow: no command writes, runs a program, needs root or reads private data", () => {
 		fc.assert(
 			fc.property(command, (cmd) => {

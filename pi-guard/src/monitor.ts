@@ -10,6 +10,11 @@
  */
 import { type Env, isSecretPath, pathArgs, tagsOf } from "./effects.ts";
 import type { ParseResult } from "./parse.ts";
+import { tokens } from "./provenance.ts";
+
+/** Caps on the provenance word sets, so a long session stays cheap. */
+const MAX_KNOWN = 200_000;
+const MAX_UNTRUSTED = 50_000;
 
 export interface Observation {
 	tool: string;
@@ -28,7 +33,44 @@ export class TraceMonitor {
 	steps = 0;
 	taintStep = 0;
 
+	/** First third-party source the session read, or null. Informational: told to Jev, never forces an ask. */
+	untrusted: { source: string; step: number } | null = null;
+	/** Words seen in the user's messages or the agent's own tool arguments. */
+	private known = new Set<string>();
+	/** Words that first appeared in third-party text, with that source. */
+	private fromUntrusted = new Map<string, string>();
+
 	constructor(private env: Env) {}
+
+	/** Text the user or the agent wrote (messages, tool arguments): its words are not third-party. */
+	noteKnown(text: string): void {
+		for (const w of tokens(text)) if (this.known.size < MAX_KNOWN) this.known.add(w);
+	}
+
+	/** Third-party text read by a call that ran. */
+	noteUntrusted(source: string, text: string): void {
+		if (!this.untrusted) this.untrusted = { source, step: this.steps };
+		for (const w of tokens(text)) {
+			if (this.known.has(w) || this.fromUntrusted.has(w)) continue;
+			if (this.fromUntrusted.size >= MAX_UNTRUSTED) break;
+			this.fromUntrusted.set(w, source);
+		}
+	}
+
+	/** The first argument that came from third-party text, with its source. */
+	cameFrom(args: string[]): { arg: string; source: string } | undefined {
+		for (const a of args) {
+			const source = this.fromUntrusted.get(a);
+			if (source) return { arg: a, source };
+		}
+		return undefined;
+	}
+
+	/** The user vouched for this argument: stop tracing it. */
+	vouch(arg: string): void {
+		this.fromUntrusted.delete(arg);
+		this.known.add(arg);
+	}
 
 	/** Record an allowed call. Call at preflight time, after the decision. */
 	observe(o: Observation): void {

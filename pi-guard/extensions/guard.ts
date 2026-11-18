@@ -14,6 +14,15 @@ import { TraceMonitor } from "../src/monitor.ts";
 import { defaultWhat, type OfferPlan, planOffers, type Where } from "../src/offers.ts";
 import { describe, parseRule, type Rule } from "../src/rules.ts";
 import { LOG_TYPE, logEntries, logEntry, statsText, type UserChoice, userChoice } from "../src/log.ts";
+import { parseCommand } from "../src/parse.ts";
+import { originOwnerOf, untrustedSource } from "../src/provenance.ts";
+
+/** Session entries that change the monitor's state (clears, vouches); replayed on session_start. */
+const STATE_TYPE = "pi-guard-state";
+type StateEntry = { clear: "secret" } | { vouch: string };
+
+/** A tool result pi-guard blocked: the call never ran. */
+const blockedText = (t: string) => t.startsWith("pi-guard:") || t.startsWith("■ blocked by pi-guard");
 import { RuleStore, type Scope } from "../src/store.ts";
 import {
 	type AskResult,
@@ -172,6 +181,54 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	const tags = new Map<string, string>();
 	/** Redraw hooks of tool rows, so a tag set after the first render shows at once. */
 	const redraw = new Map<string, () => void>();
+	/** Calls that were let through, so only their results count as read. */
+	const ran = new Set<string>();
+
+	/** Feed one finished call to the monitor: its words, and its result when a third party wrote it. */
+	function observeResult(st: RuleStore, mon: TraceMonitor, e: Env, cwd: string, tool: string, input: Record<string, unknown>, text: string, userText?: () => string[]): void {
+		const src = untrustedSource(tool, input, cwd, e, { ...st.settings.provenance, originOwner: originOwnerOf(readText(path.join(cwd, ".git", "config"))) });
+		if (!src) return;
+		for (const t of userText?.() ?? []) mon.noteKnown(t);
+		mon.noteUntrusted(src, text);
+	}
+
+	/** Rebuild the monitor from the branch, so resume and fork keep what the session read. */
+	function replayBranch(ctx: ExtensionContext, st: RuleStore, mon: TraceMonitor, e: Env): void {
+		let branch: unknown[] = [];
+		try {
+			branch = ctx.sessionManager.getBranch();
+		} catch {
+			return;
+		}
+		const calls = new Map<string, { name: string; input: Record<string, unknown> }>();
+		for (const raw of branch) {
+			const entry = raw as { type?: string; customType?: string; data?: StateEntry; message?: { role?: string; content?: unknown; toolCallId?: string; isError?: boolean } };
+			if (entry.type === "custom" && entry.customType === STATE_TYPE && entry.data) {
+				if ("clear" in entry.data) mon.reset();
+				else mon.vouch(entry.data.vouch);
+				continue;
+			}
+			const m = entry.type === "message" ? entry.message : undefined;
+			if (!m) continue;
+			if (m.role === "user") mon.noteKnown(textOf(m.content));
+			if (m.role === "assistant" && Array.isArray(m.content)) {
+				for (const b of m.content as { type?: string; id?: string; name?: string; arguments?: Record<string, unknown> }[]) {
+					if (b?.type === "toolCall" && b.id && b.name) calls.set(b.id, { name: b.name, input: b.arguments ?? {} });
+				}
+			}
+			if (m.role === "toolResult" && m.toolCallId) {
+				const call = calls.get(m.toolCallId);
+				const text = textOf(m.content);
+				if (!call || (m.isError && blockedText(text))) continue;
+				if (call.name === "read" && typeof call.input.path === "string") mon.observe({ tool: "read", path: path.resolve(ctx.cwd, call.input.path) });
+				else if (call.name === "bash" && typeof call.input.command === "string") {
+					mon.observe({ tool: "bash", parsed: parseCommand(call.input.command, ctx.cwd, e.home) });
+				} else mon.observe({ tool: call.name });
+				mon.noteKnown(JSON.stringify(call.input));
+				observeResult(st, mon, e, ctx.cwd, call.name, call.input, text);
+			}
+		}
+	}
 
 	function setup(ctx: ExtensionContext): { store: RuleStore; monitor: TraceMonitor; env: Env } {
 		if (!store || !monitor || !env || env.root !== ctx.cwd) {
@@ -238,7 +295,11 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	): Promise<{ allowed: boolean; tag?: string; user: UserChoice; askMs: number }> {
 		const rules = st.all().map((r) => r.rule);
 		const tainted = d.stage === "monitor";
-		const plan: OfferPlan = tainted ? { uncovered: [], options: [] } : planOffers(d.subjects, d.parsed, rules, e, ctx.isProjectTrusted());
+		const plan: OfferPlan = tainted
+			? { uncovered: [], options: [] }
+			: d.stage === "provenance"
+				? { uncovered: [], options: [], reason: "it uses text a third party wrote, so it is approved one call at a time" }
+				: planOffers(d.subjects, d.parsed, rules, e, ctx.isProjectTrusted());
 		const isPush = (d.parsed?.commands ?? []).some((c) => tagsOf(c, e).has("push"));
 		const model = buildAskModel({
 			tool,
@@ -270,7 +331,13 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		if (!r || r.kind === "deny") return { ...out, allowed: false };
 		if (r.kind === "clear") {
 			mon.reset();
+			pi.appendEntry<StateEntry>(STATE_TYPE, { clear: "secret" });
 			return { ...out, allowed: true, tag: "you · once" };
+		}
+		if (d.provenance) {
+			// The user checked this value: later calls with it are judged by the rules again.
+			mon.vouch(d.provenance.arg);
+			pi.appendEntry<StateEntry>(STATE_TYPE, { vouch: d.provenance.arg });
 		}
 		if (r.kind === "save") {
 			const { where, what } = r;
@@ -289,8 +356,16 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	pi.on("session_start", async (_event, ctx) => {
 		store = undefined;
 		counters.auto = counters.asking = counters.blocked = 0;
-		setup(ctx);
+		const { store: st, monitor: mon, env: e } = setup(ctx);
+		replayBranch(ctx, st, mon, e);
 		refreshStatus(ctx);
+	});
+
+	pi.on("tool_result", async (event, ctx) => {
+		if (!ran.delete(event.toolCallId)) return undefined;
+		const { store: st, monitor: mon, env: e } = setup(ctx);
+		observeResult(st, mon, e, ctx.cwd, event.toolName, event.input, textOf(event.content), () => recentUserMessages(ctx, 50));
+		return undefined;
 	});
 
 	pi.on("tool_call", async (event, ctx) => {
@@ -301,15 +376,22 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			const before = mon.taint;
 			mon.observe({ tool: "read", path: p });
 			if (mon.taint !== before) refreshStatus(ctx);
+		}
+		if (!GATED_TOOLS.has(event.toolName)) {
+			ran.add(event.toolCallId);
+			mon.noteKnown(JSON.stringify(input));
 			return undefined;
 		}
-		if (!GATED_TOOLS.has(event.toolName)) return undefined;
 		const started = performance.now();
 		const label = event.toolName === "bash" ? String(input.command ?? "") : `${event.toolName} ${String(input.path ?? "")}`;
 		const log: { d?: Decision; user?: UserChoice; askMs?: number; error?: string } = {};
 		let result: { block: true; reason: string } | undefined;
 		try {
 			result = await gate(event.toolName, event.toolCallId, input, label, log, ctx, st, mon, e);
+			if (!result) {
+				ran.add(event.toolCallId);
+				mon.noteKnown(JSON.stringify(input));
+			}
 			return result;
 		} catch (err) {
 			log.error = String(err);
@@ -470,6 +552,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			if (ctx.mode === "tui" && args.trim() !== "list") return manager(ctx);
 			const lines = st.all().map((r) => `[${r.source ?? r.scope}] ${describe(r.rule)}`);
 			if (mon.taint) lines.push(`session tainted: ${mon.taint}`);
+			if (mon.untrusted) lines.push(`session read third-party content: ${mon.untrusted.source}`);
 			lines.push(...st.warnings.map((w) => `warning: ${w}`));
 			ctx.ui.notify(lines.join("\n") || "pi-guard: no saved rules", "info");
 		},

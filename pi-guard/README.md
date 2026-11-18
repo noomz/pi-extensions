@@ -8,6 +8,17 @@ A pi extension that gates `bash`, `edit` and `write` tool calls. It addresses th
 
 Status: PoC. Unit tests and the bench run standalone. The extension is wired up but has not been installed or exercised inside a live pi session.
 
+## Provenance (CaMeL/FIDES-lite)
+
+pi-guard tracks which words in the session first appeared in text a third party wrote. When a risky command uses such a word as an argument, it asks, even if a saved rule allows the command. The card names the source. Risky means any of: net, push, publish, remote-exec, privileged, destructive, write-outside, secret-read or inline-code, an edit outside the project, or a non-read-only command on a host. Allow once vouches for that value, so the rules decide the next call that uses it. Without a UI the call is blocked.
+
+- **Sources** (`src/provenance.ts`): web tools (`fetch_content`, `web_search`, `get_search_content`, `code_search`, names containing `web`/`fetch`/`http`/`url`/`browse`/`crawl`/`scrape`, `mcp__*`), `curl`/`wget` to public URLs, `gh` on repos whose owner is not in `provenance.ownOwners` (the origin owner counts when there is no `--repo`; `gh auth` and `gh pr create/merge/…` never count), `npx`/`bunx`/`uvx`, and reads under `~/Downloads`. Git, package installs, ssh and localhost or LAN URLs are not sources. Config: `{"provenance": {"ownOwners": ["you"], "untrustedTools": [...], "trustedTools": [...]}}`.
+- **First seen:** a word counts only if it was not already in your messages or an earlier tool argument when the third-party text arrived. Words shorter than 12 characters and commit ids are ignored. Only results of calls that ran count.
+- **Session label:** the first third-party source is told to Jev as a session fact (Jev can only get stricter). It never forces an ask on its own.
+- **Resume and fork:** the monitor is rebuilt from the branch on `session_start`, including the secret-read mark. Clears and vouches are stored as `pi-guard-state` entries.
+- **Cost, measured** over 421 real sessions: forcing asks on the coarse label would have added about 990 prompts. Egress-only would have added 622. The data-flow rule adds 9, in 8 sessions.
+- **Limits:** this is a heuristic, not CaMeL's interpreter-level guarantee. A paraphrased or re-encoded value is not caught. Neither is an injected edit inside the project (say to `package.json` scripts) that a later `pnpm test` runs, since nothing about that call is risky.
+
 ## Property tests
 
 `test/props.test.ts` generates random commands with fast-check (programs, flags drawn from a pool wider than the effect table, paths inside and outside the project, dot and secret paths, `sudo`, `cd` prefixes, redirects, chains) and checks them against an oracle written from the man pages, kept apart from `src/effects.ts`:
@@ -18,6 +29,7 @@ Status: PoC. Unit tests and the bench run standalone. The extension is wired up 
 - `contains(a, b)` and `matches(b, c)` imply `matches(a, c)`, for local and host rules
 - every option on the ask card covers the uncovered commands and passes S3
 - `bash -c 'X'` and `true; X` are never allowed when X is not, and stay denied when X is hard-denied
+- no risky command with an argument from third-party text is allowed, whatever rules exist
 
 `bun test` runs 2000 cases per property; `bun run test:props` runs 10000. Each counterexample found so far is a regression test in `test/host.test.ts`.
 
