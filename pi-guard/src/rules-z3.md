@@ -31,8 +31,9 @@ The free booleans make each check hold for every combination of effect facts, in
 - A deny or ask rule returns before the flag, path and network checks. It matches an unresolved positional (`DYN`) and, when the subcommand is ambiguous, any position holding its subcommand.
 - `argv: []` is truthy, so a rule with it never matches an edit or write.
 - A `readonly` (trust host) rule never matches an edit or write.
+- An allow rule never matches a `git push` with a `+ref` (force) or `:ref` (delete) refspec.
 - A `readonly` rule matches only on its host, only remote read-only commands, and only as an allow rule.
-- `denyCovers`: a combined short flag such as `-rf` is denied when any of its letters is.
+- `flagHits` (getopt's reading): a short cluster such as `-rf` or `-r9` is denied when it holds a denied letter, and a long flag is denied when it is a prefix of three or more characters of a denied long flag (`--recur` for `--recursive`).
 
 Globs become Z3 regexes with the semantics of `globRe()`. `*` and `?` stay within one path segment, `**` crosses segments, and a trailing `/**` also matches the directory itself.
 
@@ -42,7 +43,7 @@ The surveys allow at most the longest `argv` + 2 positionals, 3 flags and 1 touc
 
 `¬matches(a)` is sent as one query per conjunct of `a` (`Encoding.negation()`), for the same reason.
 
-In the surveys each flag variable ranges over a finite set of representatives (`flagUniverse()`). The set holds every literal flag either rule names, a combined short flag for each subset of the denied letters (padded with a letter no rule uses), and one flag that is not a letter run. The rules can tell flags apart only by equality with their literals and by `denyCovers`, which depends on the flag being a letter run and on which denied letters it holds. Every flag behaves like one of the representatives, so the restriction loses no counterexample. Over this universe `denyCovers` is encoded as the list of covered representatives, not as a regex. Z3's string solver answered `unknown` to some queries where free or enumerated flag strings met the combined-flag regex. The faithfulness check pins concrete flags and keeps the regex form.
+In the surveys each flag variable ranges over a finite set of representatives (`flagUniverse()`). The set holds every literal flag either rule names, a short cluster for each subset of the denied letters (padded with a letter no rule uses), each proper prefix of a denied long flag, and one long flag that hits nothing. The rules can tell flags apart only by equality with their literals and by `flagHits`, which depends on which denied letters a cluster holds and on which denied long flags a long flag is a prefix of. Every flag behaves like one of the representatives, so the restriction loses no counterexample. Over this universe the denied flags are encoded as the list of covered representatives. Z3's string solver answered `unknown` to some queries where free or enumerated flag strings met a flag regex. The faithfulness check pins concrete flags and uses `str.prefixof`/`str.contains`.
 
 ## Findings (2026-11-18)
 

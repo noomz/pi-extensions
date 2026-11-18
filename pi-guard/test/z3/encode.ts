@@ -60,7 +60,6 @@ const or = (xs: string[]) => (xs.length === 0 ? "false" : xs.length === 1 ? xs[0
 const range = (n: number) => Array.from({ length: n }, (_, i) => i);
 
 const NOT_SLASH = '(re.inter re.allchar (re.comp (str.to_re "/")))';
-const LETTER = '(re.union (re.range "a" "z") (re.range "A" "Z"))';
 
 /** globRe() semantics: a star or ? stays inside one segment, a double star crosses segments, a trailing slash plus double star also matches the directory. */
 export function globRegex(glob: string): string {
@@ -95,24 +94,33 @@ export function globRegex(glob: string): string {
 	return parts.length === 1 ? parts[0] : "(re.++ " + parts.join(" ") + ")";
 }
 
-/** A combined short flag (`-rf`): a dash and two or more letters. */
-const COMBINED = /^-[a-zA-Z]{2,}$/;
+const LONG = /^--[^-=]/;
+const SHORT = /^-[a-zA-Z0-9]$/;
+
+/** flagHits() restated: a long option is hit by a prefix of three or more characters, a short one by a cluster holding its letter. */
+function hitsRef(v: string, d: string): boolean {
+	if (LONG.test(d)) return v.length > 2 && v.startsWith("--") && d.startsWith(v);
+	if (SHORT.test(d)) return v.length > 1 && v[0] === "-" && v[1] !== "-" && v.includes(d[1]);
+	return false;
+}
 
 /**
  * One representative per class of flags the rules can tell apart: each literal
- * flag they name, a combined short flag per subset of their denied letters
- * (padded with a letter no rule uses), and one flag that is not a letter run.
- * The rules compare a flag only by equality with their literals and by
- * denyCovers, which depends on the flag being a letter run and on which denied
- * letters it holds, so every flag behaves like one of these under both rules.
+ * flag they name, a short cluster per subset of their denied letters (padded
+ * with a letter no rule uses), each proper prefix of a denied long flag, and
+ * one long flag that hits nothing. The rules compare a flag only by equality
+ * with their literals and by flagHits, which depends on which denied letters a
+ * cluster holds and which denied long flags a long flag is a prefix of, so
+ * every flag behaves like one of these under both rules.
  */
 export function flagUniverse(rules: Rule[]): string[] {
 	const literals = new Set(rules.flatMap((r) => [...(r.flags?.allow ?? []), ...(r.flags?.deny ?? [])]));
-	const denied = [...new Set(rules.flatMap((r) => (r.flags?.deny ?? []).filter((d) => /^-[a-zA-Z]$/.test(d)).map((d) => d[1])))];
+	const denied = [...new Set(rules.flatMap((r) => (r.flags?.deny ?? []).filter((d) => SHORT.test(d)).map((d) => d[1])))];
 	const used = new Set([...literals].join(""));
 	const pad = [..."QZYXWVUTSPKJHGB"].find((ch) => !used.has(ch) && !used.has(ch.toLowerCase())) ?? "Q";
 	const reps = new Set(literals);
 	for (let mask = 0; mask < 1 << denied.length; mask++) reps.add("-" + denied.filter((_, i) => mask & (1 << i)).join("") + pad + pad);
+	for (const d of rules.flatMap((r) => r.flags?.deny ?? []).filter((d) => LONG.test(d))) for (let n = 3; n < d.length; n++) reps.add(d.slice(0, n));
 	reps.add("--x9");
 	return [...reps];
 }
@@ -170,13 +178,16 @@ export class Encoding {
 		return and(range(this.b.flags).map((k) => "(=> (> flen " + k + ") " + pred("f" + k) + ")"));
 	}
 
-	/** denyCovers(): a combined short flag is denied when any of its letters is. */
+	/** flagHits() beyond equality: a cluster holding a denied letter, or a prefix of a denied long flag. */
 	private denyCovers(deny: string[], f: string): string {
-		const letters = deny.filter((d) => /^-[a-zA-Z]$/.test(d)).map((d) => d[1]);
-		if (!letters.length) return "false";
-		if (this.flags) return or(this.flags.filter((v) => COMBINED.test(v) && letters.some((ch) => v.slice(1).includes(ch))).map((v) => "(= " + f + " " + lit(v) + ")"));
-		const combined = "(str.in_re " + f + ' (re.++ (str.to_re "-") ' + LETTER + " " + LETTER + " (re.* " + LETTER + ")))";
-		return and([combined, or(letters.map((ch) => "(str.contains " + f + " " + lit(ch) + ")"))]);
+		if (this.flags) return or(this.flags.filter((v) => deny.some((d) => hitsRef(v, d))).map((v) => "(= " + f + " " + lit(v) + ")"));
+		const short = '(and (str.prefixof "-" ' + f + ') (not (str.prefixof "--" ' + f + ")))";
+		const long = '(and (str.prefixof "--" ' + f + ") (> (str.len " + f + ") 2))";
+		return or(
+			deny.flatMap((d) =>
+				SHORT.test(d) ? ["(and " + short + " (str.contains " + f + " " + lit(d[1]) + "))"] : LONG.test(d) ? ["(and " + long + " (str.prefixof " + f + " " + lit(d) + "))"] : [],
+			),
+		);
 	}
 
 	/** matches(rule, call) as an SMT boolean, branch for branch. */
@@ -240,6 +251,8 @@ export class Encoding {
 		}
 		if (!r.net) conj.push("(not net)");
 		conj.push("(not privileged)", "(not protW)");
+		const refspec = or(range(this.b.pos).map((i) => '(and (> plen ' + i + ') (or (str.prefixof "+" p' + i + ') (str.prefixof ":" p' + i + ")))"));
+		conj.push('(not (and (= program "git") ' + this.posIncludes("push") + " " + refspec + "))");
 		return conj;
 	}
 

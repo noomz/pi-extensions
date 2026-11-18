@@ -1,4 +1,5 @@
 import { describe as group, expect, test } from "bun:test";
+import { checkS3, hardDenyBash } from "../src/harddeny.ts";
 import { parseCommand } from "../src/parse.ts";
 import { conflicts, contains, describe, globContains, matches, overlaps, parseRule, type Rule, type Subject } from "../src/rules.ts";
 
@@ -175,6 +176,29 @@ group("holes the Z3 oracle found (test/z3.test.ts)", () => {
 		expect(matches({ effect: "allow", tool: "edit", pathGlob: "/x/*" }, ed(p), env)).toBe(true);
 		expect(matches({ effect: "allow", tool: "edit", pathGlob: "/x/**" }, ed(p), env)).toBe(true);
 		expect(globContains("/x/**", "/x/*")).toBe(true);
+	});
+
+	test("flags are read as getopt reads them: long-option prefixes and short clusters (found modelling U3)", () => {
+		const hd = (cmd: string) => hardDenyBash(cmd, parseCommand(cmd, ROOT, env.home), env);
+		for (const cmd of ["rm --recur -f /", "rm -r9 /", "chmod --rec 777 /", "git push --force-w origin main", "git push -4f origin main"]) expect([cmd, hd(cmd)]).toEqual([cmd, expect.any(String)]);
+		expect(hd("rm -f /tmp/x")).toBeUndefined();
+		const rm = checkS3(rule("rm *", {}), env).rule as Rule;
+		const push = checkS3(rule("git push *", {}), env).rule as Rule;
+		expect([m(rm, "rm --recur x"), m(rm, "rm -r9 x"), m(rm, "rm -f x")]).toEqual([false, false, true]);
+		expect([m(push, "git push --force-w origin dev"), m(push, "git push --no-v origin dev"), m(push, "git push origin dev")]).toEqual([false, false, true]);
+	});
+
+	test("S3 narrows chgrp, and reads an allow list the way getopt does (found by the Dafny proof)", () => {
+		const chgrp = checkS3(rule("chgrp *", {}), env).rule as Rule;
+		expect([m(chgrp, "chgrp -R staff x"), m(chgrp, "chgrp staff x")]).toEqual([false, true]);
+		const rm = checkS3(rule({ program: "rm", extraArgs: true, flags: { allow: ["-rf", "-f"] } }, {}), env).rule as Rule;
+		expect([m(rm, "rm -rf x"), m(rm, "rm -f x")]).toEqual([false, true]);
+	});
+
+	test("a saved git push rule never covers a + (force) or : (delete) refspec", () => {
+		const push = checkS3(rule("git push *", {}), env).rule as Rule;
+		expect([m(push, "git push origin +feature"), m(push, "git push origin :old"), m(push, "git --git-dir x push origin +HEAD:f"), m(push, "git push origin feature")]).toEqual([false, false, false, true]);
+		expect(m({ effect: "deny", tool: "bash", program: "git", argv: ["push"] }, "git push origin +feature")).toBe(true);
 	});
 
 	test("a readonly rule never matches an edit, so contains() may skip its path (found by the Dafny proof)", () => {

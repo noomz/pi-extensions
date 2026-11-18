@@ -5,7 +5,7 @@
  * contains() and overlaps() against Z3; src/rules-z3.md explains how.
  */
 import path from "node:path";
-import { ambiguousSubcommand, type Env, flagsOf, onceOnly, pathArgs, positional, tagsOf, within, writeTargets } from "./effects.ts";
+import { ambiguousSubcommand, type Env, flagHits, flagsOf, onceOnly, pathArgs, positional, tagsOf, within, writeTargets } from "./effects.ts";
 import { protectedWrite } from "./harddeny.ts";
 import { DYN, type SimpleCommand } from "./parse.ts";
 import { REMOTE_ENV, remoteReadonly } from "./remote.ts";
@@ -128,6 +128,8 @@ export function matches(rule: Rule, s: Subject, env: Env): boolean {
 	if (strict && onceOnly(c, env)) return false;
 	if (rule.program !== undefined && rule.program !== c.program) return false;
 	const pos = positional(c);
+	// A "+ref" refspec force-pushes and ":ref" deletes; flag deny lists cannot see either.
+	if (strict && refspecPush(c.program, pos)) return false;
 	const argv = rule.argv ?? [];
 	// Deny/ask over-approximate when an option hides where the subcommand is.
 	if (!strict && ambiguousSubcommand(c)) return argv.length === 0 || pos.includes(argv[0]) || pos.includes(DYN);
@@ -144,7 +146,7 @@ export function matches(rule: Rule, s: Subject, env: Env): boolean {
 		if (!flags.every((f) => allowed.includes(f))) return false;
 	} else {
 		if (rule.flags?.allow && !flags.every((f) => rule.flags?.allow?.includes(f))) return false;
-		if (rule.flags?.deny && flags.some((f) => rule.flags?.deny?.includes(f) || denyCovers(rule.flags?.deny ?? [], f))) return false;
+		if (rule.flags?.deny && flags.some((f) => deniedBy(rule.flags?.deny ?? [], f))) return false;
 	}
 	if (rule.pathGlob !== undefined) {
 		if (c.cwd === null || !globMatch(rule.pathGlob, c.cwd)) return false;
@@ -159,14 +161,13 @@ export function matches(rule: Rule, s: Subject, env: Env): boolean {
 	return true;
 }
 
-function deniedBy(deny: string[], flag: string): boolean {
-	return deny.includes(flag) || denyCovers(deny, flag);
+function refspecPush(program: string, pos: string[]): boolean {
+	return program === "git" && pos.includes("push") && pos.some((p) => p.startsWith("+") || p.startsWith(":"));
 }
 
-/** Short combined flags (`-rf`) are denied if any letter is denied (`-r`). */
-function denyCovers(deny: string[], flag: string): boolean {
-	if (!/^-[a-zA-Z]{2,}$/.test(flag)) return false;
-	return [...flag.slice(1)].some((ch) => deny.includes(`-${ch}`));
+/** A flag is denied when it turns on a denied option: `-rf` and `--recur` are denied by `-r` and `--recursive`. */
+function deniedBy(deny: string[], flag: string): boolean {
+	return deny.some((d) => flagHits(flag, d));
 }
 
 // ---------------------------------------------------------------------------
@@ -206,7 +207,7 @@ export function contains(a: Rule, b: Rule): boolean {
 		// b allows exactly its argv plus flags in b.flags.allow.
 		const bf = b.flags?.allow ?? [];
 		if (a.flags?.allow && !subset(bf, a.flags.allow)) return false;
-		if (bf.some((f) => a.flags?.deny?.includes(f) || denyCovers(a.flags?.deny ?? [], f))) return false;
+		if (bf.some((f) => deniedBy(a.flags?.deny ?? [], f))) return false;
 	}
 	if (a.pathGlob !== undefined && (b.pathGlob === undefined || !globContains(a.pathGlob, b.pathGlob))) return false;
 	if (!a.net && b.net) return false;

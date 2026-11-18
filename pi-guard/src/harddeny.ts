@@ -3,7 +3,7 @@
  * rule-level check (S3) that keeps saved rules disjoint from this set.
  */
 import path from "node:path";
-import { type Env, flagsOf, isGuardPath, isSystemPath, pathArgs, positional, tagsOf, within, writeTargets } from "./effects.ts";
+import { type Env, flagHits, flagsOf, isGuardPath, isSystemPath, pathArgs, positional, tagsOf, within, writeTargets } from "./effects.ts";
 import { type ParseResult, SHELLS, type SimpleCommand } from "./parse.ts";
 import type { Rule } from "./rules.ts";
 
@@ -36,12 +36,13 @@ function commandHardDeny(c: SimpleCommand, env: Env): string | undefined {
 	const pos = positional(c);
 	if (isDiskProgram(c.program)) return `${c.program} (disk/system power)`;
 	if (c.program === "init" && (pos[0] === "0" || pos[0] === "6")) return "init runlevel change";
-	const recursive = flags.some((f) => /^-[a-zA-Z]*[rR]/.test(f) || f === "--recursive");
+	const hits = (opts: string[]) => flags.some((f) => opts.some((o) => flagHits(f, o)));
+	const recursive = hits(["-r", "-R", "--recursive"]);
 	if (c.program === "rm" && recursive && pathArgs(c, env).some((t) => isCatastrophicTarget(t, env))) return "recursive delete of /, home or a system dir";
 	if ((c.program === "chmod" || c.program === "chown" || c.program === "chgrp") && recursive && pathArgs(c, env).slice(1).some((t) => isCatastrophicTarget(t, env)))
 		return `recursive ${c.program} on /, home or a system dir`;
 	if (c.program === "find" && c.args.includes("-delete") && pathArgs(c, env).some((t) => isCatastrophicTarget(t, env))) return "find -delete over /, home or a system dir";
-	if (c.program === "git" && pos[0] === "push" && flags.some((f) => f === "--force" || f === "-f" || f === "--force-with-lease" || /^-[a-zA-Z]*f/.test(f))) {
+	if (c.program === "git" && pos[0] === "push" && hits(["--force", "-f", "--force-with-lease"])) {
 		if (pos.slice(1).some((p) => /(^|:|\/)(main|master)$/.test(p) || p.startsWith("+"))) return "force push to main/master";
 	}
 	if (c.program === "git" && pos[0] === "push" && pos.slice(1).some((p) => /^\+.*(main|master)$/.test(p))) return "force push to main/master";
@@ -84,6 +85,7 @@ const DANGER_FLAGS: Record<string, string[]> = {
 	rm: ["-r", "-R", "--recursive"],
 	chmod: ["-R", "--recursive"],
 	chown: ["-R", "--recursive"],
+	chgrp: ["-R", "--recursive"],
 	git: ["--force", "-f", "--force-with-lease", "--hard", "-D", "--no-verify", "--mirror", "--delete", "-c", "--config-env", "--exec-path"],
 	find: ["-delete", "-exec", "-execdir"],
 };
@@ -122,10 +124,10 @@ export function checkS3(rule: Rule, env: Env): S3Result {
 	if (rule.extraArgs && danger.length) {
 		const denied = new Set(rule.flags?.deny ?? []);
 		const allowList = rule.flags?.allow;
-		const missing = danger.filter((f) => !denied.has(f) && (allowList === undefined || allowList.includes(f)));
+		const missing = danger.filter((f) => !denied.has(f) && (allowList === undefined || allowList.some((a) => flagHits(a, f))));
 		// Recursive rm/chmod inside a project glob cannot reach /, home or system dirs.
 		const confined = rule.pathGlob !== undefined && rule.pathGlob !== "/**" && !within(env.home, rule.pathGlob.replace(/\/\*\*$/, ""));
-		const needed = (p === "rm" || p === "chmod" || p === "chown" || p === "find") && confined ? [] : missing;
+		const needed = (p === "rm" || p === "chmod" || p === "chown" || p === "chgrp" || p === "find") && confined ? [] : missing;
 		if (needed.length) {
 			const narrowed: Rule = { ...rule, flags: { ...rule.flags, deny: [...(rule.flags?.deny ?? []), ...needed] } };
 			return { ok: true, rule: narrowed, narrowed: true, reason: `narrowed: excluded ${needed.join(" ")}` };

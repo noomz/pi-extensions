@@ -34,16 +34,20 @@ module Rules {
     r.tool == RAny || (r.tool == RBash && t == Bash) || (r.tool == REdit && t == Edit) || (r.tool == RWrite && t == Write)
   }
 
-  predicate IsLetter(ch: char) { ('a' <= ch <= 'z') || ('A' <= ch <= 'Z') }
+  predicate IsAlnum(ch: char) { ('a' <= ch <= 'z') || ('A' <= ch <= 'Z') || ('0' <= ch <= '9') }
 
-  // /^-[a-zA-Z]{2,}$/
-  predicate Combined(f: string) { |f| >= 3 && f[0] == '-' && forall i :: 1 <= i < |f| ==> IsLetter(f[i]) }
+  // /^--[^-=]/ and /^-[a-zA-Z0-9]$/
+  predicate LongOpt(o: string) { |o| >= 3 && o[0] == '-' && o[1] == '-' && o[2] != '-' && o[2] != '=' }
+  predicate ShortOpt(o: string) { |o| == 2 && o[0] == '-' && IsAlnum(o[1]) }
 
-  predicate DenyCovers(deny: seq<string>, f: string) {
-    Combined(f) && exists i :: 1 <= i < |f| && ['-', f[i]] in deny
+  // flagHits() in src/effects.ts: getopt reads a long-option prefix and a short cluster.
+  predicate Hits(f: string, o: string) {
+    f == o ||
+    (LongOpt(o) && |f| > 2 && f[0] == '-' && f[1] == '-' && G.StartsWith(o, f)) ||
+    (ShortOpt(o) && |f| >= 2 && f[0] == '-' && f[1] != '-' && o[1] in f[1..])
   }
 
-  predicate DeniedBy(deny: seq<string>, f: string) { f in deny || DenyCovers(deny, f) }
+  predicate DeniedBy(deny: seq<string>, f: string) { exists d :: d in deny && Hits(f, d) }
 
   predicate ArgvOk(argv: seq<string>, pos: seq<string>, strict: bool) {
     |argv| <= |pos| && forall i :: 0 <= i < |argv| ==> pos[i] == argv[i] || (pos[i] == DYN && !strict)
@@ -63,6 +67,11 @@ module Rules {
      forall t :: t in c.touched ==> t.Some? && G.Match(r.pathGlob.v, t.v))
   }
 
+  // refspecPush(): a "+ref" refspec force-pushes, ":ref" deletes.
+  predicate RefspecPush(c: Call) {
+    c.program == "git" && "push" in c.pos && exists p :: p in c.pos && |p| > 0 && (p[0] == '+' || p[0] == ':')
+  }
+
   predicate MatchesBash(r: Rule, c: Call) {
     var strict := r.effect == Allow;
     var argv := OrEmpty(r.argv);
@@ -75,7 +84,7 @@ module Rules {
     else if strict && c.ambiguous && |argv| > 0 then false
     else if !ArgvOk(argv, c.pos, strict) then false
     else if !strict then true
-    else FlagsOk(r, c) && PathOk(r, c) && (r.net || !c.netTag) && !c.privileged && !c.protW
+    else FlagsOk(r, c) && PathOk(r, c) && (r.net || !c.netTag) && !c.privileged && !c.protW && !RefspecPush(c)
   }
 
   // matches(): edit and write calls ignore host, flags and net; readonly (trust host) rules never match them.
@@ -123,11 +132,15 @@ module Rules {
 
   // ---------------------------------------------------------------------------
 
-  // A single short flag ("-r") is never a combined flag.
-  lemma DeniedByShort(deny: seq<string>, d: string)
-    requires |d| == 2
-    ensures DeniedBy(deny, d) <==> d in deny
-  {}
+  lemma HitsTrans(f: string, d: string, e: string)
+    requires Hits(f, d) && Hits(d, e)
+    ensures Hits(f, e)
+  {
+    if f != d && d != e && ShortOpt(d) && ShortOpt(e) {
+      assert d[1..] == [d[1]];
+      assert e == d;
+    }
+  }
 
   lemma FlagSound(a: Rule, b: Rule, f: string)
     requires a.extraArgs && b.extraArgs && b.allow.None? && FlagsContain(a, b)
@@ -136,13 +149,12 @@ module Rules {
   {
     var aDeny := OrEmpty(a.deny);
     var bDeny := OrEmpty(b.deny);
-    if f in aDeny { assert DeniedBy(bDeny, f); }
-    if DenyCovers(aDeny, f) {
-      var i :| 1 <= i < |f| && ['-', f[i]] in aDeny;
-      var d := ['-', f[i]];
+    if DeniedBy(aDeny, f) {
+      var d :| d in aDeny && Hits(f, d);
       assert DeniedBy(bDeny, d);
-      DeniedByShort(bDeny, d);
-      assert DenyCovers(bDeny, f);
+      var e :| e in bDeny && Hits(d, e);
+      HitsTrans(f, d, e);
+      assert DeniedBy(bDeny, f);
     }
   }
 

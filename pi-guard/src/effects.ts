@@ -127,6 +127,20 @@ export function flagsOf(c: SimpleCommand): string[] {
 	return c.args.filter((a) => a.startsWith("-") && a !== "-").map((a) => a.split("=")[0]);
 }
 
+/**
+ * Does flag f (as flagsOf gives it) turn on option opt, as getopt reads it? A long
+ * option is also turned on by any unambiguous prefix (`--recur` is
+ * `--recursive`), a short one by any cluster holding its letter (`-fr`, `-r9`,
+ * `-4f`). Over-reads when a cluster holds an option value (`-ofoo`), which only
+ * makes deny lists and hard-deny stricter.
+ */
+export function flagHits(f: string, opt: string): boolean {
+	if (f === opt) return true;
+	if (/^--[^-=]/.test(opt)) return f.startsWith("--") && f.length > 2 && opt.startsWith(f);
+	if (/^-[a-zA-Z0-9]$/.test(opt)) return /^-[^-]/.test(f) && f.slice(1).includes(opt[1]);
+	return false;
+}
+
 /** Every argument that might name a path, resolved; null entries are unresolvable. */
 export function pathArgs(c: SimpleCommand, env: Env): (string | null)[] {
 	const out: (string | null)[] = [];
