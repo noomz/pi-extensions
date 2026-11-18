@@ -210,6 +210,11 @@ export function contains(a: Rule, b: Rule): boolean {
 	return true;
 }
 
+/** matches() checks the path of allow rules and of edit/write rules only; a bash deny/ask rule applies in every directory. */
+export function ignoresPath(r: Rule): boolean {
+	return r.effect !== "allow" && r.tool !== "edit" && r.tool !== "write";
+}
+
 /** Could some call match both? Sound over-approximation (true when unsure). */
 export function overlaps(a: Rule, b: Rule): boolean {
 	if (a.tool !== "*" && b.tool !== "*" && a.tool !== b.tool) return false;
@@ -227,9 +232,7 @@ export function overlaps(a: Rule, b: Rule): boolean {
 	for (let i = 0; i < n; i++) if (aa[i] !== ba[i]) return false;
 	if (aa.length > ba.length && !b.extraArgs && b.effect === "allow") return false;
 	if (ba.length > aa.length && !a.extraArgs && a.effect === "allow") return false;
-	// matches() ignores the pathGlob of a bash deny/ask rule: it applies in every directory.
-	const pathless = (r: Rule) => r.effect !== "allow" && r.tool !== "edit" && r.tool !== "write";
-	if (pathless(a) || pathless(b)) return true;
+	if (ignoresPath(a) || ignoresPath(b)) return true;
 	if (a.pathGlob !== undefined && b.pathGlob !== undefined && !globOverlaps(a.pathGlob, b.pathGlob)) return false;
 	return true;
 }
@@ -258,7 +261,7 @@ export function describe(r: Rule): string {
 	const flags = r.flags?.allow?.length ? ` flags{${r.flags.allow.join(",")}}` : "";
 	const deny = r.flags?.deny?.length ? ` not{${r.flags.deny.join(",")}}` : "";
 	const extra = r.extraArgs ? " [any args]" : " [no extra args]";
-	const where = r.pathGlob ? ` in ${r.pathGlob}` : " anywhere";
+	const where = r.pathGlob && !ignoresPath(r) ? ` in ${r.pathGlob}` : " anywhere";
 	const net = r.net ? " +network" : "";
 	const on = r.host ? ` on ${r.host}` : "";
 	return `${head}${parts.join(" ")}${extra}${flags}${deny}${where}${net}${on}`;
@@ -295,7 +298,7 @@ export function ruleLabel(r: Rule, env: Env): string {
 export function whereLabel(r: Rule, env: Env): string {
 	if (r.tool === "edit" || r.tool === "write") return "";
 	if (r.host) return `on ${r.host}`;
-	return r.pathGlob ? tildePath(r.pathGlob, env) : "anywhere";
+	return r.pathGlob && !ignoresPath(r) ? tildePath(r.pathGlob, env) : "anywhere";
 }
 
 /** Human form of describe(): `git push … (no force) in ./**`. */

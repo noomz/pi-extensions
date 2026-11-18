@@ -3,7 +3,7 @@ import { analyse } from "../src/decide.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 import { defaultWhat, examples, planOffers } from "../src/offers.ts";
 import { parseCommand } from "../src/parse.ts";
-import { describeHuman, matches, parseRule, type Rule, ruleLabel, type Subject } from "../src/rules.ts";
+import { describe as describeRule, describeHuman, matches, parseRule, type Rule, ruleLabel, type Subject } from "../src/rules.ts";
 import { type FsLike, RuleStore } from "../src/store.ts";
 
 const env = { root: "/home/dev/proj", home: "/home/dev" };
@@ -72,6 +72,11 @@ describe("human labels", () => {
 		expect(describeHuman(push, env)).toBe("git push … (no force) +network in ./**");
 		expect(describeHuman({ effect: "allow", tool: "bash", program: "ls", argv: [], extraArgs: true, pathGlob: "/home/dev/other/**" }, env)).toBe("ls … in ~/other/**");
 		expect(describeHuman({ effect: "deny", tool: "bash", program: "rm", argv: [], extraArgs: true }, env)).toBe("deny rm … anywhere");
+		// A bash deny rule applies in every directory, whatever pathGlob it carries.
+		const scopedDeny: Rule = { effect: "deny", tool: "bash", program: "rm", argv: [], extraArgs: true, pathGlob: `${env.root}/**` };
+		expect(describeHuman(scopedDeny, env)).toBe("deny rm … anywhere");
+		expect(describeRule(scopedDeny)).toBe("deny rm [any args] anywhere");
+		expect(describeRule({ effect: "deny", tool: "edit", pathGlob: `${env.root}/**` })).toBe(`deny edit ${env.root}/**`);
 		expect(ruleLabel({ effect: "allow", tool: "edit", pathGlob: `${ROOT}/src/**` }, env)).toBe("edit ./src/**");
 		expect(ruleLabel({ effect: "allow", tool: "bash", program: "pnpm", argv: ["test"], extraArgs: false }, env)).toBe("pnpm test");
 		const label = describeHuman(push, env);
