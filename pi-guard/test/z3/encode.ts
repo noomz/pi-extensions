@@ -95,8 +95,38 @@ export function globRegex(glob: string): string {
 	return parts.length === 1 ? parts[0] : "(re.++ " + parts.join(" ") + ")";
 }
 
+/** A combined short flag (`-rf`): a dash and two or more letters. */
+const COMBINED = /^-[a-zA-Z]{2,}$/;
+
+/**
+ * One representative per class of flags the rules can tell apart: each literal
+ * flag they name, a combined short flag per subset of their denied letters
+ * (padded with a letter no rule uses), and one flag that is not a letter run.
+ * The rules compare a flag only by equality with their literals and by
+ * denyCovers, which depends on the flag being a letter run and on which denied
+ * letters it holds, so every flag behaves like one of these under both rules.
+ */
+export function flagUniverse(rules: Rule[]): string[] {
+	const literals = new Set(rules.flatMap((r) => [...(r.flags?.allow ?? []), ...(r.flags?.deny ?? [])]));
+	const denied = [...new Set(rules.flatMap((r) => (r.flags?.deny ?? []).filter((d) => /^-[a-zA-Z]$/.test(d)).map((d) => d[1])))];
+	const used = new Set([...literals].join(""));
+	const pad = [..."QZYXWVUTSPKJHGB"].find((ch) => !used.has(ch) && !used.has(ch.toLowerCase())) ?? "Q";
+	const reps = new Set(literals);
+	for (let mask = 0; mask < 1 << denied.length; mask++) reps.add("-" + denied.filter((_, i) => mask & (1 << i)).join("") + pad + pad);
+	reps.add("--x9");
+	return [...reps];
+}
+
 export class Encoding {
-	constructor(readonly b: Bounds) {}
+	/**
+	 * With a flag universe, every flag variable takes one of its values and
+	 * denyCovers becomes a list of the covered ones. Z3's string solver answers
+	 * unknown when free flag strings meet the combined-flag regex.
+	 */
+	constructor(
+		readonly b: Bounds,
+		readonly flags?: string[],
+	) {}
 
 	/** Declarations and range constraints for one abstract call. */
 	declarations(): string {
@@ -144,6 +174,7 @@ export class Encoding {
 	private denyCovers(deny: string[], f: string): string {
 		const letters = deny.filter((d) => /^-[a-zA-Z]$/.test(d)).map((d) => d[1]);
 		if (!letters.length) return "false";
+		if (this.flags) return or(this.flags.filter((v) => COMBINED.test(v) && letters.some((ch) => v.slice(1).includes(ch))).map((v) => "(= " + f + " " + lit(v) + ")"));
 		const combined = "(str.in_re " + f + ' (re.++ (str.to_re "-") ' + LETTER + " " + LETTER + " (re.* " + LETTER + ")))";
 		return and([combined, or(letters.map((ch) => "(str.contains " + f + " " + lit(ch) + ")"))]);
 	}
@@ -210,6 +241,13 @@ export class Encoding {
 		if (!r.net) conj.push("(not net)");
 		conj.push("(not privileged)", "(not protW)");
 		return conj;
+	}
+
+	/** Each flag variable takes a value of the universe (true without one). */
+	flagDomain(): string {
+		const u = this.flags;
+		if (!u) return "true";
+		return and(range(this.b.flags).map((k) => or(u.map((v) => "(= f" + k + " " + lit(v) + ")"))));
 	}
 
 	/** Pin every call variable to a concrete call's features. */

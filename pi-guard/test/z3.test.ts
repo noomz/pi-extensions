@@ -11,7 +11,7 @@ import { DYN, parseCommand } from "../src/parse.ts";
 import { bashSubjects } from "../src/remote.ts";
 import { contains, matches, overlaps, type Rule, type Subject } from "../src/rules.ts";
 import { command, env, rulesFor, runs, simple, WHATS } from "./gen.ts";
-import { Encoding, features, lit } from "./z3/encode.ts";
+import { Encoding, features, flagUniverse, lit } from "./z3/encode.ts";
 
 const TIMEOUT = 600_000;
 type Z3 = Awaited<ReturnType<typeof init>>["Z3"];
@@ -65,16 +65,19 @@ async function solve(enc: Encoding, asserts: string[]): Promise<Model | null> {
 /** A call that matches b but not a, or null when b ⊆ a. */
 async function bNotA(enc: Encoding, a: Rule, b: Rule): Promise<Model | null> {
 	const mb = enc.matches(b);
+	const domain = enc.flagDomain();
 	for (const alt of enc.negation(a)) {
-		const m = await solve(enc, [mb, alt]);
+		const m = await solve(enc, [domain, mb, alt]);
 		if (m) return m;
 	}
 	return null;
 }
 
-function boundsFor(rules: Rule[], extra = { pos: 0, flags: 0, touched: 0 }) {
+/** An encoding sized for these rules; surveys (no pinned call) restrict flags to their finite universe. */
+function boundsFor(rules: Rule[], pinned?: { pos: number; flags: number; touched: number }) {
 	const argv = Math.max(0, ...rules.map((r) => r.argv?.length ?? 0));
-	return new Encoding({ pos: Math.max(argv + 2, extra.pos), flags: Math.max(3, extra.flags), touched: Math.max(1, extra.touched) });
+	const b = { pos: Math.max(argv + 2, pinned?.pos ?? 0), flags: Math.max(3, pinned?.flags ?? 0), touched: Math.max(1, pinned?.touched ?? 0) };
+	return new Encoding(b, pinned ? undefined : flagUniverse(rules));
 }
 
 const shq = (w: string) => (w === DYN ? "$UNSET_X" : "'" + w.replace(/'/g, "'\\''") + "'");
@@ -209,7 +212,7 @@ const KNOWN: { name: string; a: Rule; b: Rule; overlap?: true }[] = [
 
 test.each(KNOWN.map((k) => [k.name, k] as const))("known hole: %s (z3 finds it, TS answers soundly)", async (_, k) => {
 	const enc = boundsFor([k.a, k.b]);
-	const m = k.overlap ? await solve(enc, [enc.matches(k.a), enc.matches(k.b)]) : await bNotA(enc, k.a, k.b);
+	const m = k.overlap ? await solve(enc, [enc.flagDomain(), enc.matches(k.a), enc.matches(k.b)]) : await bNotA(enc, k.a, k.b);
 	expect(m).not.toBeNull();
 	if (k.overlap) expect(overlaps(k.a, k.b)).toBe(true);
 	else expect(contains(k.a, k.b)).toBe(false);
@@ -269,7 +272,7 @@ test("overlaps(allow, deny/ask) is a sound over-approximation, as conflicts() us
 			if (a.effect === b.effect || (a.effect !== "allow" && b.effect !== "allow")) return;
 			checked++;
 			const ts = overlaps(a, b);
-			const m = await solve(enc, [enc.matches(a), enc.matches(b)]);
+			const m = await solve(enc, [enc.flagDomain(), enc.matches(a), enc.matches(b)]);
 			if (ts && m === null) loose++;
 			if (ts || m === null) return;
 			const hit = replay(m).find((s) => matches(a, s, env) && matches(b, s, env));

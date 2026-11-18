@@ -41,6 +41,8 @@ The surveys allow at most the longest `argv` + 2 positionals, 3 flags and 1 touc
 
 `¬matches(a)` is sent as one query per conjunct of `a` (`Encoding.negation()`), for the same reason.
 
+In the surveys each flag variable ranges over a finite set of representatives (`flagUniverse()`). The set holds every literal flag either rule names, a combined short flag for each subset of the denied letters (padded with a letter no rule uses), and one flag that is not a letter run. The rules can tell flags apart only by equality with their literals and by `denyCovers`, which depends on the flag being a letter run and on which denied letters it holds. Every flag behaves like one of the representatives, so the restriction loses no counterexample. Over this universe `denyCovers` is encoded as the list of covered representatives, not as a regex. Z3's string solver answered `unknown` to some queries where free or enumerated flag strings met the combined-flag regex. The faithfulness check pins concrete flags and keeps the regex form.
+
 ## Findings (2026-11-18)
 
 The surveys and a review found six holes. Holes 1–3 are in `contains` and were latent: S2 compares an offered rule with its `prepareSave()` form, which only narrows the path to an exact file, `dir/**` or `<root>/**`, so no current caller builds these pairs. Holes 4–6 are in `overlaps` and made `conflicts()` miss warnings (load, S4 save, and the card's "still blocks first" line). Each is now fixed in `rules.ts` and has a regression test in `test/rules.test.ts` and a control in `test/z3.test.ts`:
