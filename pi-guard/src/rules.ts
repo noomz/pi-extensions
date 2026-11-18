@@ -1,7 +1,8 @@
 /**
  * Closed rule language over parsed calls, with hand-written decision
  * procedures: matches(), contains() (b ⊆ a, sound: false when unsure),
- * overlaps() (sound over-approximation) and conflicts().
+ * overlaps() (sound over-approximation) and conflicts(). test/z3.test.ts checks
+ * contains() and overlaps() against Z3; src/rules-z3.md explains how.
  */
 import path from "node:path";
 import { ambiguousSubcommand, type Env, flagsOf, onceOnly, pathArgs, positional, tagsOf, within, writeTargets } from "./effects.ts";

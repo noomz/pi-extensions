@@ -1,0 +1,57 @@
+# Z3 oracle for `contains` and `overlaps`
+
+`test/z3.test.ts` checks the hand-written decision procedures in `rules.ts` against Z3 (`z3-solver`, WASM, dev-only). The encoding is in `test/z3/encode.ts`. Nothing here runs in the extension.
+
+## What is checked
+
+| Property | Z3 query | Failure means |
+|---|---|---|
+| `contains(a, b)` is sound | `matches(b) ∧ ¬matches(a)` must be UNSAT whenever `contains` returns true | S2 could save a rule wider than the one shown |
+| `overlaps(a, b)` over-approximates, for allow × deny/ask pairs | `matches(a) ∧ matches(b)` SAT implies `overlaps` returns true | `conflicts()` misses a clash |
+| The encoding is faithful | with every call variable pinned to a parsed subject, the encoding gives the same answer as TS `matches()` | the oracle checks the wrong semantics |
+
+Incompleteness is reported, not failed: `contains` may return false for a provable containment, and `overlaps` may return true for disjoint rules.
+
+## The abstract call
+
+`matches()` reads a call only through these features, so the encoding uses one variable each:
+
+- `tool` (bash, edit, write), `host` (with `hasHost`), `program`
+- positional args `p0..pN` and `plen`, flags `f0..fN` and `flen` (names before `=`)
+- `cwd` (with `cwdNull`), touched paths `t0..tN` and `tlen` (with `tNull` for an unresolved one)
+- `path` and `pathProt` for edit and write
+- free booleans for facts the effect table computes: `dynamic`, `ambiguous`, `net`, `privileged`, `onceOnly`, `protW` (a write to a protected path), `remoteRO`
+
+The free booleans make each check hold for every combination of effect facts, including combinations no parsed command produces. So a SAT model is not always a real call. The test rebuilds a command from each model and runs the TS `matches()` on it. A mismatch is reported as CONFIRMED when a real command reproduces it, and as model-only otherwise. Model-only mismatches still fail the test, because `contains` and `overlaps` reason about rule structure only and must hold for any facts.
+
+## Rules
+
+`Encoding.parts()` mirrors `matches()` branch for branch, including the order-dependent exits:
+
+- A deny or ask rule returns before the flag, path and network checks. It matches an unresolved positional (`DYN`) and, when the subcommand is ambiguous, any position holding its subcommand.
+- `argv: []` is truthy, so a rule with it never matches an edit or write.
+- A `readonly` rule matches only on its host, only remote read-only commands, and only as an allow rule.
+- `denyCovers`: a combined short flag such as `-rf` is denied when any of its letters is.
+
+Globs become Z3 regexes with the semantics of `globRe()`. `*` and `?` stay within one path segment, `**` crosses segments, and a trailing `/**` also matches the directory itself.
+
+## Bounds
+
+The surveys allow at most the longest `argv` + 2 positionals, 3 flags and 1 touched path. These bounds lose no counterexamples, because each flag and path condition is per element: a counterexample to "every flag (or path) passes" needs one witness, and "every element passes" over one element is the same condition. More touched variables make Z3's string solver answer `unknown`. Each query has a 20 s timeout. After several thousand queries one Z3 context starts answering `unknown` to easy queries, so on `unknown` the test replaces the context and asks again. A second `unknown` fails the test.
+
+`¬matches(a)` is sent as one query per conjunct of `a` (`Encoding.negation()`), for the same reason.
+
+## Findings (2026-11-18)
+
+The surveys and a review found six holes. Holes 1–3 are in `contains` and were latent: S2 compares an offered rule with its `prepareSave()` form, which only narrows the path to an exact file, `dir/**` or `<root>/**`, so no current caller builds these pairs. Holes 4–6 are in `overlaps` and made `conflicts()` miss warnings (load, S4 save, and the card's "still blocks first" line). Each is now fixed in `rules.ts` and has a regression test in `test/rules.test.ts` and a control in `test/z3.test.ts`:
+
+1. `contains`: with extra args on both sides, an allowed combined flag (`-rf`) slipped past a denied letter (`-r`).
+2. `globContains`: `dir/**` was taken to contain `dir*`, `dir?` and `dir**`, which also match the sibling `dirX`.
+3. `contains`: a rule with `tool: "*"` and `argv: []` was taken to contain an edit rule, although it matches no edit.
+4. `overlaps`: it compared the path globs of bash deny/ask rules, which `matches()` ignores, so `conflicts()` missed clashes.
+5. `overlaps`: it treated `trust <host>` as "no args", so a deny rule for a read-only command on that host was not reported as a conflict.
+6. `overlaps`: it rejected edit rules with different hosts, but `matches()` ignores the host of an edit. Found in review; the generator then gained edit/write rules, which it had produced in about 2% of draws.
+
+## Run
+
+`bun test test/z3.test.ts` (2000 cases per property, about 2 minutes on oma). `bun run test:z3` runs 10000.

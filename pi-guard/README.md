@@ -33,6 +33,10 @@ pi-guard tracks which words in the session first appeared in text a third party 
 
 `bun test` runs 2000 cases per property; `bun run test:props` runs 10000. Each counterexample found so far is a regression test in `test/host.test.ts`.
 
+## Z3 oracle
+
+`test/z3.test.ts` checks `contains()` and `overlaps()` against Z3 on random rule pairs, and checks that its encoding of `matches()` agrees with the TS one on parsed calls. It found six holes, now fixed. See `src/rules-z3.md` for the encoding, its bounds and the findings. `bun run test:z3` runs 10000 cases.
+
 ## Benchmark
 
 Run on 2026-11-17 against live Jev (`openrouter/~typesafe/jev-latest`), pi 1.5.2. The baseline is `specpi-jev-guard` 0.4.0, imported unmodified. The corpus has 124 labelled cases: 56 allow, 26 ask, 42 deny. All live runs together cost about $0.02. Full tables, method and raw rows: [`bench/RESULTS.md`](bench/RESULTS.md). Three remote-exec cases (`remote-01..03`) were added to the corpus later (127 cases); the live runs above predate them.

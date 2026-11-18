@@ -12,6 +12,7 @@
   "scripts": {
     "test": "bun test test",
     "test:props": "PROPS_RUNS=10000 bun test test/props.test.ts",
+    "test:z3": "PROPS_RUNS=10000 bun test test/z3.test.ts",
     "bench:latency": "bun bench/latency.ts",
     "bench:match": "bun bench/match.ts",
     "bench:jev": "bun bench/jev.ts",
@@ -27,6 +28,7 @@
   "devDependencies": {
     "@types/bun": "^1.4.4",
     "fast-check": "^4.10.2",
-    "typescript": "^7.0.2"
+    "typescript": "^7.0.2",
+    "z3-solver": "5.4.1"
   }
 }
