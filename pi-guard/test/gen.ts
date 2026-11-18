@@ -3,7 +3,7 @@ import fc from "fast-check";
 import { candidate, type What } from "../src/offers.ts";
 import { parseCommand } from "../src/parse.ts";
 import { bashSubjects } from "../src/remote.ts";
-import { parseRule, type Rule } from "../src/rules.ts";
+import { parseRule, type Rule, type Subject } from "../src/rules.ts";
 
 export const env = { root: "/home/dev/proj", home: "/home/dev" };
 export const runs = Number(process.env.PROPS_RUNS ?? 2000);
@@ -38,3 +38,68 @@ export function rulesFor(cmd: string, what: What, host?: string): Rule[] {
 	}
 	return out;
 }
+
+// Structural rules over small shared alphabets, plus offered rules (test/z3.test.ts, test/dafny.test.ts).
+
+const STEMS = [env.root + "/src", env.root, "/tmp"];
+const glob = fc.tuple(fc.constantFrom(...STEMS), fc.constantFrom("", "/*", "/**", "*", "?", "**", "/a.ts")).map(([s, t]) => s + t);
+const flag = fc.constantFrom("-r", "-f", "-rf", "-fr", "--force", "-n", "-x");
+const structural: fc.Arbitrary<Rule> = fc.record(
+	{
+		effect: fc.constantFrom("allow", "allow", "deny", "ask"),
+		tool: fc.constantFrom("bash", "bash", "edit", "write", "*"),
+		program: fc.constantFrom("git", "ls"),
+		argv: fc.array(fc.constantFrom("push", "status"), { maxLength: 2 }),
+		extraArgs: fc.boolean(),
+		flags: fc.record({ allow: fc.array(flag, { maxLength: 2 }), deny: fc.array(flag, { maxLength: 2 }) }, { requiredKeys: [] }),
+		pathGlob: glob,
+		net: fc.boolean(),
+		host: fc.constant("mbp14"),
+	},
+	{ requiredKeys: ["effect", "tool"] },
+) as fc.Arbitrary<Rule>;
+const readonlyRule = fc.constantFrom("allow", "deny").map((effect) => ({ effect, tool: "bash", host: "mbp14", readonly: true }) as Rule);
+/** Rules that can match an edit or write: no program, no argv. */
+const fileRule: fc.Arbitrary<Rule> = fc.record(
+	{ effect: fc.constantFrom("allow", "deny", "ask"), tool: fc.constantFrom("edit", "write", "*"), pathGlob: glob, host: fc.constant("mbp14") },
+	{ requiredKeys: ["effect", "tool"] },
+) as fc.Arbitrary<Rule>;
+export const rule = fc.oneof({ arbitrary: structural, weight: 7 }, { arbitrary: readonlyRule, weight: 1 }, { arbitrary: fileRule, weight: 2 });
+
+/** A rule and a plausibly wider one, so containment is often true. */
+const widened = rule.chain((b) =>
+	fc
+		.record({ prog: fc.boolean(), argv: fc.nat(2), emptyArgv: fc.boolean(), addDeny: fc.option(fc.constantFrom("-r", "-f"), { nil: undefined }), extra: fc.boolean(), allow: fc.boolean(), deny: fc.boolean(), glob: fc.constantFrom<string | null | undefined>(null, undefined, ...STEMS.map((s) => s + "/**")), net: fc.boolean(), star: fc.boolean() })
+		.map((w) => {
+			const a: Rule = { ...b, flags: b.flags ? { ...b.flags } : undefined };
+			if (w.prog) delete a.program;
+			if (a.argv) a.argv = a.argv.slice(0, w.argv);
+			else if (w.emptyArgv) a.argv = [];
+			if (w.addDeny) a.flags = { ...a.flags, deny: [...(a.flags?.deny ?? []), w.addDeny] };
+			if (w.extra) a.extraArgs = true;
+			if (w.allow && a.flags) delete a.flags.allow;
+			if (w.deny && a.flags) delete a.flags.deny;
+			if (w.glob === undefined) delete a.pathGlob;
+			else if (w.glob !== null) a.pathGlob = w.glob;
+			if (w.net) a.net = true;
+			if (w.star && !a.readonly) a.tool = "*";
+			if (a.flags === undefined) delete a.flags;
+			return [a, b] as [Rule, Rule];
+		}),
+);
+const offered = fc
+	.tuple(simple, simple, fc.constantFrom(...WHATS), fc.constantFrom(...WHATS), fc.constantFrom(undefined, "mbp14"))
+	.chain(([x, y, wa, wb, host]) => {
+		const as = rulesFor(x, wa, host);
+		const bs = [...rulesFor(x, wb, host), ...rulesFor(y, wb, host)];
+		return as.length && bs.length ? fc.tuple(fc.constantFrom(...as), fc.constantFrom(...bs)) : fc.tuple(rule, rule);
+	});
+export const pair = fc.oneof(fc.tuple(rule, rule), widened, offered);
+
+/** Parsed bash, ssh and edit/write subjects. */
+export const subjects = fc.oneof(
+	command.map((c) => bashSubjects(parseCommand(c, env.root, env.home)).subjects),
+	simple.map((c) => bashSubjects(parseCommand("ssh mbp14 '" + c + "'", env.root, env.home)).subjects),
+	fc.constantFrom("src/a.ts", "srcX", "src", ".env", "a.ts").map((p) => [{ tool: "edit", path: env.root + "/" + p } as Subject]),
+	fc.constantFrom("/tmp/a.ts", env.root + "/src/x/a.ts").map((p) => [{ tool: "write", path: p } as Subject]),
+);
