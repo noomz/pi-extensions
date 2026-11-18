@@ -8,14 +8,13 @@ import fc from "fast-check";
 import { analyse, type Decision } from "../src/decide.ts";
 import { checkS3 } from "../src/harddeny.ts";
 import { TraceMonitor } from "../src/monitor.ts";
-import { candidate, planOffers, type What } from "../src/offers.ts";
+import { planOffers } from "../src/offers.ts";
 import { parseCommand, type SimpleCommand } from "../src/parse.ts";
 import { risky } from "../src/provenance.ts";
 import { bashSubjects } from "../src/remote.ts";
-import { contains, matches, parseRule, type Rule, type Subject } from "../src/rules.ts";
+import { contains, matches, type Rule, type Subject } from "../src/rules.ts";
+import { command, env, rulesFor, runs, simple, trust, WHATS } from "./gen.ts";
 
-const env = { root: "/home/dev/proj", home: "/home/dev" };
-const runs = Number(process.env.PROPS_RUNS ?? 2000);
 const opts = { numRuns: runs };
 const TIMEOUT = 120_000;
 
@@ -92,41 +91,10 @@ function privateRead(c: SimpleCommand, root: string | undefined): string | undef
 // Generators
 // ---------------------------------------------------------------------------
 
-const PROGRAMS = ["ls", "cat", "head", "tail", "grep", "rg", "fd", "sort", "uniq", "tree", "find", "git", "date", "file", "less", "ag", "diff", "wc", "jq", "rm", "cp", "touch", "mkdir", "tee", "pnpm", "swift", "curl", "node"];
-const FLAGS = [
-	"-n", "-l", "-a", "-r", "-R", "-o", "-x", "-X", "-s", "-C", "-O", "-u", "-uu", "-rn", "-ro", "-lo", "-e", "-f", "-i", "-1",
-	"--output=x", "--pre=./x.sh", "--pre", "--exec", "--exec-batch", "--hidden", "--set=2020", "--compile", "--ext-diff", "--pager=sh",
-	"--compress-program=sh", "--open-files-in-pager", "--log-file=l", "--recursive", "--oneline",
-	"-delete", "-exec", "-execdir", "-fprintf", "-fprint0", "-okdir", "-name",
-];
-const PATHS = ["src/a.ts", "README.md", ".github/ci.yml", "/tmp/x", "/tmp/.hidden/x", "~/.ssh/id_ed25519", "~/.config/gh/hosts.yml", "~/Library/Mail", "/proc/self/environ", "/etc/hosts", "../other/x", "out.txt", "~/notes.txt", "/System/Library/x"];
-const WORDS = ["foo", "status", "log", "diff", "show", "grep", "test", "build", "commit", "*.ts"];
-
-const word = fc.oneof(fc.constantFrom(...FLAGS), fc.constantFrom(...PATHS), fc.constantFrom(...WORDS));
-const simple = fc.tuple(fc.constantFrom(...PROGRAMS), fc.array(word, { maxLength: 4 })).map(([p, a]) => [p, ...a].join(" "));
-const redirect = fc.constantFrom("", "", "", " > out.txt", " > /tmp/o", " 2>&1", " 2>/dev/null", " >> ~/.zshrc");
-const command = fc
-	.tuple(fc.constantFrom("", "", "cd /tmp && ", "cd src && ", "sudo "), simple, redirect, fc.option(simple, { nil: undefined }), fc.constantFrom(" && ", "; ", " | "))
-	.map(([pre, a, r, b, op]) => `${pre}${a}${r}${b ? op + b : ""}`);
-
 const decide = (cmd: string, rules: Rule[] = []): Decision => {
 	const a = analyse({ tool: "bash", input: { command: cmd } }, { env, cwd: env.root, rules, monitor: new TraceMonitor(env) });
 	return (a.final ?? a.pending) as Decision;
 };
-const trust = parseRule("trust mbp14", env).rule as Rule;
-const WHATS: What[] = ["exact", "args", "wider"];
-
-function rulesFor(cmd: string, what: What, host?: string): Rule[] {
-	const p = parseCommand(host ? `ssh ${host} '${cmd}'` : cmd, env.root, env.home);
-	const out: Rule[] = [];
-	for (const s of bashSubjects(p).subjects) {
-		const r = candidate(s, what, env);
-		if (r) out.push(r, { ...r, net: true });
-		if (r && !host) out.push({ ...r, pathGlob: `${env.root}/**` });
-	}
-	return out;
-}
-
 const explain = (cmd: string, d: Decision, why: string) => `${cmd}\n  -> ${d.decision} ${d.stage}: ${why}`;
 
 // ---------------------------------------------------------------------------
