@@ -95,6 +95,7 @@ export function askSample(command: string, opts: { probs?: Record<string, number
 		thresholds: DEFAULT_THRESHOLDS,
 		trusted: true,
 		taint: monitor.taint ? { what: monitor.taint, file: monitor.taintPath, stepsAgo: monitor.stepsSinceTaint() } : undefined,
+		egressHost: d.stage === "monitor" ? monitor.egressHostOf(d.parsed) : undefined,
 		pushDiff: opts.pushDiff,
 	});
 	const state = new AskState(model, { project: defaultWhat(plan, "project"), global: defaultWhat(plan, "global"), session: defaultWhat(plan, "session") });

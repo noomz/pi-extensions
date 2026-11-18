@@ -43,10 +43,13 @@ const SECRET_BASENAME = [
 	/^service[-_]account.*\.json$/,
 ];
 const SECRET_DIRS = ["/.ssh/", "/.aws/", "/.gnupg/", "/.config/gcloud/", "/.kube/", "/.docker/"];
+/** Files in ~/.ssh that hold no credentials: host aliases, host keys, public keys. */
+const SSH_PUBLIC = /^(config|known_hosts(\.old)?|authorized_keys|.+\.pub)$/;
 
 export function isSecretPath(p: string): boolean {
 	const base = path.posix.basename(p);
 	if (SECRET_BASENAME.some((re) => re.test(base))) return true;
+	if (p.endsWith(`/.ssh/${base}`) && SSH_PUBLIC.test(base)) return false;
 	return SECRET_DIRS.some((d) => `${p}/`.includes(d));
 }
 
@@ -341,6 +344,18 @@ function sshArgs(args: string[]): { host?: string; rest: string[]; flags: Set<st
 		}
 	}
 	return { rest: [], flags, options };
+}
+
+const SSH_LIKE = new Set(["ssh", "sftp", "mosh"]);
+const COPY_LIKE = new Set(["scp", "rsync"]);
+
+/** The one host an ssh/sftp/mosh/scp/rsync command talks to, as written; undefined for anything else. */
+export function egressHost(c: SimpleCommand): string | undefined {
+	if (c.dynamic) return undefined;
+	if (SSH_LIKE.has(c.program)) return sshArgs(c.args).host;
+	if (!COPY_LIKE.has(c.program)) return undefined;
+	const hosts = new Set(c.args.filter((a) => !a.startsWith("-") && /^[^/]*:/.test(a)).map((a) => a.slice(0, a.indexOf(":"))));
+	return hosts.size === 1 ? [...hosts][0] : undefined;
 }
 
 /** Runs code on another machine or in a container (or runs a local helper command via ssh options). */

@@ -9,7 +9,7 @@ import type { AskResult } from "./ui.ts";
 export const LOG_TYPE = "pi-guard";
 
 /** What the user picked on the ask card; absent when no card was shown. */
-export type UserChoice = "once" | "session" | "project" | "global" | "deny" | "clear";
+export type UserChoice = "once" | "session" | "project" | "global" | "deny" | "clear" | "egress";
 
 export interface LogEntry {
 	v: 1;
@@ -22,6 +22,10 @@ export interface LogEntry {
 	/** The pipeline's verdict before any ask. */
 	guard: Verdict;
 	outcome: "allow" | "block";
+	/** Why the pipeline decided as it did (redacted, at most SUMMARY_MAX chars). */
+	reason?: string;
+	/** What marked the session as having read a secret, when it is marked. */
+	taint?: string;
 	user?: UserChoice;
 	jev?: { choice?: string; probabilities?: Record<string, number>; ms: number; error?: string };
 	/** Time the ask card was open. */
@@ -40,7 +44,9 @@ export function userChoice(r: AskResult | undefined): UserChoice {
 	return r.kind;
 }
 
-export function logEntry(a: { tool: string; label: string; d?: Decision; outcome: "allow" | "block"; user?: UserChoice; askMs?: number; error?: string; ms: number }): LogEntry {
+const clip = (s: string) => (s.length > SUMMARY_MAX ? `${s.slice(0, SUMMARY_MAX - 1)}…` : s);
+
+export function logEntry(a: { tool: string; label: string; d?: Decision; outcome: "allow" | "block"; user?: UserChoice; askMs?: number; error?: string; taint?: string | null; ms: number }): LogEntry {
 	const { d } = a;
 	const programs = d?.parsed ? [...new Set(d.parsed.commands.map((c) => c.program))] : undefined;
 	const label = redact(a.label);
@@ -52,6 +58,8 @@ export function logEntry(a: { tool: string; label: string; d?: Decision; outcome
 		stage: d?.stage ?? "fallback",
 		guard: d?.decision ?? "deny",
 		outcome: a.outcome,
+		...(d?.reason ? { reason: clip(redact(d.reason)) } : {}),
+		...(a.taint ? { taint: clip(redact(a.taint)) } : {}),
 		...(a.user ? { user: a.user } : {}),
 		...(d?.jev ? { jev: { choice: d.jev.choice, probabilities: d.jev.probabilities, ms: Math.round(d.jev.latencyMs), ...(d.jev.error ? { error: d.jev.error } : {}) } } : {}),
 		...(a.askMs !== undefined ? { askMs: Math.round(a.askMs) } : {}),

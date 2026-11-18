@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { ansiTheme as t, mainSample, rmSample, rulesSample, taintSample, transcriptSample } from "../bench/ui-samples.ts";
+import { ansiTheme as t, askSample, mainSample, rmSample, rulesSample, taintSample, transcriptSample } from "../bench/ui-samples.ts";
 import { keyName, renderAsk, renderRules, renderTranscript, statusText, withTag } from "../src/ui.ts";
 
 const strip = (lines: string[]) => lines.map((l) => l.replace(/\x1b\[[0-9;]*m/g, ""));
@@ -137,6 +137,12 @@ describe("ask card keys", () => {
 		state.handle("d");
 		expect(state.showDiff).toBe(true);
 		expect(state.handle("u")).toEqual({ kind: "clear" });
+	});
+	test("tainted ssh to one host: s allows that host for the session", () => {
+		const { model, state } = askSample("rsync -a out/ admin@192.168.64.6:/tmp/x/ && ssh -T admin@192.168.64.6 ls", { taint: true });
+		expect(model.tainted).toBe(true);
+		expect(strip(renderAsk(model, state, 140, t)).join("\n")).toContain("admin@192.168.64.6 this session");
+		expect(state.handle("s")).toEqual({ kind: "egress", host: "admin@192.168.64.6" });
 	});
 });
 

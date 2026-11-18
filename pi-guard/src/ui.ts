@@ -150,6 +150,8 @@ export interface AskInput {
 	thresholds: Thresholds;
 	trusted: boolean;
 	taint?: { what: string; file: string | null; stepsAgo: number };
+	/** On a tainted card: the one host this call sends data to, offered for the rest of the session. */
+	egressHost?: string;
 	pushDiff?: PushDiff;
 }
 
@@ -187,6 +189,7 @@ export interface AskModel {
 		probs?: { allow: number; ask: number; deny: number };
 	};
 	taintNote?: string;
+	egressHost?: string;
 	diffSummary?: string;
 	diffLines: string[];
 }
@@ -367,6 +370,7 @@ export function buildAskModel(i: AskInput): AskModel {
 		whereLabels: { project: `this project  ${tilde(env.root, env)}`, global: "everywhere", session: "until pi exits" },
 		details: { parsed, checks, saw: sawFromState(d.state, env), probs: p ? { allow: p.allow ?? 0, ask: p.ask ?? 0, deny: p.deny ?? 0 } : undefined },
 		taintNote,
+		egressHost: tainted ? i.egressHost : undefined,
 		diffSummary,
 		diffLines: i.pushDiff?.lines ?? [],
 	};
@@ -376,7 +380,7 @@ export function buildAskModel(i: AskInput): AskModel {
 // Ask state machine
 // ---------------------------------------------------------------------------
 
-export type AskResult = { kind: "once" } | { kind: "save"; where: Where; what: What } | { kind: "deny" } | { kind: "clear" };
+export type AskResult = { kind: "once" } | { kind: "save"; where: Where; what: What } | { kind: "deny" } | { kind: "clear" } | { kind: "egress"; host: string };
 export type View = "main" | "remember" | "details";
 
 export class AskState {
@@ -440,6 +444,7 @@ export class AskState {
 		if (m.tainted) {
 			if (k === "d") this.showDiff = !this.showDiff;
 			else if (k === "u") return { kind: "clear" };
+			else if (k === "s" && m.egressHost) return { kind: "egress", host: m.egressHost };
 			else if (k === "e") this.view = this.view === "details" ? "main" : "details";
 			return undefined;
 		}
@@ -487,7 +492,15 @@ function commandLines(t: ThemeLike, m: AskModel, width: number): string[] {
 
 function actionKeys(t: ThemeLike, m: AskModel, hover: string | undefined): Hint[] {
 	const h = (id: string, k: string, label: string, primary: false | Color = false) => hint(t, hover, id, k, label, primary);
-	if (m.tainted) return [h("y", "⏎ y", m.onceLabel, "warning"), h("d", "d", "Show diff"), h("n", "n", "Deny"), h("u", "u", "Clear mark"), h("e", "e", "Details")];
+	if (m.tainted)
+		return [
+			h("y", "⏎ y", m.onceLabel, "warning"),
+			...(m.egressHost ? [h("s", "s", `${m.egressHost} this session`)] : []),
+			h("d", "d", "Show diff"),
+			h("n", "n", "Deny"),
+			h("u", "u", "Clear mark"),
+			h("e", "e", "Details"),
+		];
 	const ks = [h("y", "⏎ y", m.onceLabel, "accent")];
 	if (m.options.some((o) => o.where === "session")) ks.push(h("s", "s", "This session"));
 	if (m.options.length) ks.push(h("a", "a", "Always…"));

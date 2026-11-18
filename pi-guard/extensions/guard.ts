@@ -19,7 +19,7 @@ import { originOwnerOf, untrustedSource } from "../src/provenance.ts";
 
 /** Session entries that change the monitor's state (clears, vouches); replayed on session_start. */
 const STATE_TYPE = "pi-guard-state";
-type StateEntry = { clear: "secret" } | { vouch: string };
+type StateEntry = { clear: "secret" } | { vouch: string } | { egress: string };
 
 /** A tool result pi-guard blocked: the call never ran. */
 const blockedText = (t: string) => t.startsWith("pi-guard:") || t.startsWith("■ blocked by pi-guard");
@@ -205,6 +205,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			const entry = raw as { type?: string; customType?: string; data?: StateEntry; message?: { role?: string; content?: unknown; toolCallId?: string; isError?: boolean } };
 			if (entry.type === "custom" && entry.customType === STATE_TYPE && entry.data) {
 				if ("clear" in entry.data) mon.reset();
+				else if ("egress" in entry.data) mon.allowEgress(entry.data.egress);
 				else mon.vouch(entry.data.vouch);
 				continue;
 			}
@@ -312,6 +313,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			thresholds: thresholds(st),
 			trusted: ctx.isProjectTrusted(),
 			taint: mon.taint ? { what: mon.taint, file: mon.taintPath, stepsAgo: mon.stepsSinceTaint() } : undefined,
+			egressHost: tainted ? mon.egressHostOf(d.parsed) : undefined,
 			pushDiff: tainted && isPush ? await pushDiff(pi, ctx.cwd) : undefined,
 		});
 		const defaults = { project: defaultWhat(plan, "project"), global: defaultWhat(plan, "global"), session: defaultWhat(plan, "session") };
@@ -329,6 +331,11 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		}
 		const out = { user: userChoice(r), askMs: performance.now() - shown };
 		if (!r || r.kind === "deny") return { ...out, allowed: false };
+		if (r.kind === "egress") {
+			mon.allowEgress(r.host);
+			pi.appendEntry<StateEntry>(STATE_TYPE, { egress: r.host });
+			return { ...out, allowed: true, tag: `you · ${r.host} this session` };
+		}
 		if (r.kind === "clear") {
 			mon.reset();
 			pi.appendEntry<StateEntry>(STATE_TYPE, { clear: "secret" });
@@ -398,7 +405,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			throw err;
 		} finally {
 			const outcome = result || log.error ? "block" : "allow";
-			pi.appendEntry(LOG_TYPE, logEntry({ tool: event.toolName, label, d: log.d, outcome, user: log.user, askMs: log.askMs, error: log.error, ms: performance.now() - started }));
+			pi.appendEntry(LOG_TYPE, logEntry({ tool: event.toolName, label, d: log.d, outcome, user: log.user, askMs: log.askMs, error: log.error, taint: mon.taint, ms: performance.now() - started }));
 		}
 	});
 

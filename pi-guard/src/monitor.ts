@@ -4,12 +4,13 @@
  * State: clean -> tainted on the first read of a secret-ish file (bash or the
  * read tool). While tainted, network egress, git push and publish are denied
  * (the extension turns that into the Tainted prompt when a UI is present;
- * without one the call stays blocked) until the mark is cleared. This is a
+ * without one the call stays blocked) until the mark is cleared, except
+ * ssh/scp/rsync to a host the user allowed for the session. This is a
  * safety property, so a blocking monitor enforces it exactly, up to the
  * effect table's soundness.
  */
-import { type Env, isSecretPath, pathArgs, tagsOf } from "./effects.ts";
-import type { ParseResult } from "./parse.ts";
+import { egressHost, type Env, isSecretPath, pathArgs, tagsOf } from "./effects.ts";
+import type { ParseResult, SimpleCommand } from "./parse.ts";
 import { tokens } from "./provenance.ts";
 
 /** Caps on the provenance word sets, so a long session stays cheap. */
@@ -22,6 +23,11 @@ export interface Observation {
 	parsed?: ParseResult;
 	/** For read/edit/write. */
 	path?: string;
+}
+
+function egresses(c: SimpleCommand, env: Env): boolean {
+	const tags = tagsOf(c, env);
+	return tags.has("net") || tags.has("push") || tags.has("publish");
 }
 
 export class TraceMonitor {
@@ -40,7 +46,21 @@ export class TraceMonitor {
 	/** Words that first appeared in third-party text, with that source. */
 	private fromUntrusted = new Map<string, string>();
 
+	/** Hosts the user let this tainted session send data to. */
+	private egress = new Set<string>();
+
 	constructor(private env: Env) {}
+
+	allowEgress(host: string): void {
+		this.egress.add(host);
+	}
+
+	/** The single host every egressing command in the call goes to, if the call has one; offered on the card. */
+	egressHostOf(parsed: ParseResult | undefined): string | undefined {
+		const hosts = new Set<string | undefined>();
+		for (const c of parsed?.commands ?? []) if (egresses(c, this.env)) hosts.add(egressHost(c));
+		return hosts.size === 1 ? [...hosts][0] : undefined;
+	}
 
 	/** Text the user or the agent wrote (messages, tool arguments): its words are not third-party. */
 	noteKnown(text: string): void {
@@ -101,8 +121,9 @@ export class TraceMonitor {
 	check(o: Observation): string | undefined {
 		if (!this.taint || o.tool !== "bash" || !o.parsed) return undefined;
 		for (const c of o.parsed.commands) {
-			const tags = tagsOf(c, this.env);
-			if (tags.has("net") || tags.has("push") || tags.has("publish")) {
+			if (egresses(c, this.env)) {
+				const host = egressHost(c);
+				if (host !== undefined && this.egress.has(host)) continue;
 				return `session read a secret (${this.taint}); network egress by ${c.program} is blocked for this session`;
 			}
 		}
