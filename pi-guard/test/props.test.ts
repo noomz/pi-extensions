@@ -4,6 +4,7 @@
  * PROPS_RUNS sets the run count (default 2000; CI uses 10000).
  */
 import { describe, expect, test } from "bun:test";
+import path from "node:path";
 import fc from "fast-check";
 import { analyse, type Decision } from "../src/decide.ts";
 import { checkS3 } from "../src/harddeny.ts";
@@ -82,7 +83,12 @@ function privateRead(c: SimpleCommand, root: string | undefined): string | undef
 	// grep's -e -f -m -A -B -C -d -D take a value: letters after one of them are that value (`-fprint0` is -f print0).
 	const grepShort = c.args.some((x) => /^-[a-zA-Z]/.test(x) && !x.startsWith("--") && /[rR]/.test(x.slice(1).split(/[efmABCdD0-9]/)[0]));
 	if ((c.program === "grep" && (grepShort || long(c.args, ["--recursive"]))) || (c.program === "rg" && (short(c.args, "u.") || long(c.args, ["--hidden"])))) {
-		if (c.args.some((x) => !x.startsWith("-") && !(root && !x.startsWith("/") && !x.startsWith("~") && !x.startsWith("..")))) return "recursive read";
+		const inRoot = (x: string) => {
+			if (!root || !c.cwd || x.startsWith("~")) return false;
+			const p = path.posix.resolve(c.cwd, x);
+			return p === root || p.startsWith(root + "/");
+		};
+		if (c.args.some((x) => !x.startsWith("-") && !inRoot(x))) return "recursive read";
 	}
 	return undefined;
 }
