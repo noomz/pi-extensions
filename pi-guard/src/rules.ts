@@ -78,7 +78,10 @@ export function globContains(a: string, b: string): boolean {
 	if (a === b) return true;
 	if (a.endsWith("/**") && !/[*?]/.test(a.slice(0, -3))) {
 		const dir = a.slice(0, -3);
-		return within(literalPrefix(b).replace(/\/$/, "") || "/", dir) && !literalPrefix(b).includes("..");
+		const pre = literalPrefix(b);
+		if (pre.includes("..")) return false;
+		// A wildcard must start below dir: `dir*` also matches the sibling `dirX`.
+		return pre === b ? within(b, dir) : pre.startsWith(`${dir}/`);
 	}
 	if (!/[*?]/.test(b)) return globMatch(a, b);
 	return false;
@@ -152,6 +155,10 @@ export function matches(rule: Rule, s: Subject, env: Env): boolean {
 	return true;
 }
 
+function deniedBy(deny: string[], flag: string): boolean {
+	return deny.includes(flag) || denyCovers(deny, flag);
+}
+
 /** Short combined flags (`-rf`) are denied if any letter is denied (`-r`). */
 function denyCovers(deny: string[], flag: string): boolean {
 	if (!/^-[a-zA-Z]{2,}$/.test(flag)) return false;
@@ -170,8 +177,10 @@ function subset<T>(a: T[], b: T[]): boolean {
 export function contains(a: Rule, b: Rule): boolean {
 	if (a.effect !== b.effect) return false;
 	if (a.host !== b.host) return false;
-	if (a.readonly || b.readonly) return !!a.readonly && !!b.readonly;
+	if (a.readonly || b.readonly) return !!a.readonly && !!b.readonly && (a.tool === "*" || a.tool === b.tool);
 	if (a.tool !== "*" && a.tool !== b.tool) return false;
+	// A rule with a program or argv (even `argv: []`) never matches an edit or write.
+	if (b.tool !== "bash" && (a.program || a.argv) && !(b.program || b.argv)) return false;
 	if (a.program !== undefined && a.program !== b.program) return false;
 	const aa = a.argv ?? [];
 	const ba = b.argv ?? [];
@@ -183,10 +192,12 @@ export function contains(a: Rule, b: Rule): boolean {
 		if (a.flags?.allow) {
 			if (!b.flags?.allow || !subset(b.flags.allow, a.flags.allow)) return false;
 		}
-		for (const d of a.flags?.deny ?? []) {
-			const excluded = b.flags?.deny?.includes(d) || (b.flags?.allow !== undefined && !b.flags.allow.includes(d));
-			if (!excluded) return false;
-		}
+		const aDeny = a.flags?.deny ?? [];
+		const bDeny = b.flags?.deny ?? [];
+		// Every flag b lets through must get past a's deny list, combined short flags included.
+		if (b.flags?.allow) {
+			if (b.flags.allow.some((f) => !deniedBy(bDeny, f) && deniedBy(aDeny, f))) return false;
+		} else if (!aDeny.every((d) => deniedBy(bDeny, d))) return false;
 	} else {
 		// b allows exactly its argv plus flags in b.flags.allow.
 		const bf = b.flags?.allow ?? [];
@@ -203,7 +214,11 @@ export function overlaps(a: Rule, b: Rule): boolean {
 	if (a.tool !== "*" && b.tool !== "*" && a.tool !== b.tool) return false;
 	// A deny/ask rule without a host applies everywhere; otherwise the hosts must agree.
 	const anyHost = (r: Rule) => r.effect !== "allow" && r.host === undefined;
-	if (a.host !== b.host && !anyHost(a) && !anyHost(b)) return false;
+	// matches() ignores the host of an edit or write call, so two rules that can both match one never differ by host.
+	const files = (r: Rule) => r.tool !== "bash" && !(r.program || r.argv);
+	if (a.host !== b.host && !anyHost(a) && !anyHost(b) && !(files(a) && files(b))) return false;
+	// A trusted host covers any read-only command, whatever its program and args.
+	if (a.readonly || b.readonly) return true;
 	if (a.program !== undefined && b.program !== undefined && a.program !== b.program) return false;
 	const aa = a.argv ?? [];
 	const ba = b.argv ?? [];
@@ -211,6 +226,9 @@ export function overlaps(a: Rule, b: Rule): boolean {
 	for (let i = 0; i < n; i++) if (aa[i] !== ba[i]) return false;
 	if (aa.length > ba.length && !b.extraArgs && b.effect === "allow") return false;
 	if (ba.length > aa.length && !a.extraArgs && a.effect === "allow") return false;
+	// matches() ignores the pathGlob of a bash deny/ask rule: it applies in every directory.
+	const pathless = (r: Rule) => r.effect !== "allow" && r.tool !== "edit" && r.tool !== "write";
+	if (pathless(a) || pathless(b)) return true;
 	if (a.pathGlob !== undefined && b.pathGlob !== undefined && !globOverlaps(a.pathGlob, b.pathGlob)) return false;
 	return true;
 }

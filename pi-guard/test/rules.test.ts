@@ -139,3 +139,57 @@ group("lenient parser", () => {
 		expect(parseRule({ rule: "git log *", effect: "allow", junk: 1 }, env).rule).toMatchObject({ program: "git", argv: ["log"] });
 	});
 });
+
+group("holes the Z3 oracle found (test/z3.test.ts)", () => {
+	const ed = (path: string): Subject => ({ tool: "edit", path });
+
+	test("a combined short flag allowed by b is denied by a letter in a: not contained", () => {
+		const a: Rule = { effect: "allow", tool: "bash", program: "ls", argv: [], extraArgs: true, flags: { deny: ["-r"] } };
+		const b: Rule = { effect: "allow", tool: "bash", program: "ls", argv: [], extraArgs: true, flags: { allow: ["-rf"] } };
+		expect(m(b, "ls -rf")).toBe(true);
+		expect(m(a, "ls -rf")).toBe(false);
+		expect(contains(a, b)).toBe(false);
+		expect(contains(a, { ...b, flags: { allow: ["-n"] } })).toBe(true);
+	});
+
+	test("dir/** does not contain dir*, dir? or dir**: they match the sibling dirX", () => {
+		for (const g of ["src*", "src?", "src**"]) {
+			const b: Rule = { effect: "allow", tool: "edit", pathGlob: `${ROOT}/${g}` };
+			expect(matches(b, ed(`${ROOT}/srcX`), env)).toBe(true);
+			expect(globContains(`${ROOT}/src/**`, `${ROOT}/${g}`)).toBe(false);
+		}
+		expect(globContains(`${ROOT}/src/**`, `${ROOT}/src/*`)).toBe(true);
+		expect(globContains(`${ROOT}/src/**`, `${ROOT}/src/x*`)).toBe(true);
+		expect(globContains(`${ROOT}/src/**`, `${ROOT}/src`)).toBe(true);
+	});
+
+	test("a rule with argv: [] never matches an edit, so it does not contain an edit rule", () => {
+		const a: Rule = { effect: "allow", tool: "*", argv: [] };
+		const b: Rule = { effect: "allow", tool: "edit" };
+		expect(matches(b, ed(`${ROOT}/a.ts`), env)).toBe(true);
+		expect(matches(a, ed(`${ROOT}/a.ts`), env)).toBe(false);
+		expect(contains(a, b)).toBe(false);
+	});
+
+	test("a bash deny rule applies in every directory, so it conflicts with an allow elsewhere", () => {
+		const allow: Rule = { effect: "allow", tool: "bash", program: "git", argv: ["push"], extraArgs: true, net: true, pathGlob: "/q/**" };
+		const deny: Rule = { effect: "deny", tool: "bash", program: "git", argv: ["push"], pathGlob: `${ROOT}/**` };
+		expect(m(allow, "cd /q && git push")).toBe(true);
+		expect(m(deny, "cd /q && git push")).toBe(true);
+		expect(conflicts([allow, deny])).toHaveLength(1);
+	});
+
+	test("trusting a host conflicts with a deny rule for a read-only command on it", () => {
+		const trust = rule("trust mbp14");
+		const deny: Rule = { effect: "deny", tool: "bash", program: "git", argv: ["status"], host: "mbp14" };
+		expect(conflicts([trust, deny])).toHaveLength(1);
+		expect(conflicts([trust, { ...deny, host: "other" }])).toHaveLength(0);
+	});
+	test("edit rules clash whatever their host: matches() ignores the host of an edit", () => {
+		const allow: Rule = { effect: "allow", tool: "edit" };
+		const deny: Rule = { effect: "deny", tool: "edit", host: "mbp14" };
+		expect(matches(allow, ed(`${ROOT}/a.ts`), env)).toBe(true);
+		expect(matches(deny, ed(`${ROOT}/a.ts`), env)).toBe(true);
+		expect(conflicts([allow, deny])).toHaveLength(1);
+	});
+});
