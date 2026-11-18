@@ -30,6 +30,7 @@ The free booleans make each check hold for every combination of effect facts, in
 
 - A deny or ask rule returns before the flag, path and network checks. It matches an unresolved positional (`DYN`) and, when the subcommand is ambiguous, any position holding its subcommand.
 - `argv: []` is truthy, so a rule with it never matches an edit or write.
+- A `readonly` (trust host) rule never matches an edit or write.
 - A `readonly` rule matches only on its host, only remote read-only commands, and only as an allow rule.
 - `denyCovers`: a combined short flag such as `-rf` is denied when any of its letters is.
 

@@ -62,7 +62,8 @@ function globRe(glob: string): RegExp {
 		else if (ch === "?") re += "[^/]";
 		else re += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
 	}
-	return new RegExp(`^${re}$`);
+	// "s": "**" must cross a newline, as "*" and "?" ("[^/]") do, or dir/** would not contain dir/*.
+	return new RegExp(`^${re}$`, "s");
 }
 
 export function globMatch(glob: string, p: string): boolean {
@@ -111,7 +112,8 @@ function toolOk(rule: Rule, tool: string): boolean {
 export function matches(rule: Rule, s: Subject, env: Env): boolean {
 	if (!toolOk(rule, s.tool)) return false;
 	if (s.tool !== "bash") {
-		if (rule.program || rule.argv) return false;
+		// A readonly (trust host) rule covers read-only commands, never file writes.
+		if (rule.readonly || rule.program || rule.argv) return false;
 		// S3 by construction: allow rules never cover protected paths.
 		if (rule.effect === "allow" && protectedWrite(s.path, env)) return false;
 		return rule.pathGlob === undefined || globMatch(rule.pathGlob, s.path);

@@ -204,7 +204,7 @@ export class Encoding {
 		const strict = r.effect === "allow";
 		const toolOk = r.tool === "*" ? "true" : "(= tool " + TOOL[r.tool] + ")";
 		const file =
-			r.program || r.argv
+			r.readonly || r.program || r.argv
 				? ["false"]
 				: [strict ? "(not pathProt)" : "true", r.pathGlob === undefined ? "true" : "(str.in_re path " + globRegex(r.pathGlob) + ")"];
 		const hostOk = r.host === undefined ? (strict ? "(not hasHost)" : "true") : "(and hasHost (= host " + lit(r.host) + "))";

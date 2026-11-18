@@ -170,6 +170,21 @@ group("holes the Z3 oracle found (test/z3.test.ts)", () => {
 		expect(globContains("/**", "/any/path")).toBe(true);
 	});
 
+	test("** crosses a newline like * does, so dir/** contains dir/* (found by the Dafny proof)", () => {
+		const p = "/x/a\nb";
+		expect(matches({ effect: "allow", tool: "edit", pathGlob: "/x/*" }, ed(p), env)).toBe(true);
+		expect(matches({ effect: "allow", tool: "edit", pathGlob: "/x/**" }, ed(p), env)).toBe(true);
+		expect(globContains("/x/**", "/x/*")).toBe(true);
+	});
+
+	test("a readonly rule never matches an edit, so contains() may skip its path (found by the Dafny proof)", () => {
+		const a: Rule = { effect: "allow", tool: "*", readonly: true, host: "h", pathGlob: "/x/**" };
+		const b: Rule = { effect: "allow", tool: "*", readonly: true, host: "h" };
+		expect(contains(a, b)).toBe(true);
+		expect(matches(b, ed("/y/f"), env)).toBe(false);
+		expect(matches(a, ed("/x/f"), env)).toBe(false);
+	});
+
 	test("a rule with argv: [] never matches an edit, so it does not contain an edit rule", () => {
 		const a: Rule = { effect: "allow", tool: "*", argv: [] };
 		const b: Rule = { effect: "allow", tool: "edit" };
