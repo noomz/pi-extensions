@@ -9,6 +9,7 @@
       },
       "devDependencies": {
         "@types/bun": "^1.4.4",
+        "bignumber.js": "9.3.1",
         "fast-check": "^4.10.2",
         "typescript": "^7.0.2",
         "z3-solver": "5.4.1",

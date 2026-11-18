@@ -198,9 +198,9 @@ module Decide {
     ensures c.tool == Bash ==> !c.protW
     ensures c.tool != Bash ==> !c.pathProt
     ensures c.tool == Bash && !rule.readonly ==> !IsDisk(c.program) && c.program != "dd"
-    ensures c.tool == Bash && !rule.readonly && rule.extraArgs &&
-      !(confined && c.program in {"rm", "chmod", "chown", "chgrp", "find"}) ==>
-      forall f, d :: f in c.flags && d in RecursiveOpts(c.program) ==> !Hits(f, d)
+    ensures (c.tool == Bash && !rule.readonly && rule.extraArgs &&
+      !(confined && c.program in {"rm", "chmod", "chown", "chgrp", "find"})) ==>
+      (forall f, d :: f in c.flags && d in RecursiveOpts(c.program) ==> !Hits(f, d))
   {
     var r2 := CheckS3(rule, confined).v;
     if c.tool == Bash && !rule.readonly && rule.extraArgs && !(confined && c.program in {"rm", "chmod", "chown", "chgrp", "find"}) {
