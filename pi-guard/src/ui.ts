@@ -20,6 +20,37 @@ export interface ThemeLike {
 	inverse(text: string): string;
 }
 
+/** A card answers input only after this much quiet since it appeared, so typing meant for something else cannot answer it. */
+export const KEY_GUARD_MS = 400;
+
+/** The quiet period of one card. It starts when the card shows, and every early key or click starts it again. */
+export class KeyGuard {
+	private readyAt?: number;
+
+	constructor(
+		private now: () => number,
+		private ms = KEY_GUARD_MS,
+	) {}
+
+	/** The card is on screen. Later renders keep the running wait. */
+	shown(): void {
+		this.readyAt ??= this.now() + this.ms;
+	}
+
+	/** The card is back in front after another one closed. */
+	refocused(): void {
+		this.readyAt = this.now() + this.ms;
+	}
+
+	/** Whether a key or click counts now. One that does not count starts the wait again. */
+	accept(): boolean {
+		const t = this.now();
+		if (this.readyAt !== undefined && t >= this.readyAt) return true;
+		this.readyAt = t + this.ms;
+		return false;
+	}
+}
+
 /** Raw terminal input -> "enter" | "escape" | arrows | "tab" | the typed character. */
 export function keyName(data: string): string {
 	for (const k of [Key.enter, Key.escape, Key.up, Key.down, Key.left, Key.right, Key.tab] as const) if (matchesKey(data, k)) return k;

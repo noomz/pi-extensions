@@ -31,6 +31,7 @@ import {
 	askScreen,
 	buildAskModel,
 	type Counters,
+	KeyGuard,
 	keyName,
 	type PushDiff,
 	type RulesAction,
@@ -121,9 +122,14 @@ interface Pointer<T> {
 /**
  * Show a pure render + key handler as a ctx.ui.custom component, caching the screen per width.
  * In fullscreen mode, a left click on a region runs the same path as its key; moves update the hover.
+ * With a clock, keys and clicks count only after KEY_GUARD_MS of quiet from the first render, and again
+ * each time it gains focus (pi stacks dialogs, so a card can resurface when the one above it closes).
  */
-function show<T>(ctx: ExtensionContext, render: (width: number, theme: ThemeLike) => Screen, onKey: (k: string) => T | undefined, pointer: Pointer<T>): Promise<T> {
+function show<T>(ctx: ExtensionContext, render: (width: number, theme: ThemeLike) => Screen, onKey: (k: string) => T | undefined, pointer: Pointer<T>, now?: () => number): Promise<T> {
 	return ctx.ui.custom<T>((tui, theme, _kb, done) => {
+		const guard = now ? new KeyGuard(now) : undefined;
+		const accept = () => guard?.accept() ?? true;
+		let focused = false;
 		let cache: { width: number; screen: Screen } | undefined;
 		const screen = (width: number) => {
 			if (cache?.width !== width) cache = { width, screen: render(width, theme) };
@@ -135,12 +141,22 @@ function show<T>(ctx: ExtensionContext, render: (width: number, theme: ThemeLike
 			else tui.requestRender();
 		};
 		return {
-			render: (width: number) => screen(width).lines,
+			get focused() {
+				return focused;
+			},
+			set focused(v: boolean) {
+				if (v && !focused) guard?.refocused();
+				focused = v;
+			},
+			render: (width: number) => {
+				guard?.shown();
+				return screen(width).lines;
+			},
 			invalidate() {
 				cache = undefined;
 			},
 			handleInput(data: string) {
-				finish(onKey(keyName(data)));
+				if (accept()) finish(onKey(keyName(data)));
 			},
 			handleMouse(ev: TuiMouseEvent): TuiMouseEventResult | undefined {
 				const hit = screen(ev.width).regions.find((r) => r.row === ev.y && ev.x >= r.x0 && ev.x < r.x1);
@@ -153,7 +169,7 @@ function show<T>(ctx: ExtensionContext, render: (width: number, theme: ThemeLike
 					return hit ? { handled: true, render: false } : undefined;
 				}
 				if (!hit || ev.button !== "left") return undefined;
-				if (ev.type === "click") finish(pointer.click(hit.key, ev.clickCount ?? 1));
+				if (ev.type === "click" && accept()) finish(pointer.click(hit.key, ev.clickCount ?? 1));
 				// Consume press/release too, so the click is ours and no text selection starts.
 				return { handled: true, render: false };
 			},
@@ -164,6 +180,8 @@ function show<T>(ctx: ExtensionContext, render: (width: number, theme: ThemeLike
 export interface GuardOptions {
 	/** Home dir for the global store, user config and protected paths. Tests pass a temp dir (os.homedir() ignores HOME on macOS). */
 	home?: string;
+	/** Clock for the cards' key guard, in ms. Tests pass a fake one. */
+	now?: () => number;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -172,6 +190,7 @@ export default function (pi: ExtensionAPI) {
 
 export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	const home = opts.home ?? os.homedir();
+	const now = opts.now ?? (() => performance.now());
 	const CONFIG_FILE = path.join(home, ".pi", "agent", "pi-guard.json");
 	let store: RuleStore | undefined;
 	let monitor: TraceMonitor | undefined;
@@ -324,7 +343,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		try {
 			if (ctx.mode === "tui") {
 				const state = new AskState(model, defaults);
-				r = await show<AskResult>(ctx, (w, t) => askScreen(model, state, w, t), (k) => state.handle(k), state);
+				r = await show<AskResult>(ctx, (w, t) => askScreen(model, state, w, t), (k) => state.handle(k), state, now);
 			} else r = await selectFallback(ctx, label, d, plan);
 		} finally {
 			counters.asking--;

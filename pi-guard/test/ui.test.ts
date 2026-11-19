@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { ansiTheme as t, askSample, env, mainSample, rmSample, rulesSample, taintSample, transcriptSample } from "../bench/ui-samples.ts";
 import { parseRule, type Rule } from "../src/rules.ts";
-import { keyName, renderAsk, renderRules, renderTranscript, statusText, withTag } from "../src/ui.ts";
+import { KEY_GUARD_MS, KeyGuard, keyName, renderAsk, renderRules, renderTranscript, statusText, withTag } from "../src/ui.ts";
 
 const strip = (lines: string[]) => lines.map((l) => l.replace(/\x1b\[[0-9;]*m/g, ""));
 
@@ -132,6 +132,40 @@ describe("ask card lead for commands on a host", () => {
 	});
 	test("local and host commands both uncovered: the general lead stays", () => {
 		expect(card(`make all && ssh ${HOST} swift build`, [])).toContain("No saved rule covers it.");
+	});
+});
+
+describe("ask card key guard", () => {
+	test("the wait starts when the card shows, not when it is made", () => {
+		let now = 1000;
+		const g = new KeyGuard(() => now);
+		expect(KEY_GUARD_MS).toBe(400);
+		now += 5000;
+		g.shown();
+		now += 100;
+		expect(g.accept()).toBe(false);
+	});
+	test("input counts only after KEY_GUARD_MS of quiet; each early key restarts the wait", () => {
+		let now = 0;
+		const g = new KeyGuard(() => now);
+		g.shown();
+		now = 399;
+		expect(g.accept()).toBe(false);
+		now = 798;
+		expect(g.accept()).toBe(false);
+		now = 1198;
+		expect(g.accept()).toBe(true);
+		g.shown();
+		expect(g.accept()).toBe(true);
+	});
+	test("focus regained restarts the wait; a key before the first render starts it", () => {
+		let now = 0;
+		const g = new KeyGuard(() => now);
+		expect(g.accept()).toBe(false);
+		now = 400;
+		expect(g.accept()).toBe(true);
+		g.refocused();
+		expect(g.accept()).toBe(false);
 	});
 });
 

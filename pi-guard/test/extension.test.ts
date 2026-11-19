@@ -25,6 +25,8 @@ const handlers = new Map<string, Handler>();
 const entries: { type: "custom"; customType: string; data: unknown }[] = [];
 const commands = new Map<string, unknown>();
 let resolver: ((name: string, next: () => unknown) => unknown) | undefined;
+/** Fake clock for the ask card's key guard; mkCtx renders the card, then moves the clock past the guard unless settle is false. */
+let clock = 0;
 
 const pi = {
 	on: (name: string, h: Handler) => void handlers.set(name, h),
@@ -42,7 +44,7 @@ interface Comp {
 	handleMouse?(e: Record<string, unknown>): { handled?: boolean; render?: boolean } | undefined;
 }
 
-function mkCtx(opts: { hasUI: boolean; keys?: string[]; rendered?: string[][]; drive?: (comp: Comp, tui: { renders: number }, n: number) => void }) {
+function mkCtx(opts: { hasUI: boolean; keys?: string[]; rendered?: string[][]; settle?: boolean; buildGap?: number; drive?: (comp: Comp, tui: { renders: number }, n: number) => void }) {
 	let shown = 0;
 	const prompts: string[] = [];
 	const status = new Map<string, string | undefined>();
@@ -65,7 +67,10 @@ function mkCtx(opts: { hasUI: boolean; keys?: string[]; rendered?: string[][]; d
 				new Promise((resolve) => {
 					const tui = { renders: 0, requestRender: () => void tui.renders++ };
 					const comp = factory(tui, theme, {}, resolve);
-					opts.rendered?.push(comp.render(80));
+					clock += opts.buildGap ?? 0;
+					const lines = comp.render(80);
+					opts.rendered?.push(lines);
+					if (opts.settle !== false) clock += 1000;
 					for (const k of opts.keys ?? []) comp.handleInput(k);
 					opts.drive?.(comp, tui, shown++);
 				}),
@@ -94,7 +99,7 @@ const call = (command: string, id = "c1") => ({ toolName: "bash", toolCallId: id
 
 beforeAll(async () => {
 	const mod = await import("../extensions/guard.ts");
-	mod.createGuard(pi as never, { home });
+	mod.createGuard(pi as never, { home, now: () => clock });
 });
 
 describe("extension wiring", () => {
@@ -369,6 +374,121 @@ describe("extension wiring", () => {
 		expect(shown[0].join("\n")).toContain("third party");
 		expect(entries.some((x) => x.customType === "pi-guard-state" && JSON.stringify(x.data).includes("get.evil.example"))).toBe(true);
 		expect(await handlers.get("tool_call")?.(call(cmd, "p7"), mkCtx({ hasUI: true, rendered: [] }))).toBeUndefined();
+	});
+
+	test("ask card: a key every 50 ms for 1 s answers nothing; only a key 400 ms after the last one answers", async () => {
+		const ctx = mkCtx({
+			hasUI: true,
+			settle: false,
+			drive: (c) => {
+				for (let t = 0; t < 1000; t += 50) {
+					clock += 50;
+					c.handleInput("n");
+				}
+				clock += 399;
+				c.handleInput("n");
+				clock += 400;
+				c.handleInput("y");
+			},
+		});
+		await handlers.get("session_start")?.({}, ctx);
+		expect(await handlers.get("tool_call")?.(call("pnpm keyguard", "k1"), ctx)).toBeUndefined();
+	});
+
+	test("ask card: the wait starts when the card first renders, not when it is built", async () => {
+		const ctx = mkCtx({
+			hasUI: true,
+			buildGap: 5000,
+			settle: false,
+			drive: (c) => {
+				clock += 100;
+				c.handleInput("n");
+				clock += 400;
+				c.handleInput("y");
+			},
+		});
+		await handlers.get("session_start")?.({}, ctx);
+		expect(await handlers.get("tool_call")?.(call("pnpm keyguard", "k4"), ctx)).toBeUndefined();
+	});
+
+	test("ask card: a card focused again after the one above it closes ignores keys for 400 ms", async () => {
+		const ctx = mkCtx({
+			hasUI: true,
+			drive: (c) => {
+				const f = c as Comp & { focused: boolean };
+				f.focused = false;
+				clock += 5000;
+				f.focused = true;
+				clock += 100;
+				c.handleInput("n");
+				clock += 400;
+				c.handleInput("y");
+			},
+		});
+		await handlers.get("session_start")?.({}, ctx);
+		expect(await handlers.get("tool_call")?.(call("pnpm keyguard", "k3"), ctx)).toBeUndefined();
+	});
+
+	test("ask card: a card revealed when the card above it closes ignores a key for 400 ms", async () => {
+		// The stack works like pi's dialogs. The newest card is on top and focused, and closing it focuses the one below.
+		type Card = Comp & { focused?: boolean };
+		const stack: Card[] = [];
+		let focus: Card | undefined;
+		const setFocus = (c: Card | undefined) => {
+			if (focus && "focused" in focus) focus.focused = false;
+			focus = c;
+			if (c && "focused" in c) c.focused = true;
+		};
+		const base = mkCtx({ hasUI: true });
+		const custom = (factory: (tui: unknown, theme: unknown, kb: unknown, done: (r: unknown) => void) => Comp) =>
+			new Promise((resolve) => {
+				const card: Card = factory({ requestRender: () => {} }, theme, {}, (r) => {
+					const i = stack.indexOf(card);
+					stack.splice(i, 1);
+					if (i === stack.length) setFocus(stack.at(-1));
+					resolve(r);
+				});
+				stack.push(card);
+				setFocus(card);
+				card.render(80);
+			});
+		const ctx = { ...base, ui: { ...base.ui, custom } };
+		const cards = async (n: number) => {
+			for (let i = 0; i < 200 && stack.length !== n; i++) await new Promise((r) => setTimeout(r, 0));
+			expect(stack.length).toBe(n);
+		};
+		await handlers.get("session_start")?.({}, ctx);
+		const below = handlers.get("tool_call")?.(call("pnpm stack-below", "st1"), ctx);
+		await cards(1);
+		clock += 1000;
+		const above = handlers.get("tool_call")?.(call("pnpm stack-above", "st2"), ctx);
+		await cards(2);
+		const [first, second] = stack;
+		clock += 1000;
+		second.handleInput("y");
+		expect(await above).toBeUndefined();
+		expect(focus).toBe(first);
+		clock += 100;
+		first.handleInput("n");
+		expect(stack).toEqual([first]);
+		clock += 400;
+		first.handleInput("y");
+		expect(await below).toBeUndefined();
+	});
+
+	test("ask card: a click in the first 400 ms is consumed but does not answer", async () => {
+		const ctx = mkCtx({
+			hasUI: true,
+			settle: false,
+			drive: (c) => {
+				clock += 100;
+				click(c, "n  Deny");
+				clock += 400;
+				c.handleInput("y");
+			},
+		});
+		await handlers.get("session_start")?.({}, ctx);
+		expect(await handlers.get("tool_call")?.(call("pnpm keyguard", "k2"), ctx)).toBeUndefined();
 	});
 
 	describe("a secret read through pi's read tool taints the trace however the path is written", () => {
