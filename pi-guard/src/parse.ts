@@ -6,6 +6,7 @@
  * matches an allow rule or enters the classifier envelope.
  */
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { parse as shParse } from "sh-syntax/sync";
 
 /** Placeholder for an argument whose value is not known statically. */
@@ -82,6 +83,17 @@ export function resolveIn(cwd: string | null, p: string, home: string): string |
 	if (e.startsWith("/")) return path.posix.normalize(e);
 	if (cwd === null) return null;
 	return path.posix.normalize(path.posix.join(cwd, e));
+}
+
+/** The file pi's read, edit and write tools open for a path argument, as pi's resolveToCwd reads it. Null for a file URL pi rejects or a path resolveIn cannot place. */
+export function resolveToolPath(raw: string, cwd: string, home: string): string | null {
+	const p = raw.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ").replace(/^@/, "");
+	if (!p.startsWith("file://")) return resolveIn(cwd, p, home);
+	try {
+		return resolveIn(cwd, fileURLToPath(p), home);
+	} catch {
+		return null;
+	}
 }
 
 interface State {
@@ -370,9 +382,12 @@ class Walker {
 			}
 			case "CmdSubst":
 			case "ProcSubst": {
+				// A nested call replaces substProgs, so keep the outer list and add to it, or only the last substitution counts.
+				const outer = this.substProgs;
 				const start = this.commands.length;
 				this.stmts(p.stmts ?? [], { cwd: st.cwd });
-				for (const c of this.commands.slice(start)) this.substProgs.push(c.program);
+				this.substProgs = outer;
+				for (const c of this.commands.slice(start)) outer.push(c.program);
 				return null;
 			}
 			default:

@@ -5,9 +5,8 @@
  * Heuristic, not CaMeL's interpreter-level guarantee: an argument copied from
  * a web page is caught, a paraphrase or an edit that a later command runs is not.
  */
-import path from "node:path";
 import { type Env, tagsOf, within } from "./effects.ts";
-import { parseCommand } from "./parse.ts";
+import { parseCommand, resolveToolPath } from "./parse.ts";
 import { remoteReadonly } from "./remote.ts";
 import type { Subject } from "./rules.ts";
 
@@ -46,8 +45,8 @@ export function untrustedSource(tool: string, input: Record<string, unknown>, cw
 	if (cfg.trustedTools?.includes(tool)) return undefined;
 	if (cfg.untrustedTools?.includes(tool) || UNTRUSTED_TOOLS.has(tool) || UNTRUSTED_NAME.test(tool)) return tool;
 	if (tool === "read" && typeof input.path === "string") {
-		const p = path.resolve(cwd, input.path.replace(/^~(?=\/|$)/, env.home));
-		return within(p, `${env.home}/Downloads`) ? `read ${input.path}` : undefined;
+		const p = resolveToolPath(input.path, cwd, env.home);
+		return p !== null && within(p, `${env.home}/Downloads`) ? `read ${input.path}` : undefined;
 	}
 	if (tool !== "bash" || typeof input.command !== "string") return undefined;
 	for (const c of parseCommand(input.command, cwd, env.home).commands) {

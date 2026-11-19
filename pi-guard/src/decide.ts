@@ -10,7 +10,7 @@ import { type Env, isSecretPath, onlySetsDir, SENSITIVE, tagsOf, within } from "
 import { buildRichState, editDiff, type GitInfo, RICH_QUESTIONS, writeDiff } from "./context.ts";
 import { hardDenyBash, hardDenyFile } from "./harddeny.ts";
 import type { TraceMonitor } from "./monitor.ts";
-import { type ParseResult, parseCommand, resolveIn } from "./parse.ts";
+import { type ParseResult, parseCommand, resolveToolPath } from "./parse.ts";
 import { bashSubjects, type Remote, REMOTE_ENV } from "./remote.ts";
 import { risky, traceableArgs } from "./provenance.ts";
 import { matches, type Rule, type Subject } from "./rules.ts";
@@ -116,7 +116,7 @@ export function prepare(call: Call, deps: Pick<DecideDeps, "env" | "cwd">): Prep
 		return { parsed, ...bashSubjects(parsed) };
 	}
 	const raw = typeof call.input.path === "string" ? call.input.path : "";
-	const p = resolveIn(deps.cwd, raw, deps.env.home);
+	const p = resolveToolPath(raw, deps.cwd, deps.env.home);
 	if (p === null) return { subjects: [], unresolved: raw };
 	return { subjects: [{ tool: call.tool as "edit" | "write", path: p }] };
 }

@@ -14,7 +14,7 @@ import { TraceMonitor } from "../src/monitor.ts";
 import { defaultWhat, type OfferPlan, planOffers, type Where } from "../src/offers.ts";
 import { describe, parseRule, type Rule } from "../src/rules.ts";
 import { LOG_TYPE, logEntries, logEntry, statsText, type UserChoice, userChoice } from "../src/log.ts";
-import { parseCommand } from "../src/parse.ts";
+import { parseCommand, resolveToolPath } from "../src/parse.ts";
 import { originOwnerOf, untrustedSource } from "../src/provenance.ts";
 
 /** Session entries that change the monitor's state (clears, vouches); replayed on session_start. */
@@ -221,7 +221,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				const call = calls.get(m.toolCallId);
 				const text = textOf(m.content);
 				if (!call || (m.isError && blockedText(text))) continue;
-				if (call.name === "read" && typeof call.input.path === "string") mon.observe({ tool: "read", path: path.resolve(ctx.cwd, call.input.path) });
+				if (call.name === "read" && typeof call.input.path === "string") mon.observe({ tool: "read", path: resolveToolPath(call.input.path, ctx.cwd, e.home) ?? undefined });
 				else if (call.name === "bash" && typeof call.input.command === "string") {
 					mon.observe({ tool: "bash", parsed: parseCommand(call.input.command, ctx.cwd, e.home) });
 				} else mon.observe({ tool: call.name });
@@ -379,7 +379,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		const { store: st, monitor: mon, env: e } = setup(ctx);
 		const input = event.input as Record<string, unknown>;
 		if (event.toolName === "read") {
-			const p = typeof input.path === "string" ? path.resolve(ctx.cwd, input.path) : undefined;
+			const p = typeof input.path === "string" ? (resolveToolPath(input.path, ctx.cwd, e.home) ?? undefined) : undefined;
 			const before = mon.taint;
 			mon.observe({ tool: "read", path: p });
 			if (mon.taint !== before) refreshStatus(ctx);

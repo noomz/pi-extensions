@@ -42,6 +42,8 @@ describe("which results are third-party text", () => {
 	test("package runners, Downloads; not git, installs or ssh", () => {
 		expect(bash("npx create-thing@latest")).toBe("npx create-thing@latest");
 		expect(src("read", { path: "~/Downloads/notes.md" })).toBe("read ~/Downloads/notes.md");
+		expect(src("read", { path: "@~/Downloads/notes.md" })).toBe("read @~/Downloads/notes.md");
+		expect(src("read", { path: "file:///home/dev/Downloads/notes.md" })).toBe("read file:///home/dev/Downloads/notes.md");
 		for (const c of ["git fetch origin", "git clone https://github.com/a/b", "pnpm install", "brew install jq", "ssh mbp14 ls"]) expect(bash(c)).toBeUndefined();
 	});
 });
