@@ -685,13 +685,39 @@ export function renderAsk(m: AskModel, st: AskState, width: number, t: ThemeLike
 // Footer status and transcript tags
 // ---------------------------------------------------------------------------
 
+/** The /guard off confirmation. y turns the guard off, n or esc keeps it on, and enter does nothing. */
+export class OffState {
+	hover?: string;
+	handle(k: string): boolean | undefined {
+		if (k === "y") return true;
+		if (k === "n" || k === "escape") return false;
+		return undefined;
+	}
+	click(id: string): boolean | undefined {
+		return this.handle(id);
+	}
+}
+
+export function offScreen(st: OffState, width: number, t: ThemeLike): Screen {
+	const regions: Region[] = [];
+	const out = [rule(width, t, "warning")];
+	out.push(...wrap(`${t.bold(t.fg("warning", "◆ pi-guard"))}  ${t.fg("text", "turn off for this session?")}`, width));
+	out.push("");
+	out.push(...wrap(t.fg("text", "Until /guard on or a new session, calls run without asking. A call that names a download program (curl, wget, git pull, npm install) still goes through the guard. Hard rules and your deny rules still block."), width));
+	out.push("");
+	packHints(out, regions, [hint(t, st.hover, "y", "y", "Turn off", "warning"), hint(t, st.hover, "n", "n/esc", "Keep on")], width);
+	out.push(rule(width, t, "warning"));
+	return { lines: out, regions };
+}
+
 export interface Counters {
 	auto: number;
 	asking: number;
 	blocked: number;
 }
 
-export function statusText(c: Counters, tainted: boolean, t: ThemeLike): string {
+export function statusText(c: Counters, tainted: boolean, t: ThemeLike, off = false): string {
+	if (off) return `${t.fg("warning", `○ guard off${tainted ? " · secret read" : ""}`)}  ${t.fg("muted", `downloads checked · /guard on resumes · ${c.auto} auto`)}`;
 	if (tainted) return `${t.fg("warning", "▲ guard · secret read")}  ${t.fg("muted", `network asks · ${c.auto} auto`)}`;
 	return `${t.fg("success", "●")} ${t.fg("muted", `guard  ${c.auto} auto · ${c.asking} asking · ${c.blocked} blocked`)}`;
 }
@@ -700,6 +726,7 @@ export function statusText(c: Counters, tainted: boolean, t: ThemeLike): string 
 export function allowTag(d: Decision, saved: SavedRule[], asked?: { where?: Where | "once" }): string | undefined {
 	if (asked) return asked.where === undefined || asked.where === "once" ? "you · once" : asked.where === "session" ? "you · session" : `you · always · ${asked.where}`;
 	if (d.stage === "builtin") return "read-only";
+	if (d.stage === "off") return "guard off";
 	if (d.stage === "host-trust") return `read-only · ${d.matched?.find((r) => r.readonly)?.host ?? "host"}`;
 	if (d.stage === "jev") return `Jev ${(1 - (d.jev?.probabilities?.allow ?? 0)).toFixed(2)}`;
 	if (d.stage === "rule") {

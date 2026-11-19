@@ -260,6 +260,8 @@ describe("footer and transcript", () => {
 	test("status line, normal and tainted", () => {
 		expect(strip([statusText({ auto: 14, asking: 1, blocked: 0 }, false, t)])[0]).toBe("● guard  14 auto · 1 asking · 0 blocked");
 		expect(strip([statusText({ auto: 9, asking: 1, blocked: 0 }, true, t)])[0]).toBe("▲ guard · secret read  network asks · 9 auto");
+		expect(strip([statusText({ auto: 9, asking: 0, blocked: 0 }, false, t, true)])[0]).toBe("○ guard off  downloads checked · /guard on resumes · 9 auto");
+		expect(strip([statusText({ auto: 9, asking: 0, blocked: 0 }, true, t, true)])[0]).toBe("○ guard off · secret read  downloads checked · /guard on resumes · 9 auto");
 	});
 	test("allow tags: rule scope, read-only, Jev score; right-aligned and dropped when too narrow", () => {
 		const { blocked, rows } = transcriptSample();

@@ -8,7 +8,7 @@ import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Component, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { type GitInfo, redact } from "../src/context.ts";
-import { analyse, type ClassifyFn, type Decision, DEFAULT_THRESHOLDS, decide, GATED_TOOLS, type Thresholds } from "../src/decide.ts";
+import { analyse, type ClassifyFn, type Decision, DEFAULT_THRESHOLDS, decide, decidePaused, GATED_TOOLS, type Thresholds } from "../src/decide.ts";
 import { type Env, tagsOf } from "../src/effects.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 import { defaultWhat, type OfferPlan, planOffers, type Where } from "../src/offers.ts";
@@ -33,6 +33,8 @@ import {
 	type Counters,
 	KeyGuard,
 	keyName,
+	OffState,
+	offScreen,
 	type PushDiff,
 	type RulesAction,
 	RulesState,
@@ -196,6 +198,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	let monitor: TraceMonitor | undefined;
 	let env: Env | undefined;
 	const counters: Counters = { auto: 0, asking: 0, blocked: 0 };
+	/** Set by /guard off until /guard on or the next session. Never saved. */
+	let paused = false;
 	/** Why each call was allowed, by toolCallId, for the transcript tag. */
 	const tags = new Map<string, string>();
 	/** Redraw hooks of tool rows, so a tag set after the first render shows at once. */
@@ -274,7 +278,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 
 	function refreshStatus(ctx: ExtensionContext): void {
 		if (!ctx.hasUI) return;
-		ctx.ui.setStatus("pi-guard", statusText(counters, Boolean(monitor?.taint), ctx.ui.theme));
+		ctx.ui.setStatus("pi-guard", statusText(counters, Boolean(monitor?.taint), ctx.ui.theme, paused));
 	}
 
 	function classifierFor(ctx: ExtensionContext, st: RuleStore): ClassifyFn | undefined {
@@ -381,6 +385,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 
 	pi.on("session_start", async (_event, ctx) => {
 		store = undefined;
+		paused = false;
 		counters.auto = counters.asking = counters.blocked = 0;
 		const { store: st, monitor: mon, env: e } = setup(ctx);
 		replayBranch(ctx, st, mon, e);
@@ -440,12 +445,15 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		e: Env,
 	): Promise<{ block: true; reason: string } | undefined> {
 		const agentsMd = readText(path.join(ctx.cwd, "AGENTS.md")) ?? readText(path.join(ctx.cwd, "CLAUDE.md"));
-		const d = await decide(
+		const rules = st.all().map((r) => r.rule);
+		const d =
+			(paused ? decidePaused({ tool, input }, { env: e, cwd: ctx.cwd, rules, monitor: mon }) : undefined) ??
+			(await decide(
 			{ tool, input },
 			{
 				env: e,
 				cwd: ctx.cwd,
-				rules: st.all().map((r) => r.rule),
+				rules,
 				monitor: mon,
 				classify: classifierFor(ctx, st),
 				thresholds: thresholds(st),
@@ -455,7 +463,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				readFile: readText,
 				signal: ctx.signal ?? undefined,
 			},
-		);
+		));
 		log.d = d;
 		if (d.matched?.length) st.recordHits(d.matched);
 		const block = (reason: string) => {
@@ -563,9 +571,34 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	}
 
 	const command = {
-		description: "pi-guard rules: open the manager, or `reload` / `list` / `stats`",
+		description: "pi-guard rules: open the manager, or `reload` / `list` / `stats`, or `off` / `on` to pause it for this session",
 		handler: async (args: string, ctx: ExtensionContext) => {
 			const { store: st, monitor: mon } = setup(ctx);
+			if (args.trim() === "on") {
+				paused = false;
+				refreshStatus(ctx);
+				ctx.ui.notify("pi-guard: on. Rules, Jev and ask cards are back.", "info");
+				return;
+			}
+			if (args.trim() === "off") {
+				if (!ctx.hasUI) {
+					ctx.ui.notify("pi-guard: /guard off needs a UI to confirm, so the guard stays on.", "warning");
+					return;
+				}
+				const off = new OffState();
+				const yes =
+					ctx.mode === "tui"
+						? await show<boolean>(ctx, (w, t) => offScreen(off, w, t), (k) => off.handle(k), off, now)
+						: await ctx.ui.confirm("Turn pi-guard off for this session?", "Calls that may fetch code, ssh or copies to a host you have not trusted, secret reads and writes to startup files still go through the guard. Hard rules and your deny rules still block. /guard on turns it back on.");
+				if (!yes) {
+					ctx.ui.notify("pi-guard: still on.", "info");
+					return;
+				}
+				paused = true;
+				refreshStatus(ctx);
+				ctx.ui.notify("pi-guard: off for this session. Calls run without asking, except ones that may fetch code (curl, git pull, npm install), ssh or copies to a host you have not trusted, secret reads and writes to startup files. Hard rules and your deny rules still block. /guard on turns it back on.", "warning");
+				return;
+			}
 			if (args.trim() === "reload") {
 				st.load();
 				ctx.ui.notify(`pi-guard: reloaded ${st.all().length} rules${st.warnings.length ? `, ${st.warnings.length} warnings` : ""}`, "info");

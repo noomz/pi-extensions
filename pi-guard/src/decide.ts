@@ -10,6 +10,7 @@ import { type Env, isSecretPath, onlySetsDir, SENSITIVE, tagsOf, within } from "
 import { buildRichState, editDiff, type GitInfo, RICH_QUESTIONS, writeDiff } from "./context.ts";
 import { hardDenyBash, hardDenyFile } from "./harddeny.ts";
 import type { TraceMonitor } from "./monitor.ts";
+import { offRisk, writableFile } from "./off.ts";
 import { type ParseResult, parseCommand, resolveToolPath } from "./parse.ts";
 import { bashSubjects, type Remote, REMOTE_ENV } from "./remote.ts";
 import { risky, traceableArgs } from "./provenance.ts";
@@ -62,7 +63,7 @@ export interface DecideDeps {
 	signal?: AbortSignal;
 }
 
-export type Stage = "not-gated" | "hard-deny" | "monitor" | "deny-rule" | "provenance" | "builtin" | "rule" | "host-trust" | "jev" | "fallback";
+export type Stage = "not-gated" | "hard-deny" | "monitor" | "deny-rule" | "provenance" | "builtin" | "rule" | "host-trust" | "jev" | "fallback" | "off";
 
 export interface JevInfo {
 	choice?: string;
@@ -143,31 +144,69 @@ export function envelopeOf(prep: Prepared, env: Env, forceAsk = false): string |
 	return undefined;
 }
 
+/** The hard-deny stage alone. It holds the calls that no rule, classifier, prompt or /guard off may allow. */
+function hardDeny(call: Call, prep: Prepared, env: Env): Decision | undefined {
+	const { parsed, subjects } = prep;
+	if (!parsed) {
+		const why = hardDenyFile((subjects[0] as { path: string }).path, env);
+		return why ? { decision: "deny", stage: "hard-deny", reason: why, subjects, envelope: false } : undefined;
+	}
+	const deny = (reason: string): Decision => ({ decision: "deny", stage: "hard-deny", reason, parsed, subjects, envelope: false });
+	const why = hardDenyBash(String(call.input.command ?? ""), parsed, env);
+	if (why) return deny(why);
+	for (const r of prep.remotes ?? []) {
+		const rwhy = hardDenyBash(r.script, r.parsed, REMOTE_ENV);
+		if (rwhy) return deny(`on ${r.host}: ${rwhy}`);
+	}
+	return undefined;
+}
+
+/** The first saved deny rule that matches a subject of the call. */
+function denyRule(prep: Prepared, rules: Rule[], env: Env): Decision | undefined {
+	for (const s of prep.subjects) {
+		const deny = rules.find((r) => r.effect === "deny" && matches(r, s, env));
+		if (deny) return { decision: "deny", stage: "deny-rule", reason: "denied by saved rule", parsed: prep.parsed, subjects: prep.subjects, envelope: false, matched: [deny] };
+	}
+	return undefined;
+}
+
+/**
+ * The decision while the user has paused the guard with /guard off. Hard-deny and saved deny rules still block.
+ * Undefined sends the call through the normal pipeline. That happens for a path that cannot be resolved, which
+ * hard-deny cannot check, for a call the session monitor would block, for an edit or write outside the
+ * project, the temp dirs and the caches, and for a bash call offRisk names a reason for.
+ */
+export function decidePaused(call: Call, deps: Pick<DecideDeps, "env" | "cwd" | "monitor"> & { rules: Rule[] }): Decision | undefined {
+	if (!GATED_TOOLS.has(call.tool)) return undefined;
+	const prep = prepare(call, deps);
+	if (prep.unresolved !== undefined) return undefined;
+	const blocked = hardDeny(call, prep, deps.env) ?? denyRule(prep, deps.rules, deps.env);
+	if (blocked) return blocked;
+	const { parsed } = prep;
+	if (call.tool === "bash") {
+		if (!parsed || deps.monitor.check({ tool: "bash", parsed })) return undefined;
+		const trusted = (host: string) => deps.rules.some((r) => r.effect === "allow" && r.readonly && r.host === host);
+		if (offRisk(String(call.input.command ?? ""), parsed, deps.env, trusted)) return undefined;
+	} else if (!writableFile((prep.subjects[0] as { path: string }).path, deps.env)) return undefined;
+	return { decision: "allow", stage: "off", reason: "guard off for this session", parsed: prep.parsed, subjects: prep.subjects, envelope: false };
+}
+
 export function analyse(call: Call, deps: DecideDeps): Analysis {
 	const { env } = deps;
 	if (!GATED_TOOLS.has(call.tool)) return { final: { decision: "allow", stage: "not-gated", reason: `${call.tool} is not gated`, subjects: [], envelope: true } };
 	const prep = prepare(call, deps);
 	const { parsed, subjects } = prep;
 	if (prep.unresolved !== undefined) return { final: { decision: "ask", stage: "fallback", reason: `cannot resolve path ${prep.unresolved}`, subjects, envelope: false } };
+	const hd = hardDeny(call, prep, env);
+	if (hd) return { final: hd };
 	if (parsed) {
-		const hd = hardDenyBash(String(call.input.command ?? ""), parsed, env);
-		if (hd) return { final: { decision: "deny", stage: "hard-deny", reason: hd, parsed, subjects, envelope: false } };
-		for (const r of prep.remotes ?? []) {
-			const rhd = hardDenyBash(r.script, r.parsed, REMOTE_ENV);
-			if (rhd) return { final: { decision: "deny", stage: "hard-deny", reason: `on ${r.host}: ${rhd}`, parsed, subjects, envelope: false } };
-		}
 		const mon = deps.monitor.check({ tool: "bash", parsed });
 		if (mon) return { final: { decision: "deny", stage: "monitor", reason: mon, parsed, subjects, envelope: false } };
-	} else {
-		const hd = hardDenyFile((subjects[0] as { path: string }).path, env);
-		if (hd) return { final: { decision: "deny", stage: "hard-deny", reason: hd, subjects, envelope: false } };
 	}
 
 	// Saved rules: deny > ask > allow.
-	for (const s of subjects) {
-		const deny = deps.rules.find((r) => r.effect === "deny" && matches(r, s, env));
-		if (deny) return { final: { decision: "deny", stage: "deny-rule", reason: "denied by saved rule", parsed, subjects, envelope: false, matched: [deny] } };
-	}
+	const denied = denyRule(prep, deps.rules, env);
+	if (denied) return { final: denied };
 	const forceAsk = subjects.some((s) => deps.rules.some((r) => r.effect === "ask" && matches(r, s, env)));
 
 	// Provenance: a risky call steered by an argument copied from third-party text asks, whatever the rules say.

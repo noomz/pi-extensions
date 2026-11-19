@@ -49,6 +49,8 @@ export interface ParseResult {
 	unknown: string[];
 	/** Programs whose output is fed to a shell/interpreter as code (curl in `curl x | sh`). */
 	shellFeeders: string[];
+	/** Some job runs in the background (`x &`) and may still run after the call, which a trailing bare `wait` rules out. */
+	detached: boolean;
 }
 
 export const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "ash", "csh", "tcsh"]);
@@ -122,6 +124,9 @@ class Walker {
 	commands: SimpleCommand[] = [];
 	unknown: string[] = [];
 	feeders: string[] = [];
+	backgrounds = 0;
+	/** A function named wait, `enable` or `alias` may make a trailing `wait` return before the jobs end. */
+	waitShadowed = false;
 	private substProgs: string[] = [];
 	/** Variables an earlier statement set or exported. Later commands may see them in their environment. */
 	private envSet: string[] = [];
@@ -138,6 +143,7 @@ class Walker {
 	}
 
 	stmt(s: Node, st: State): void {
+		if (s?.background) this.backgrounds++;
 		const cmd = s?.cmd;
 		if (!cmd) return;
 		const redirs: Redirect[] = (s.redirs ?? []).map((r: Node) => this.redir(r, st));
@@ -177,6 +183,7 @@ class Walker {
 				this.deepSubst(cmd, st);
 				return;
 			default:
+				if (cmd.type === "FuncDecl" && cmd.name?.value === "wait") this.waitShadowed = true;
 				this.unknown.push(`unsupported construct ${cmd.type}`);
 				// Still surface nested commands so hard-deny sees them; their cwd is unknown.
 				this.deepStmts(cmd, { cwd: null });
@@ -268,6 +275,7 @@ class Walker {
 					continue;
 				}
 				if (w.startsWith("-")) {
+					if (program === "sudo" && /^-[^-]*b|^--background$/.test(w)) this.backgrounds++;
 					i += valueFlags.has(w) ? 2 : 1;
 					continue;
 				}
@@ -413,6 +421,8 @@ class Walker {
 			}
 			case "CmdSubst":
 			case "ProcSubst": {
+				// `wait` does not wait for a process substitution.
+				if (p.type === "ProcSubst") this.backgrounds++;
 				// A nested call replaces substProgs, so keep the outer list and add to it, or only the last substitution counts.
 				const outer = this.substProgs;
 				const start = this.commands.length;
@@ -492,11 +502,17 @@ export function parseCommand(text: string, cwd: string, home: string): ParseResu
 	try {
 		file = shParse(text);
 	} catch (e) {
-		return { ok: false, commands: [], unknown: [`parse error: ${String(e).slice(0, 120)}`], shellFeeders: [] };
+		return { ok: false, commands: [], unknown: [`parse error: ${String(e).slice(0, 120)}`], shellFeeders: [], detached: false };
 	}
 	const w = new Walker(home);
 	w.stmts(file.stmts ?? [], { cwd });
-	return { ok: w.unknown.length === 0, commands: w.commands, unknown: w.unknown, shellFeeders: w.feeders };
+	// A bare `wait` as the last statement waits for jobs started at the top level, not those of a subshell or block.
+	const stmts: Node[] = file.stmts ?? [];
+	const last = stmts.at(-1);
+	const shadowed = w.waitShadowed || w.commands.some((c) => c.program === "enable" || c.program === "alias");
+	const waits = !shadowed && !last?.background && last?.cmd?.type === "CallExpr" && last.cmd.args?.length === 1 && last.cmd.args[0].parts?.length === 1 && last.cmd.args[0].parts[0].value === "wait";
+	const detached = w.backgrounds > 0 && !(waits && w.backgrounds === stmts.filter((s) => s.background).length);
+	return { ok: w.unknown.length === 0, commands: w.commands, unknown: w.unknown, shellFeeders: w.feeders, detached };
 }
 
 /** Short display form, e.g. `pnpm test --filter web @/repo`. */

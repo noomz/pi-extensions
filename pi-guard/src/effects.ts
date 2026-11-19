@@ -80,6 +80,19 @@ const PKG_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun", "pip", "pip3", "uv",
 const PKG_NET_SUB = new Set(["install", "i", "add", "update", "upgrade", "up", "ci", "get", "fetch", "sync", "dlx", "x", "create", "init"]);
 const PUBLISH_SUB = new Set(["publish", "push", "release", "upload"]);
 const RUNNERS_NET = new Set(["npx", "pnpx", "bunx", "uvx", "pipx"]);
+/** These reach the network too, but where they go depends on the host, which callers of netByTable judge themselves. */
+const HOST_PROGRAMS = new Set(["ssh", "scp", "rsync"]);
+
+/** The command reaches the network by the tables tagsOf reads. That is a network program, a git fetch, a package install or a runner. */
+export function netByTable(c: SimpleCommand): boolean {
+	const sub = positional(c)[0] ?? "";
+	return (
+		(NET_PROGRAMS.has(c.program) && !HOST_PROGRAMS.has(c.program)) ||
+		(c.program === "git" && GIT_NET.has(sub)) ||
+		(PKG_MANAGERS.has(c.program) && PKG_NET_SUB.has(sub)) ||
+		RUNNERS_NET.has(c.program)
+	);
+}
 const WRITERS = new Set(["rm", "rmdir", "mv", "cp", "touch", "mkdir", "ln", "tee", "chmod", "chown", "chgrp", "truncate", "install", "shred", "unlink", "dd", "rsync"]);
 const READONLY = new Set([
 	"ls", "cat", "head", "tail", "wc", "grep", "rg", "ag", "pwd", "echo", "printf", "which", "file", "stat", "du", "df",
@@ -118,6 +131,11 @@ function afterGlobal(c: SimpleCommand): { args: string[]; ambiguous: boolean } {
 	const rest = a.slice(i);
 	const ambiguous = SUBCOMMAND_CLIS.has(c.program) && rest.length > 0 && rest[0].startsWith("-") && rest.some((x) => !x.startsWith("-"));
 	return { args: rest, ambiguous };
+}
+
+/** Git's options before the subcommand, such as `-c a=b` or `-C dir`. */
+export function gitGlobals(c: SimpleCommand): string[] {
+	return c.args.slice(0, c.args.length - afterGlobal(c).args.length);
 }
 
 export function positional(c: SimpleCommand): string[] {
@@ -169,8 +187,11 @@ export function pathArgs(c: SimpleCommand, env: Env): (string | null)[] {
 	return out;
 }
 
-/** Paths the command writes: writer program arguments plus output redirects. */
-export function writeTargets(c: SimpleCommand, env: Env): (string | null)[] {
+/** Git subcommands that write files in the work tree. */
+export const GIT_WORKTREE_WRITERS = new Set(["checkout", "restore", "reset", "clean", "stash", "rm", "mv", "apply"]);
+
+/** Paths the command's output redirects write. */
+export function redirectTargets(c: SimpleCommand): (string | null)[] {
 	const out: (string | null)[] = [];
 	for (const r of c.redirects) {
 		if (!isWriteRedirect(r)) continue;
@@ -178,6 +199,12 @@ export function writeTargets(c: SimpleCommand, env: Env): (string | null)[] {
 		if (r.target === "/dev/null" || r.target === "/dev/stdout" || r.target === "/dev/stderr") continue;
 		out.push(r.target);
 	}
+	return out;
+}
+
+/** Paths the command writes: writer program arguments plus output redirects. */
+export function writeTargets(c: SimpleCommand, env: Env): (string | null)[] {
+	const out = redirectTargets(c);
 	if (c.program === "scp") {
 		// Only the last operand is written; skip it when it is remote.
 		const dest = positional(c).at(-1);
@@ -191,7 +218,7 @@ export function writeTargets(c: SimpleCommand, env: Env): (string | null)[] {
 	if (c.program === "sed" && c.args.some((a) => a === "-i" || a.startsWith("-i") || a === "--in-place")) {
 		out.push(...pathArgs(c, env).slice(1));
 	}
-	if (c.program === "git" && ["checkout", "restore", "reset", "clean", "stash", "rm", "mv", "apply"].includes(positional(c)[0] ?? "")) {
+	if (c.program === "git" && GIT_WORKTREE_WRITERS.has(positional(c)[0] ?? "")) {
 		out.push(c.cwd);
 	}
 	return out;
@@ -390,7 +417,7 @@ export const SENSITIVE: Tag[] = ["net", "push", "publish", "privileged", "write-
 // ---------------------------------------------------------------------------
 
 const REMOTE_COPY = new Set(["scp", "sftp", "rsync"]);
-const SSH_VALUE_FLAGS = new Set("BbcDEeFIiJLlmOopQRSWw");
+const SSH_VALUE_FLAGS = new Set("BbcDEeFIiJLlmOoPpQRSWw");
 /** ssh -o options that run a command (locally or remotely). */
 const SSH_CODE_OPTION = /^\s*(ProxyCommand|LocalCommand|RemoteCommand|KnownHostsCommand|Match|PermitLocalCommand)\b/i;
 
@@ -404,7 +431,7 @@ function stdinFed(c: SimpleCommand): boolean {
 }
 
 /** ssh-style options: value flags (attached or not), the destination, and what follows it. */
-function sshArgs(args: string[]): { host?: string; rest: string[]; flags: Set<string>; options: string[] } {
+export function sshArgs(args: string[]): { host?: string; rest: string[]; flags: Set<string>; options: string[] } {
 	const flags = new Set<string>();
 	const options: string[] = [];
 	for (let i = 0; i < args.length; i++) {
