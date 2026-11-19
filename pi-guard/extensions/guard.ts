@@ -31,6 +31,7 @@ import {
 	askScreen,
 	buildAskModel,
 	type Counters,
+	type Defer,
 	KeyGuard,
 	keyName,
 	OffState,
@@ -115,6 +116,17 @@ async function pushDiff(pi: ExtensionAPI, cwd: string): Promise<PushDiff | undef
 	}
 }
 
+/** The key guard's time source. Tests pass fake ones. */
+interface KeyClock {
+	now: () => number;
+	defer?: Defer;
+}
+
+/** What makes a card wait for quiet: its clock and whether the view on screen reads a key. Any other key starts the wait again. */
+interface Guarded extends KeyClock {
+	reads: (k: string) => boolean;
+}
+
 /** Screen state that takes mouse input: the hovered region key and a click handler. */
 interface Pointer<T> {
 	hover?: string;
@@ -124,13 +136,14 @@ interface Pointer<T> {
 /**
  * Show a pure render + key handler as a ctx.ui.custom component, caching the screen per width.
  * In fullscreen mode, a left click on a region runs the same path as its key; moves update the hover.
- * With a clock, keys and clicks count only after KEY_GUARD_MS of quiet from the first render, and again
- * each time it gains focus (pi stacks dialogs, so a card can resurface when the one above it closes).
+ * With a clock, keys and clicks count only after KEY_GUARD_MS of quiet from the first render, and again each time it
+ * gains focus (pi stacks dialogs, so a card can resurface when the one above it closes). A key also
+ * waits KEY_SETTLE_MS and is dropped with its neighbours when it is part of a burst or a paste. A key
+ * that guarded.reads turns down never reaches onKey and starts the wait again.
  */
-function show<T>(ctx: ExtensionContext, render: (width: number, theme: ThemeLike) => Screen, onKey: (k: string) => T | undefined, pointer: Pointer<T>, now?: () => number): Promise<T> {
+function show<T>(ctx: ExtensionContext, render: (width: number, theme: ThemeLike) => Screen, onKey: (k: string) => T | undefined, pointer: Pointer<T>, guarded?: Guarded): Promise<T> {
 	return ctx.ui.custom<T>((tui, theme, _kb, done) => {
-		const guard = now ? new KeyGuard(now) : undefined;
-		const accept = () => guard?.accept() ?? true;
+		const guard = guarded ? new KeyGuard(guarded.now, guarded.defer) : undefined;
 		let focused = false;
 		let cache: { width: number; screen: Screen } | undefined;
 		const screen = (width: number) => {
@@ -139,8 +152,9 @@ function show<T>(ctx: ExtensionContext, render: (width: number, theme: ThemeLike
 		};
 		const finish = (r: T | undefined) => {
 			cache = undefined;
-			if (r !== undefined) done(r);
-			else tui.requestRender();
+			if (r === undefined) return tui.requestRender();
+			guard?.drop();
+			done(r);
 		};
 		return {
 			get focused() {
@@ -148,6 +162,7 @@ function show<T>(ctx: ExtensionContext, render: (width: number, theme: ThemeLike
 			},
 			set focused(v: boolean) {
 				if (v && !focused) guard?.refocused();
+				else if (!v) guard?.drop();
 				focused = v;
 			},
 			render: (width: number) => {
@@ -158,7 +173,14 @@ function show<T>(ctx: ExtensionContext, render: (width: number, theme: ThemeLike
 				cache = undefined;
 			},
 			handleInput(data: string) {
-				if (accept()) finish(onKey(keyName(data)));
+				const k = keyName(data);
+				const act = () => finish(onKey(k));
+				if (guard && guarded) guard.key(data, act, guarded.reads(k));
+				else act();
+			},
+			/** pi calls this when it removes the card, also on a path that skips done and the focus change. */
+			dispose() {
+				guard?.drop();
 			},
 			handleMouse(ev: TuiMouseEvent): TuiMouseEventResult | undefined {
 				const hit = screen(ev.width).regions.find((r) => r.row === ev.y && ev.x >= r.x0 && ev.x < r.x1);
@@ -171,7 +193,7 @@ function show<T>(ctx: ExtensionContext, render: (width: number, theme: ThemeLike
 					return hit ? { handled: true, render: false } : undefined;
 				}
 				if (!hit || ev.button !== "left") return undefined;
-				if (ev.type === "click" && accept()) finish(pointer.click(hit.key, ev.clickCount ?? 1));
+				if (ev.type === "click" && (guard?.accept() ?? true)) finish(pointer.click(hit.key, ev.clickCount ?? 1));
 				// Consume press/release too, so the click is ours and no text selection starts.
 				return { handled: true, render: false };
 			},
@@ -184,6 +206,8 @@ export interface GuardOptions {
 	home?: string;
 	/** Clock for the cards' key guard, in ms. Tests pass a fake one. */
 	now?: () => number;
+	/** Timer for the key guard's settle time. Tests pass a fake one. */
+	defer?: Defer;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -192,7 +216,7 @@ export default function (pi: ExtensionAPI) {
 
 export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	const home = opts.home ?? os.homedir();
-	const now = opts.now ?? (() => performance.now());
+	const keyClock: KeyClock = { now: opts.now ?? (() => performance.now()), defer: opts.defer };
 	const CONFIG_FILE = path.join(home, ".pi", "agent", "pi-guard.json");
 	let store: RuleStore | undefined;
 	let monitor: TraceMonitor | undefined;
@@ -347,7 +371,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		try {
 			if (ctx.mode === "tui") {
 				const state = new AskState(model, defaults);
-				r = await show<AskResult>(ctx, (w, t) => askScreen(model, state, w, t), (k) => state.handle(k), state, now);
+				r = await show<AskResult>(ctx, (w, t) => askScreen(model, state, w, t), (k) => state.handle(k), state, { ...keyClock, reads: (k) => state.reads(k) });
 			} else r = await selectFallback(ctx, label, d, plan);
 		} finally {
 			counters.asking--;
@@ -588,7 +612,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				const off = new OffState();
 				const yes =
 					ctx.mode === "tui"
-						? await show<boolean>(ctx, (w, t) => offScreen(off, w, t), (k) => off.handle(k), off, now)
+						? await show<boolean>(ctx, (w, t) => offScreen(off, w, t), (k) => off.handle(k), off, { ...keyClock, reads: (k) => off.reads(k) })
 						: await ctx.ui.confirm("Turn pi-guard off for this session?", "Calls that may fetch code, ssh or copies to a host you have not trusted, secret reads and writes to startup files still go through the guard. Hard rules and your deny rules still block. /guard on turns it back on.");
 				if (!yes) {
 					ctx.ui.notify("pi-guard: still on.", "info");

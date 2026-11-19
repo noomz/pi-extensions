@@ -7,7 +7,8 @@ import { beforeAll, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { visibleWidth } from "@earendil-works/pi-tui";
+import { StdinBuffer, visibleWidth } from "@earendil-works/pi-tui";
+import { KEY_GUARD_MS, KEY_SETTLE_MS, PASTE_GUARD_MS } from "../src/ui.ts";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-home-"));
 const root = path.join(home, "proj");
@@ -27,6 +28,39 @@ const commands = new Map<string, unknown>();
 let resolver: ((name: string, next: () => unknown) => unknown) | undefined;
 /** Fake clock for the ask card's key guard; mkCtx renders the card, then moves the clock past the guard unless settle is false. */
 let clock = 0;
+/** Keys the guard holds until the settle time passes. */
+const held = new Set<() => void>();
+const defer = (fn: () => void) => {
+	const run = () => {
+		held.delete(run);
+		fn();
+	};
+	held.add(run);
+	return () => void held.delete(run);
+};
+/** The settle time passes with no more input, so each held key acts. */
+function settleKeys(): void {
+	clock += KEY_SETTLE_MS;
+	for (const run of [...held]) run();
+}
+
+const buffers = new WeakMap<object, StdinBuffer>();
+/**
+ * One stdin chunk, delivered the way pi-tui's ProcessTerminal does: one call per key, and a paste as one call inside its markers.
+ * Each card keeps one StdinBuffer, so a lone Esc and a sequence cut across chunks arrive as they do in pi.
+ */
+function stdin(c: { handleInput(d: string): void }, chunk: string): void {
+	let buf = buffers.get(c);
+	if (!buf) {
+		buf = new StdinBuffer();
+		buf.on("data", (key) => c.handleInput(key));
+		buf.on("paste", (text) => c.handleInput(`\x1b[200~${text}\x1b[201~`));
+		buffers.set(c, buf);
+	}
+	buf.process(chunk);
+}
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const paste = (text: string) => `\x1b[200~${text}\x1b[201~`;
 
 const pi = {
 	on: (name: string, h: Handler) => void handlers.set(name, h),
@@ -71,8 +105,12 @@ function mkCtx(opts: { hasUI: boolean; keys?: string[]; rendered?: string[][]; s
 					const lines = comp.render(80);
 					opts.rendered?.push(lines);
 					if (opts.settle !== false) clock += 1000;
-					for (const k of opts.keys ?? []) comp.handleInput(k);
+					for (const k of opts.keys ?? []) {
+						comp.handleInput(k);
+						settleKeys();
+					}
 					opts.drive?.(comp, tui, shown++);
+					settleKeys();
 				}),
 		},
 	};
@@ -99,7 +137,7 @@ const call = (command: string, id = "c1") => ({ toolName: "bash", toolCallId: id
 
 beforeAll(async () => {
 	const mod = await import("../extensions/guard.ts");
-	mod.createGuard(pi as never, { home, now: () => clock });
+	mod.createGuard(pi as never, { home, now: () => clock, defer });
 });
 
 describe("extension wiring", () => {
@@ -466,6 +504,7 @@ describe("extension wiring", () => {
 		const [first, second] = stack;
 		clock += 1000;
 		second.handleInput("y");
+		settleKeys();
 		expect(await above).toBeUndefined();
 		expect(focus).toBe(first);
 		clock += 100;
@@ -473,7 +512,270 @@ describe("extension wiring", () => {
 		expect(stack).toEqual([first]);
 		clock += 400;
 		first.handleInput("y");
+		settleKeys();
 		expect(await below).toBeUndefined();
+	});
+
+	for (const [what, chunk] of [
+		["text and Enter", "hello\r"],
+		["text that starts with an answer key", "yes\r"],
+		["a bracketed paste followed by Enter", `${paste("hello")}\r`],
+		["a bracketed paste that ends in Enter", paste("hello\r")],
+		["a bracketed paste of one answer key", paste("y")],
+	]) {
+		test(`ask card: one chunk of ${what} after a quiet 400 ms does not answer, and neither does Enter 100 ms later`, async () => {
+			const ctx = mkCtx({
+				hasUI: true,
+				drive: (c) => {
+					stdin(c, chunk);
+					settleKeys();
+					clock += 100;
+					stdin(c, "\r");
+					settleKeys();
+					clock += PASTE_GUARD_MS;
+					stdin(c, "n");
+				},
+			});
+			await handlers.get("session_start")?.({}, ctx);
+			const r = (await handlers.get("tool_call")?.(call("pnpm burst", "b1"), ctx)) as { block?: boolean; reason?: string };
+			expect(r?.reason).toBe("pi-guard: blocked by user");
+		});
+	}
+
+	for (const gap of [300, 450]) {
+		test(`ask card: Enter ${gap} ms after a paste does not answer`, async () => {
+			const ctx = mkCtx({
+				hasUI: true,
+				drive: (c) => {
+					stdin(c, paste("run the tests"));
+					settleKeys();
+					clock += gap - KEY_SETTLE_MS;
+					stdin(c, "\r");
+					settleKeys();
+					clock += PASTE_GUARD_MS;
+					stdin(c, "n");
+				},
+			});
+			await handlers.get("session_start")?.({}, ctx);
+			const r = (await handlers.get("tool_call")?.(call("pnpm pasted", `pg${gap}`), ctx)) as { reason?: string };
+			expect(r?.reason).toBe("pi-guard: blocked by user");
+		});
+	}
+
+	for (const text of ["hello", "yello"]) {
+		test(`ask card: Enter 450 ms after "${text}" sent as raw keys in one chunk does not answer`, async () => {
+			const ctx = mkCtx({
+				hasUI: true,
+				drive: (c) => {
+					stdin(c, text);
+					settleKeys();
+					clock += 450 - KEY_SETTLE_MS;
+					stdin(c, "\r");
+					settleKeys();
+					clock += PASTE_GUARD_MS;
+					stdin(c, "n");
+				},
+			});
+			await handlers.get("session_start")?.({}, ctx);
+			const r = (await handlers.get("tool_call")?.(call("pnpm rawburst", `rb-${text}`), ctx)) as { reason?: string };
+			expect(r?.reason).toBe("pi-guard: blocked by user");
+		});
+	}
+
+	test('ask card: "need" and Enter typed at 110 ms per key in the Always picker do not save a rule', async () => {
+		const ctx = mkCtx({
+			hasUI: true,
+			drive: (c) => {
+				stdin(c, "a");
+				settleKeys();
+				const picker = c.render(80);
+				for (const k of [..."need", "\r"]) {
+					clock += 110 - KEY_SETTLE_MS;
+					stdin(c, k);
+					settleKeys();
+				}
+				expect(c.render(80)).toEqual(picker);
+				clock += KEY_GUARD_MS;
+				c.handleInput("\x1b");
+				settleKeys();
+				clock += 100;
+				stdin(c, "n");
+			},
+		});
+		await handlers.get("session_start")?.({}, ctx);
+		const r = (await handlers.get("tool_call")?.(call("pnpm picker-typed", "pt1"), ctx)) as { reason?: string };
+		expect(r?.reason).toBe("pi-guard: blocked by user");
+	});
+
+	for (const k of ["d", "u"]) {
+		test(`ask card: ${k} on a card that is not tainted starts the 400 ms again`, async () => {
+			const ctx = mkCtx({
+				hasUI: true,
+				drive: (c) => {
+					stdin(c, k);
+					settleKeys();
+					clock += 100;
+					stdin(c, "y");
+					settleKeys();
+					clock += KEY_GUARD_MS;
+					stdin(c, "n");
+				},
+			});
+			await handlers.get("session_start")?.({}, ctx);
+			const r = (await handlers.get("tool_call")?.(call("pnpm tainted-keys", `tk-${k}`), ctx)) as { reason?: string };
+			expect(r?.reason).toBe("pi-guard: blocked by user");
+		});
+	}
+
+	test("ask card: Enter 1600 ms after a paste answers", async () => {
+		const ctx = mkCtx({
+			hasUI: true,
+			drive: (c) => {
+				stdin(c, paste("run the tests"));
+				settleKeys();
+				clock += 1600 - KEY_SETTLE_MS;
+				stdin(c, "\r");
+			},
+		});
+		await handlers.get("session_start")?.({}, ctx);
+		expect(await handlers.get("tool_call")?.(call("pnpm pasted", "pg1600"), ctx)).toBeUndefined();
+	});
+
+	for (const [text, what] of [
+		["this", "save a session rule"],
+		["thanks", "open Always…"],
+		["ok yes", "allow"],
+	]) {
+		test(`ask card: "${text}" typed at 100 ms per key after the quiet time does not ${what}`, async () => {
+			const ctx = mkCtx({
+				hasUI: true,
+				drive: (c) => {
+					const before = c.render(80);
+					for (const ch of text) {
+						stdin(c, ch);
+						settleKeys();
+						clock += 100 - KEY_SETTLE_MS;
+					}
+					expect(c.render(80)).toEqual(before);
+					clock += KEY_GUARD_MS;
+					stdin(c, "n");
+				},
+			});
+			await handlers.get("session_start")?.({}, ctx);
+			const r = (await handlers.get("tool_call")?.(call("pnpm typed", `ty-${text}`), ctx)) as { reason?: string };
+			expect(r?.reason).toBe("pi-guard: blocked by user");
+		});
+	}
+
+	test("ask card with real timers: Esc alone denies; a paste, 300 ms, then Enter does not answer", async () => {
+		const real = new Map<string, Handler>();
+		const mod = await import("../extensions/guard.ts");
+		mod.createGuard({ ...pi, on: (name: string, h: Handler) => void real.set(name, h), registerCommand: () => {}, registerToolRenderer: () => {} } as never, { home });
+		let script: Promise<void> | undefined;
+		const esc = mkCtx({
+			hasUI: true,
+			drive: (c) => {
+				script = sleep(KEY_GUARD_MS + 50).then(() => stdin(c, "\x1b"));
+			},
+		});
+		await real.get("session_start")?.({}, esc);
+		const denied = (await real.get("tool_call")?.(call("pnpm realtime", "rt1"), esc)) as { reason?: string };
+		await script;
+		expect(denied?.reason).toBe("pi-guard: blocked by user");
+
+		let answered = false;
+		let open: boolean | undefined;
+		const pasted = mkCtx({
+			hasUI: true,
+			drive: (c) => {
+				script = (async () => {
+					await sleep(KEY_GUARD_MS + 50);
+					stdin(c, paste("run the tests"));
+					await sleep(300);
+					stdin(c, "\r");
+					await sleep(200);
+					open = !answered;
+					await sleep(PASTE_GUARD_MS);
+					stdin(c, "n");
+				})();
+			},
+		});
+		const r = (await real.get("tool_call")?.(call("pnpm realtime", "rt2"), pasted).then((v) => {
+			answered = true;
+			return v;
+		})) as { reason?: string };
+		await script;
+		expect(open).toBe(true);
+		expect(r?.reason).toBe("pi-guard: blocked by user");
+	}, 10_000);
+
+	for (const [what, key] of [
+		["y", "y"],
+		["Enter", "\r"],
+	]) {
+		test(`ask card: ${what} alone after a quiet 400 ms answers`, async () => {
+			const ctx = mkCtx({ hasUI: true, drive: (c) => stdin(c, key) });
+			await handlers.get("session_start")?.({}, ctx);
+			expect(await handlers.get("tool_call")?.(call("pnpm burst", "b2"), ctx)).toBeUndefined();
+		});
+	}
+
+	test("ask card: a key held for the settle time is dropped when the card loses focus", async () => {
+		const ctx = mkCtx({
+			hasUI: true,
+			drive: (c) => {
+				const f = c as Comp & { focused: boolean };
+				f.focused = true;
+				clock += 1000;
+				stdin(c, "y");
+				f.focused = false;
+				settleKeys();
+				f.focused = true;
+				clock += 400;
+				stdin(c, "n");
+			},
+		});
+		await handlers.get("session_start")?.({}, ctx);
+		const r = (await handlers.get("tool_call")?.(call("pnpm burst", "b3"), ctx)) as { reason?: string };
+		expect(r?.reason).toBe("pi-guard: blocked by user");
+	});
+
+	test("/guard off: y alone after a quiet 400 ms turns the guard off; a chunk of text that ends in y does not", async () => {
+		const guard = commands.get("guard") as { handler: (a: string, c: unknown) => Promise<void> };
+		const noUI = mkCtx({ hasUI: false });
+		const burst = mkCtx({
+			hasUI: true,
+			drive: (c) => {
+				stdin(c, "texty");
+				settleKeys();
+				clock += 100;
+				stdin(c, "y");
+				settleKeys();
+				clock += PASTE_GUARD_MS;
+				stdin(c, "n");
+			},
+		});
+		await handlers.get("session_start")?.({}, burst);
+		await guard.handler("off", burst);
+		expect(((await handlers.get("tool_call")?.(call("pnpm offburst", "ob1"), noUI)) as { reason?: string })?.reason).toContain("no UI");
+		const typed = mkCtx({
+			hasUI: true,
+			drive: (c) => {
+				for (const ch of "okay") {
+					stdin(c, ch);
+					settleKeys();
+					clock += 100 - KEY_SETTLE_MS;
+				}
+				clock += KEY_GUARD_MS;
+				stdin(c, "n");
+			},
+		});
+		await guard.handler("off", typed);
+		expect(((await handlers.get("tool_call")?.(call("pnpm offburst", "ob3"), noUI)) as { reason?: string })?.reason).toContain("no UI");
+		const alone = mkCtx({ hasUI: true, drive: (c) => stdin(c, "y") });
+		await guard.handler("off", alone);
+		expect(await handlers.get("tool_call")?.(call("pnpm offburst", "ob2"), noUI)).toBeUndefined();
+		await handlers.get("session_start")?.({}, noUI);
 	});
 
 	test("ask card: a click in the first 400 ms is consumed but does not answer", async () => {

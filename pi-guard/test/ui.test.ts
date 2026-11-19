@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { visibleWidth } from "@earendil-works/pi-tui";
+import { StdinBuffer, visibleWidth } from "@earendil-works/pi-tui";
 import { ansiTheme as t, askSample, env, mainSample, rmSample, rulesSample, taintSample, transcriptSample } from "../bench/ui-samples.ts";
 import { parseRule, type Rule } from "../src/rules.ts";
-import { KEY_GUARD_MS, KeyGuard, keyName, renderAsk, renderRules, renderTranscript, statusText, withTag } from "../src/ui.ts";
+import { type AskState, KEY_GUARD_MS, KEY_SETTLE_MS, KeyGuard, PASTE_GUARD_MS, keyName, renderAsk, renderRules, renderTranscript, statusText, withTag } from "../src/ui.ts";
 
 const strip = (lines: string[]) => lines.map((l) => l.replace(/\x1b\[[0-9;]*m/g, ""));
 
@@ -169,6 +169,223 @@ describe("ask card key guard", () => {
 	});
 });
 
+describe("ask card key guard: bursts and pastes", () => {
+	const picker = () => {
+		const { state } = mainSample();
+		state.handle("a");
+		return state;
+	};
+	/** A guard past its quiet time on a real card state, the keys that acted with what the card answered, and a way to let the settle time pass. */
+	function ready(state: AskState = mainSample().state) {
+		let now = 0;
+		const timers = new Set<() => void>();
+		const acted: string[] = [];
+		const answers: unknown[] = [];
+		const g = new KeyGuard(
+			() => now,
+			(fn, ms) => {
+				expect(ms).toBe(KEY_SETTLE_MS);
+				const run = () => {
+					timers.delete(run);
+					fn();
+				};
+				timers.add(run);
+				return () => void timers.delete(run);
+			},
+		);
+		g.shown();
+		now = KEY_GUARD_MS;
+		const key = (data: string) =>
+			g.key(
+				data,
+				() => {
+					acted.push(data);
+					answers.push(state.handle(keyName(data)));
+				},
+				state.reads(keyName(data)),
+			);
+		/** The card's one StdinBuffer, which splits each chunk the way pi-tui does and joins a sequence cut across chunks. */
+		const buf = new StdinBuffer();
+		buf.on("data", (data) => key(data));
+		buf.on("paste", (text) => key(`\x1b[200~${text}\x1b[201~`));
+		const chunk = (data: string) => buf.process(data);
+		const settle = () => {
+			now += KEY_SETTLE_MS;
+			for (const run of [...timers]) run();
+		};
+		return { g, state, acted, answers, chunk, settle, wait: (ms: number) => void (now += ms) };
+	}
+
+	test("one key acts once the settle time passes with no other input", () => {
+		const { acted, chunk, settle } = ready();
+		chunk("y");
+		expect(acted).toEqual([]);
+		settle();
+		expect(acted).toEqual(["y"]);
+	});
+	test("an arrow and a Kitty key are one key each", () => {
+		for (const seq of ["\x1b[A", "\x1b[13u"]) {
+			const { acted, chunk, settle } = ready(picker());
+			chunk(seq);
+			settle();
+			expect(acted).toEqual([seq]);
+		}
+	});
+	test("an SGR mouse report is one input, so it starts the short wait and not the long one", () => {
+		const { acted, chunk, settle, wait } = ready();
+		chunk("\x1b[<0;10;5M");
+		settle();
+		wait(KEY_GUARD_MS);
+		chunk("y");
+		settle();
+		expect(acted).toEqual(["y"]);
+	});
+	test("keys that share a chunk all drop and the quiet time starts again", () => {
+		for (const text of ["hello\r", "yes\r", "yy", "\x1b[B\r"]) {
+			const { acted, chunk, settle, wait } = ready();
+			chunk(text);
+			settle();
+			wait(PASTE_GUARD_MS - KEY_SETTLE_MS - 1);
+			chunk("\r");
+			settle();
+			expect(acted).toEqual([]);
+			wait(PASTE_GUARD_MS);
+			chunk("\r");
+			settle();
+			expect(acted).toEqual(["\r"]);
+		}
+	});
+	test("Enter 300 ms or 450 ms after a paste or a burst does not act", () => {
+		for (const text of ["\x1b[200~hello\x1b[201~", "hello", "yello"]) {
+			for (const gap of [300, 450]) {
+				const { acted, chunk, settle, wait } = ready();
+				chunk(text);
+				settle();
+				wait(gap - KEY_SETTLE_MS);
+				chunk("\r");
+				settle();
+				expect(acted).toEqual([]);
+			}
+		}
+	});
+	test("Enter 1600 ms after a paste acts", () => {
+		const { acted, chunk, settle, wait } = ready();
+		chunk("\x1b[200~hello\x1b[201~");
+		settle();
+		wait(1600 - KEY_SETTLE_MS);
+		chunk("\r");
+		settle();
+		expect(acted).toEqual(["\r"]);
+	});
+	test("an early key after a paste does not shorten the wait", () => {
+		const { acted, chunk, settle, wait } = ready();
+		chunk("\x1b[200~hello\x1b[201~");
+		wait(300);
+		chunk("\r");
+		settle();
+		wait(500);
+		chunk("\r");
+		settle();
+		expect(acted).toEqual([]);
+	});
+	test("a key the card does not know never acts and starts the quiet time again", () => {
+		const { acted, chunk, settle, wait } = ready();
+		chunk("t");
+		settle();
+		wait(100);
+		chunk("s");
+		settle();
+		expect(acted).toEqual([]);
+		wait(KEY_GUARD_MS);
+		chunk("s");
+		settle();
+		expect(acted).toEqual(["s"]);
+	});
+	test("Always picker: letters typed at 110 ms per key and then Enter do not save", () => {
+		const { state, acted, answers, chunk, settle, wait } = ready();
+		chunk("a");
+		settle();
+		expect(state.view).toBe("remember");
+		for (const k of ["n", "e", "e", "d", "\r"]) {
+			wait(110 - KEY_SETTLE_MS);
+			chunk(k);
+			settle();
+		}
+		expect(acted).toEqual(["a"]);
+		expect(answers).toEqual([undefined]);
+		expect(state.view).toBe("remember");
+	});
+	test("a key the card shows no use for starts the quiet time again", () => {
+		for (const [state, k] of [
+			[mainSample().state, "d"],
+			[mainSample().state, "u"],
+			[rmSample().state, "s"],
+			[rmSample().state, "a"],
+			[taintSample().state, "a"],
+			[taintSample().state, "s"],
+		] as const) {
+			const { acted, chunk, settle, wait } = ready(state);
+			chunk(k);
+			settle();
+			wait(100);
+			chunk("y");
+			settle();
+			expect(acted).toEqual([]);
+			wait(KEY_GUARD_MS);
+			chunk("y");
+			settle();
+			expect(acted).toEqual(["y"]);
+		}
+	});
+	test("an escape sequence cut across two chunks is one key", () => {
+		const { acted, chunk, settle } = ready(picker());
+		chunk("\x1b[");
+		chunk("B");
+		settle();
+		expect(acted).toEqual(["\x1b[B"]);
+	});
+	test("restart drops a held key and waits the given time", () => {
+		const { g, acted, chunk, settle, wait } = ready();
+		chunk("y");
+		g.restart(1000);
+		settle();
+		wait(900);
+		chunk("y");
+		settle();
+		expect(acted).toEqual([]);
+		wait(1000);
+		chunk("y");
+		settle();
+		expect(acted).toEqual(["y"]);
+	});
+	test("a second key inside the settle time drops both, however the chunks split", () => {
+		const { acted, chunk, settle, wait } = ready();
+		chunk("y");
+		wait(KEY_SETTLE_MS - 1);
+		chunk("\r");
+		settle();
+		expect(acted).toEqual([]);
+	});
+	test("a bracketed paste never acts and starts the quiet time again", () => {
+		for (const text of ["\x1b[200~y\x1b[201~", "\x1b[200~hello\r\x1b[201~", "\x1b[200~hello\x1b[201~\r"]) {
+			const { acted, chunk, settle, wait } = ready();
+			chunk(text);
+			settle();
+			wait(100);
+			chunk("\r");
+			settle();
+			expect(acted).toEqual([]);
+		}
+	});
+	test("drop cancels a held key", () => {
+		const { g, acted, chunk, settle } = ready();
+		chunk("y");
+		g.drop();
+		settle();
+		expect(acted).toEqual([]);
+	});
+});
+
 describe("ask card keys", () => {
 	test("enter / y allow once; n / esc deny", () => {
 		for (const k of ["\r", "y"]) expect(mainSample().state.handle(keyName(k))).toEqual({ kind: "once" });
@@ -203,6 +420,35 @@ describe("ask card keys", () => {
 		expect(strip(renderAsk(model, state, 140, t)).join("\n")).toContain("admin@192.168.64.6 this session");
 		expect(state.handle("s")).toEqual({ kind: "egress", host: "admin@192.168.64.6" });
 	});
+});
+
+describe("the keys each ask view reads", () => {
+	const named = ["enter", "escape", "up", "down", "left", "right", "tab"];
+	const keys = [...named, ..."abcdefghijklmnopqrstuvwxyz 1/"];
+	const open = (state: AskState, k: string) => {
+		state.handle(k);
+		return state;
+	};
+	const views: [string, () => AskState, string[]][] = [
+		["main", () => mainSample().state, ["enter", "escape", "a", "e", "n", "s", "y"]],
+		["details", () => open(mainSample().state, "e"), ["enter", "escape", "a", "e", "n", "s", "y"]],
+		["Always picker", () => open(mainSample().state, "a"), named],
+		["nothing to remember", () => rmSample().state, ["enter", "escape", "e", "n", "y"]],
+		["tainted", () => taintSample().state, ["enter", "escape", "d", "e", "n", "u", "y"]],
+		["tainted with one host", () => askSample("rsync -a out/ admin@192.168.64.6:/tmp/x/ && ssh -T admin@192.168.64.6 ls", { taint: true }).state, ["enter", "escape", "d", "e", "n", "s", "u", "y"]],
+	];
+	for (const [name, make, reads] of views) {
+		test(`${name}: reads ${reads.join(" ")} and no other key does anything`, () => {
+			expect(keys.filter((k) => make().reads(k))).toEqual(reads);
+			const shape = (s: AskState) => [s.view, s.col, s.whereIdx, s.whatIdx, s.showDiff];
+			for (const k of keys.filter((k) => !reads.includes(k))) {
+				const state = make();
+				const before = shape(state);
+				expect(state.handle(k)).toBeUndefined();
+				expect(shape(state)).toEqual(before);
+			}
+		});
+	}
 });
 
 describe("Always… step keys", () => {

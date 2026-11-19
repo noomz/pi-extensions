@@ -22,13 +22,35 @@ export interface ThemeLike {
 
 /** A card answers input only after this much quiet since it appeared, so typing meant for something else cannot answer it. */
 export const KEY_GUARD_MS = 400;
+/** The quiet time after a dropped paste or burst. Longer than the 300 ms herdr waits between a pasted prompt and its Enter. */
+export const PASTE_GUARD_MS = 1500;
+/** A key acts only if no other input comes within this long of it. Shorter than the fastest key repeat. */
+export const KEY_SETTLE_MS = 10;
 
-/** The quiet period of one card. It starts when the card shows, and every early key or click starts it again. */
+/** Runs fn after ms unless the returned cancel is called first. */
+export type Defer = (fn: () => void, ms: number) => () => void;
+const timer: Defer = (fn, ms) => {
+	const t = setTimeout(fn, ms);
+	return () => clearTimeout(t);
+};
+
+const PASTE_START = "\x1b[200~";
+
+/**
+ * The quiet period of one card. It starts when the card shows, and every early key or click starts it again.
+ * pi-tui splits a stdin chunk into one handleInput call per key and makes them all in one tick, so text sent
+ * with its Enter looks like single keys. A key therefore acts only after KEY_SETTLE_MS with no other input.
+ * A paste or a burst starts a longer wait, PASTE_GUARD_MS, because the Enter that submits it can come later.
+ * A burst is any input within KEY_SETTLE_MS of the one before it, whether or not the card reads either key.
+ */
 export class KeyGuard {
 	private readyAt?: number;
+	private lastInputAt?: number;
+	private cancelHeld?: () => void;
 
 	constructor(
 		private now: () => number,
+		private defer: Defer = timer,
 		private ms = KEY_GUARD_MS,
 	) {}
 
@@ -39,15 +61,49 @@ export class KeyGuard {
 
 	/** The card is back in front after another one closed. */
 	refocused(): void {
-		this.readyAt = this.now() + this.ms;
+		this.restart();
 	}
 
-	/** Whether a key or click counts now. One that does not count starts the wait again. */
+	/** Forget a held key and wait ms from now. A longer wait that is already running stays. */
+	restart(ms = this.ms): void {
+		this.drop();
+		this.readyAt = Math.max(this.readyAt ?? 0, this.now() + ms);
+	}
+
+	/** Whether a click counts now. One that does not count starts the wait again. */
 	accept(): boolean {
-		const t = this.now();
-		if (this.readyAt !== undefined && t >= this.readyAt) return true;
-		this.readyAt = t + this.ms;
+		if (this.readyAt !== undefined && this.now() >= this.readyAt) return true;
+		this.restart();
 		return false;
+	}
+
+	/**
+	 * One input event from pi-tui: a single key, or a whole paste inside its markers. `act` runs after
+	 * KEY_SETTLE_MS when the key came after the quiet time and stood alone. A paste, or a key that
+	 * comes within KEY_SETTLE_MS of the input before it, drops everything and waits PASTE_GUARD_MS.
+	 * A key the card has no use for (known is false) is text meant for something else, so it starts
+	 * the wait again.
+	 */
+	key(data: string, act: () => void, known = true): void {
+		const t = this.now();
+		const burst = this.cancelHeld !== undefined || (this.lastInputAt !== undefined && t - this.lastInputAt < KEY_SETTLE_MS);
+		this.lastInputAt = t;
+		if (burst || data.includes(PASTE_START)) return this.restart(PASTE_GUARD_MS);
+		if (!known) return this.restart();
+		if (!this.accept()) return;
+		let ran = false;
+		const cancel = this.defer(() => {
+			ran = true;
+			this.cancelHeld = undefined;
+			act();
+		}, KEY_SETTLE_MS);
+		if (!ran) this.cancelHeld = cancel;
+	}
+
+	/** Forget a held key, for a card that closed or lost focus. */
+	drop(): void {
+		this.cancelHeld?.();
+		this.cancelHeld = undefined;
 	}
 }
 
@@ -421,6 +477,9 @@ export function buildAskModel(i: AskInput): AskModel {
 export type AskResult = { kind: "once" } | { kind: "save"; where: Where; what: What } | { kind: "deny" } | { kind: "clear" } | { kind: "egress"; host: string };
 export type View = "main" | "remember" | "details";
 
+const PICKER_KEYS: ReadonlySet<string> = new Set(["enter", "escape", "up", "down", "left", "right", "tab"]);
+const ANSWER_KEYS: ReadonlySet<string> = new Set(["enter", "y", "n", "escape", "e"]);
+
 export class AskState {
 	view: View = "main";
 	col: 0 | 1 = 0;
@@ -453,9 +512,28 @@ export class AskState {
 		return this.model.options.find((o) => o.where === where && o.what === what);
 	}
 
+	/** The WHAT that s saves for this session, when the card can save one. */
+	private sessionWhat(): What | undefined {
+		const whats = this.whats("session");
+		const what = this.defaults.session ?? whats[0];
+		return what && whats.includes(what) ? what : undefined;
+	}
+
+	/**
+	 * Whether the view on screen acts on k. The card treats any other key as text meant for something
+	 * else, so a letter that does nothing here cannot sit quietly in front of an Enter that answers.
+	 */
+	reads(k: string): boolean {
+		if (this.view === "remember") return PICKER_KEYS.has(k);
+		if (ANSWER_KEYS.has(k)) return true;
+		if (this.model.tainted) return k === "d" || k === "u" || (k === "s" && this.model.egressHost !== undefined);
+		return (k === "s" && this.sessionWhat() !== undefined) || (k === "a" && this.wheres().length > 0);
+	}
+
 	/** key: "enter" | "escape" | "up" | "down" | "left" | "right" | "tab" | a printable char. */
 	handle(k: string): AskResult | undefined {
 		const m = this.model;
+		if (!this.reads(k)) return undefined;
 		if (this.view === "remember") {
 			const wheres = this.wheres();
 			if (k === "escape") this.view = "main";
@@ -488,9 +566,9 @@ export class AskState {
 		}
 		if (k === "e") this.view = this.view === "details" ? "main" : "details";
 		else if (k === "s") {
-			const what = this.defaults.session ?? this.whats("session")[0];
-			if (what && this.whats("session").includes(what)) return { kind: "save", where: "session", what };
-		} else if (k === "a" && this.wheres().length) {
+			const what = this.sessionWhat();
+			if (what) return { kind: "save", where: "session", what };
+		} else if (k === "a") {
 			this.view = "remember";
 			this.col = 0;
 		}
@@ -688,6 +766,10 @@ export function renderAsk(m: AskModel, st: AskState, width: number, t: ThemeLike
 /** The /guard off confirmation. y turns the guard off, n or esc keeps it on, and enter does nothing. */
 export class OffState {
 	hover?: string;
+	/** The card has one view, so it always reads the same keys. */
+	reads(k: string): boolean {
+		return k === "y" || k === "n" || k === "escape";
+	}
 	handle(k: string): boolean | undefined {
 		if (k === "y") return true;
 		if (k === "n" || k === "escape") return false;
