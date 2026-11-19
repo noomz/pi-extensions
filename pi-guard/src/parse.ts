@@ -23,6 +23,8 @@ export interface Redirect {
 export interface SimpleCommand {
 	/** Basename of argv[0], e.g. "pnpm" for "/usr/bin/pnpm". */
 	program: string;
+	/** argv[0] as the shell sees it after expansion, e.g. "./git" or "/usr/bin/git". */
+	argv0: string;
 	/** argv[1..], with DYN for unresolved words. */
 	args: string[];
 	/** Working directory when this command runs; null when unknown. */
@@ -32,8 +34,10 @@ export interface SimpleCommand {
 	dynamic: boolean;
 	/** Wrappers stripped to reach this command (sudo, env, xargs, find). */
 	via: string[];
-	/** Environment assignments prefixed to the command. */
+	/** Environment assignments prefixed to the command (`LC_ALL=C sort`). */
 	assigns: string[];
+	/** Values an earlier statement in the call set (`X=1`, `export X=1`), which may reach this command's environment. */
+	envSet: string[];
 	/** Stdin comes from a pipe. */
 	piped?: boolean;
 }
@@ -67,6 +71,16 @@ const WRAPPER_VALUE_FLAGS: Record<string, Set<string>> = {
 	xargs: new Set(["-I", "-n", "-P", "-d", "-L", "-s", "-E", "-a"]),
 };
 const PLAIN_WRAPPERS = new Set(["time", "nohup", "command", "builtin", "exec", "nice", "timeout", "stdbuf", "ionice"]);
+
+/** `command -v name` and `command -V name` only look names up. `command name` and `command -p name` run them. */
+export function commandLookup(args: readonly (string | null)[]): boolean {
+	const opts: string[] = [];
+	for (const a of args) {
+		if (a === null || !a.startsWith("-")) break;
+		opts.push(a);
+	}
+	return opts.length > 0 && opts.every((o) => /^-[pvV]+$/.test(o)) && opts.some((o) => /[vV]/.test(o));
+}
 
 export function expandHome(p: string, home: string): string | null {
 	if (p === "~") return home;
@@ -109,6 +123,8 @@ class Walker {
 	unknown: string[] = [];
 	feeders: string[] = [];
 	private substProgs: string[] = [];
+	/** Variables an earlier statement set or exported. Later commands may see them in their environment. */
+	private envSet: string[] = [];
 
 	constructor(private home: string) {}
 
@@ -144,8 +160,17 @@ class Walker {
 			case "TimeClause":
 				if (cmd.stmt) this.stmt(cmd.stmt, st);
 				return;
-			case "TestClause":
 			case "DeclClause":
+				this.deepSubst(cmd, st);
+				for (const a of cmd.args ?? []) {
+					// `export FOO` and `declare -a arr` give no value, so the environment keeps what it had.
+					if (!a.name?.value || a.naked) continue;
+					const parts: Node[] = a.value?.parts ?? [];
+					const literal = !a.array && parts.every((p) => p.type === "Lit" || p.type === "SglQuoted");
+					this.envSet.push(`${a.name.value}=${literal ? parts.map((p) => p.value).join("") : DYN}`);
+				}
+				return;
+			case "TestClause":
 			case "ArithmCmd":
 			case "LetClause":
 				// No command of their own; still walk any substitutions inside.
@@ -200,7 +225,11 @@ class Walker {
 			assigns.push(`${name}=${v ?? DYN}`);
 		}
 		const args: Node[] = cmd.args ?? [];
-		if (args.length === 0) return;
+		if (args.length === 0) {
+			// A bare `X=1` changes an already exported X, or any X under set -a, for later commands.
+			this.envSet.push(...assigns);
+			return;
+		}
 		this.substProgs = [];
 		const words = args.map((w) => this.word(w, st));
 		const subst = this.substProgs;
@@ -226,7 +255,7 @@ class Walker {
 		const rest = words.slice(1);
 
 		// Wrappers: strip and analyse the wrapped command.
-		if (program === "sudo" || program === "doas" || program === "env" || PLAIN_WRAPPERS.has(program) || program === "xargs") {
+		if (program === "sudo" || program === "doas" || program === "env" || (PLAIN_WRAPPERS.has(program) && !(program === "command" && commandLookup(rest))) || program === "xargs") {
 			const valueFlags = WRAPPER_VALUE_FLAGS[program] ?? new Set<string>();
 			let i = 0;
 			while (i < rest.length) {
@@ -296,12 +325,14 @@ class Walker {
 
 		const cmd: SimpleCommand = {
 			program,
+			argv0: first,
 			args: rest.map((w) => w ?? DYN),
 			cwd: st.cwd,
 			redirects: redirs,
 			dynamic: dynamicIn || rest.some((w) => w === null) || redirs.some((r) => r.target === null && isWriteRedirect(r)),
 			via,
 			assigns,
+			envSet: [...this.envSet],
 		};
 		this.commands.push(cmd);
 

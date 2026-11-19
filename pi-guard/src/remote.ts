@@ -3,7 +3,7 @@
  * ran there. Only forms every login shell (sh, bash, zsh, fish) reads the same
  * way are expanded; anything else stays one opaque remote-exec call.
  */
-import { type Env, pathArgs, readonlyProgram, recursiveContent, SENSITIVE, tagsOf } from "./effects.ts";
+import { type Env, envKeepsReadonly, pathArgs, readonlyProgram, recursiveContent, SENSITIVE, standardProgram, tagsOf } from "./effects.ts";
 import { DYN, type ParseResult, parseCommand, type Redirect, type SimpleCommand } from "./parse.ts";
 import type { Subject } from "./rules.ts";
 
@@ -109,7 +109,7 @@ export function expandRemote(c: SimpleCommand): Remote | undefined {
 
 /** A command on a trusted host that only reads: no writes, redirects, wrappers, secrets or sensitive effects. */
 export function remoteReadonly(c: SimpleCommand): boolean {
-	if (c.dynamic || c.via.length || c.assigns.length || c.redirects.length) return false;
+	if (c.dynamic || c.via.length || !envKeepsReadonly(c) || c.redirects.length) return false;
 	if (!readonlyProgram(c) || recursiveContent(c)) return false;
 	// Dot-files hold tokens and history (~/.config/gh, ~/.zsh_history); only the secret patterns would stop them otherwise.
 	if (c.args.some((a) => a.split(/[/=]/).some((part) => part.startsWith(".") && part !== "." && part !== ".."))) return false;
@@ -126,11 +126,12 @@ export function bashSubjects(parsed: ParseResult): { subjects: Subject[]; remote
 	const remotes: Remote[] = [];
 	for (const cmd of parsed.commands) {
 		const r = expandRemote(cmd);
-		if (!r) {
+		if (r) remotes.push(r);
+		// Hard-deny reads every remote script, but only a real ssh with a clean environment speaks for the host.
+		if (!r || !standardProgram(cmd) || !envKeepsReadonly(cmd)) {
 			subjects.push({ tool: "bash", cmd });
 			continue;
 		}
-		remotes.push(r);
 		for (const rc of r.parsed.commands) subjects.push({ tool: "bash", cmd: rc, host: r.host });
 	}
 	return { subjects, remotes };

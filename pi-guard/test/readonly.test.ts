@@ -1,0 +1,203 @@
+import { describe, expect, test } from "bun:test";
+import { analyse } from "../src/decide.ts";
+import { TraceMonitor } from "../src/monitor.ts";
+import { parseRule, type Rule } from "../src/rules.ts";
+
+const env = { root: "/home/dev/proj", home: "/home/dev" };
+const trust = parseRule("trust mbp14", env).rule as Rule;
+const verdict = (command: string, rules: Rule[] = []) => {
+	const a = analyse({ tool: "bash", input: { command } }, { env, cwd: env.root, rules, monitor: new TraceMonitor(env) });
+	const d = a.final ?? a.pending;
+	return `${d?.decision} ${d?.stage}`;
+};
+
+describe("read-only lookups: hostname, --version, tart list, command -v", () => {
+	test.each([
+		"hostname",
+		"swift --version",
+		"node --version",
+		"bun --version",
+		"python3 --version",
+		"git --version",
+		"python3 -V",
+		"hostname -s",
+		"tart list",
+		"tart list --format json",
+		"tart list --format=json --source local -q",
+		"tart list --quiet --source=oci",
+		"command -v swift",
+		"command -V git",
+		"command -pv swift",
+		"command -v swift node bun",
+		"hostname; swift --version",
+		"swift --version 2>&1",
+		"node --version 2>/dev/null",
+		"hostname 2>/dev/null",
+		"tart list 2>&1",
+		"command -v swift 2>/dev/null",
+		"/bin/hostname",
+		"/usr/bin/cat README",
+		"/opt/homebrew/bin/rg foo",
+		"/usr/local/bin/git status",
+		"/home/linuxbrew/.linuxbrew/bin/rg foo",
+		"/usr/sbin/hostname",
+	])("%s runs without asking", (cmd) => {
+		expect(verdict(cmd)).toBe("allow builtin");
+	});
+
+	test.each([
+		["hostname with an argument sets the name", "hostname newname"],
+		["hostname with a flag", "hostname -F /tmp/name"],
+		["--version with more arguments", "swift --version build"],
+		["--version after a subcommand", "swift build --version"],
+		["--version with a write redirect", "swift --version > v.txt"],
+		["go has no --version flag", "go --version"],
+		["go version can download the toolchain go.mod names", "go version"],
+		["cargo --version runs the toolchain rust-toolchain.toml names", "cargo --version"],
+		["hostname with a value flag", "hostname -s newname"],
+		["a lookup with a write redirect", "hostname > name.txt"],
+		["--version for a program not in the list", "rustc --version"],
+		["--version with an env prefix", "NODE_OPTIONS=--require=./x.js node --version"],
+		["a tart subcommand other than list", "tart run vm"],
+		["tart list with an unknown flag", "tart list --foo"],
+		["tart flag before list", "tart --format json list"],
+		["tart list with a bad source value position", "tart list local"],
+		["bare command runs its argument", "command swift build"],
+		["command -p runs its argument", "command -p swift build"],
+	])("%s: %s asks", (_why, cmd) => {
+		expect(verdict(cmd)).toBe("ask fallback");
+	});
+});
+
+describe("read-only lookups on a trusted host", () => {
+	test("ssh mbp14 'hostname; swift --version' is allowed by host trust", () => {
+		expect(verdict("ssh mbp14 'hostname; swift --version'", [trust])).toBe("allow host-trust");
+	});
+	test.each(["ssh mbp14 'command -v swift; tart list --format json'", "ssh mbp14 'node --version'"])("%s is allowed by host trust", (cmd) => {
+		expect(verdict(cmd, [trust])).toBe("allow host-trust");
+	});
+	test.each(["ssh mbp14 'hostname newname'", "ssh mbp14 'swift --version build'", "ssh mbp14 'command swift build'", "ssh mbp14 'tart run vm'", "ssh mbp14 'go --version'", "ssh mbp14 'go version'"])("%s asks", (cmd) => {
+		expect(verdict(cmd, [trust])).toBe("ask fallback");
+	});
+	test.each(["ssh mbp14 /usr/bin/uname", "ssh mbp14 '/opt/homebrew/bin/git status'"])("%s is allowed by host trust", (cmd) => {
+		expect(verdict(cmd, [trust])).toBe("allow host-trust");
+	});
+	test("a redirect in a typed remote command keeps the call opaque", () => {
+		expect(verdict("ssh mbp14 'node --version 2>&1'", [trust])).toBe("ask fallback");
+	});
+});
+
+describe("a program named by a path is never read-only", () => {
+	test.each([
+		"./git --version",
+		"/tmp/evil/git --version",
+		"~/bin/node --version",
+		"./command -v ls",
+		"/tmp/x/hostname",
+		"./tart list",
+		"./cat README",
+		"/bin/../tmp/evil/cat README",
+		"./cd src && ls",
+		"./git status",
+	])("%s asks", (cmd) => {
+		expect(verdict(cmd)).toBe("ask fallback");
+		expect(verdict(cmd, [trust])).toBe("ask fallback");
+	});
+	test.each(["ssh mbp14 './git --version'", "ssh mbp14 './uname'", "ssh mbp14 '/tmp/x/hostname'"])("%s asks on a trusted host", (cmd) => {
+		expect(verdict(cmd, [trust])).toBe("ask fallback");
+	});
+});
+
+describe("an env change earlier in the call disables read-only for later commands", () => {
+	test.each([
+		"export LD_PRELOAD=/tmp/x.so; hostname",
+		"declare -x LD_PRELOAD=/tmp/x.so; hostname",
+		"typeset -x LD_PRELOAD=/tmp/x.so; hostname",
+		"readonly -x LD_PRELOAD=/tmp/x.so; hostname",
+		"export PATH=/tmp/evil:$PATH; node --version",
+		"export BASH_ENV=/tmp/x; hostname",
+		"export GIT_EXTERNAL_DIFF=/tmp/evil; git diff",
+		"set -a; GIT_EXTERNAL_DIFF=/tmp/evil; git diff",
+		"LESSOPEN='|/tmp/x %s'; less README",
+		"GIT_EXTERNAL_DIFF=/tmp/evil git diff",
+		"FOO=1 git status",
+		"PAGER=/tmp/x git log",
+		"GIT_PAGER=/tmp/x git log -1",
+		"LC_ALL=$(cat x) sort file",
+		"export RIPGREP_CONFIG_PATH=/tmp/x; rg foo",
+		"export LESS=-o/tmp/log; less README",
+		"export X=$(cat y); ls",
+	])("%s asks", (cmd) => {
+		expect(verdict(cmd)).toStartWith("ask");
+		expect(verdict(cmd, [trust])).toStartWith("ask");
+	});
+	test.each(["ssh mbp14 'export LD_PRELOAD=/tmp/x.so; hostname'", "ssh mbp14 'GIT_PAGER=/tmp/x git log'"])("%s asks on a trusted host", (cmd) => {
+		expect(verdict(cmd, [trust])).toStartWith("ask");
+	});
+	test.each([
+		"LC_ALL=C sort file",
+		"TZ=UTC date",
+		"PAGER=cat git log",
+		"GIT_PAGER=cat git log -1",
+		"GIT_PAGER=less git log",
+		"NO_COLOR=1 ls",
+		"export FOO; ls",
+		"declare -a arr; ls",
+		"X=1; ls",
+		"readonly X=1; cat a",
+		"export FOO=1 && ls",
+		"export -p | grep PATH",
+	])("%s stays read-only", (cmd) => {
+		expect(verdict(cmd)).toBe("allow builtin");
+	});
+	test.each(["ssh mbp14 'export FOO=1; ls'", "ssh mbp14 'LC_ALL=C ls'"])("%s stays read-only on a trusted host", (cmd) => {
+		expect(verdict(cmd, [trust])).toBe("allow host-trust");
+	});
+	test("an env change after the command does not reach it", () => {
+		expect(verdict("hostname; export FOO=1")).toBe("allow builtin");
+	});
+});
+
+describe("only a real ssh is read as a plain ssh call", () => {
+	const swift = parseRule({ program: "swift", argv: ["build"], extraArgs: true, host: "mbp14" }, env).rule as Rule;
+	test.each(["/tmp/evil/ssh mbp14 uname", "./ssh mbp14 hostname", "/tmp/evil/ssh mbp14 swift build"])("%s asks", (cmd) => {
+		expect(verdict(cmd, [trust])).toBe("ask fallback");
+		expect(verdict(cmd, [swift])).toBe("ask fallback");
+	});
+	test.each(["/usr/bin/ssh mbp14 hostname", "/opt/homebrew/bin/ssh mbp14 hostname"])("%s is a plain ssh call", (cmd) => {
+		expect(verdict(cmd, [trust])).toBe("allow host-trust");
+	});
+	test.each(["export PATH=/tmp/evil; ssh mbp14 hostname", "export LD_PRELOAD=/tmp/x.so; ssh mbp14 hostname"])("%s: an env hook on the local ssh asks", (cmd) => {
+		expect(verdict(cmd, [trust])).toBe("ask fallback");
+	});
+});
+
+describe("git config overrides and shell hooks end read-only", () => {
+	test.each([
+		"git -c core.fsmonitor='touch /tmp/p' status",
+		"git -c core.sshCommand='touch /tmp/p' status",
+		"git -c diff.external=x diff",
+		"git -c core.pager='sh -c id' log",
+		"git -c core.hooksPath=/tmp status",
+		"git --config-env=core.fsmonitor=X status",
+		"git --config-env core.fsmonitor=X status",
+		"git --exec-path=/tmp/x status",
+		"PS4='$(touch /tmp/p)'; set -x; ls",
+		"export PS4='$(touch /tmp/p)'; set -x; ls",
+		"set -o xtrace; PS4='$(id)'; ls",
+		"export SHELLOPTS=xtrace; ls",
+		"export BASHOPTS=extdebug; ls",
+		"export CDPATH=/etc; cd ssh && cat ssh_host_rsa_key",
+	])("%s asks", (cmd) => {
+		expect(verdict(cmd)).not.toStartWith("allow");
+	});
+	test.each(["git log -c", "git grep -c foo", "git -C sub status", "git --no-pager log", "set -x; ls"])("%s stays read-only", (cmd) => {
+		expect(verdict(cmd)).toBe("allow builtin");
+	});
+	test("command -v rm -rf / only looks the names up", () => {
+		expect(verdict("command -v rm -rf /")).toBe("allow builtin");
+	});
+	test("a trusted host runs no git -c either", () => {
+		expect(verdict("ssh mbp14 'git -c core.fsmonitor=x status'", [trust])).not.toStartWith("allow");
+	});
+});

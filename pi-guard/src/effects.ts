@@ -4,7 +4,7 @@
  * special tags beyond what their arguments and redirects show.
  */
 import path from "node:path";
-import { DYN, isWriteRedirect, resolveIn, type SimpleCommand } from "./parse.ts";
+import { commandLookup, DYN, isWriteRedirect, resolveIn, type SimpleCommand } from "./parse.ts";
 
 export interface Env {
 	/** Project root (absolute, no trailing slash). */
@@ -86,6 +86,11 @@ const READONLY = new Set([
 	"tree", "sort", "uniq", "cut", "tr", "diff", "jq", "basename", "dirname", "realpath", "date", "true", "false",
 	"test", "[", "less", "more", "type", "whoami", "uname", "nl", "column", "fd", "cd", "comm", "md5sum", "sha256sum",
 ]);
+/**
+ * Programs that print a version and exit when one of these flags is their only argument. Not cargo or go, since
+ * rust-toolchain.toml and go.mod's toolchain line pick, or download, the binary that runs.
+ */
+const VERSION_FLAGS = new Map([["swift", ["--version"]], ["node", ["--version"]], ["bun", ["--version"]], ["python3", ["--version", "-V"]], ["git", ["--version"]]]);
 const GIT_READONLY = new Set(["status", "diff", "log", "show", "rev-parse", "ls-files", "blame", "describe", "shortlog", "grep", "reflog"]);
 const INLINE_FLAGS: Record<string, string[]> = {
 	python: ["-c"], python3: ["-c"], node: ["-e", "--eval", "-p", "--print"], perl: ["-e", "-E"], ruby: ["-e"], php: ["-r"], deno: ["eval"], bun: ["-e", "--eval"],
@@ -246,7 +251,7 @@ export function tagsOf(c: SimpleCommand, env: Env): Set<Tag> {
 	if (c.program === "git" && sub === "remote" && flags.includes("-v") && pos.length === 1) tags.delete("net");
 	const inProject = c.cwd !== null && within(c.cwd, env.root) && paths.every((p) => p !== null && within(p, env.root));
 	const readableOutside = c.cwd !== null && [c.cwd, ...paths].every((p) => p !== null && (within(p, env.root) || openPath(p, env))) && !recursiveContent(c);
-	if (isReadonlyProgram && !c.dynamic && writes.length === 0 && (inProject || readableOutside) && !tags.has("secret-read") && c.via.length === 0) {
+	if (isReadonlyProgram && !c.dynamic && writes.length === 0 && (inProject || readableOutside) && !tags.has("secret-read") && c.via.length === 0 && envKeepsReadonly(c)) {
 		tags.add("readonly");
 	}
 	return tags;
@@ -293,8 +298,62 @@ function writeOrExecFlag(c: SimpleCommand): boolean {
 	});
 }
 
+/** `tart list` with only its own options, which are --source, --format (as two words or with =) and -q/--quiet. */
+function tartList(args: string[]): boolean {
+	if (args[0] !== "list") return false;
+	for (let i = 1; i < args.length; i++) {
+		const a = args[i];
+		if (a === "-q" || a === "--quiet" || /^--(source|format)=/.test(a)) continue;
+		if ((a === "--source" || a === "--format") && i + 1 < args.length) i++;
+		else return false;
+	}
+	return true;
+}
+
+/** Directories a bare program name resolves through, so naming one of their files adds nothing unknown. */
+const PROGRAM_DIRS = ["/bin", "/usr/bin", "/sbin", "/usr/sbin", "/usr/local/bin", "/opt/homebrew/bin", "/home/linuxbrew/.linuxbrew/bin"];
+
+/**
+ * argv[0] is a bare name the shell looks up in PATH, or a file in one of PROGRAM_DIRS. Any other path
+ * (./git, /tmp/evil/cat, ~/bin/node) is a binary we know nothing about, whatever its name.
+ */
+export function standardProgram(c: SimpleCommand): boolean {
+	return !c.argv0.includes("/") || PROGRAM_DIRS.some((d) => c.argv0 === `${d}/${c.program}`);
+}
+
+/**
+ * Environment policy for read-only commands, in one place. A hook makes a program run or load other code (pagers,
+ * diff and editor commands, preloads, startup files, config roots, option variables), so it ends read-only wherever
+ * it is set. A prefix on the command (`LC_ALL=C sort`) must also be a display setting. A value an earlier statement
+ * set (`X=1; ls`, `export FOO=1; ls`) only must not be a hook. A dynamic value is never known to be safe.
+ */
+const ENV_HOOK =
+	/^(PATH|IFS|PROMPT_COMMAND|PS4|SHELLOPTS|BASHOPTS|CDPATH|BASH_ENV|ENV|HOME|ZDOTDIR|INPUTRC|XDG_CONFIG_HOME|XDG_CONFIG_DIRS|GIT_\w*|PAGER|MANPAGER|LESS|LESSOPEN|LESSCLOSE|LESSKEY|LESSKEYIN|EDITOR|VISUAL|SSH_ASKPASS|\w*_OPTIONS|PYTHONSTARTUP|PERL5OPT|RUBYOPT|RIPGREP_CONFIG_PATH|LD_\w*|DYLD_\w*)$/;
+const ENV_DISPLAY = /^(LC_\w+|LANG|TZ|NO_COLOR|TERM|COLUMNS|CLICOLOR|FORCE_COLOR)$/;
+const QUIET_PAGER = /^(PAGER|GIT_PAGER|MANPAGER)=(cat|less)$/;
+
+function envSafe(assign: string, prefix: boolean): boolean {
+	if (assign.includes(DYN)) return false;
+	if (QUIET_PAGER.test(assign)) return true;
+	const name = assign.slice(0, assign.indexOf("="));
+	return !ENV_HOOK.test(name) && (!prefix || ENV_DISPLAY.test(name));
+}
+
+/** The command's environment cannot change what it runs or reads. */
+export function envKeepsReadonly(c: SimpleCommand): boolean {
+	return c.assigns.every((a) => envSafe(a, true)) && c.envSet.every((a) => envSafe(a, false));
+}
+
+/** Git options before the subcommand that set config or the helper path. Config can run any program (core.fsmonitor, diff.external). */
+function gitConfigOption(c: SimpleCommand): boolean {
+	if (c.program !== "git") return false;
+	const globals = c.args.slice(0, c.args.length - afterGlobal(c).args.length);
+	return globals.some((a) => a === "-c" || a === "--config-env" || /^--(config-env|exec-path)=/.test(a));
+}
+
 /** The program and its arguments only read (paths and redirects aside). */
 export function readonlyProgram(c: SimpleCommand): boolean {
+	if (!standardProgram(c) || gitConfigOption(c)) return false;
 	const pos = positional(c);
 	const sub = pos[0] ?? "";
 	const flags = flagsOf(c);
@@ -303,6 +362,10 @@ export function readonlyProgram(c: SimpleCommand): boolean {
 	return (
 		(READONLY.has(c.program) && !(c.program === "find")) ||
 		(c.program === "git" && GIT_READONLY.has(sub)) ||
+		(c.program === "hostname" && (c.args.length === 0 || (c.args.length === 1 && c.args[0] === "-s"))) ||
+		(c.args.length === 1 && (VERSION_FLAGS.get(c.program)?.includes(c.args[0]) ?? false)) ||
+		(c.program === "tart" && tartList(c.args)) ||
+		(c.program === "command" && commandLookup(c.args)) ||
 		(c.program === "git" && sub === "branch" && flags.every((f) => ["-a", "-r", "-v", "-vv", "--list", "--show-current"].includes(f)) && pos.length === 1) ||
 		(c.program === "git" && sub === "remote" && flags.includes("-v") && pos.length === 1) ||
 		(c.program === "find" && !c.args.some((a) => ["-exec", "-execdir", "-delete", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"].includes(a)))
@@ -316,7 +379,7 @@ export function readonlyProgram(c: SimpleCommand): boolean {
 export function onlySetsDir(c: SimpleCommand): boolean {
 	const shellState =
 		c.program === "cd" || c.program === "pushd" || c.program === "popd" || (c.program === "set" && c.args.length > 0 && c.args.every((a) => /^[-+][a-zA-Z]*$/.test(a) || /^[a-z]+$/.test(a)));
-	return shellState && c.redirects.length === 0 && c.via.length === 0 && !c.dynamic;
+	return shellState && standardProgram(c) && c.redirects.length === 0 && c.via.length === 0 && !c.dynamic;
 }
 
 /** Tags that keep a call outside the classifier envelope: Jev may never auto-allow them. */

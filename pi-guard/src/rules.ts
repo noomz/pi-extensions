@@ -436,7 +436,7 @@ function parseText(raw: string, env: Env, defaults: Partial<Rule>, warnings: str
 	};
 	if (flagsAllow.length && !extra) rule.flags = { allow: flagsAllow };
 	// A rule for an inherently networked command (git push, curl) means the user allows its network use.
-	const probe: SimpleCommand = { program: rule.program as string, args: argv, cwd: env.root, redirects: [], dynamic: false, via: [], assigns: [] };
+	const probe: SimpleCommand = { program: rule.program as string, argv0: rule.program as string, args: argv, cwd: env.root, redirects: [], dynamic: false, via: [], assigns: [], envSet: [] };
 	if (rule.net === undefined && tagsOf(probe, env).has("net")) {
 		rule.net = true;
 		warnings.push(`"${raw}" implies network access; saved with network allowed`);

@@ -104,7 +104,7 @@ export interface Prepared {
 	subjects: Subject[];
 	/** Path that could not be resolved (edit/write). */
 	unresolved?: string;
-	/** Plain ssh calls whose remote commands replaced them in subjects. */
+	/** Plain ssh calls, whose remote scripts hard-deny reads. */
 	remotes?: Remote[];
 }
 
