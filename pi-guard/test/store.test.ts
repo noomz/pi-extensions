@@ -54,6 +54,14 @@ describe("save soundness S1-S4", () => {
 		expect(matches(again.project[0].rule, subj("pnpm test"), env)).toBe(true);
 	});
 
+	test("an edited or moved rule is saved again at the time of the change", () => {
+		const { store, fs } = mkStore({ "/g/rules.json": JSON.stringify({ rules: [{ rule: "pnpm test", scope: "global", savedAt: "2026-01-01T00:00:00.000Z" }] }) });
+		const before = new Date().toISOString();
+		expect(store.replace(store.global[0], parseRule("pnpm *", env).rule as Rule).ok).toBe(true);
+		const saved = JSON.parse(fs.files["/g/rules.json"]).rules[0];
+		expect(saved.savedAt >= before).toBe(true);
+	});
+
 	test("S1: rule that does not cover the approved call is rejected", () => {
 		const { store } = mkStore();
 		const r = parseRule("pnpm lint", env, { pathGlob: `${ROOT}/**` }).rule as Rule;

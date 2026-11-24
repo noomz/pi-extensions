@@ -346,7 +346,7 @@ export class RuleStore {
 		const i = from?.indexOf(sr) ?? -1;
 		if (!from || i < 0) return { ok: false, reason: "rule not found", warnings };
 		from.splice(i, 1);
-		const moved: SavedRule = { ...sr, rule: next, scope };
+		const moved: SavedRule = { ...sr, rule: next, scope, savedAt: new Date().toISOString() };
 		(this.listOf(scope) as SavedRule[]).push(moved);
 		this.persist(sr.scope);
 		if (scope !== sr.scope) this.persist(scope);

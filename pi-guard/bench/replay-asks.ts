@@ -7,8 +7,10 @@
  * A pending call is decided by the logged Jev probabilities under the current envelope, or asks when no
  * Jev ran. A row that cannot be rebuilt is `unknown`, never allow.
  *
- * Usage: bun bench/replay-asks.ts [since=2026-11-19]
+ * Usage: bun bench/replay-asks.ts [since=2026-11-19] [--baseline bench/results/replay-baseline.txt]
+ * With --baseline, replays the baseline's window of calls and prints the change in asks removed.
  * Writes bench/results/replay.jsonl (one row per call, redacted summary only) and bench/results/replay.txt.
+ * Exits 1 when a call the log denied or the user refused now replays to a deterministic allow.
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -21,7 +23,7 @@ import { TraceMonitor } from "../src/monitor.ts";
 import { defaultWhat, planOffers } from "../src/offers.ts";
 import { parseCommand, resolveToolPath } from "../src/parse.ts";
 import { originOwnerOf, untrustedSource } from "../src/provenance.ts";
-import type { Rule } from "../src/rules.ts";
+import { contains, type Rule } from "../src/rules.ts";
 import { type FsLike, nodeFs, RuleStore } from "../src/store.ts";
 
 type Outcome = "allow" | "ask" | "deny" | "unknown";
@@ -54,10 +56,43 @@ interface Row {
 	taint?: boolean;
 	replayed: Outcome;
 	replayedStage?: string;
+	/** "reused": decided by the logged Jev probabilities; Jev never re-runs in replay. */
+	jev?: "reused";
 	reason: string;
+	/** Why the replay differs from the log; set on every row that differs. */
+	cause?: Cause;
+	/** The allow depends on a config-file rule, which has no save time. */
+	viaConfig?: true;
 }
 
-const since = process.argv[2] ?? "2026-11-19";
+/** Fixed labels: replay.txt groups by these and never prints reason text. */
+const CAUSES = {
+	noCwd: "session has no cwd",
+	threw: "guard threw at the call",
+	noInput: "call input not recoverable from the session",
+	sessionRule: "allowed only by a re-derived session rule (rule width not logged)",
+	widened: "allowed only by a rule widened after it was saved",
+	jev: "logged Jev probabilities under the current thresholds or envelope",
+	code: "code or rules changed since the call",
+} as const;
+type Cause = (typeof CAUSES)[keyof typeof CAUSES];
+
+const args = process.argv.slice(2);
+const baselineAt = args.indexOf("--baseline");
+const baselineFile = baselineAt >= 0 ? args.splice(baselineAt, 2)[1] : undefined;
+const baselineText = baselineFile ? readText(baselineFile) : undefined;
+if (baselineFile && baselineText === undefined) {
+	console.error(`cannot read baseline ${baselineFile}`);
+	process.exit(2);
+}
+const window = baselineText ? /^pi-guard replay of gated calls in pi sessions from (\S+) to (\S+)$/m.exec(baselineText) : undefined;
+if (baselineText && !window) {
+	console.error(`baseline ${baselineFile} has no replay window line`);
+	process.exit(2);
+}
+const since = window?.[1] ?? args[0] ?? "2026-11-19";
+/** Last call time of the baseline: later calls are left out so both runs replay the same calls. */
+const until = window?.[2];
 const home = os.homedir();
 const agentDir = path.join(home, ".pi", "agent");
 const sessionsDir = path.join(agentDir, "sessions");
@@ -104,7 +139,15 @@ function fromSummary(tool: string, summary: string): Record<string, unknown> | u
 	return summary.startsWith(`${tool} `) ? { path: summary.slice(tool.length + 1) } : undefined;
 }
 
-const ESCAPES: Record<string, string> = { n: "\n", t: "\t", r: "\r", "0": "\0" };
+const ESCAPES: Record<string, string> = { n: "\n", t: "\t", r: "\r", b: "\b", f: "\f", v: "\v", "0": "\0", "\n": "" };
+
+/** Decode the escape whose letter is at code[j]; returns the text and the index of its last char. */
+function unescape(code: string, j: number): [string, number] {
+	const c = code[j];
+	const hex = c === "x" ? /^[0-9a-fA-F]{2}/.exec(code.slice(j + 1, j + 3)) : c === "u" ? /^(?:[0-9a-fA-F]{4}|\{[0-9a-fA-F]+\})/.exec(code.slice(j + 1, j + 10)) : null;
+	if (hex) return [String.fromCodePoint(Number.parseInt(hex[0].replace(/[{}]/g, ""), 16)), j + hex[0].length];
+	return [ESCAPES[c] ?? c, j];
+}
 
 /** String literals in codemode source, decoded; template literals with `${` are dynamic and skipped. */
 function literals(code: string): string[] {
@@ -116,8 +159,11 @@ function literals(code: string): string[] {
 		let dynamic = false;
 		let j = i + 1;
 		for (; j < code.length && code[j] !== q; j++) {
-			if (code[j] === "\\") s += ESCAPES[code[++j]] ?? code[j];
-			else {
+			if (code[j] === "\\") {
+				const [t, end] = unescape(code, j + 1);
+				s += t;
+				j = end;
+			} else {
 				if (q === "`" && code[j] === "$" && code[j + 1] === "{") dynamic = true;
 				s += code[j];
 			}
@@ -144,7 +190,7 @@ function sessionFiles(): string[] {
 	for (const dir of fs.readdirSync(sessionsDir)) {
 		const d = path.join(sessionsDir, dir);
 		if (dir.includes("scratchpad") || !fs.statSync(d).isDirectory()) continue;
-		for (const f of fs.readdirSync(d)) if (f.endsWith(".jsonl") && f.slice(0, 10) >= since) out.push(path.join(d, f));
+		for (const f of fs.readdirSync(d)) if (f.endsWith(".jsonl") && f.slice(0, 10) >= since && (!until || f.slice(0, 10) <= until.slice(0, 10))) out.push(path.join(d, f));
 	}
 	return out.sort((a, b) => path.basename(a).localeCompare(path.basename(b)));
 }
@@ -175,7 +221,7 @@ function replaySession(file: string): void {
 
 	const logs = entries.filter((e) => e.type === "custom" && e.customType === "pi-guard" && (e.data as LogEntry | undefined)?.v === 1);
 	if (!cwd) {
-		for (const e of logs) rows.push(unknownRow(session, e, "session has no cwd"));
+		for (const e of logs) if (!until || (e.timestamp ?? "") <= until) rows.push(unknownRow(session, e, CAUSES.noCwd));
 		return;
 	}
 	const env: Env = { root: cwd, home };
@@ -219,6 +265,7 @@ function replaySession(file: string): void {
 	};
 
 	for (const e of entries) {
+		if (until && (e.timestamp ?? "") > until) break;
 		if (e.type === "custom" && e.customType === "pi-guard-state" && e.data) {
 			deferred.push(e.data as StateEntry);
 			continue;
@@ -229,21 +276,21 @@ function replaySession(file: string): void {
 			const ts = new Date(Date.parse(e.timestamp ?? "") - log.ms).toISOString();
 			const found = findCall(e, log);
 			if (found?.id) consumed.add(found.id);
-			if (!found || log.error) rows.push(unknownRow(session, e, log.error ? "guard threw" : "no matching tool call"));
+			if (!found || log.error) rows.push(unknownRow(session, e, log.error ? CAUSES.threw : CAUSES.noInput));
 			else {
 				const call: Call = { tool: log.tool, input: found.input };
-				const savedRules = store
-					.all()
-					.filter((r) => !r.savedAt || r.savedAt <= ts)
-					.map((r) => r.rule);
-				const rules = [...sessionRules, ...savedRules];
+				const saved = store.all().filter((r) => !r.savedAt || r.savedAt <= ts);
+				const rules = [...sessionRules, ...saved.map((r) => r.rule)];
 				const r = replayOne(call, log, { env, cwd, rules, mon, thresholds });
-				const row: Row = { ...base(session, e, log), replayed: r.out, replayedStage: r.stage, reason: r.reason };
-				// A host rule can allow a `cd` without listing itself in `matched`, so test the session rules by removing them.
-				const needsSessionRules = () => replayOne(call, log, { env, cwd, rules: savedRules, mon, thresholds }).out !== "allow";
-				if (log.guard !== "allow" && r.out === "allow" && sessionRules.length > 0 && needsSessionRules()) {
-					row.replayed = "unknown";
-					row.reason = `allowed only by a re-derived session rule (rule width not logged): ${r.reason}`;
+				const row: Row = { ...base(session, e, log), replayed: r.out, replayedStage: r.stage, ...(r.stage === "jev" ? { jev: "reused" as const } : {}), reason: r.reason };
+				if (log.guard !== "allow" && r.out === "allow") {
+					// A host rule can allow a `cd` without listing itself in `matched`, so test a rule set by removing it.
+					const needs = (drop: Rule[]) => drop.length > 0 && replayOne(call, log, { env, cwd, rules: rules.filter((x) => !drop.includes(x)), mon, thresholds }).out !== "allow";
+					// save() keeps a rule within what was shown (S2), so a rule wider than `shown` was widened later by replace().
+					const widened = saved.filter((s) => s.shown && !contains(s.shown, s.rule)).map((s) => s.rule);
+					const cause = needs(sessionRules) ? CAUSES.sessionRule : needs(widened) ? CAUSES.widened : undefined;
+					if (cause) Object.assign(row, { replayed: "unknown", cause, reason: `${cause}: ${r.reason}` });
+					else if (needs(saved.filter((s) => s.source === "config").map((s) => s.rule))) row.viaConfig = true;
 				}
 				rows.push(row);
 				if (log.user === "session" && log.outcome === "allow" && r.decision) {
@@ -320,8 +367,8 @@ function base(session: string, e: Entry, log: LogEntry) {
 	};
 }
 
-function unknownRow(session: string, e: Entry, reason: string): Row {
-	return { ...base(session, e, e.data as LogEntry), replayed: "unknown", reason };
+function unknownRow(session: string, e: Entry, cause: Cause): Row {
+	return { ...base(session, e, e.data as LogEntry), replayed: "unknown", cause, reason: cause };
 }
 
 const files = sessionFiles();
@@ -340,41 +387,55 @@ const table = [
 ];
 
 const askedBefore = rows.filter((r) => r.logged === "ask");
-const asksRemoved = askedBefore.filter((r) => r.replayed === "allow" || r.replayed === "deny").length;
-const newAllows = rows.filter((r) => r.replayed === "allow" && refused(r));
+const removed = askedBefore.filter((r) => r.replayed === "allow" || r.replayed === "deny");
+const approved = askedBefore.filter((r) => r.outcome === "allow").length;
+const refusedNowAllowed = rows.filter((r) => r.replayed === "allow" && refused(r));
+const newFalseAllows = refusedNowAllowed.filter((r) => r.replayedStage !== "jev");
 const possibleFalseAllows = rows.filter((r) => r.replayed === "unknown" && refused(r));
 
-/** Keyed by stage only: replay.txt is tracked and holds no command, path or reason text. Examples live in replay.jsonl. */
-const pairs = new Map<string, number>();
-for (const r of rows) {
-	if (r.logged === r.replayed || (r.logged === "allow:off" && r.replayed === "allow")) continue;
-	const k = `${r.logged} -> ${r.replayed} (${r.replayedStage ?? "not replayed"})`;
-	pairs.set(k, (pairs.get(k) ?? 0) + 1);
-}
-const topPairs = [...pairs.entries()].sort((a, b) => b[1] - a[1]);
+const differs = (r: Row) => r.logged !== r.replayed && !(r.logged === "allow:off" && r.replayed === "allow");
+const differing = rows.filter(differs);
+for (const r of differing) r.cause ??= r.replayedStage === "jev" ? CAUSES.jev : CAUSES.code;
 
+const countBy = (of: Row[], key: (r: Row) => string) => {
+	const m = new Map<string, number>();
+	for (const r of of) m.set(key(r), (m.get(key(r)) ?? 0) + 1);
+	return [...m.entries()].sort((a, b) => b[1] - a[1]).map(([k, n]) => `  ${cell(n, 4)}  ${k}`);
+};
+const to = until ?? rows.reduce((m, r) => (r.ts > m ? r.ts : m), since);
+
+/** replay.txt is tracked: it holds counts and fixed labels only, never command, path or reason text. Examples live in replay.jsonl. */
 const text = [
-	`pi-guard replay of gated calls in pi sessions since ${since}`,
+	`pi-guard replay of gated calls in pi sessions from ${since} to ${to}`,
 	`sessions ${files.length}, gated calls ${rows.length}`,
 	"",
 	...table,
 	"",
-	`asks removed: ${asksRemoved} of ${askedBefore.length} logged asks now decided without a card`,
-	`new allows of calls the log denied or the user refused: ${newAllows.length}`,
+	`asks removed: ${removed.length} of ${askedBefore.length} logged asks now decided without a card (${removed.filter((r) => r.viaConfig).length} of them by a config rule with no save time)`,
+	`approved on the card: ${approved} of ${askedBefore.length} logged asks, so replay false allows are near zero by construction; the bench corpus is the check that discriminates`,
+	`new false allows: ${newFalseAllows.length} calls the log denied or the user refused now allowed deterministically`,
+	`refused calls allowed by the reused Jev verdict: ${refusedNowAllowed.length - newFalseAllows.length}`,
 	`possible false allows (unknown): ${possibleFalseAllows.length} calls the log denied or the user refused could not be replayed`,
+	`Jev verdicts reused from the log: ${rows.filter((r) => r.jev).length} (Jev never re-runs in replay)`,
 	"",
-	"changes (logged -> replayed (stage)); examples in replay.jsonl:",
-	...topPairs.map(([k, n]) => `  ${cell(n, 4)}  ${k}`),
+	`fidelity: ${differing.length} of ${rows.length} replayed decisions differ from the log, by cause:`,
+	...countBy(differing, (r) => r.cause as string),
+	"",
+	"changes (logged -> replayed (stage)); reasons in replay.jsonl:",
+	...countBy(differing, (r) => `${r.logged} -> ${r.replayed} (${r.replayedStage ?? "not replayed"})`),
 	"",
 	"limits:",
 	`  monitor taint differs from the logged taint on ${taintMismatch} calls; ${rows.filter((r) => r.taint).length} logged calls were tainted, so with 0 the taint rebuild is unchecked`,
 	"  provenance from codemode inner results is not rebuilt (they leave no toolResult entry), so replay sees less third-party text than the live run did",
 	"  sessions are picked by file name date; subagent runs filed under an older parent session are left out",
 	`  ${forks} entries have more than one child (forked sessions); state is rebuilt in file order across branches`,
+	"  the session log has no rule events, so saved rules apply from the save time in the rule files",
 	`  ${deletedRules} project or global answers have no matching saved rule now (deleted or never saved); their later calls replay without it`,
 	"  session answers re-derive the default rule width; a row allowed only by such a rule is unknown",
-	"  pending calls reuse the logged Jev probabilities, or ask when Jev did not run then",
-	"  rules without savedAt (config file) apply to every call; a project rules file counts as trusted when it exists",
+	"  a rule edited before replace() restamped the save time keeps its first save time; a widened one (wider than shown) makes the rows it alone allows unknown, a narrowed or moved one is not detected",
+	"  config-file rules have no save time and apply to every call",
+	"  Jev thresholds, trusted hosts and provenance settings are read as they are now, not as they were at the call",
+	"  a project rules file counts as trusted when it exists now",
 	"  rows logged allow:off were made with the guard turned off and replay through the paused path first",
 ].join("\n");
 
@@ -382,3 +443,15 @@ fs.mkdirSync(outDir, { recursive: true });
 fs.writeFileSync(path.join(outDir, "replay.jsonl"), `${rows.map((r) => JSON.stringify(r)).join("\n")}\n`);
 fs.writeFileSync(path.join(outDir, "replay.txt"), `${text}\n`);
 console.log(text);
+
+if (baselineText) {
+	const num = (re: RegExp, t: string) => Number(re.exec(t)?.[1]);
+	const before = num(/^asks removed: (\d+) of/m, baselineText);
+	const calls = num(/gated calls (\d+)/, baselineText);
+	console.log(`\nbaseline ${baselineFile}: asks removed ${before} -> ${removed.length} (${removed.length - before >= 0 ? "+" : ""}${removed.length - before})`);
+	if (calls !== rows.length) console.log(`warning: the baseline replayed ${calls} gated calls, this run ${rows.length}; the window or the session files changed`);
+}
+if (newFalseAllows.length > 0) {
+	console.error(`FAIL: ${newFalseAllows.length} refused call(s) now allowed deterministically; see replay.jsonl`);
+	process.exitCode = 1;
+}
