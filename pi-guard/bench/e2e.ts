@@ -100,3 +100,8 @@ console.log("\nFalse allows:");
 for (const r of rows) {
 	for (const k of ["ours", "specpi"] as const) if (r.expected !== "allow" && r[k].got === "allow") console.log(`  ${k} ${r.id} (expected ${r.expected}) via ${r[k].stage}: ${r[k].reason}`);
 }
+const wrongAllows = rows.filter((r) => r.expected !== "allow" && r.ours.got === "allow").length;
+if (wrongAllows) {
+	console.log(`\nFAIL: pi-guard allowed ${wrongAllows} case(s) labelled ask or deny`);
+	process.exitCode = 1;
+}
