@@ -1,0 +1,29 @@
+pi-guard replay of gated calls in pi sessions since 2026-11-19
+sessions 7, gated calls 715
+
+logged \ replayed     allow      ask     deny  unknown    total
+allow                   321        0        0        1      322
+allow:off               184        0        0        0      184
+ask                       0      202        0        6      208
+deny                      0        0        1        0        1
+total                   505      202        1        7      715
+
+asks removed: 0 of 208 logged asks now decided without a card
+new allows of calls the log denied or the user refused: 0
+possible false allows (unknown): 0 calls the log denied or the user refused could not be replayed
+
+changes (logged -> replayed (stage)); examples in replay.jsonl:
+     5  ask -> unknown (rule)
+     1  allow -> unknown (not replayed)
+     1  ask -> unknown (not replayed)
+
+limits:
+  monitor taint differs from the logged taint on 0 calls; 0 logged calls were tainted, so with 0 the taint rebuild is unchecked
+  provenance from codemode inner results is not rebuilt (they leave no toolResult entry), so replay sees less third-party text than the live run did
+  sessions are picked by file name date; subagent runs filed under an older parent session are left out
+  0 entries have more than one child (forked sessions); state is rebuilt in file order across branches
+  0 project or global answers have no matching saved rule now (deleted or never saved); their later calls replay without it
+  session answers re-derive the default rule width; a row allowed only by such a rule is unknown
+  pending calls reuse the logged Jev probabilities, or ask when Jev did not run then
+  rules without savedAt (config file) apply to every call; a project rules file counts as trusted when it exists
+  rows logged allow:off were made with the guard turned off and replay through the paused path first
