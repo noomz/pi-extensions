@@ -41,7 +41,11 @@ describe("parse", () => {
 
 	test("printf -v sets a variable later commands may see", () => {
 		expect(p("printf -v X '%s' 1; ls").commands[1].envSet).toEqual([`X=${DYN}`]);
-		expect(p("printf -vX 1; ls").commands[1].envSet).toEqual([`X=${DYN}`]);
+		expect(p("printf -vX 1; ls").commands[1].envSet).toEqual(["X=1"]);
+		expect(p("printf -v X 'a b'; ls").commands[1].envSet).toEqual(["X=a b"]);
+		expect(p("printf -v X '\\x41'; ls").commands[1].envSet).toEqual([`X=${DYN}`]);
+		expect(p('printf -v X "$y"; ls').commands[1].envSet).toEqual([`X=${DYN}`]);
+		expect(p('printf "$f" X 1; ls').commands[1].envSet).toEqual([`${DYN}=${DYN}`]);
 		expect(p("printf -v X 1").commands[0].envSet).toEqual([]);
 		expect(p("printf -v PATH /tmp/evil; ls").ok).toBe(false);
 		expect(p("printf -v 'a[$(id)]' 1").ok).toBe(false);

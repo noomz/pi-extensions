@@ -132,6 +132,7 @@ describe("an env change earlier in the call disables read-only for later command
 		"command printf -v LESSOPEN '|/tmp/x %s'; less README",
 		"printf -v LD_PRELOAD /tmp/x.so; hostname",
 		"printf -v 'a[$(touch x)]' 1; ls",
+		'printf "$f" PATH /tmp/evil; ls',
 	])("%s asks", (cmd) => {
 		expect(verdict(cmd)).toStartWith("ask");
 		expect(verdict(cmd, [trust])).toStartWith("ask");
@@ -154,6 +155,9 @@ describe("an env change earlier in the call disables read-only for later command
 		"export -p | grep PATH",
 		"printf '%s\\n' x; ls",
 		"printf -- -v X; ls",
+		"printf -v X 1; ls",
+		"test -v X",
+		"[ -v X ]",
 	])("%s stays read-only", (cmd) => {
 		expect(verdict(cmd)).toBe("allow builtin");
 	});
@@ -206,5 +210,11 @@ describe("git config overrides and shell hooks end read-only", () => {
 	});
 	test("a trusted host runs no git -c either", () => {
 		expect(verdict("ssh mbp14 'git -c core.fsmonitor=x status'", [trust])).not.toStartWith("allow");
+	});
+});
+
+describe("test -v reads a subscript in the name it checks, which runs code", () => {
+	test.each(["test -v 'a[$(touch x)]'", "[ -v 'a[$(id)]' ]", "[ -R 'a[$(id)]' ]", "test -n x -a -v 'a[$(id)]'"])("%s asks", (cmd) => {
+		expect(verdict(cmd)).toStartWith("ask");
 	});
 });

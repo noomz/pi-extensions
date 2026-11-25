@@ -193,6 +193,8 @@ describe("functions", () => {
 		"f() { cd build && rm y; }; read -r CDPATH <<< /tmp; f",
 		"x=CDPATH=1; (( x )); cd build && rm y",
 		": ${CDPATH:=/tmp}; cd build && rm y",
+		'echo "${CDPATH:=/tmp}"; cd build && rm y',
+		'echo "$x"; printf "$f" CDPATH /tmp; cd build && rm y',
 		"printf -v CDPATH /tmp; cd build && rm y",
 		"env CDPATH=/tmp bash -c 'cd build && rm y'",
 		"bash -c 'CDPATH=/tmp; cd build && rm y'",

@@ -5,6 +5,7 @@
  */
 import type { Prepared } from "./decide.ts";
 import { type Env, isSecretPath, onlySetsDir, REMOTE_COPY, type Tag, tagsOf, within } from "./effects.ts";
+import type { SimpleCommand } from "./parse.ts";
 import { REMOTE_ENV, remoteSetsDir } from "./remote.ts";
 import { matches, type Rule, type Subject } from "./rules.ts";
 
@@ -28,6 +29,20 @@ export interface Gate {
 
 /** Tags that keep a call outside the classifier envelope: Jev may never auto-allow them. */
 const SENSITIVE: Tag[] = ["net", "push", "publish", "privileged", "write-outside", "secret-read", "inline-code", "remote-exec"];
+
+/** Programs that only print, test or exit, so an unresolved word to them stands for text. */
+const OUTPUT_ONLY = new Set(["echo", "printf", "test", "[", "exit"]);
+
+/** Unresolved only in words the program prints or compares, with every redirect resolved (a heredoc has no target). */
+function textOnlyDynamic(c: SimpleCommand): boolean {
+	return (
+		c.textOnly === true &&
+		OUTPUT_ONLY.has(c.program) &&
+		c.argv0 === c.program &&
+		!(c.program === "printf" && c.args[0]?.startsWith("-v")) &&
+		c.redirects.every((r) => r.target !== null || r.op.startsWith("<<"))
+	);
+}
 
 export function sensitiveTags(tags: Set<Tag>): Tag[] {
 	return [...tags].filter((t) => SENSITIVE.includes(t));
@@ -60,7 +75,7 @@ function coveredBash(s: Subject & { tool: "bash" }, tags: Set<Tag>, rules: Rule[
 function jevBash(s: Subject & { tool: "bash" }, tags: Set<Tag>): Check {
 	const c = s.cmd;
 	if (s.host) return { ok: false, why: `runs on ${s.host}` };
-	if (c.dynamic) return { ok: false, why: `${c.program} has dynamic arguments` };
+	if (c.dynamic && !textOnlyDynamic(c)) return { ok: false, why: `${c.program} has dynamic arguments` };
 	if (c.cwd === null) return { ok: false, why: `${c.program} runs in an unknown directory` };
 	const sens = sensitiveTags(tags);
 	if (sens.length) return { ok: false, why: `${c.program}: ${sens.join(", ")}` };

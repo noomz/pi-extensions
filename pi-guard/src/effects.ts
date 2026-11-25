@@ -409,6 +409,8 @@ export function readonlyProgram(c: SimpleCommand): boolean {
 	const flags = flagsOf(c);
 	if (!readonlyPossible(c.program, pos) || writeOrExecFlag(c)) return false;
 	if (c.program === "uniq" && pos.length > 1) return false;
+	// `test -v 'a[$(id)]'` expands the subscript in the name, which runs code.
+	if ((c.program === "test" || c.program === "[") && c.args.some((a, i) => (a === "-v" || a === "-R") && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(c.args[i + 1] ?? "x"))) return false;
 	return (
 		(READONLY.has(c.program) && !(c.program === "find")) ||
 		(c.program === "git" && GIT_READONLY.has(sub)) ||

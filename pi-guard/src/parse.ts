@@ -41,6 +41,12 @@ export interface SimpleCommand {
 	envSet: string[];
 	/** Stdin comes from a pipe. */
 	piped?: boolean;
+	/**
+	 * Every unresolved word, prefix and redirect only stands for text: a plain `$name` or a `$(...)` whose commands are
+	 * walked, never arithmetic, a parameter operator or indirection. For printf, test and `[`, no unresolved word can
+	 * be read as `-v` with a name after it.
+	 */
+	textOnly?: boolean;
 }
 
 export interface ParseResult {
@@ -81,6 +87,8 @@ const GUARDED_NAMES = new Set([
 	"local", "readonly", "read", "mapfile", "readarray", "getopts", "let", "trap", "test", "[", "true", "false", "pwd",
 	"type", "hash", "break", "continue", "return", "exit", "kill", "umask", "ulimit",
 ]);
+/** Builtins that can declare a nameref, whose plain `$r` reads a subscript and so runs code. */
+const DECLARERS = new Set(["declare", "typeset", "local"]);
 /** Builtins that only steer control flow. */
 const CONTROL = new Set(["break", "continue", "return"]);
 /** Variables a loop may not bind, since the walker reads them itself. */
@@ -213,7 +221,7 @@ class Walker {
 		const redirs: Redirect[] = (s.redirs ?? []).map((r: Node) => this.redir(r, st));
 		switch (cmd.type) {
 			case "CallExpr":
-				this.call(cmd, redirs, st);
+				this.call(cmd, redirs, st, (s.redirs ?? []).every((r: Node) => (!r.word || textWord(r.word)) && (!r.hdoc || textWord(r.hdoc))));
 				return;
 			case "BinaryCmd":
 				if (redirs.length) this.unknown.push("redirect on compound command");
@@ -248,6 +256,9 @@ class Walker {
 			case "DeclClause":
 				this.deepSubst(cmd, st);
 				if (this.exportsFunction(cmd)) this.unknown.push("function exported to child shells");
+				if (cmd.variant?.value !== "export" && namerefFlags((cmd.args ?? []).filter((a: Node) => a.naked && !a.name).map((a: Node) => literalText(a.value)))) {
+					this.unknown.push("nameref");
+				}
 				for (const a of cmd.args ?? []) {
 					if (a.naked && !a.name?.value) {
 						// `export "A=b"` assigns too, and a computed operand (`$'P\x41TH=x'`, `"$v"`) may assign any name.
@@ -440,7 +451,7 @@ class Walker {
 		}
 	}
 
-	call(cmd: Node, redirs: Redirect[], st: State): void {
+	call(cmd: Node, redirs: Redirect[], st: State, textRedirs: boolean): void {
 		this.homeShifted = false;
 		const assigns: string[] = [];
 		for (const a of cmd.assigns ?? []) {
@@ -459,7 +470,8 @@ class Walker {
 		this.substProgs = [];
 		const words = args.map((w) => this.word(w, st));
 		const subst = this.substProgs;
-		this.simple(words, redirs, st, [], false, assigns, subst);
+		const textOnly = textRedirs && assigns.length === 0 && args.every(textWord) && optionSafe(words, args);
+		this.simple(words, redirs, st, [], false, assigns, subst, textOnly);
 	}
 
 	simple(
@@ -470,6 +482,7 @@ class Walker {
 		dynamicIn: boolean,
 		assigns: string[],
 		subst: string[],
+		textOnly = false,
 	): void {
 		if (words.length === 0) return;
 		const first = words[0];
@@ -550,6 +563,7 @@ class Walker {
 			}
 		}
 
+		if (DECLARERS.has(program) && namerefFlags(rest)) this.unknown.push("nameref");
 		if (program === "unset" && rest.some((w) => w === null || this.funcs.has(w))) this.unknown.push("unset of a function");
 		if (program === "eval" || program === "source" || program === ".") {
 			this.unknown.push(program);
@@ -570,6 +584,7 @@ class Walker {
 			via,
 			assigns,
 			envSet: [...this.envSet],
+			...(textOnly && via.length === 0 ? { textOnly } : {}),
 		};
 		this.commands.push(cmd);
 		if (program === "printf") this.printfVar(rest);
@@ -604,14 +619,21 @@ class Walker {
 	/** `printf -v NAME` assigns NAME in this shell, like a bare `NAME=...`. */
 	private printfVar(rest: (string | null)[]): void {
 		const opt = rest[0];
+		if (opt === null) {
+			this.envSet.push(`${DYN}=${DYN}`);
+			return;
+		}
 		if (!opt?.startsWith("-v")) return;
 		const name = opt === "-v" ? rest[1] : opt.slice(2);
+		const format = rest.slice(opt === "-v" ? 2 : 1);
 		if (!name || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
 			this.unknown.push("printf -v with an unchecked name");
 			return;
 		}
 		if (DANGEROUS_ENV.has(name)) this.unknown.push(`assignment to ${name}`);
-		this.envSet.push(`${name}=${DYN}`);
+		// A format with no `%` or `\` and no operands assigns itself, as `NAME=format` would.
+		const value = format.length === 1 && format[0] !== null && !/[%\\]/.test(format[0]) ? format[0] : DYN;
+		this.envSet.push(`${name}=${value}`);
 	}
 
 	/** Static value of a word, or null if it depends on runtime state. */
@@ -762,6 +784,51 @@ function literalText(w: Node): string | null {
 		} else return null;
 	}
 	return out;
+}
+
+/** Some operand may be `-n`: a flag holding n, or one not known statically. */
+function namerefFlags(words: (string | null)[]): boolean {
+	return words.some((w) => w === null || /^-[^-]*n/.test(w));
+}
+
+/** A word whose expansions only stand for text: literals, a plain `$name`, and `$(...)` or `<(...)`, whose commands are walked. */
+function textWord(w: Node): boolean {
+	return (w?.parts ?? []).every(textPart);
+}
+
+function textPart(p: Node): boolean {
+	if (p.type === "Lit" || p.type === "SglQuoted" || p.type === "CmdSubst" || p.type === "ProcSubst") return true;
+	if (p.type === "DblQuoted") return (p.parts ?? []).every(textPart);
+	return p.type === "ParamExp" && plainParam(p);
+}
+
+/** Expands to exactly one word: every expansion is inside double quotes and is not `"$@"`, and no glob is left unquoted. */
+function oneField(w: Node): boolean {
+	return (w?.parts ?? []).every(
+		(p: Node) =>
+			p.type === "SglQuoted" ||
+			(p.type === "Lit" && !/[*?[]/.test(p.value)) ||
+			(p.type === "DblQuoted" && !(p.parts ?? []).some((q: Node) => q.type === "ParamExp" && q.param?.value === "@")),
+	);
+}
+
+/**
+ * `printf -v` and `test -v` take a variable name, and a subscript in that name runs code (`test -v 'a[$(id)]'`). An
+ * unresolved first word of printf may be `-v`. In test and `[`, an unresolved word can only act as `-v` on a name
+ * when it may split, or when the word after it is unresolved too; a literal `-v`, `-R` or `[` is refused outright.
+ */
+function optionSafe(words: (string | null)[], args: Node[]): boolean {
+	const program = words[0] === null ? "" : path.posix.basename(words[0]);
+	if (program === "printf") return words[1] !== null;
+	if (program !== "test" && program !== "[") return true;
+	const end = program === "[" && words.at(-1) === "]" ? words.length - 1 : words.length;
+	for (let i = 1; i < end; i++) {
+		const w = words[i];
+		if (w !== null) {
+			if (w === "-v" || w === "-R" || w.includes("[")) return false;
+		} else if (!oneField(args[i]) || words[i - 1] === null) return false;
+	}
+	return true;
 }
 
 /** `NAME=word` with a literal name that does not steer cd and a literal value. */

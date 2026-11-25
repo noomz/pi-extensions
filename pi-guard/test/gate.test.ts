@@ -69,3 +69,56 @@ describe("a call takes its strictest subject's gate", () => {
 		expect([d.decision, d.envelope, d.envelopeReason]).toEqual(["ask", false, "a saved ask rule matches"]);
 	});
 });
+
+describe("dynamic arguments to programs that only print or test", () => {
+	const envelope = (command: string) => {
+		const { d } = run(command);
+		return d.envelope ? "in" : `out: ${d.envelopeReason}`;
+	};
+
+	test.each([
+		'echo "branch: $(git branch --show-current)"',
+		"echo EXIT:$?",
+		"tart list; echo EXIT:$?",
+		'echo "$x" > out.txt',
+		"printf '%s\\n' \"$x\"",
+		'printf -- "$x"',
+		"exit $rc",
+		'[ -n "$x" ]',
+		'test -z "$x"',
+		'[ "$a" = "$b" ]',
+		'[ "$#" -gt 0 ]',
+		'[ -n "$x" -a -z "$y" ]',
+		'echo "${HOME}" "$1" $@',
+	])("%s stays inside the envelope", (cmd) => {
+		expect(envelope(cmd)).toBe("in");
+	});
+
+	test.each([
+		["echo hi > $f", "echo has dynamic arguments"],
+		["echo $((x))", "echo has dynamic arguments"],
+		['echo "${!x}"', "echo has dynamic arguments"],
+		['echo "${x:=1}"', "echo has dynamic arguments"],
+		["echo ${x:-$(rm -rf build)}", "echo has dynamic arguments"],
+		['echo "${a[$i]}"', "echo has dynamic arguments"],
+		['printf "$fmt" y', "printf has dynamic arguments"],
+		['printf -v X "$y"', "printf has dynamic arguments"],
+		['command echo "$x"', "echo has dynamic arguments"],
+		['./echo "$x"', "echo has dynamic arguments"],
+		['xargs echo "$x"', "echo has dynamic arguments"],
+		["test $x", "test has dynamic arguments"],
+		['test "$a" "$b"', "test has dynamic arguments"],
+		['[ ! "$a" "$b" ]', "[ has dynamic arguments"],
+		['test -v "$x"', "test has dynamic arguments"],
+		["[ \"$a\" 'b[0]' ]", "[ has dynamic arguments"],
+		['ls "$d"', "ls has dynamic arguments"],
+		['echo "$(cat ~/.ssh/id_rsa)"', "cat: secret-read"],
+	])("%s stays outside the envelope", (cmd, why) => {
+		expect(envelope(cmd)).toBe(`out: ${why}`);
+	});
+
+	test("a nameref can make a plain $r run code, so declaring one is not resolvable", () => {
+		expect(envelope("declare -n r='a[$(touch p)]'; echo \"$r\"")).toStartWith("out: not statically resolvable");
+		expect(envelope("f() { local -n r=$1; echo \"$r\"; }; f x")).toStartWith("out: not statically resolvable");
+	});
+});
