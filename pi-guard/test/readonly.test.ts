@@ -127,6 +127,11 @@ describe("an env change earlier in the call disables read-only for later command
 		"export RIPGREP_CONFIG_PATH=/tmp/x; rg foo",
 		"export LESS=-o/tmp/log; less README",
 		"export X=$(cat y); ls",
+		"printf -v GIT_EXTERNAL_DIFF /tmp/evil; git diff",
+		"printf -vGIT_PAGER /tmp/x; git log",
+		"command printf -v LESSOPEN '|/tmp/x %s'; less README",
+		"printf -v LD_PRELOAD /tmp/x.so; hostname",
+		"printf -v 'a[$(touch x)]' 1; ls",
 	])("%s asks", (cmd) => {
 		expect(verdict(cmd)).toStartWith("ask");
 		expect(verdict(cmd, [trust])).toStartWith("ask");
@@ -147,6 +152,8 @@ describe("an env change earlier in the call disables read-only for later command
 		"readonly X=1; cat a",
 		"export FOO=1 && ls",
 		"export -p | grep PATH",
+		"printf '%s\\n' x; ls",
+		"printf -- -v X; ls",
 	])("%s stays read-only", (cmd) => {
 		expect(verdict(cmd)).toBe("allow builtin");
 	});

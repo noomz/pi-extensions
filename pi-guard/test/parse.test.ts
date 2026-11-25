@@ -34,6 +34,19 @@ describe("parse", () => {
 		expect(r.commands[0].dynamic).toBe(true);
 	});
 
+	test("~user in a shell word is another user's home, so it stays unknown", () => {
+		expect(p("cat ~other/x").commands[0].dynamic).toBe(true);
+		expect(p("cd ~other && ls").commands[1].cwd).toBeNull();
+	});
+
+	test("printf -v sets a variable later commands may see", () => {
+		expect(p("printf -v X '%s' 1; ls").commands[1].envSet).toEqual([`X=${DYN}`]);
+		expect(p("printf -vX 1; ls").commands[1].envSet).toEqual([`X=${DYN}`]);
+		expect(p("printf -v X 1").commands[0].envSet).toEqual([]);
+		expect(p("printf -v PATH /tmp/evil; ls").ok).toBe(false);
+		expect(p("printf -v 'a[$(id)]' 1").ok).toBe(false);
+	});
+
 	test("redirects are resolved against cwd", () => {
 		const r = p("pnpm test > out.txt 2>&1");
 		expect(r.commands[0].redirects).toEqual([

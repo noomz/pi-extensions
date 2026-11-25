@@ -453,7 +453,7 @@ describe("while the guard is off, hard rules and saved deny rules still block", 
 		expect(off({ tool: "write", input: { path: "src/a.ts", content: "fetch(url)" } })).toBe("allow off");
 	});
 	test("a path that cannot be resolved goes through the guard", () => {
-		expect(paused({ tool: "write", input: { path: "~nobody/x" } })).toBeUndefined();
+		expect(paused({ tool: "write", input: { path: "file://host/x" } })).toBeUndefined();
 	});
 	const denyPush = parseRule("git push *", env, { effect: "deny" }).rule as Rule;
 	test("a call a deny rule matches is denied", () => {
@@ -947,6 +947,11 @@ describe("edit and write paths are read the way pi reads them", () => {
 		const all = parseRule("edit **", env).rule as Rule;
 		const a = decide.analyse(edit("@/home/dev/.bashrc"), { env, cwd: env.root, rules: [all], monitor: new TraceMonitor(env) });
 		expect((a.final ?? a.pending)?.decision).not.toBe("allow");
+	});
+	test("with the guard on, ~other/a.ts is a file in the project, as pi opens it", () => {
+		const all = parseRule("edit **", env).rule as Rule;
+		const a = decide.analyse(edit("~other/a.ts"), { env, cwd: env.root, rules: [all], monitor: new TraceMonitor(env) });
+		expect(a.final?.decision).toBe("allow");
 	});
 	test("with the guard on, a rule for src/** covers @src/a.ts", () => {
 		const src = parseRule("edit src/**", env).rule as Rule;

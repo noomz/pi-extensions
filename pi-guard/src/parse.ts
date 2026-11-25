@@ -104,6 +104,8 @@ export function resolveIn(cwd: string | null, p: string, home: string): string |
 /** The file pi's read, edit and write tools open for a path argument, as pi's resolveToCwd reads it. Null for a file URL pi rejects or a path resolveIn cannot place. */
 export function resolveToolPath(raw: string, cwd: string, home: string): string | null {
 	const p = raw.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ").replace(/^@/, "");
+	// pi expands only `~` and `~/`; `~user/x` is a name under cwd.
+	if (/^~[^/]/.test(p)) return resolveIn(cwd, `./${p}`, home);
 	if (!p.startsWith("file://")) return resolveIn(cwd, p, home);
 	try {
 		return resolveIn(cwd, fileURLToPath(p), home);
@@ -343,6 +345,7 @@ class Walker {
 			envSet: [...this.envSet],
 		};
 		this.commands.push(cmd);
+		if (program === "printf") this.printfVar(rest);
 
 		if (readsScriptFromStdin(cmd)) {
 			if (redirs.some((r) => r.op.startsWith("<"))) this.unknown.push(`heredoc or stdin into ${program}`);
@@ -368,6 +371,19 @@ class Walker {
 		} else if (program === "popd") {
 			st.cwd = null;
 		}
+	}
+
+	/** `printf -v NAME` assigns NAME in this shell, like a bare `NAME=...`. */
+	private printfVar(rest: (string | null)[]): void {
+		const opt = rest[0];
+		if (!opt?.startsWith("-v")) return;
+		const name = opt === "-v" ? rest[1] : opt.slice(2);
+		if (!name || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+			this.unknown.push("printf -v with an unchecked name");
+			return;
+		}
+		if (DANGEROUS_ENV.has(name)) this.unknown.push(`assignment to ${name}`);
+		this.envSet.push(`${name}=${DYN}`);
 	}
 
 	/** Static value of a word, or null if it depends on runtime state. */
