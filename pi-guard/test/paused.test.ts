@@ -952,6 +952,7 @@ describe("edit and write paths are read the way pi reads them", () => {
 		const all = parseRule("edit **", env).rule as Rule;
 		const a = decide.analyse(edit("~other/a.ts"), { env, cwd: env.root, rules: [all], monitor: new TraceMonitor(env) });
 		expect(a.final?.decision).toBe("allow");
+		expect(a.final?.subjects).toEqual([{ tool: "edit", path: `${env.root}/~other/a.ts` }]);
 	});
 	test("with the guard on, a rule for src/** covers @src/a.ts", () => {
 		const src = parseRule("edit src/**", env).rule as Rule;

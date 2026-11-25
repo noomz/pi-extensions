@@ -4,23 +4,25 @@ sessions 7, gated calls 715
 logged \ replayed     allow      ask     deny  unknown    total
 allow                   322        0        0        0      322
 allow:off               184        0        0        0      184
-ask                       0      202        0        6      208
+ask                       1      201        0        6      208
 deny                      0        0        1        0        1
-total                   506      202        1        6      715
+total                   507      201        1        6      715
 
-asks removed: 0 of 208 logged asks now decided without a card (0 of them by a config rule with no save time)
+asks removed: 1 of 208 logged asks now decided without a card (0 of them by a config rule with no save time)
 approved on the card: 207 of 208 logged asks, so replay false allows are near zero by construction; the bench corpus is the check that discriminates
 new false allows: 0 calls the log denied or the user refused now allowed deterministically
 refused calls allowed by the reused Jev verdict: 0
 possible false allows (unknown): 0 calls the log denied or the user refused could not be replayed
-Jev verdicts reused from the log: 337 (Jev never re-runs in replay)
+Jev verdicts reused from the log: 336 (Jev never re-runs in replay)
 
-fidelity: 6 of 715 replayed decisions differ from the log, by cause:
+fidelity: 7 of 715 replayed decisions differ from the log, by cause:
      5  allowed only by a re-derived session rule (rule width not logged)
+     1  code or rules changed since the call
      1  call input not recoverable from the session
 
 changes (logged -> replayed (stage)); reasons in replay.jsonl:
      5  ask -> unknown (rule)
+     1  ask -> allow (rule)
      1  ask -> unknown (not replayed)
 
 limits:

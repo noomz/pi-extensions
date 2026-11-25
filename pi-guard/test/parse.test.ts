@@ -79,7 +79,7 @@ describe("parse", () => {
 		expect(p("bash <<EOF\nrm -rf x\nEOF").ok).toBe(false);
 		expect(p("source ./env.sh").ok).toBe(false);
 		expect(p("PATH=/tmp/evil:$PATH ls").ok).toBe(false);
-		expect(p("for f in *; do rm $f; done").ok).toBe(false);
+		expect(p("select f in *; do rm $f; done").ok).toBe(false);
 		expect(p("echo $((").ok).toBe(false);
 	});
 
@@ -95,9 +95,14 @@ describe("parse", () => {
 	});
 
 	test("unsupported constructs still expose nested commands", () => {
-		const r = p("if true; then rm -rf /; fi");
+		const r = p("select x in a; do rm -rf /; done");
 		expect(r.ok).toBe(false);
 		expect(r.commands.some((c) => c.program === "rm")).toBe(true);
+	});
+
+	test("a loop over an unquoted glob leaves its variable dynamic", () => {
+		const r = p("for f in *; do rm $f; done");
+		expect(r.commands.find((c) => c.program === "rm")?.dynamic).toBe(true);
 	});
 
 	test("find -exec yields a dynamic inner command", () => {

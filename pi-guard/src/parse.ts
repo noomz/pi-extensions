@@ -73,6 +73,20 @@ const WRAPPER_VALUE_FLAGS: Record<string, Set<string>> = {
 	xargs: new Set(["-I", "-n", "-P", "-d", "-L", "-s", "-E", "-a"]),
 };
 const PLAIN_WRAPPERS = new Set(["time", "nohup", "command", "builtin", "exec", "nice", "timeout", "stdbuf", "ionice"]);
+/** Names a function may not take: builtins and programs the walker reads specially, whose meaning a body would change. */
+const GUARDED_NAMES = new Set([
+	...INTERPRETERS, ...PLAIN_WRAPPERS, "sudo", "doas", "env", "xargs", ":", ".", "source", "eval", "cd", "pushd", "popd",
+	"set", "shopt", "printf", "echo", "find", "wait", "enable", "alias", "unalias", "unset", "export", "declare", "typeset",
+	"local", "readonly", "read", "mapfile", "readarray", "getopts", "let", "trap", "test", "[", "true", "false", "pwd",
+	"type", "hash", "break", "continue", "return", "exit", "kill", "umask", "ulimit",
+]);
+/** Builtins that only steer control flow. */
+const CONTROL = new Set(["break", "continue", "return"]);
+/** Variables a loop may not bind, since the walker reads them itself. */
+const WALKER_VARS = new Set(["HOME", "PWD", "OLDPWD", "CDPATH"]);
+const MAX_LOOP_ITEMS = 16;
+/** Statements one parse may walk; nested literal loops multiply. */
+const WALK_BUDGET = 20_000;
 
 /** `command -v name` and `command -V name` only look names up. `command name` and `command -p name` run them. */
 export function commandLookup(args: readonly (string | null)[]): boolean {
@@ -116,7 +130,7 @@ export function resolveToolPath(raw: string, cwd: string, home: string): string 
 
 interface State {
 	cwd: string | null;
-	/** `set -e` is on: a failed cd ends the script, so later commands keep its cwd. */
+	/** errexit applies here: a failed cd ends the script, so later commands keep its cwd. Set once per call by callErrexit. */
 	errexit?: boolean;
 }
 // biome-ignore lint: AST nodes are loosely typed here on purpose.
@@ -132,6 +146,18 @@ class Walker {
 	private substProgs: string[] = [];
 	/** Variables an earlier statement set or exported. Later commands may see them in their environment. */
 	private envSet: string[] = [];
+	/** Loop variables bound to one item while the body is walked; null for an item whose words are not known. */
+	private vars = new Map<string, string | null>();
+	/** Functions declared at the top level, by name. A plain call walks the body instead of a program. */
+	private funcs = new Map<string, Node>();
+	/** Every body declared, kept after a redefinition, so hard-deny sees each one even if no call reached it. */
+	private bodies = new Map<Node, string>();
+	private called = new Set<Node>();
+	private calling = new Set<string>();
+	/** Count of cd, pushd and popd walked so far. A change inside a loop or branch makes its cwd uncertain. */
+	private cds = 0;
+	private depth = 0;
+	private budget = WALK_BUDGET;
 
 	constructor(private home: string) {}
 
@@ -145,6 +171,27 @@ class Walker {
 	}
 
 	stmt(s: Node, st: State): void {
+		if (--this.budget < 0) {
+			if (this.budget === -1) this.unknown.push("script too long to walk");
+			return;
+		}
+		this.depth++;
+		try {
+			this.stmtCmd(s, st);
+		} finally {
+			this.depth--;
+		}
+	}
+
+	private stmtCmd(s: Node, st: State): void {
+		if (s?.negated) {
+			// set -e does not apply under `!`.
+			const n: State = { cwd: st.cwd };
+			this.stmtCmd({ ...s, negated: false }, n);
+			// A failed cd under `!` does not end the script either, so the cwd after it is unknown.
+			if (n.cwd !== st.cwd) st.cwd = null;
+			return;
+		}
 		if (s?.background) this.backgrounds++;
 		const cmd = s?.cmd;
 		if (!cmd) return;
@@ -168,8 +215,24 @@ class Walker {
 			case "TimeClause":
 				if (cmd.stmt) this.stmt(cmd.stmt, st);
 				return;
+			case "IfClause":
+			case "ForClause":
+			case "WhileClause":
+			case "CaseClause": {
+				const start = this.commands.length;
+				if (cmd.type === "IfClause") this.ifClause(cmd, st);
+				else if (cmd.type === "ForClause") this.forClause(cmd, st);
+				else if (cmd.type === "WhileClause") this.repeat(st, (b) => this.stmts(cmd.do ?? [], { ...b, cwd: this.cond(cmd.cond, b) }));
+				else this.caseClause(cmd, st);
+				this.wrapSince(start, [], [], redirs);
+				return;
+			}
+			case "FuncDecl":
+				this.declare(cmd, s, redirs);
+				return;
 			case "DeclClause":
 				this.deepSubst(cmd, st);
+				if (this.exportsFunction(cmd)) this.unknown.push("function exported to child shells");
 				for (const a of cmd.args ?? []) {
 					// `export FOO` and `declare -a arr` give no value, so the environment keeps what it had.
 					if (!a.name?.value || a.naked) continue;
@@ -185,7 +248,6 @@ class Walker {
 				this.deepSubst(cmd, st);
 				return;
 			default:
-				if (cmd.type === "FuncDecl" && cmd.name?.value === "wait") this.waitShadowed = true;
 				this.unknown.push(`unsupported construct ${cmd.type}`);
 				// Still surface nested commands so hard-deny sees them; their cwd is unknown.
 				this.deepStmts(cmd, { cwd: null });
@@ -193,12 +255,145 @@ class Walker {
 		}
 	}
 
+	/** Walk a condition list, where set -e does not apply. Returns the cwd the list ends in. */
+	private cond(list: Node[] | undefined, st: State): string | null {
+		const c: State = { cwd: st.cwd };
+		this.stmts(list ?? [], c);
+		return c.cwd;
+	}
+
+	/** A body that runs zero or more times. A cd inside it moves later rounds, so it is walked again from an unknown cwd. */
+	private repeat(st: State, body: (b: State) => void): void {
+		const cds = this.cds;
+		body({ ...st });
+		if (this.cds === cds) return;
+		body({ ...st, cwd: null });
+		st.cwd = null;
+	}
+
+	private ifClause(cmd: Node, st: State): void {
+		const cds = this.cds;
+		const then: State = { ...st, cwd: this.cond(cmd.cond, st) };
+		const other: State = { ...st, cwd: this.cds === cds ? st.cwd : null };
+		this.stmts(cmd.then ?? [], then);
+		const e = cmd.else;
+		if (e?.cond?.length) this.ifClause(e, other);
+		else if (e) this.stmts(e.then ?? [], other);
+		st.cwd = then.cwd === other.cwd ? then.cwd : null;
+	}
+
+	private caseClause(cmd: Node, st: State): void {
+		this.deepSubst(cmd.word, st);
+		const items: Node[] = cmd.items ?? [];
+		this.deepSubst(items.map((i) => i.patterns), st);
+		const cds = this.cds;
+		const walk = (cwd: string | null) => {
+			for (const i of items) this.stmts(i.stmts ?? [], { ...st, cwd });
+		};
+		walk(st.cwd);
+		if (this.cds === cds) return;
+		// `;&` and `;;&` run the next branch from where this one left off.
+		if (items.some((i) => i.op !== 35)) walk(null);
+		st.cwd = null;
+	}
+
+	private forClause(cmd: Node, st: State): void {
+		const loop = cmd.loop;
+		const body: Node[] = cmd.do ?? [];
+		if (cmd.select || loop?.type !== "WordIter") {
+			if (cmd.select) this.unknown.push("select loop");
+			this.deepSubst(loop, st);
+			this.repeat(st, (b) => this.stmts(body, b));
+			return;
+		}
+		const name: string = loop.name?.value ?? "";
+		if (DANGEROUS_ENV.has(name) || WALKER_VARS.has(name)) this.unknown.push(`loop variable ${name}`);
+		const items = (loop.items ?? []).map((w: Node) => this.word(w, st));
+		// Bind only when nothing in the body can reassign the variable. Without `in`, the loop runs over "$@".
+		if (items.length === 0 || items.length > MAX_LOOP_ITEMS || this.funcs.size > 0 || mentions(body, name)) {
+			this.envSet.push(`${name}=${DYN}`);
+			this.repeat(st, (b) => this.stmts(body, b));
+			return;
+		}
+		const start = st.cwd;
+		const cds = this.cds;
+		for (const v of items) {
+			this.envSet.push(`${name}=${v ?? DYN}`);
+			this.vars.set(name, v === null ? null : loopValue(v));
+			this.stmts(body, { ...st, cwd: this.cds === cds ? start : null });
+		}
+		// A glob or substitution item runs several rounds, each from where the last one left off.
+		if (this.cds !== cds) {
+			this.vars.set(name, null);
+			this.stmts(body, { ...st, cwd: null });
+			st.cwd = null;
+		}
+		this.vars.delete(name);
+	}
+
+	private declare(cmd: Node, s: Node, redirs: Redirect[]): void {
+		const name: string = cmd.name?.value ?? "";
+		if (name === "wait") this.waitShadowed = true;
+		if (GUARDED_NAMES.has(name)) this.unknown.push(`function shadows ${name}`);
+		else if (this.depth > 1 || s.background || redirs.length) this.unknown.push(`function ${name} declared inside another command`);
+		this.funcs.set(name, cmd.body);
+		this.bodies.set(cmd.body, name);
+	}
+
+	/** `export -f`, `declare -fx`: a child shell would run the function where the walker sees the program. */
+	private exportsFunction(cmd: Node): boolean {
+		const flags = (cmd.args ?? [])
+			.filter((a: Node) => a.naked && !a.name)
+			.map((a: Node) => (a.value?.parts ?? []).map((p: Node) => p.value ?? "").join(""))
+			.join("");
+		return flags.includes("f") && (cmd.variant?.value === "export" || flags.includes("x"));
+	}
+
+	/** A plain call of a declared function runs its body in this shell, with the call's prefix and redirects. */
+	private callFunction(name: string, body: Node, redirs: Redirect[], assigns: string[], st: State): void {
+		if (this.calling.has(name)) {
+			this.unknown.push(`recursive function ${name}`);
+			return;
+		}
+		this.called.add(body);
+		this.calling.add(name);
+		const start = this.commands.length;
+		const cds = this.cds;
+		this.stmt(body, st);
+		this.calling.delete(name);
+		// A `return` after a cd may leave the shell anywhere.
+		if (this.cds !== cds) st.cwd = null;
+		this.wrapSince(start, [], assigns, redirs);
+	}
+
+	/** Bodies of declared functions no plain call reached, so hard-deny still sees them (`trap f EXIT`, `eval f`). */
+	uncalledBodies(): void {
+		for (const [body, name] of this.bodies) if (!this.called.has(body)) this.callFunction(name, body, [], [], { cwd: null });
+	}
+
+	/** Commands walked since start run under the outer wrappers, prefix and redirects. */
+	private wrapSince(start: number, via: string[], assigns: string[], redirs: Redirect[]): void {
+		const inner = this.commands.slice(start);
+		if (inner.length === 0 && redirs.some(isWriteRedirect)) this.unknown.push("write redirect with no command");
+		for (const c of inner) {
+			c.via = [...via, ...c.via];
+			c.assigns = [...assigns, ...c.assigns];
+			c.redirects = [...c.redirects, ...redirs];
+			if (redirs.some((r) => r.target === null && isWriteRedirect(r))) c.dynamic = true;
+		}
+	}
+
 	binary(cmd: Node, st: State): void {
 		const op = cmd.op;
 		if (op === 11) {
-			// &&: y runs only if x succeeded, so x's cwd change holds.
-			this.stmt(cmd.x, st);
+			// &&: y runs only if x succeeded, so x's cwd change holds. set -e does not apply to x.
+			const x: State = { cwd: st.cwd };
+			this.stmt(cmd.x, x);
+			const moved = x.cwd !== st.cwd;
+			st.cwd = x.cwd;
 			this.stmt(cmd.y, st);
+			// If x's cd failed, y was skipped and the script went on from the old dir.
+			if (moved) st.cwd = null;
 		} else if (op === 12) {
 			// ||: y runs when x failed; a cd in either side leaves the cwd ambiguous.
 			const a = { cwd: st.cwd };
@@ -260,8 +455,14 @@ class Walker {
 			this.unknown.push("dynamic program name");
 			return;
 		}
+		const fn = via.length === 0 && !dynamicIn ? this.funcs.get(first) : undefined;
+		if (fn) {
+			this.callFunction(first, fn, redirs, assigns, st);
+			return;
+		}
 		const program = path.posix.basename(first);
 		const rest = words.slice(1);
+		if (via.length === 0 && CONTROL.has(program) && redirs.length === 0 && assigns.length === 0) return;
 
 		// Wrappers: strip and analyse the wrapped command.
 		if (program === "sudo" || program === "doas" || program === "env" || (PLAIN_WRAPPERS.has(program) && !(program === "command" && commandLookup(rest))) || program === "xargs") {
@@ -313,17 +514,21 @@ class Walker {
 					return;
 				}
 				const start = this.commands.length;
+				// A child shell sees neither this shell's functions nor its unexported variables.
+				const [vars, funcs, bodies, called] = [this.vars, this.funcs, this.bodies, this.called];
+				this.vars = new Map();
+				this.funcs = new Map();
+				this.bodies = new Map();
+				this.called = new Set();
 				this.stmts(file.stmts ?? [], { cwd: st.cwd });
-				for (const c of this.commands.slice(start)) {
-					c.via = [...via, ...c.via];
-					c.assigns = [...assigns, ...c.assigns];
-					c.redirects = [...c.redirects, ...redirs];
-					if (redirs.some((r) => r.target === null && isWriteRedirect(r))) c.dynamic = true;
-				}
+				this.uncalledBodies();
+				[this.vars, this.funcs, this.bodies, this.called] = [vars, funcs, bodies, called];
+				this.wrapSince(start, via, assigns, redirs);
 				return;
 			}
 		}
 
+		if (program === "unset" && rest.some((w) => w === null || this.funcs.has(w))) this.unknown.push("unset of a function");
 		if (program === "eval" || program === "source" || program === ".") {
 			this.unknown.push(program);
 		}
@@ -361,8 +566,7 @@ class Walker {
 			}
 		}
 
-		if (program === "set" && rest.some((w, j) => (w !== null && /^-[a-zA-Z]*e/.test(w)) || (w === "-o" && rest[j + 1] === "errexit"))) st.errexit = true;
-
+		if (program === "cd" || program === "pushd" || program === "popd") this.cds++;
 		if (program === "cd" || program === "pushd") {
 			const target = rest.find((w) => w === null || !w.startsWith("-"));
 			if (rest.length === 0) st.cwd = this.home;
@@ -429,8 +633,13 @@ class Walker {
 				return out;
 			}
 			case "ParamExp": {
-				const simple = !p.exp && !p.slice && !p.repl && !p.length && !p.excl && !p.index && !p.nestedParam;
+				const simple = plainParam(p);
 				const name = p.param?.value;
+				if (simple && this.vars.has(name)) {
+					const v = this.vars.get(name) ?? null;
+					// Unquoted, the value is split and globbed again.
+					return v !== null && (quoted || /^[^\s*?[\]]+$/.test(v)) ? v : null;
+				}
 				if (simple && name === "HOME") return this.home;
 				if (simple && name === "PWD") return st.cwd;
 				return null;
@@ -497,6 +706,65 @@ class Walker {
 	}
 }
 
+/** `$x` or `${x}`, with no operator. */
+function plainParam(p: Node): boolean {
+	return !p.exp && !p.slice && !p.repl && !p.length && !p.excl && !p.index && !p.nestedParam;
+}
+
+/** Body names the variable other than as a plain `$name` read: an assignment, `read name`, `${name:=x}`, a nested loop. */
+function mentions(node: Node, name: string): boolean {
+	if (!node || typeof node !== "object") return false;
+	if (Array.isArray(node)) return node.some((n) => mentions(n, name));
+	if (node.type === "ParamExp" && plainParam(node) && node.param?.value === name) return false;
+	if (node.type === "FuncDecl") return true;
+	if (node.type === "Lit" && typeof node.value === "string" && new RegExp(`(^|[^A-Za-z0-9_])${name}($|[^A-Za-z0-9_])`).test(node.value)) return true;
+	return Object.entries(node).some(([k, v]) => k !== "type" && mentions(v, name));
+}
+
+/** Whether `set`'s words leave errexit on, read left to right as bash does. A word not known statically counts as off. */
+function setsErrexit(rest: (string | null)[]): boolean {
+	let on = false;
+	for (let j = 0; j < rest.length; j++) {
+		const w = rest[j];
+		if (w === null) return false;
+		if (w === "--" || w === "-" || !/^[-+]/.test(w)) break;
+		for (const f of w.slice(1)) {
+			if (f === "e") on = w[0] === "-";
+			else if (f === "o") {
+				const name = rest[++j];
+				if (name === null) return false;
+				if (name === "errexit") on = w[0] === "-";
+			}
+		}
+	}
+	return on;
+}
+
+/**
+ * errexit holds for the whole call only when its first statement is a plain `set` that turns it on and nothing else in
+ * the call (any depth) can change shell options. The walker never follows `set` itself.
+ */
+function callErrexit(text: string, stmts: Node[]): boolean {
+	const first = stmts[0];
+	const cmd = first?.cmd;
+	if (!cmd || cmd.type !== "CallExpr" || first.negated || first.background || first.redirs?.length || cmd.assigns?.length) return false;
+	const words = (cmd.args ?? []).map((w: Node) => ((w.parts ?? []).every((p: Node) => p.type === "Lit") ? (w.parts ?? []).map((p: Node) => p.value).join("") : null));
+	if (words[0] !== "set" || !setsErrexit(words.slice(1))) return false;
+	return (text.match(/\b(?:set|shopt)\b|SHELLOPTS|BASHOPTS/g) ?? []).length === 1;
+}
+
+/**
+ * What one round of `for x in <item>` binds x to, or null when unknown. Braces expand to several words. A glob item
+ * stands for each file it matches, so it is kept only after a literal prefix that no match can turn into an option
+ * or into `.`/`..`.
+ */
+function loopValue(v: string): string | null {
+	if (/[{}]/.test(v)) return null;
+	if (!/[*?[]/.test(v)) return v;
+	if (/^[-*?[]/.test(v) || /(^|\/)\.[^/]*[*?[]/.test(v)) return null;
+	return v;
+}
+
 export function isWriteRedirect(r: Redirect): boolean {
 	return r.op.startsWith(">") || r.op.startsWith("&>") || r.op === "<>";
 }
@@ -520,10 +788,18 @@ export function parseCommand(text: string, cwd: string, home: string): ParseResu
 	} catch (e) {
 		return { ok: false, commands: [], unknown: [`parse error: ${String(e).slice(0, 120)}`], shellFeeders: [], detached: false };
 	}
-	const w = new Walker(home);
-	w.stmts(file.stmts ?? [], { cwd });
-	// A bare `wait` as the last statement waits for jobs started at the top level, not those of a subshell or block.
 	const stmts: Node[] = file.stmts ?? [];
+	const walk = (errexit: boolean) => {
+		const w = new Walker(home);
+		w.stmts(stmts, { cwd, errexit });
+		w.uncalledBodies();
+		return w;
+	};
+	const errexit = callErrexit(text, stmts);
+	let w = walk(errexit);
+	// A `set` or `shopt` the text scan missed (`s'e't +e`) still shows as a program; then errexit is off everywhere.
+	if (errexit && w.commands.filter((c) => c.program === "set" || c.program === "shopt").length > 1) w = walk(false);
+	// A bare `wait` as the last statement waits for jobs started at the top level, not those of a subshell or block.
 	const last = stmts.at(-1);
 	const shadowed = w.waitShadowed || w.commands.some((c) => c.program === "enable" || c.program === "alias");
 	const waits = !shadowed && !last?.background && last?.cmd?.type === "CallExpr" && last.cmd.args?.length === 1 && last.cmd.args[0].parts?.length === 1 && last.cmd.args[0].parts[0].value === "wait";
