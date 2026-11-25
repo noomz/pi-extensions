@@ -414,6 +414,35 @@ describe("extension wiring", () => {
 		expect(await handlers.get("tool_call")?.(call(cmd, "p7"), mkCtx({ hasUI: true, rendered: [] }))).toBeUndefined();
 	});
 
+	test("scratch: a file the session wrote may be written again with no card, also after a rebuild", async () => {
+		const d = path.join(os.tmpdir(), `pi-guard-wrote-${process.pid}-${Date.now()}`);
+		try {
+			const noUi = mkCtx({ hasUI: false });
+			await handlers.get("session_start")?.({}, noUi);
+			const first = { path: `${d}/mine.txt`, content: "a" };
+			expect(await handlers.get("tool_call")?.({ toolName: "write", toolCallId: "w1", input: first }, noUi)).toBeUndefined();
+			fs.mkdirSync(d);
+			fs.writeFileSync(`${d}/mine.txt`, "a");
+			await handlers.get("tool_result")?.({ toolName: "write", toolCallId: "w1", input: first, content: [{ type: "text", text: "" }], isError: false }, noUi);
+			fs.writeFileSync(`${d}/theirs.txt`, "");
+			expect(await handlers.get("tool_call")?.(call(`echo b >> ${d}/mine.txt`, "w2"), noUi)).toBeUndefined();
+			expect(await handlers.get("tool_call")?.(call(`echo n > ${d}/new.txt`, "w2b"), noUi)).toBeUndefined();
+			expect(((await handlers.get("tool_call")?.(call(`echo b >> ${d}/theirs.txt`, "w3"), noUi)) as { block?: boolean })?.block).toBe(true);
+			const branch = [
+				{ type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "w1", name: "write", arguments: first }] } },
+				{ type: "message", message: { role: "toolResult", toolCallId: "w1", content: [{ type: "text", text: "" }], isError: false } },
+			];
+			const resumed = { ...mkCtx({ hasUI: false }), sessionManager: { getBranch: () => branch } };
+			await handlers.get("session_start")?.({}, resumed);
+			expect(await handlers.get("tool_call")?.(call(`echo c >> ${d}/mine.txt`, "w4"), resumed)).toBeUndefined();
+			const fresh = { ...mkCtx({ hasUI: false }), sessionManager: { getBranch: () => [] } };
+			await handlers.get("session_start")?.({}, fresh);
+			expect(((await handlers.get("tool_call")?.(call(`echo c >> ${d}/mine.txt`, "w5"), fresh)) as { block?: boolean })?.block).toBe(true);
+		} finally {
+			fs.rmSync(d, { recursive: true, force: true });
+		}
+	});
+
 	test("ask card: a key every 50 ms for 1 s answers nothing; only a key 400 ms after the last one answers", async () => {
 		const ctx = mkCtx({
 			hasUI: true,

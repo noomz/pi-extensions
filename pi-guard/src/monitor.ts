@@ -9,8 +9,8 @@
  * safety property, so a blocking monitor enforces it exactly, up to the
  * effect table's soundness.
  */
-import { egressHost, type Env, isSecretPath, pathArgs, tagsOf } from "./effects.ts";
-import type { ParseResult, SimpleCommand } from "./parse.ts";
+import { dataWrites, egressHost, type Env, isSecretPath, missingDirs, pathArgs, scratchPlace, tagsOf } from "./effects.ts";
+import { type ParseResult, parseCommand, resolveToolPath, type SimpleCommand } from "./parse.ts";
 import { tokens } from "./provenance.ts";
 
 /** Caps on the provenance word sets, so a long session stays cheap. */
@@ -23,6 +23,12 @@ export interface Observation {
 	parsed?: ParseResult;
 	/** For read/edit/write. */
 	path?: string;
+}
+
+/** What a gated call touches, from its tool input. */
+export function observationOf(tool: string, input: Record<string, unknown>, cwd: string, home: string): Observation {
+	if (tool === "bash") return { tool, parsed: parseCommand(String(input.command ?? ""), cwd, home) };
+	return { tool, path: typeof input.path === "string" ? (resolveToolPath(input.path, cwd, home) ?? undefined) : undefined };
 }
 
 function egresses(c: SimpleCommand, env: Env): boolean {
@@ -48,6 +54,9 @@ export class TraceMonitor {
 
 	/** Hosts the user let this tainted session send data to. */
 	private egress = new Set<string>();
+
+	/** Scratch dirs an allowed write will create, by toolCallId, until its result arrives. */
+	private dirsToMake = new Map<string, string[]>();
 
 	constructor(private env: Env) {}
 
@@ -110,6 +119,25 @@ export class TraceMonitor {
 			}
 		}
 		if (this.taint) this.taintStep = this.steps;
+	}
+
+	/** A gated call was allowed: note the scratch dirs its write will create, since they exist by the time it ran. */
+	noteAllowed(id: string, o: Observation): void {
+		const real = o.tool === "write" && o.path ? scratchPlace(o.path, this.env) : undefined;
+		const dirs = real === undefined ? [] : missingDirs(real).filter((d) => scratchPlace(d, this.env) !== undefined);
+		if (dirs.length > 0) this.dirsToMake.set(id, dirs);
+	}
+
+	/** A gated call finished: when it succeeded, remember the scratch files and dirs it made, so the session may write there with no card. */
+	noteWrote(id: string, o: Observation, ok: boolean): void {
+		const dirs = this.dirsToMake.get(id) ?? [];
+		this.dirsToMake.delete(id);
+		if (!ok) return;
+		const targets = o.tool === "bash" ? (o.parsed?.commands ?? []).flatMap((c) => dataWrites(c, this.env)) : (o.tool === "write" || o.tool === "edit") && o.path ? [o.path] : [];
+		for (const p of [...dirs, ...targets]) {
+			const real = scratchPlace(p, this.env);
+			if (real !== undefined) this.env.written?.add(real);
+		}
 	}
 
 	/** Calls since the taint (1 = the call right after it). */

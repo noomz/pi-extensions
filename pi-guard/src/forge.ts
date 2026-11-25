@@ -78,8 +78,8 @@ function onGithub(operand: string): boolean {
 
 const FETCH_FLAGS: Flags = { "-q": B, "--quiet": B, "-v": B, "--verbose": B, "-t": B, "--tags": B, "-n": B, "--no-tags": B, "--all": B, "--dry-run": B };
 const LS_REMOTE_FLAGS: Flags = { "-q": B, "--quiet": B, "-h": B, "--heads": B, "-b": B, "--branches": B, "-t": B, "--tags": B, "--refs": B, "--symref": B, "--exit-code": B };
-/** A configured remote's name, or a URL on https, ssh or git. No `<helper>::` (ext::, fd::) and no host that reads as an option. */
-const REMOTE = /^([A-Za-z0-9][\w.-]*|(https|ssh|git|git\+ssh|ssh\+git):\/\/([\w.~%-]+@)?[A-Za-z0-9][\w.-]*(:\d+)?(\/\S*)?|([\w.-]+@)?[A-Za-z0-9][\w.-]*:(?!\/\/)\S*)$/;
+/** A configured remote's name. A URL is only read from github.com (onGithub), so a fetch cannot carry data to a host the agent picks. */
+const REMOTE_NAME = /^[A-Za-z0-9][\w.-]*$/;
 /** A ref to fetch into FETCH_HEAD: no `:dst` (writes a local ref), no leading `+` (forces), no wildcard. */
 const FETCH_REF = /^[A-Za-z0-9][\w./-]*$/;
 const LS_PATTERN = /^[\w*][\w./*-]*$/;
@@ -91,7 +91,7 @@ function gitRemoteRead(args: string[]): boolean {
 	const ops = operandsOf(args.slice(1), fetch ? FETCH_FLAGS : LS_REMOTE_FLAGS);
 	if (!ops) return false;
 	const [remote, ...refs] = ops;
-	if (remote !== undefined && (remote.includes("::") || !REMOTE.test(remote))) return false;
+	if (remote !== undefined && !REMOTE_NAME.test(remote) && !onGithub(remote)) return false;
 	return refs.every((r) => (fetch ? FETCH_REF : LS_PATTERN).test(r));
 }
 

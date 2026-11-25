@@ -9,7 +9,7 @@ import { callKeepsEnv } from "./forge.ts";
 import type { Subject } from "./rules.ts";
 
 /** Stand-in for the remote home and cwd: `~/.ssh` stays a secret path, local paths never match. */
-export const REMOTE_ENV: Env = { root: "/remote-home", home: "/remote-home" };
+export const REMOTE_ENV: Env = { root: "/remote-home", home: "/remote-home", scratch: [] };
 
 /** Destination as typed: `host` or `user@host`. No ports, URLs or options. */
 const HOST = /^[A-Za-z0-9_][\w.-]*(@[A-Za-z0-9_][\w.-]*)?$/;

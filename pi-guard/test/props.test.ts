@@ -29,13 +29,18 @@ const short = (args: string[], letters: string) =>
 	args.some((a) => /^-[a-zA-Z]/.test(a) && !a.startsWith("--") && [...letters].some((ch) => a.slice(1).replace(/[^a-zA-Z].*$/, "").includes(ch)));
 const long = (args: string[], names: string[]) => args.some((a) => names.includes(a.split("=")[0]));
 
-/** Writes a file, runs another program, or changes system state, per the program's manual. */
+/** A data file under /tmp as written: absolute, no dot component (so no `..`, .git or .env). */
+const scratchData = (p: string | null | undefined) => p !== null && p !== undefined && /^\/tmp(\/[^./][^/]*)+$/.test(p);
+const GH_READ_VERBS = new Set(["view", "list", "checks", "diff", "status", "watch"]);
+const GH_WRITE_FLAGS = ["-X", "--method", "-f", "-F", "--field", "--raw-field", "--input", "-H", "--header"];
+
+/** Writes a file outside /tmp, runs another program, sends data to a host it names, or changes system state, per the program's manual. */
 function knownEffect(c: SimpleCommand): string | undefined {
 	const a = c.args;
 	const pos = a.filter((x) => !x.startsWith("-"));
 	if (c.via.some((v) => v === "sudo" || v === "doas") || c.program === "sudo" || c.program === "su") return "root";
-	if (WRITERS.has(c.program)) return "writer";
-	if (c.redirects.some((r) => /^(>|>>|>\||&>|&>>)$/.test(r.op) && r.target !== "/dev/null" && !r.target?.startsWith("&"))) return "redirect";
+	if (WRITERS.has(c.program) && !(c.program === "tee" && pos.every(scratchData))) return "writer";
+	if (c.redirects.some((r) => /^(>|>>|>\||&>|&>>)$/.test(r.op) && r.target !== "/dev/null" && !r.target?.startsWith("&") && !scratchData(r.target))) return "redirect";
 	switch (c.program) {
 		case "sort":
 			return short(a, "o") || long(a, ["--output", "--compress-program"]) ? "sort -o" : undefined;
@@ -52,6 +57,7 @@ function knownEffect(c: SimpleCommand): string | undefined {
 		case "ag":
 			return long(a, ["--pager"]) ? "ag --pager" : undefined;
 		case "git":
+			if ((pos[0] === "fetch" || pos[0] === "ls-remote") && pos.slice(1).some((x) => x.includes(":") && !x.startsWith("https://github.com/"))) return "git egress";
 			return long(a, ["--output", "--ext-diff", "--open-files-in-pager"]) || short(a, "O") || !["status", "log", "diff", "show", "grep", "fetch", "ls-remote"].includes(pos[0] ?? "") ? "git" : undefined;
 		case "date":
 			return short(a, "s") || long(a, ["--set"]) ? "date -s" : undefined;
@@ -59,6 +65,9 @@ function knownEffect(c: SimpleCommand): string | undefined {
 			return short(a, "C") || long(a, ["--compile"]) ? "file -C" : undefined;
 		case "less":
 			return short(a, "oO") || long(a, ["--log-file", "--LOG-FILE"]) ? "less -o" : undefined;
+		case "gh":
+			if (pos[0] === "api") return long(a, GH_WRITE_FLAGS) || a.some((x) => GH_WRITE_FLAGS.includes(x)) || pos.slice(1).some((x) => x.includes("://") || x.startsWith("//")) ? "gh api write" : undefined;
+			return GH_READ_VERBS.has(pos[1] ?? "") && pos.slice(2).every((x) => !x.includes("://") || x.startsWith("https://github.com/")) ? undefined : "gh write";
 		case "curl":
 		case "pnpm":
 		case "node":
@@ -130,7 +139,7 @@ describe("properties", () => {
 		);
 	}, TIMEOUT);
 
-	test("built-in allow: no command writes (a fetch only updates the project's remote-tracking refs), runs a program, needs root or reads private data", () => {
+	test("built-in allow: no command writes outside /tmp (a fetch only updates the project's remote-tracking refs), runs a program, needs root or reads private data", () => {
 		fc.assert(
 			fc.property(command, (cmd) => {
 				const d = decide(cmd);

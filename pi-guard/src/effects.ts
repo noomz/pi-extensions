@@ -3,6 +3,8 @@
  * risk tags it carries. Sound only over this table; unknown programs get no
  * special tags beyond what their arguments and redirects show.
  */
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { commandLookup, DYN, isWriteRedirect, resolveIn, type SimpleCommand } from "./parse.ts";
 
@@ -10,6 +12,10 @@ export interface Env {
 	/** Project root (absolute, no trailing slash). */
 	root: string;
 	home: string;
+	/** Scratch dirs as real paths. Unset means /tmp and $TMPDIR here; a remote host has none. */
+	scratch?: string[];
+	/** Real paths of scratch files this session wrote, added by the trace monitor after each write ran. */
+	written?: Set<string>;
 }
 
 export type Tag =
@@ -22,10 +28,96 @@ export type Tag =
 	| "inline-code" // interpreter with code in an argument (python -c, node -e)
 	| "remote-exec" // runs a command on another machine or in a container (ssh host cmd, docker exec)
 	| "destructive" // rm -r, git reset --hard, git clean -f ...
+	| "scratch-write" // reads like "readonly", but writes data files in a scratch dir (output redirects, tee)
 	| "readonly"; // provably read-only and in-project
 
 export function within(p: string, root: string): boolean {
 	return p === root || p.startsWith(root.endsWith("/") ? root : `${root}/`);
+}
+
+/**
+ * p as the file system resolves it: the real path of its deepest existing ancestor (links followed, APFS case
+ * folded), then the rest as written. Null when a component is a dangling link or cannot be read, since writing
+ * through a dangling link creates its target.
+ */
+export function physical(p: string): string | null {
+	const tail: string[] = [];
+	for (let head = p; ; head = path.posix.dirname(head)) {
+		try {
+			return path.posix.join(fs.realpathSync.native(head), ...tail);
+		} catch (e) {
+			if ((e as NodeJS.ErrnoException).code !== "ENOENT" || head === "/") return null;
+			if (fs.lstatSync(head, { throwIfNoEntry: false })) return null;
+			tail.unshift(path.posix.basename(head));
+		}
+	}
+}
+
+/** Real paths of /tmp and $TMPDIR, read once: both exist for the life of the process. */
+let localScratch: string[] | undefined;
+/** Real paths of project roots, read once per root. */
+const projectReal = new Map<string, string | null>();
+
+/** The scratch dirs as real paths. A dir at or above home is never scratch. */
+export function scratchRoots(env: Env): string[] {
+	if (env.scratch) return env.scratch;
+	localScratch ??= [...new Set(["/tmp", os.tmpdir()].map(physical).filter((d): d is string => d !== null))];
+	return localScratch.filter((d) => !within(env.home, d));
+}
+
+/** The scratch root holding p, by its real path, when p is outside the project. */
+function scratchRootOf(p: string, real: string, env: Env): string | undefined {
+	if (within(p, env.root)) return undefined;
+	if (!projectReal.has(env.root)) projectReal.set(env.root, physical(env.root));
+	const project = projectReal.get(env.root) ?? null;
+	if (project !== null && within(real, project)) return undefined;
+	return scratchRoots(env).find((r) => within(real, r));
+}
+
+/** p is physically in a scratch dir outside the project, or is a dangling link we cannot place. */
+export function underScratch(p: string, env: Env): boolean {
+	if (within(p, env.root)) return false;
+	const real = physical(p);
+	return real === null || scratchRootOf(p, real, env) !== undefined;
+}
+
+/** Spellings of the scratch dirs: a write must name one before its real path is read, so a link from elsewhere into scratch still asks. */
+const SCRATCH_SPELLINGS = ["/tmp", "/private/tmp", os.tmpdir(), `/private${os.tmpdir()}`];
+
+/**
+ * p is a place in a scratch dir where data may land: spelled under one and physically below a scratch root and outside
+ * the project, not a secret, not a file hard-linked elsewhere, and with no dot component below the root (.git, .husky,
+ * .envrc: files a tool there reads as config or runs). Returns its real path.
+ */
+export function scratchPlace(p: string, env: Env): string | undefined {
+	if (within(p, env.root) || !SCRATCH_SPELLINGS.some((d) => within(p.toLowerCase(), d.toLowerCase()))) return undefined;
+	const real = physical(p);
+	const root = real === null ? undefined : scratchRootOf(p, real, env);
+	if (real === null || root === undefined || real === root || isSecretPath(real)) return undefined;
+	if (real.slice(root.length).split("/").some((part) => part.startsWith("."))) return undefined;
+	const st = fs.statSync(real, { throwIfNoEntry: false });
+	return st?.isFile() && st.nlink > 1 ? undefined : real;
+}
+
+/** The dirs above real that do not exist yet, outermost first: what a write that makes its parent dirs creates. */
+export function missingDirs(real: string): string[] {
+	const out: string[] = [];
+	for (let d = path.posix.dirname(real); !fs.lstatSync(d, { throwIfNoEntry: false }); d = path.posix.dirname(d)) out.unshift(d);
+	return out;
+}
+
+/**
+ * A write to p needs no card: a scratch place this session wrote, or a new file whose dir is a scratch root or one this
+ * session made. makesDirs: the write creates missing parent dirs (pi's write tool), so the deepest existing one counts.
+ * Any other file or dir in scratch may be another program's (a SQLite -wal, the V8 code cache, an agent's task output).
+ */
+export function scratchFile(p: string, env: Env, makesDirs = false): boolean {
+	const real = scratchPlace(p, env);
+	if (real === undefined) return false;
+	if (fs.lstatSync(real, { throwIfNoEntry: false })) return env.written?.has(real) === true;
+	const dir = path.posix.dirname((makesDirs ? missingDirs(real)[0] : undefined) ?? real);
+	if (fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory() !== true) return false;
+	return scratchRoots(env).includes(dir) || env.written?.has(dir) === true;
 }
 
 const SECRET_BASENAME = [
@@ -272,16 +364,49 @@ export function tagsOf(c: SimpleCommand, env: Env): Set<Tag> {
 	if (c.program === "shred" || c.program === "truncate" || c.program === "dd") tags.add("destructive");
 
 	const writes = writeTargets(c, env);
-	if (writes.some((p) => p === null || !within(p, env.root))) tags.add("write-outside");
+	const scratch = dataWrites(c, env).filter((p) => scratchFile(p, env));
+	if (writes.some((p) => p === null || (!within(p, env.root) && !scratch.includes(p)))) tags.add("write-outside");
 
 	const isReadonlyProgram = readonlyProgram(c);
 	if (c.program === "git" && sub === "remote" && flags.includes("-v") && pos.length === 1) tags.delete("net");
 	const inProject = c.cwd !== null && within(c.cwd, env.root) && paths.every((p) => p !== null && within(p, env.root));
 	const readableOutside = c.cwd !== null && [c.cwd, ...paths].every((p) => p !== null && (within(p, env.root) || openPath(p, env))) && !recursiveContent(c);
-	if (isReadonlyProgram && !c.dynamic && writes.length === 0 && (inProject || readableOutside) && !tags.has("secret-read") && c.via.length === 0 && envKeepsReadonly(c)) {
-		tags.add("readonly");
-	}
+	// A git dir in scratch may hold config the agent wrote there (core.fsmonitor runs a program on `git status`).
+	const gitInScratch = c.program === "git" && gitDirs(c, env).some((p) => p === null || underScratch(p, env));
+	const quiet = !c.dynamic && (inProject || readableOutside) && !tags.has("secret-read") && c.via.length === 0 && envKeepsReadonly(c) && !gitInScratch;
+	if (quiet && isReadonlyProgram && writes.length === 0) tags.add("readonly");
+	else if (quiet && (isReadonlyProgram || plainTee(c)) && writes.length > 0 && writes.every((p) => p !== null && scratch.includes(p))) tags.add("scratch-write");
 	return tags;
+}
+
+/** The dirs git finds its repo and config from: the cwd and the values of -C, --git-dir and --work-tree. */
+function gitDirs(c: SimpleCommand, env: Env): (string | null)[] {
+	const out = [c.cwd];
+	const g = gitGlobals(c);
+	g.forEach((a, i) => {
+		const eq = /^--(git-dir|work-tree)=(.*)$/.exec(a);
+		if (eq) out.push(resolveIn(c.cwd, eq[2], env.home));
+		else if (["-C", "--git-dir", "--work-tree"].includes(a) && g[i + 1] !== undefined) out.push(resolveIn(c.cwd, g[i + 1], env.home));
+	});
+	return out;
+}
+
+/** A path written as absolute with no `..`: the parser resolves `..` by spelling, the kernel through links. */
+const spelledAbsolute = (w: string) => w.startsWith("/") && !w.split("/").includes("..");
+
+/**
+ * Data writes a scratch dir may take with no card: output redirects and tee's files, spelled absolute. Other writers
+ * can plant a link or mark a file to run (ln, cp, chmod, install), so their writes stay outside the project.
+ */
+export function dataWrites(c: SimpleCommand, env: Env): string[] {
+	const out: (string | null)[] = c.redirects.filter((r) => isWriteRedirect(r) && r.word !== undefined && spelledAbsolute(r.word)).map((r) => r.target);
+	if (c.program === "tee") out.push(...c.args.filter((a) => !a.startsWith("-") && spelledAbsolute(a)).map((a) => resolveIn(c.cwd, a, env.home)));
+	return out.filter((p): p is string => p !== null);
+}
+
+/** tee with only options that change how it writes, not where. */
+function plainTee(c: SimpleCommand): boolean {
+	return c.program === "tee" && standardProgram(c) && c.args.every((a) => !a.startsWith("-") || ["-a", "--append", "-i", "--ignore-interrupts"].includes(a));
 }
 
 /**

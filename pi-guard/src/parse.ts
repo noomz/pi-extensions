@@ -16,6 +16,8 @@ export interface Redirect {
 	op: string;
 	/** Resolved absolute path, `&N` for fd duplication, or null when unknown (heredoc, dynamic). */
 	target: string | null;
+	/** The target word as written, before cwd and `..` are resolved. */
+	word?: string;
 	/** Heredoc text, only when the delimiter is quoted (no expansion) and the body is literal. */
 	body?: string;
 }
@@ -449,7 +451,7 @@ class Walker {
 		if (op === "<<<") return { op, target: null };
 		if (v === null) return { op, target: null };
 		if ((op === ">&" || op === "<&") && /^([0-9]+|-)$/.test(v)) return { op, target: `&${v}` };
-		return { op, target: resolveIn(st.cwd, v, this.home) };
+		return { op, target: resolveIn(st.cwd, v, this.home), word: v };
 	}
 
 	/** Walk substitutions nested anywhere under node. */

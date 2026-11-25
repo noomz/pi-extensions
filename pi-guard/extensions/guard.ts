@@ -10,7 +10,7 @@ import type { Component, TuiMouseEvent, TuiMouseEventResult } from "@earendil-wo
 import { type GitInfo, redact } from "../src/context.ts";
 import { analyse, type ClassifyFn, type Decision, DEFAULT_THRESHOLDS, decide, decidePaused, GATED_TOOLS, type Thresholds } from "../src/decide.ts";
 import { type Env, tagsOf } from "../src/effects.ts";
-import { TraceMonitor } from "../src/monitor.ts";
+import { observationOf, TraceMonitor } from "../src/monitor.ts";
 import { defaultWhat, type OfferPlan, planOffers, type Where } from "../src/offers.ts";
 import { describe, parseRule, type Rule } from "../src/rules.ts";
 import { LOG_TYPE, logEntries, logEntry, statsText, type UserChoice, userChoice } from "../src/log.ts";
@@ -273,6 +273,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					mon.observe({ tool: "bash", parsed: parseCommand(call.input.command, ctx.cwd, e.home) });
 				} else mon.observe({ tool: call.name });
 				mon.noteKnown(JSON.stringify(call.input));
+				if (GATED_TOOLS.has(call.name)) mon.noteWrote(m.toolCallId, observationOf(call.name, call.input, ctx.cwd, e.home), !m.isError);
 				observeResult(st, mon, e, ctx.cwd, call.name, call.input, text);
 			}
 		}
@@ -280,7 +281,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 
 	function setup(ctx: ExtensionContext): { store: RuleStore; monitor: TraceMonitor; env: Env } {
 		if (!store || !monitor || !env || env.root !== ctx.cwd) {
-			env = { root: ctx.cwd, home };
+			env = { root: ctx.cwd, home, written: new Set() };
 			store = new RuleStore({
 				env,
 				globalDir: path.join(home, ".pi", "agent", "pi-guard"),
@@ -419,6 +420,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	pi.on("tool_result", async (event, ctx) => {
 		if (!ran.delete(event.toolCallId)) return undefined;
 		const { store: st, monitor: mon, env: e } = setup(ctx);
+		if (GATED_TOOLS.has(event.toolName)) mon.noteWrote(event.toolCallId, observationOf(event.toolName, event.input, ctx.cwd, e.home), !event.isError);
 		observeResult(st, mon, e, ctx.cwd, event.toolName, event.input, textOf(event.content), () => recentUserMessages(ctx, 50));
 		return undefined;
 	});
@@ -445,6 +447,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			result = await gate(event.toolName, event.toolCallId, input, label, log, ctx, st, mon, e);
 			if (!result) {
 				ran.add(event.toolCallId);
+				mon.noteAllowed(event.toolCallId, observationOf(event.toolName, input, ctx.cwd, e.home));
 				mon.noteKnown(JSON.stringify(input));
 			}
 			return result;
