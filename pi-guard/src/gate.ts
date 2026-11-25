@@ -4,7 +4,8 @@
  * its strictest subject's answer. Hard-deny, the monitor and saved deny rules run before any of this.
  */
 import type { Prepared } from "./decide.ts";
-import { type Env, isSecretPath, onlySetsDir, REMOTE_COPY, type Tag, tagsOf, within } from "./effects.ts";
+import { type Env, isSecretPath, onceOnly, onlySetsDir, sensitiveTags, type Tag, tagsOf, within } from "./effects.ts";
+import { forgeRead } from "./forge.ts";
 import { REMOTE_ENV } from "./remote.ts";
 import { matches, type Rule, type Subject } from "./rules.ts";
 
@@ -16,7 +17,7 @@ export interface Check {
 export interface Covered extends Check {
 	/** The saved allow rule that covers the subject. */
 	rule?: Rule;
-	/** Covered by the guard itself (read-only, or only sets the directory), not by a rule or a trusted host. */
+	/** Covered by the guard itself (read-only, a forge read, or only sets the directory), not by a rule or a trusted host. */
 	builtin: boolean;
 }
 
@@ -24,13 +25,6 @@ export interface Gate {
 	covered: Covered;
 	jevMayAllow: Check;
 	rememberable: Check;
-}
-
-/** Tags that keep a call outside the classifier envelope: Jev may never auto-allow them. */
-const SENSITIVE: Tag[] = ["net", "push", "publish", "privileged", "write-outside", "secret-read", "inline-code", "remote-exec"];
-
-export function sensitiveTags(tags: Set<Tag>): Tag[] {
-	return [...tags].filter((t) => SENSITIVE.includes(t));
 }
 
 export function gateOf(s: Subject, rules: Rule[], env: Env): Gate {
@@ -45,36 +39,26 @@ export function gateOf(s: Subject, rules: Rule[], env: Env): Gate {
 	}
 	const c = s.cmd;
 	const tags = tagsOf(c, s.host !== undefined ? REMOTE_ENV : env);
-	return { covered: coveredBash(s, tags, rules, env), jevMayAllow: jevBash(s, tags), rememberable: rememberableBash(s, tags) };
+	const once = onceOnly(c, tags);
+	return { covered: coveredBash(s, tags, rules, env), jevMayAllow: jevBash(s, tags), rememberable: once ? { ok: false, why: once } : { ok: true, why: "a rule may cover it" } };
 }
 
 function coveredBash(s: Subject & { tool: "bash" }, tags: Set<Tag>, rules: Rule[], env: Env): Covered {
 	if (!s.host && onlySetsDir(s.cmd)) return { ok: true, why: "only sets the directory", builtin: true };
 	if (!s.host && tags.has("readonly")) return { ok: true, why: "read-only", builtin: true };
+	if (!s.host && forgeRead(s.cmd, s.envFixed === true, tags, env)) return { ok: true, why: "reads from the forge", builtin: true };
 	if (s.host && onlySetsDir(s.cmd) && rules.some((r) => r.effect === "allow" && r.host === s.host)) return { ok: true, why: `cd on ${s.host}, which has a rule`, builtin: false };
 	const rule = rules.find((r) => r.effect === "allow" && matches(r, s, env));
 	return rule ? { ok: true, why: "covered by a saved rule", rule, builtin: false } : { ok: false, why: "no rule covers it", builtin: false };
 }
 
-/** A command on another host is judged by the local command that carries it (ssh: remote-exec), never by itself. */
 function jevBash(s: Subject & { tool: "bash" }, tags: Set<Tag>): Check {
 	const c = s.cmd;
-	if (s.host) return { ok: false, why: `runs on ${s.host}` };
 	if (c.dynamic) return { ok: false, why: `${c.program} has dynamic arguments` };
 	if (c.cwd === null) return { ok: false, why: `${c.program} runs in an unknown directory` };
 	const sens = sensitiveTags(tags);
 	if (sens.length) return { ok: false, why: `${c.program}: ${sens.join(", ")}` };
 	return { ok: true, why: "resolved, in a known directory, no sensitive effect" };
-}
-
-/**
- * Remote commands are arbitrary code elsewhere; remote copies read or write paths on another machine that no
- * local path glob can confine. Neither may be covered by a saved rule (Allow once only).
- */
-function rememberableBash(s: Subject & { tool: "bash" }, tags: Set<Tag>): Check {
-	if (tags.has("remote-exec")) return { ok: false, why: "runs a command on another machine" };
-	if (REMOTE_COPY.has(s.cmd.program) && tags.has("net")) return { ok: false, why: "copies files to or from another machine" };
-	return { ok: true, why: "a rule may cover it" };
 }
 
 /**

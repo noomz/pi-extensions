@@ -125,7 +125,7 @@ export function defaultWhat(plan: OfferPlan, where: Where): What | undefined {
 export function coversText(text: string, rules: Rule[], cwd: string, env: Env): boolean {
 	const parsed = parseCommand(text, cwd, env.home);
 	if (!parsed.ok || parsed.commands.length === 0) return false;
-	return bashSubjects(parsed).subjects.every((s) => gateOf(s, rules, env).covered.ok);
+	return bashSubjects(parsed, text).subjects.every((s) => gateOf(s, rules, env).covered.ok);
 }
 
 /** Example calls for the Remember step, split by whether the new rule would cover them. */

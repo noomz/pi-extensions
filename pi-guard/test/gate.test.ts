@@ -32,7 +32,7 @@ describe("a call takes its strictest subject's gate", () => {
 		expect(offers.uncovered.map((s) => s.tool === "bash" && s.cmd.args.join(" "))).toEqual(["build"]);
 	});
 
-	test("every command covered by a rule or read-only is allowed by rule, all read-only by builtin", () => {
+	test("a call is allowed by rule when a saved rule covers any of its commands, and by builtin when every command only reads", () => {
 		expect(run("ls && pnpm test", [rule("pnpm test")]).d.stage).toBe("rule");
 		expect(run("ls && cat README.md").d.stage).toBe("builtin");
 	});

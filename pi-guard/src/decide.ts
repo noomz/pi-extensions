@@ -115,7 +115,7 @@ export function prepare(call: Call, deps: Pick<DecideDeps, "env" | "cwd">): Prep
 	if (call.tool === "bash") {
 		const command = typeof call.input.command === "string" ? call.input.command : "";
 		const parsed = parseCommand(command, deps.cwd, deps.env.home);
-		return { parsed, ...bashSubjects(parsed) };
+		return { parsed, ...bashSubjects(parsed, command) };
 	}
 	const raw = typeof call.input.path === "string" ? call.input.path : "";
 	const p = resolveToolPath(raw, deps.cwd, deps.env.home);

@@ -26,6 +26,7 @@ import fc from "fast-check";
 import { analyse, type Call, prepare } from "../src/decide.ts";
 import { flagHits, onlySetsDir, positional, tagsOf, within } from "../src/effects.ts";
 import { checkS3, dangerFlags, hardDenyBash, hardDenyFile } from "../src/harddeny.ts";
+import { forgeRead } from "../src/forge.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 import { DYN, parseCommand, SHELLS } from "../src/parse.ts";
 import { risky, traceableArgs } from "../src/provenance.ts";
@@ -366,7 +367,7 @@ test("analyse() reaches the verdict Decide.Decide gives for the same facts", () 
 			const q: ModelReq = {
 				subjects: subjects.map((s) => ({
 					f: features(s, env),
-					builtin: s.tool === "bash" && !s.host && (onlySetsDir(s.cmd) || tagsOf(s.cmd, env).has("readonly")),
+					builtin: s.tool === "bash" && !s.host && (onlySetsDir(s.cmd) || tagsOf(s.cmd, env).has("readonly") || forgeRead(s.cmd, s.envFixed === true, tagsOf(s.cmd, env), env)),
 					onlySetsDir: s.tool === "bash" && onlySetsDir(s.cmd),
 				})),
 				unresolved,

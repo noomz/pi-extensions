@@ -52,7 +52,7 @@ function knownEffect(c: SimpleCommand): string | undefined {
 		case "ag":
 			return long(a, ["--pager"]) ? "ag --pager" : undefined;
 		case "git":
-			return long(a, ["--output", "--ext-diff", "--open-files-in-pager"]) || short(a, "O") || !["status", "log", "diff", "show", "grep"].includes(pos[0] ?? "") ? "git" : undefined;
+			return long(a, ["--output", "--ext-diff", "--open-files-in-pager"]) || short(a, "O") || !["status", "log", "diff", "show", "grep", "fetch", "ls-remote"].includes(pos[0] ?? "") ? "git" : undefined;
 		case "date":
 			return short(a, "s") || long(a, ["--set"]) ? "date -s" : undefined;
 		case "file":
@@ -130,7 +130,7 @@ describe("properties", () => {
 		);
 	}, TIMEOUT);
 
-	test("read-only built-in allow: no command writes, runs a program, needs root or reads private data", () => {
+	test("built-in allow: no command writes (a fetch only updates the project's remote-tracking refs), runs a program, needs root or reads private data", () => {
 		fc.assert(
 			fc.property(command, (cmd) => {
 				const d = decide(cmd);

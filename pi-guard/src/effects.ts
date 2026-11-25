@@ -366,6 +366,11 @@ function envSafe(assign: string, prefix: boolean): boolean {
 	return !ENV_HOOK.test(name) && (!prefix || ENV_DISPLAY.test(name));
 }
 
+/** A display setting (locale, colour, width, a quiet pager), the only kind a call that sends credentials may carry. */
+export function envDisplayOnly(assign: string): boolean {
+	return !assign.includes(DYN) && (QUIET_PAGER.test(assign) || ENV_DISPLAY.test(assign.slice(0, assign.indexOf("="))));
+}
+
 /** The command's environment cannot change what it runs or reads. */
 export function envKeepsReadonly(c: SimpleCommand): boolean {
 	return c.assigns.every((a) => envSafe(a, true)) && c.envSet.every((a) => envSafe(a, false));
@@ -414,6 +419,23 @@ export function onlySetsDir(c: SimpleCommand): boolean {
 // ---------------------------------------------------------------------------
 
 export const REMOTE_COPY = new Set(["scp", "sftp", "rsync"]);
+
+/**
+ * Why no saved rule may cover the command, or undefined when one may. Remote commands are arbitrary code
+ * elsewhere; remote copies read or write paths on another machine that no local path glob can confine.
+ */
+export function onceOnly(c: SimpleCommand, tags: Set<Tag>): string | undefined {
+	if (tags.has("remote-exec")) return "runs a command on another machine";
+	if (REMOTE_COPY.has(c.program) && tags.has("net")) return "copies files to or from another machine";
+	return undefined;
+}
+
+/** Tags that keep a call outside the classifier envelope: Jev may never auto-allow them. */
+const SENSITIVE: Tag[] = ["net", "push", "publish", "privileged", "write-outside", "secret-read", "inline-code", "remote-exec"];
+
+export function sensitiveTags(tags: Set<Tag>): Tag[] {
+	return [...tags].filter((t) => SENSITIVE.includes(t));
+}
 const SSH_VALUE_FLAGS = new Set("BbcDEeFIiJLlmOoPpQRSWw");
 /** ssh -o options that run a command (locally or remotely). */
 const SSH_CODE_OPTION = /^\s*(ProxyCommand|LocalCommand|RemoteCommand|KnownHostsCommand|Match|PermitLocalCommand)\b/i;
