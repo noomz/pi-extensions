@@ -32,7 +32,7 @@ The free booleans make each check hold for every combination of effect facts, in
 - `argv: []` is truthy, so a rule with it never matches an edit or write.
 - A `readonly` (trust host) rule never matches an edit or write.
 - An allow rule never matches a `git push` with a `+ref` (force) or `:ref` (delete) refspec.
-- A `readonly` rule matches only on its host, only remote read-only commands, and only as an allow rule.
+- A `readonly` rule matches only on its host, only remote read-only commands, and only as an allow rule. `remoteRO` is free except for what `remoteReadonly()` guarantees: the program and first positional fit `READONLY_SHAPE` (src/effects.ts), no positional is unresolved, the subcommand is not ambiguous, and there is no network. `readonlyProgram()` checks the shape first, so the encoding cannot drift from it unnoticed: a read-only command outside the shape fails the faithfulness check.
 - `flagHits` (getopt's reading): a short cluster such as `-rf` or `-r9` is denied when it holds a denied letter, and a long flag is denied when it is a prefix of three or more characters of a denied long flag (`--recur` for `--recursive`).
 
 Globs become Z3 regexes with the semantics of `globRe()`. `*` and `?` stay within one path segment, `**` crosses segments, and a trailing `/**` also matches the directory itself.
@@ -53,7 +53,7 @@ The surveys and a review found six holes. Holes 1–3 are in `contains` and were
 2. `globContains`: `dir/**` was taken to contain `dir*`, `dir?` and `dir**`, which also match the sibling `dirX`.
 3. `contains`: a rule with `tool: "*"` and `argv: []` was taken to contain an edit rule, although it matches no edit.
 4. `overlaps`: it compared the path globs of bash deny/ask rules, which `matches()` ignores, so `conflicts()` missed clashes.
-5. `overlaps`: it treated `trust <host>` as "no args", so a deny rule for a read-only command on that host was not reported as a conflict.
+5. `overlaps`: it treated `trust <host>` as "no args", so a deny rule for a read-only command on that host was not reported as a conflict. The fix first went the other way and reported every deny/ask rule as a conflict with `trust <host>`; since 2026-11-25 `overlaps` asks `readonlyPossible()` whether the rule's command can be read-only, so `deny rm` or `deny git push` no longer clash with a trusted host.
 6. `overlaps`: it rejected edit rules with different hosts, but `matches()` ignores the host of an edit. Found in review; the generator then gained edit/write rules, which it had produced in about 2% of draws.
 
 ## Run

@@ -6,8 +6,9 @@
  * the effect table (net, privileged, onceOnly, protected writes, remote
  * read-only, dynamic, ambiguous subcommand) are free booleans, so a check
  * holds for every combination of them, including ones no parsed command has.
+ * Remote read-only is constrained only by what remoteReadonly() guarantees.
  */
-import { ambiguousSubcommand, flagsOf, pathArgs, positional, tagsOf, writeTargets, type Env } from "../../src/effects.ts";
+import { ambiguousSubcommand, flagsOf, pathArgs, positional, READONLY_SHAPE, tagsOf, writeTargets, type Env } from "../../src/effects.ts";
 import { gateOf } from "../../src/gate.ts";
 import { protectedWrite } from "../../src/harddeny.ts";
 import { DYN } from "../../src/parse.ts";
@@ -220,8 +221,23 @@ export class Encoding {
 				? ["false"]
 				: [strict ? "(not pathProt)" : "true", r.pathGlob === undefined ? "true" : "(str.in_re path " + globRegex(r.pathGlob) + ")"];
 		const hostOk = r.host === undefined ? (strict ? "(not hasHost)" : "true") : "(and hasHost (= host " + lit(r.host) + "))";
-		const bash = r.readonly ? (strict ? [hostOk, "hasHost", "remoteRO"] : ["false"]) : this.bashBranch(r, strict, hostOk);
+		const bash = r.readonly ? (strict ? [hostOk, "hasHost", "remoteRO", ...this.readonlyCall()] : ["false"]) : this.bashBranch(r, strict, hostOk);
 		return { tool: toolOk, bash, file };
+	}
+
+	/** What remoteReadonly() implies about a call: READONLY_SHAPE, no unresolved positional, no ambiguous subcommand, no network. */
+	private readonlyCall(): string[] {
+		const { anyArgs, firstWord, only, none } = READONLY_SHAPE;
+		const isProgram = (ps: Iterable<string>) => or([...ps].map((p) => "(= program " + lit(p) + ")"));
+		const firstIn = (ws: string[]) => and(["(> plen 0)", or(ws.map((w) => "(= p0 " + lit(w) + ")"))]);
+		const shape = or([
+			isProgram(anyArgs),
+			...[...firstWord].map(([p, ws]) => and([isProgram([p]), firstIn(ws)])),
+			...[...only].map(([p, ws]) => and([isProgram([p]), "(= plen 1)", firstIn(ws)])),
+			and([isProgram(none), "(= plen 0)"]),
+		]);
+		const noDyn = and(range(this.b.pos).map((i) => "(=> (> plen " + i + ") (not (= p" + i + " " + lit(DYN) + ")))"));
+		return ["(not ambiguous)", "(not net)", noDyn, shape];
 	}
 
 	private bashBranch(r: Rule, strict: boolean, hostOk: string): string[] {

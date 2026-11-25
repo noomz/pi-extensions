@@ -238,6 +238,17 @@ group("holes the Z3 oracle found (test/z3.test.ts)", () => {
 		expect(conflicts([trust, deny])).toHaveLength(1);
 		expect(conflicts([trust, { ...deny, host: "other" }])).toHaveLength(0);
 	});
+
+	test("trusting a host conflicts only with deny rules a read-only command can hit", () => {
+		const trust = rule("trust mbp14");
+		for (const text of ["deny rm", "deny git push", "deny git checkout", "deny npm install", "deny tart delete"]) {
+			expect([text, conflicts([trust, rule(text)])]).toEqual([text, []]);
+		}
+		for (const text of ["deny cat", "deny git log", "deny git", "deny node", "deny tart list", "deny git branch"]) {
+			expect([text, conflicts([trust, rule(text)])]).toEqual([text, [{ allow: trust, deny: rule(text) }]]);
+		}
+		expect(conflicts([trust, { effect: "ask", tool: "*" }])).toHaveLength(1);
+	});
 	test("edit rules clash whatever their host: matches() ignores the host of an edit", () => {
 		const allow: Rule = { effect: "allow", tool: "edit" };
 		const deny: Rule = { effect: "deny", tool: "edit", host: "mbp14" };

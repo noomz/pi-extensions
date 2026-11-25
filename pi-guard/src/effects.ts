@@ -105,6 +105,27 @@ const READONLY = new Set([
  */
 const VERSION_FLAGS = new Map([["swift", ["--version"]], ["node", ["--version"]], ["bun", ["--version"]], ["python3", ["--version", "-V"]], ["git", ["--version"]]]);
 const GIT_READONLY = new Set(["status", "diff", "log", "show", "rev-parse", "ls-files", "blame", "describe", "shortlog", "grep", "reflog"]);
+
+/**
+ * The positionals a read-only command can have, by program: any, a first word from a list (`only` = and
+ * nothing after it), or none. readonlyProgram() checks it first, so overlaps() and the Z3 encoding may
+ * rely on it to tell which deny rules a trusted host can clash with.
+ */
+export const READONLY_SHAPE = {
+	anyArgs: new Set([...READONLY, "find", "command"]),
+	firstWord: new Map([["git", [...GIT_READONLY]], ["tart", ["list"]]]),
+	only: new Map([["git", ["branch", "remote"]]]),
+	none: new Set(["hostname", ...VERSION_FLAGS.keys()]),
+};
+
+/** Could a read-only command run program (any when undefined) with positionals that start with argv? */
+export function readonlyPossible(program: string | undefined, argv: string[]): boolean {
+	if (program === undefined || READONLY_SHAPE.anyArgs.has(program)) return true;
+	const first = READONLY_SHAPE.firstWord.get(program) ?? [];
+	const only = READONLY_SHAPE.only.get(program) ?? [];
+	if (argv.length === 0) return first.length > 0 || only.length > 0 || READONLY_SHAPE.none.has(program);
+	return first.includes(argv[0]) || (argv.length === 1 && only.includes(argv[0]));
+}
 const INLINE_FLAGS: Record<string, string[]> = {
 	python: ["-c"], python3: ["-c"], node: ["-e", "--eval", "-p", "--print"], perl: ["-e", "-E"], ruby: ["-e"], php: ["-r"], deno: ["eval"], bun: ["-e", "--eval"],
 };
@@ -384,7 +405,7 @@ export function readonlyProgram(c: SimpleCommand): boolean {
 	const pos = positional(c);
 	const sub = pos[0] ?? "";
 	const flags = flagsOf(c);
-	if (writeOrExecFlag(c)) return false;
+	if (!readonlyPossible(c.program, pos) || writeOrExecFlag(c)) return false;
 	if (c.program === "uniq" && pos.length > 1) return false;
 	return (
 		(READONLY.has(c.program) && !(c.program === "find")) ||

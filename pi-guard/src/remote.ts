@@ -3,7 +3,7 @@
  * ran there. Only forms every login shell (sh, bash, zsh, fish) reads the same
  * way are expanded; anything else stays one opaque remote-exec call.
  */
-import { type Env, envKeepsReadonly, pathArgs, readonlyProgram, recursiveContent, standardProgram, tagsOf } from "./effects.ts";
+import { ambiguousSubcommand, type Env, envKeepsReadonly, pathArgs, readonlyProgram, recursiveContent, standardProgram, tagsOf } from "./effects.ts";
 import { sensitiveTags } from "./gate.ts";
 import { DYN, type ParseResult, parseCommand, type Redirect, type SimpleCommand } from "./parse.ts";
 import type { Subject } from "./rules.ts";
@@ -110,7 +110,8 @@ export function expandRemote(c: SimpleCommand): Remote | undefined {
 
 /** A command on a trusted host that only reads: no writes, redirects, wrappers, secrets or sensitive effects. */
 export function remoteReadonly(c: SimpleCommand): boolean {
-	if (c.dynamic || c.via.length || !envKeepsReadonly(c) || c.redirects.length) return false;
+	// overlaps() relies on an ambiguous subcommand never being read-only here.
+	if (c.dynamic || ambiguousSubcommand(c) || c.via.length || !envKeepsReadonly(c) || c.redirects.length) return false;
 	if (!readonlyProgram(c) || recursiveContent(c)) return false;
 	// Dot-files hold tokens and history (~/.config/gh, ~/.zsh_history); only the secret patterns would stop them otherwise.
 	if (c.args.some((a) => a.split(/[/=]/).some((part) => part.startsWith(".") && part !== "." && part !== ".."))) return false;

@@ -5,7 +5,7 @@
  * contains() and overlaps() against Z3; src/rules-z3.md explains how.
  */
 import path from "node:path";
-import { ambiguousSubcommand, type Env, flagHits, flagsOf, pathArgs, positional, tagsOf, within, writeTargets } from "./effects.ts";
+import { ambiguousSubcommand, type Env, flagHits, flagsOf, pathArgs, positional, readonlyPossible, tagsOf, within, writeTargets } from "./effects.ts";
 import { gateOf } from "./gate.ts";
 import { protectedWrite } from "./harddeny.ts";
 import { DYN, type SimpleCommand } from "./parse.ts";
@@ -229,8 +229,9 @@ export function overlaps(a: Rule, b: Rule): boolean {
 	// matches() ignores the host of an edit or write call, so two rules that can both match one never differ by host.
 	const files = (r: Rule) => r.tool !== "bash" && !(r.program || r.argv);
 	if (a.host !== b.host && !anyHost(a) && !anyHost(b) && !(files(a) && files(b))) return false;
-	// A trusted host covers any read-only command, whatever its program and args.
-	if (a.readonly || b.readonly) return true;
+	// A trusted host covers read-only commands only, so it meets a rule only where that rule's command can be read-only.
+	const other = a.readonly ? b : b.readonly ? a : undefined;
+	if (other) return !!other.readonly || readonlyPossible(other.program, other.argv ?? []);
 	if (a.program !== undefined && b.program !== undefined && a.program !== b.program) return false;
 	const aa = a.argv ?? [];
 	const ba = b.argv ?? [];

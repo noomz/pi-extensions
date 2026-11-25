@@ -59,6 +59,8 @@ async function solve(enc: Encoding, asserts: string[]): Promise<Model | null> {
 	const out = await run("(get-value (" + enc.vars().join(" ") + "))");
 	const m: Model = {};
 	for (const [, k, v] of out.matchAll(/\(([A-Za-z]\w*) ("(?:[^"]|"")*"|true|false|\(- \d+\)|\d+)\)/g)) m[k] = decode(v);
+	const missing = enc.vars().filter((v) => !(v in m));
+	if (missing.length) throw new Error("z3 model lacks " + missing.join(" ") + ":\n" + out);
 	return m;
 }
 
@@ -141,6 +143,7 @@ test("lit() round-trips quotes, backslashes and DYN through Z3", async () => {
 	for (const s of ['say "hi"', "a\\u{41}b", DYN, "-rf", "/p/src/**"]) {
 		const enc = new Encoding({ pos: 0, flags: 0, touched: 0 });
 		const m = await solve(enc, ["(= path " + lit(s) + ")"]);
+		expect([s, m === null ? "unsat" : "sat"]).toEqual([s, "sat"]);
 		expect(m?.path).toBe(s);
 	}
 });
@@ -155,6 +158,19 @@ const KNOWN: { name: string; a: Rule; b: Rule; overlap?: true }[] = [
 	{ name: "edit rules clash whatever their host", a: { effect: "allow", tool: "edit" }, b: { effect: "deny", tool: "edit", host: "mbp14" }, overlap: true },
 	{ name: "trust host vs deny on that host", a: { effect: "allow", tool: "bash", host: "mbp14", readonly: true }, b: { effect: "deny", tool: "bash", program: "git", argv: ["status"], host: "mbp14" }, overlap: true },
 ];
+
+test("a trusted host meets no deny rule for a command that is never read-only", async () => {
+	const trust: Rule = { effect: "allow", tool: "bash", host: "mbp14", readonly: true };
+	for (const d of [
+		{ effect: "deny", tool: "bash", program: "rm" },
+		{ effect: "deny", tool: "bash", program: "git", argv: ["push"] },
+		{ effect: "ask", tool: "bash", program: "git", argv: ["checkout"] },
+	] as Rule[]) {
+		const enc = boundsFor([trust, d]);
+		expect([d, await solve(enc, [enc.flagDomain(), enc.matches(trust), enc.matches(d)])]).toEqual([d, null]);
+		expect(overlaps(trust, d)).toBe(false);
+	}
+});
 
 test.each(KNOWN.map((k) => [k.name, k] as const))("known hole: %s (z3 finds it, TS answers soundly)", async (_, k) => {
 	const enc = boundsFor([k.a, k.b]);
