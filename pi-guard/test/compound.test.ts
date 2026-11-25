@@ -4,13 +4,13 @@ import { TraceMonitor } from "../src/monitor.ts";
 import { parseCommand } from "../src/parse.ts";
 import { parseRule, type Rule } from "../src/rules.ts";
 
-const env = { root: "/home/dev/proj", home: "/home/dev" };
-const verdict = (command: string, rules: Rule[] = []) => {
-	const a = analyse({ tool: "bash", input: { command } }, { env, cwd: env.root, rules, monitor: new TraceMonitor(env) });
+const env = { root: "/home/dev/proj", home: "/home/dev", cdpath: false };
+const verdict = (command: string, rules: Rule[] = [], e = env) => {
+	const a = analyse({ tool: "bash", input: { command } }, { env: e, cwd: e.root, rules, monitor: new TraceMonitor(e) });
 	const d = a.final ?? a.pending;
 	return `${d?.decision} ${d?.stage}`;
 };
-const p = (command: string) => parseCommand(command, env.root, env.home);
+const p = (command: string) => parseCommand(command, env.root, env);
 const of = (command: string, program: string) => p(command).commands.filter((c) => c.program === program);
 const rmInProject = parseRule("rm *", env, { pathGlob: `${env.root}/**` }).rule as Rule;
 const rmInBuild = parseRule("rm *", env, { pathGlob: `${env.root}/build/**` }).rule as Rule;
@@ -171,6 +171,61 @@ describe("functions", () => {
 			expect(verdict(cmd, [rmInBuild])).toBe("allow rule");
 		},
 	);
+
+	test.each([
+		"set -e; [[ -d build ]] && cd build; rm y",
+		"set -e; false && cd build; rm y",
+		"set -e; [ -d build ] && pushd build; rm y",
+		"set -e; cd build & rm y",
+		"set -e; cd build &\nrm y",
+		"CDPATH=/tmp cd build && rm y",
+		"export CDPATH=/tmp; cd build && rm y",
+		"declare CDPATH=/tmp; cd build && rm y",
+		"CDPATH=/tmp; cd build && rm y",
+		'declare CD"PATH=/tmp"; cd build && rm y',
+		"export $'CD\\x50ATH=/tmp'; cd build && rm y",
+		'v=x; export "$v"; cd build && rm y',
+		"export CDPA{T,}H=/tmp; cd build && rm y",
+		"declare -x CDPA{T,}H=/tmp; cd build && rm y",
+		"export CD{PATH,X}=/tmp; cd build && rm y",
+		'n=CD; declare -n r="${n}PATH"; r=/tmp; cd build && rm y',
+		"declare -n r=CD{X,PATH}; r=/tmp; cd build && rm y",
+		"f() { cd build && rm y; }; read -r CDPATH <<< /tmp; f",
+		"x=CDPATH=1; (( x )); cd build && rm y",
+		": ${CDPATH:=/tmp}; cd build && rm y",
+		"printf -v CDPATH /tmp; cd build && rm y",
+		"env CDPATH=/tmp bash -c 'cd build && rm y'",
+		"bash -c 'CDPATH=/tmp; cd build && rm y'",
+		"x=CDPATH=7; [[ -v a[x] ]]; cd build && rm y",
+		"a=1; x=CDPATH=7; test -v 'a[x]'; cd build && rm y",
+		"x=CDPATH=7; unset 'a[x]'; cd build && rm y",
+		"a[0]=1; x='a[CDPATH=7]'; : \"${!x}\"; cd build && rm y",
+		"echo hi {CDPATH}>/dev/null; cd build && rm y",
+		"env HOME=/tmp bash -c 'cd build && rm y'",
+	])("%s may run rm outside build", (cmd) => {
+		expect(verdict(cmd, [rmInBuild])).not.toBe("allow rule");
+	});
+
+	test.each(["set -e; cd build; rm y", "set -e; cd ./build && rm y", "cd build && rm y", "cd ./build && rm y", "X=1; cd build && rm y", "echo hi; cd build && rm y", "export CDPATH=/tmp; cd ./build && rm y"])(
+		"%s keeps rm in build",
+		(cmd) => {
+			expect(verdict(cmd, [rmInBuild])).toBe("allow rule");
+		},
+	);
+
+	test.each(["HOME=/tmp; cd ~/proj && rm y", "HOME=/tmp; cd && cd proj && rm y", "read HOME; cd ~/proj && rm y", "HOME=/tmp; builtin cd $HOME/proj && rm y", "echo hi {HOME}>/dev/null; cd ~/proj && rm y"])("%s may run rm outside the project", (cmd) => {
+		expect(verdict(cmd, [rmInProject])).not.toBe("allow rule");
+	});
+
+	test("a ~ target keeps the cwd when nothing before it can set HOME", () => {
+		expect(verdict("echo hi; cd ~/proj && rm y", [rmInProject])).toBe("allow rule");
+	});
+
+	test("an inherited CDPATH makes a relative cd target unknown", () => {
+		const inherited = { ...env, cdpath: true };
+		expect(verdict("cd build && rm y", [rmInBuild], inherited)).not.toBe("allow rule");
+		expect(verdict("cd ./build && rm y", [rmInBuild], inherited)).toBe("allow rule");
+	});
 
 	test("wrappers and nested shells run the program, not the function", () => {
 		expect(of("ls() { rm -rf build; }; command ls", "ls").map((c) => c.via)).toEqual([["command"]]);

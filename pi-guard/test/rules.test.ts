@@ -3,14 +3,14 @@ import { checkS3, hardDenyBash } from "../src/harddeny.ts";
 import { parseCommand } from "../src/parse.ts";
 import { conflicts, contains, describe, globContains, globMatch, matches, overlaps, parseRule, type Rule, type Subject } from "../src/rules.ts";
 
-const env = { root: "/home/dev/proj", home: "/home/dev" };
+const env = { root: "/home/dev/proj", home: "/home/dev", cdpath: false };
 const ROOT = env.root;
 const rule = (s: unknown, d: Partial<Rule> = { pathGlob: `${ROOT}/**` }) => {
 	const r = parseRule(s, env, d);
 	if (!r.rule) throw new Error(`no rule from ${JSON.stringify(s)}: ${r.warnings.join("; ")}`);
 	return r.rule;
 };
-const bash = (s: string, cwd = ROOT): Subject[] => parseCommand(s, cwd, env.home).commands.map((cmd) => ({ tool: "bash", cmd }));
+const bash = (s: string, cwd = ROOT): Subject[] => parseCommand(s, cwd, env).commands.map((cmd) => ({ tool: "bash", cmd }));
 const m = (r: Rule, s: string, cwd = ROOT) => bash(s, cwd).some((x) => matches(r, x, env));
 
 group("matches", () => {
@@ -186,7 +186,7 @@ group("holes the Z3 oracle found (test/z3.test.ts)", () => {
 	});
 
 	test("flags are read as getopt reads them: long-option prefixes and short clusters (found modelling U3)", () => {
-		const hd = (cmd: string) => hardDenyBash(cmd, parseCommand(cmd, ROOT, env.home), env);
+		const hd = (cmd: string) => hardDenyBash(cmd, parseCommand(cmd, ROOT, env), env);
 		for (const cmd of ["rm --recur -f /", "rm -r9 /", "chmod --rec 777 /", "git push --force-w origin main", "git push -4f origin main"]) expect([cmd, hd(cmd)]).toEqual([cmd, expect.any(String)]);
 		expect(hd("rm -f /tmp/x")).toBeUndefined();
 		const rm = checkS3(rule("rm *", {}), env).rule as Rule;

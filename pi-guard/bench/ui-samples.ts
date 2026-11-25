@@ -6,7 +6,7 @@ import { parseRule, type Rule } from "../src/rules.ts";
 import { type FsLike, RuleStore, type SavedRule } from "../src/store.ts";
 import { AskState, allowTag, buildAskModel, type PushDiff, RulesState, rulesRows, type ThemeLike } from "../src/ui.ts";
 
-export const env = { root: "/home/dev/proj", home: "/home/dev" };
+export const env = { root: "/home/dev/proj", home: "/home/dev", cdpath: false };
 const ROOT = env.root;
 export const NOW = new Date("2026-11-18T12:00:00Z");
 

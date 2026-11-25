@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { analyse } from "../src/decide.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 
-const env = { root: "/home/dev/proj", home: "/home/dev" };
+const env = { root: "/home/dev/proj", home: "/home/dev", cdpath: false };
 const verdict = (command: string) => {
 	const a = analyse({ tool: "bash", input: { command } }, { env, cwd: env.root, rules: [], monitor: new TraceMonitor(env) });
 	const d = a.final ?? a.pending;

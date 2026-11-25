@@ -10,6 +10,8 @@ export interface Env {
 	/** Project root (absolute, no trailing slash). */
 	root: string;
 	home: string;
+	/** The shell inherits a non-empty CDPATH, so a relative cd may land in another tree. */
+	cdpath: boolean;
 }
 
 export type Tag =

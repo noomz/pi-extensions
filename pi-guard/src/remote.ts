@@ -3,13 +3,13 @@
  * ran there. Only forms every login shell (sh, bash, zsh, fish) reads the same
  * way are expanded; anything else stays one opaque remote-exec call.
  */
-import { ambiguousSubcommand, type Env, envKeepsReadonly, pathArgs, readonlyProgram, recursiveContent, standardProgram, tagsOf } from "./effects.ts";
+import { ambiguousSubcommand, type Env, envKeepsReadonly, onlySetsDir, pathArgs, readonlyProgram, recursiveContent, standardProgram, tagsOf } from "./effects.ts";
 import { sensitiveTags } from "./gate.ts";
-import { DYN, type ParseResult, parseCommand, type Redirect, type SimpleCommand } from "./parse.ts";
+import { DYN, type ParseResult, parseCommand, type Redirect, searchesCdpath, type SimpleCommand } from "./parse.ts";
 import type { Subject } from "./rules.ts";
 
-/** Stand-in for the remote home and cwd: `~/.ssh` stays a secret path, local paths never match. */
-export const REMOTE_ENV: Env = { root: "/remote-home", home: "/remote-home" };
+/** Stand-in for the remote home and cwd: `~/.ssh` stays a secret path, local paths never match. The host's CDPATH is not known, so it counts as set. */
+export const REMOTE_ENV: Env = { root: "/remote-home", home: "/remote-home", cdpath: true };
 
 /** Destination as typed: `host` or `user@host`. No ports, URLs or options. */
 const HOST = /^[A-Za-z0-9_][\w.-]*(@[A-Za-z0-9_][\w.-]*)?$/;
@@ -103,13 +103,24 @@ export interface Remote extends RemoteScript {
 export function expandRemote(c: SimpleCommand): Remote | undefined {
 	const r = remoteScript(c);
 	if (!r) return undefined;
-	const parsed = parseCommand(r.script, REMOTE_ENV.root, REMOTE_ENV.home);
+	const parsed = parseCommand(r.script, REMOTE_ENV.root, REMOTE_ENV);
 	if (!parsed.ok || parsed.commands.length === 0) return undefined;
 	return { ...r, parsed };
 }
 
+/** A remote cd that only sets the dir and cannot follow the host's CDPATH, which may lead anywhere, private dirs included. */
+export function remoteSetsDir(c: SimpleCommand): boolean {
+	return onlySetsDir(c) && !followsCdpath(c);
+}
+
+function followsCdpath(c: SimpleCommand): boolean {
+	const target = c.args.find((a) => !a.startsWith("-"));
+	return (c.program === "cd" || c.program === "pushd") && target !== undefined && searchesCdpath(target);
+}
+
 /** A command on a trusted host that only reads: no writes, redirects, wrappers, secrets or sensitive effects. */
 export function remoteReadonly(c: SimpleCommand): boolean {
+	if (followsCdpath(c)) return false;
 	// overlaps() relies on an ambiguous subcommand never being read-only here.
 	if (c.dynamic || ambiguousSubcommand(c) || c.via.length || !envKeepsReadonly(c) || c.redirects.length) return false;
 	if (!readonlyProgram(c) || recursiveContent(c)) return false;

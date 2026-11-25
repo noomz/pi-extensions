@@ -6,13 +6,13 @@ import { parseCommand } from "../src/parse.ts";
 import { bashSubjects } from "../src/remote.ts";
 import { parseRule, type Rule } from "../src/rules.ts";
 
-const env = { root: "/home/dev/proj", home: "/home/dev" };
+const env = { root: "/home/dev/proj", home: "/home/dev", cdpath: false };
 const rule = (text: string, effect: Rule["effect"] = "allow") => ({ ...(parseRule(text, env).rule as Rule), effect });
 
 function run(command: string, rules: Rule[] = []) {
 	const a = analyse({ tool: "bash", input: { command } }, { env, cwd: env.root, rules, monitor: new TraceMonitor(env) });
 	const d = (a.final ?? a.pending) as NonNullable<typeof a.final>;
-	const parsed = parseCommand(command, env.root, env.home);
+	const parsed = parseCommand(command, env.root, env);
 	const offers = planOffers(bashSubjects(parsed).subjects, parsed, rules, env, true);
 	return { d, offers };
 }

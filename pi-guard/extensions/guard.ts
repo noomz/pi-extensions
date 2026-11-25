@@ -270,7 +270,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				if (!call || (m.isError && blockedText(text))) continue;
 				if (call.name === "read" && typeof call.input.path === "string") mon.observe({ tool: "read", path: resolveToolPath(call.input.path, ctx.cwd, e.home) ?? undefined });
 				else if (call.name === "bash" && typeof call.input.command === "string") {
-					mon.observe({ tool: "bash", parsed: parseCommand(call.input.command, ctx.cwd, e.home) });
+					mon.observe({ tool: "bash", parsed: parseCommand(call.input.command, ctx.cwd, e) });
 				} else mon.observe({ tool: call.name });
 				mon.noteKnown(JSON.stringify(call.input));
 				observeResult(st, mon, e, ctx.cwd, call.name, call.input, text);
@@ -280,7 +280,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 
 	function setup(ctx: ExtensionContext): { store: RuleStore; monitor: TraceMonitor; env: Env } {
 		if (!store || !monitor || !env || env.root !== ctx.cwd) {
-			env = { root: ctx.cwd, home };
+			env = { root: ctx.cwd, home, cdpath: !!process.env.CDPATH };
 			store = new RuleStore({
 				env,
 				globalDir: path.join(home, ".pi", "agent", "pi-guard"),

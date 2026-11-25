@@ -16,7 +16,7 @@ import type * as parse from "../src/parse.ts";
 import type * as remote from "../src/remote.ts";
 
 export const FIXTURE = path.join(import.meta.dir, "fixtures", "harddeny-base.json");
-export const env = { root: "/home/dev/proj", home: "/home/dev" };
+export const env = { root: "/home/dev/proj", home: "/home/dev", cdpath: false };
 export type Mods = { parse: typeof parse; harddeny: typeof harddeny; remote: typeof remote };
 export interface Fixture {
 	base: string;
@@ -25,7 +25,7 @@ export interface Fixture {
 
 /** The hard-deny verdict decide.ts gives a bash call, from the local command and then each ssh script. */
 export function hardDeny(m: Mods, command: string): string | null {
-	const parsed = m.parse.parseCommand(command, env.root, env.home);
+	const parsed = m.parse.parseCommand(command, env.root, env);
 	const why = m.harddeny.hardDenyBash(command, parsed, env);
 	if (why) return why;
 	for (const r of m.remote.bashSubjects(parsed).remotes) {

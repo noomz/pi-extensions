@@ -6,11 +6,11 @@ import { parseCommand } from "../src/parse.ts";
 import { describe as describeRule, describeHuman, matches, parseRule, type Rule, ruleLabel, type Subject } from "../src/rules.ts";
 import { type FsLike, RuleStore } from "../src/store.ts";
 
-const env = { root: "/home/dev/proj", home: "/home/dev" };
+const env = { root: "/home/dev/proj", home: "/home/dev", cdpath: false };
 const ROOT = env.root;
 
 function plan(cmd: string, rules: Rule[] = [], trusted = true, cwd = ROOT) {
-	const parsed = parseCommand(cmd, cwd, env.home);
+	const parsed = parseCommand(cmd, cwd, env);
 	const subjects: Subject[] = parsed.commands.map((c) => ({ tool: "bash", cmd: c }));
 	return { p: planOffers(subjects, parsed, rules, env, trusted), subjects };
 }

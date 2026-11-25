@@ -8,7 +8,7 @@ import { contains, conflicts, overlaps, parseRule, type Rule } from "../src/rule
 import { coversText, defaultWhat, planOffers } from "../src/offers.ts";
 import { ruleText } from "../src/ui.ts";
 
-const env = { root: "/home/dev/proj", home: "/home/dev" };
+const env = { root: "/home/dev/proj", home: "/home/dev", cdpath: false };
 const trust = (host = "mbp14"): Rule => parseRule(`trust ${host}`, env).rule as Rule;
 const rule = (o: Record<string, unknown>): Rule => parseRule(o, env).rule as Rule;
 
@@ -77,6 +77,8 @@ describe("trusted host: never auto-allowed", () => {
 		["remote ~/Library", "ssh mbp14 ls ~/Library/Mail"],
 		["remote recursive grep (found by props)", "ssh mbp14 grep -ro token /tmp"],
 		["remote absolute ~/Library", "ssh mbp14 ls /Users/noomz/Library/Messages"],
+		["remote relative cd into ~/Library", "ssh mbp14 'cd Library && cat Mail/x'"],
+		["remote relative cd, then a bare ls", "ssh mbp14 'cd Library/Mail && ls'"],
 		["local append to a file", "ssh mbp14 ls >> out.txt"],
 		["heredoc shell with a script arg", "ssh mbp14 bash x.sh <<'EOF'\nls\nEOF"],
 		["bash -c heredoc body", "ssh mbp14 bash -s <<'EOF'\nbash -c 'rm -rf /tmp/x'\nEOF"],
@@ -232,7 +234,7 @@ describe("ask card offers for host commands", () => {
 });
 
 describe("expansion details", () => {
-	const script = (cmd: string) => remoteScript(parseCommand(cmd, env.root, env.home).commands[0]);
+	const script = (cmd: string) => remoteScript(parseCommand(cmd, env.root, env).commands[0]);
 	test("OpenSSH option order: options after the host are options, -- ends them", () => {
 		expect(script("ssh mbp14 -q ls -la")).toEqual({ host: "mbp14", script: "ls -la" });
 		expect(script("ssh -- mbp14 -q")).toEqual({ host: "mbp14", script: "-q" });

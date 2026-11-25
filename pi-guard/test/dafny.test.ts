@@ -29,7 +29,7 @@ import { checkS3, dangerFlags, hardDenyBash, hardDenyFile } from "../src/hardden
 import { TraceMonitor } from "../src/monitor.ts";
 import { DYN, parseCommand, SHELLS } from "../src/parse.ts";
 import { risky, traceableArgs } from "../src/provenance.ts";
-import { bashSubjects, REMOTE_ENV } from "../src/remote.ts";
+import { bashSubjects, REMOTE_ENV, remoteSetsDir } from "../src/remote.ts";
 import { contains, globMatch, matches, parseRule, type Rule, type Subject } from "../src/rules.ts";
 import { prepareSave, type Scope } from "../src/store.ts";
 import { candidate } from "../src/offers.ts";
@@ -59,7 +59,7 @@ afterAll(() => {
 	}
 });
 
-const bash = (cmd: string): Subject => bashSubjects(parseCommand(cmd, env.root, env.home)).subjects.at(-1) as Subject;
+const bash = (cmd: string): Subject => bashSubjects(parseCommand(cmd, env.root, env)).subjects.at(-1) as Subject;
 const rule = (text: string) => parseRule(text, env).rule as Rule;
 
 test("the compiled model loads: Glob.Match on known cases", () => {
@@ -100,7 +100,7 @@ const edge = fc.oneof(fc.constantFrom(...EDGE), fc.constantFrom(...EDGE).map((c)
 /** Paths outside the BMP: "?" reads one code point (the regression in test/rules.test.ts). */
 const WIDE = env.root + "/src/" + String.fromCodePoint(0x1f600) + ".ts";
 const files = fc.tuple(fc.constantFrom("edit", "write"), fc.constantFrom(WIDE, env.root + "/src/ab.ts")).map(([tool, path]) => [{ tool, path } as Subject]);
-const allSubjects = fc.oneof({ arbitrary: subjects, weight: 6 }, { arbitrary: edge.map((c) => bashSubjects(parseCommand(c, env.root, env.home)).subjects), weight: 2 }, { arbitrary: files, weight: 1 });
+const allSubjects = fc.oneof({ arbitrary: subjects, weight: 6 }, { arbitrary: edge.map((c) => bashSubjects(parseCommand(c, env.root, env)).subjects), weight: 2 }, { arbitrary: files, weight: 1 });
 
 /** Rules the parser and the offers produce for a call, on its host or locally. */
 const offeredFor = (cmd: fc.Arbitrary<string>) =>
@@ -367,7 +367,7 @@ test("analyse() reaches the verdict Decide.Decide gives for the same facts", () 
 				subjects: subjects.map((s) => ({
 					f: features(s, env),
 					builtin: s.tool === "bash" && !s.host && (onlySetsDir(s.cmd) || tagsOf(s.cmd, env).has("readonly")),
-					onlySetsDir: s.tool === "bash" && onlySetsDir(s.cmd),
+					onlySetsDir: s.tool === "bash" && (s.host ? remoteSetsDir(s.cmd) : onlySetsDir(s.cmd)),
 				})),
 				unresolved,
 				hardDenied,

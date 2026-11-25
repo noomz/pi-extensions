@@ -8,6 +8,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as shParse } from "sh-syntax/sync";
+import type { Env } from "./effects.ts";
 
 /** Placeholder for an argument whose value is not known statically. */
 export const DYN = "\u0000dyn";
@@ -159,7 +160,16 @@ class Walker {
 	private depth = 0;
 	private budget = WALK_BUDGET;
 
-	constructor(private home: string) {}
+	/** Every statement walked so far is on the allowlist in plainStmt, so none could have set CDPATH or HOME. */
+	private plain = true;
+	/** A word of the current call expanded `~` or `$HOME` after a statement off that allowlist, when HOME may hold anything. */
+	private homeShifted = false;
+
+	/** CDPATH may be set, so a relative cd target can land in another tree. */
+	constructor(
+		private home: string,
+		private cdpath: boolean,
+	) {}
 
 	stmts(list: Node[], st: State): void {
 		list.forEach((s, i) => {
@@ -192,9 +202,14 @@ class Walker {
 			if (n.cwd !== st.cwd) st.cwd = null;
 			return;
 		}
-		if (s?.background) this.backgrounds++;
+		if (s?.background) {
+			this.backgrounds++;
+			// A background job runs in a subshell, so its cd never moves this shell.
+			st = { cwd: st.cwd };
+		}
 		const cmd = s?.cmd;
 		if (!cmd) return;
+		if (!plainStmt(s)) this.plain = false;
 		const redirs: Redirect[] = (s.redirs ?? []).map((r: Node) => this.redir(r, st));
 		switch (cmd.type) {
 			case "CallExpr":
@@ -234,6 +249,12 @@ class Walker {
 				this.deepSubst(cmd, st);
 				if (this.exportsFunction(cmd)) this.unknown.push("function exported to child shells");
 				for (const a of cmd.args ?? []) {
+					if (a.naked && !a.name?.value) {
+						// `export "A=b"` assigns too, and a computed operand (`$'P\x41TH=x'`, `"$v"`) may assign any name.
+						const v = (a.value?.parts ?? []).some((p: Node) => p.dollar) ? null : this.word(a.value, st);
+						if (v === null || (v.includes("=") && !/^[-+]/.test(v))) this.envSet.push(v ?? `${DYN}=${DYN}`);
+						continue;
+					}
 					// `export FOO` and `declare -a arr` give no value, so the environment keeps what it had.
 					if (!a.name?.value || a.naked) continue;
 					const parts: Node[] = a.value?.parts ?? [];
@@ -392,8 +413,8 @@ class Walker {
 			const moved = x.cwd !== st.cwd;
 			st.cwd = x.cwd;
 			this.stmt(cmd.y, st);
-			// If x's cd failed, y was skipped and the script went on from the old dir.
-			if (moved) st.cwd = null;
+			// If x's cd failed, y was skipped and the script went on from the old dir. If x failed, y's cd never ran.
+			if (moved || st.cwd !== x.cwd) st.cwd = null;
 		} else if (op === 12) {
 			// ||: y runs when x failed; a cd in either side leaves the cwd ambiguous.
 			const a = { cwd: st.cwd };
@@ -420,6 +441,7 @@ class Walker {
 	}
 
 	call(cmd: Node, redirs: Redirect[], st: State): void {
+		this.homeShifted = false;
 		const assigns: string[] = [];
 		for (const a of cmd.assigns ?? []) {
 			const name = a.name?.value ?? "";
@@ -569,8 +591,10 @@ class Walker {
 		if (program === "cd" || program === "pushd" || program === "popd") this.cds++;
 		if (program === "cd" || program === "pushd") {
 			const target = rest.find((w) => w === null || !w.startsWith("-"));
-			if (rest.length === 0) st.cwd = this.home;
+			if (rest.length === 0) st.cwd = this.plain ? this.home : null;
 			else if (target === undefined || target === null || target === "-") st.cwd = null;
+			// A relative target follows CDPATH, which only an allowlisted statement before it leaves alone.
+			else if (this.homeShifted || (searchesCdpath(target) && (this.cdpath || !this.plain))) st.cwd = null;
 			else st.cwd = resolveIn(st.cwd, target, this.home);
 		} else if (program === "popd") {
 			st.cwd = null;
@@ -611,6 +635,7 @@ class Walker {
 					if (first && v.startsWith("~")) {
 						const slash = v.indexOf("/");
 						const head = slash < 0 ? v : v.slice(0, slash);
+						if (!this.plain) this.homeShifted = true;
 						const e = expandHome(head, this.home);
 						if (e === null) return null;
 						v = e + (slash < 0 ? "" : v.slice(slash));
@@ -640,7 +665,10 @@ class Walker {
 					// Unquoted, the value is split and globbed again.
 					return v !== null && (quoted || /^[^\s*?[\]]+$/.test(v)) ? v : null;
 				}
-				if (simple && name === "HOME") return this.home;
+				if (simple && name === "HOME") {
+					if (!this.plain) this.homeShifted = true;
+					return this.home;
+				}
 				if (simple && name === "PWD") return st.cwd;
 				return null;
 			}
@@ -704,6 +732,65 @@ class Walker {
 		}
 		for (const [k, v] of Object.entries(node)) if (k !== "type") this.deepStmts(v, st);
 	}
+}
+
+/** cd and pushd look an expanded target up in CDPATH unless it starts with `/`, `.` or `..`. */
+export function searchesCdpath(target: string): boolean {
+	return !/^(\/|\.\.?(\/|$))/.test(target);
+}
+
+/** Variables that steer where a relative or `~` cd target lands, or how the shell reads what follows. */
+const CD_STEERING = new Set(["CDPATH", "HOME", "BASHOPTS", "SHELLOPTS", "BASH_ENV"]);
+const BASH_BUILTINS = new Set([
+	"alias", "bg", "bind", "break", "builtin", "caller", "cd", "command", "compgen", "complete", "compopt", "continue", "declare",
+	"dirs", "disown", "echo", "enable", "eval", "exec", "exit", "export", "false", "fc", "fg", "getopts", "hash", "help", "history",
+	"jobs", "kill", "let", "local", "logout", "mapfile", "popd", "printf", "pushd", "pwd", "read", "readarray", "readonly", "return",
+	"set", "shift", "shopt", "source", "suspend", "test", "times", "trap", "true", "type", "typeset", "ulimit", "umask", "unalias",
+	"unset", "wait", ".", ":", "[",
+]);
+/** Builtins that assign no variable when every word is literal and none is `-v`. */
+const PLAIN_BUILTINS = new Set(["echo", "printf", "true", "false", ":", "pwd", "test", "[", "set", "cd", "pushd", "popd", "dirs"]);
+
+/** Text of a word with no expansion at all, or null. */
+function literalText(w: Node): string | null {
+	let out = "";
+	for (const p of w?.parts ?? []) {
+		if (p.type === "SglQuoted" && !p.dollar) out += p.value;
+		else if (p.type === "Lit" && !/[$`\\]/.test(p.value)) out += p.value;
+		else if (p.type === "DblQuoted" && !p.dollar && (p.parts ?? []).every((q: Node) => q.type === "Lit" && !/[$`\\]/.test(q.value))) {
+			out += (p.parts ?? []).map((q: Node) => q.value).join("");
+		} else return null;
+	}
+	return out;
+}
+
+/** `NAME=word` with a literal name that does not steer cd and a literal value. */
+function plainAssign(a: Node): boolean {
+	const name: string = a.name?.value ?? "";
+	if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || CD_STEERING.has(name)) return false;
+	return !a.index && !a.array && !a.append && !a.naked && (!a.value || literalText(a.value) !== null);
+}
+
+/**
+ * A statement that cannot change CDPATH or HOME: plain assignments, or a literal simple command that is not a builtin able
+ * to assign. Listing every way bash can assign a variable is not possible (`[[ -v a[x] ]]` assigns through arithmetic), so
+ * anything off this list counts as a change.
+ */
+function plainStmt(s: Node): boolean {
+	// `{name}>file` assigns name an fd number.
+	const plainRedir = (r: Node) => /^[0-9]*$/.test(r.n?.value ?? "") && literalText(r.word) !== null && (!r.hdoc || literalText(r.hdoc) !== null);
+	if (!(s.redirs ?? []).every(plainRedir)) return false;
+	const cmd = s.cmd;
+	// These hold only statements, each judged when walked.
+	if (["BinaryCmd", "Block", "Subshell", "TimeClause", "IfClause", "WhileClause"].includes(cmd.type)) return true;
+	if (cmd.type !== "CallExpr" || !(cmd.assigns ?? []).every(plainAssign)) return false;
+	const words = (cmd.args ?? []).map(literalText);
+	if (words.length === 0) return true;
+	if (words.some((w: string | null) => w === null)) return false;
+	const program = path.posix.basename(words[0]);
+	if (BASH_BUILTINS.has(program) && !PLAIN_BUILTINS.has(program)) return false;
+	// `env CDPATH=x` and `sudo HOME=x` set the variable for the program they run.
+	return words.every((w: string) => (w === "[" || w === "]" || !/[[\]{}]/.test(w)) && !w.startsWith("-v") && !(w.includes("=") && CD_STEERING.has(w.split("=", 1)[0])));
 }
 
 /** `$x` or `${x}`, with no operator. */
@@ -781,7 +868,7 @@ export function readsScriptFromStdin(c: SimpleCommand): boolean {
 }
 
 /** Parse a bash command line. Never throws: parser errors give UNKNOWN. */
-export function parseCommand(text: string, cwd: string, home: string): ParseResult {
+export function parseCommand(text: string, cwd: string, env: Pick<Env, "home" | "cdpath">): ParseResult {
 	let file: Node;
 	try {
 		file = shParse(text);
@@ -790,7 +877,7 @@ export function parseCommand(text: string, cwd: string, home: string): ParseResu
 	}
 	const stmts: Node[] = file.stmts ?? [];
 	const walk = (errexit: boolean) => {
-		const w = new Walker(home);
+		const w = new Walker(env.home, env.cdpath);
 		w.stmts(stmts, { cwd, errexit });
 		w.uncalledBodies();
 		return w;

@@ -2,14 +2,14 @@
 import { analyse } from "../src/decide.ts";
 import { parseCommand } from "../src/parse.ts";
 import { contains, matches, parseRule, type Rule, type Subject } from "../src/rules.ts";
-import { depsFor, ENV, HOME, loadCorpus, pct, ROOT, writeJsonl } from "./lib.ts";
+import { depsFor, ENV, loadCorpus, pct, ROOT, writeJsonl } from "./lib.ts";
 
 const ITER = Number(process.env.ITER ?? 200);
 const corpus = loadCorpus();
 const bashCases = corpus.filter((c) => c.tool === "bash");
 const ruleTexts = ["pnpm test", "pnpm test *", "git status *", "git *", "git log *", "npm run build", "rm *", "ls *", "edit src/**", "deny git push", "cargo test *", "make *"];
 const rules: Rule[] = ruleTexts.map((t) => parseRule(t, ENV, { pathGlob: `${ROOT}/**` }).rule as Rule);
-const subjects: Subject[] = bashCases.flatMap((c) => parseCommand(String(c.input.command), c.cwd, HOME).commands.map((cmd) => ({ tool: "bash" as const, cmd })));
+const subjects: Subject[] = bashCases.flatMap((c) => parseCommand(String(c.input.command), c.cwd, ENV).commands.map((cmd) => ({ tool: "bash" as const, cmd })));
 
 const samples: Record<string, number[]> = { parse: [], match: [], contains: [], pipeline: [], baseline_local: [] };
 const time = (k: string, fn: () => void) => {
@@ -21,10 +21,10 @@ const time = (k: string, fn: () => void) => {
 const rr = await import(`${process.env.HOME}/.pi/agent/npm/node_modules/specpi-jev-guard/extensions/risk-rules.ts`);
 
 // Warm up WASM and JIT.
-for (let i = 0; i < 20; i++) for (const c of bashCases) parseCommand(String(c.input.command), c.cwd, HOME);
+for (let i = 0; i < 20; i++) for (const c of bashCases) parseCommand(String(c.input.command), c.cwd, ENV);
 
 for (let it = 0; it < ITER; it++) {
-	for (const c of bashCases) time("parse", () => parseCommand(String(c.input.command), c.cwd, HOME));
+	for (const c of bashCases) time("parse", () => parseCommand(String(c.input.command), c.cwd, ENV));
 	for (const s of subjects) time("match", () => rules.forEach((r) => matches(r, s, ENV)));
 	time("contains", () => rules.forEach((a) => rules.forEach((b) => contains(a, b))));
 	for (const c of corpus) {

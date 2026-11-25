@@ -5,7 +5,7 @@ import { parseCommand } from "../src/parse.ts";
 import { bashSubjects } from "../src/remote.ts";
 import { parseRule, type Rule, type Subject } from "../src/rules.ts";
 
-export const env = { root: "/home/dev/proj", home: "/home/dev" };
+export const env = { root: "/home/dev/proj", home: "/home/dev", cdpath: false };
 export const runs = Number(process.env.PROPS_RUNS ?? 2000);
 
 export const PROGRAMS = ["ls", "cat", "head", "tail", "grep", "rg", "fd", "sort", "uniq", "tree", "find", "git", "date", "file", "less", "ag", "diff", "wc", "jq", "rm", "cp", "touch", "mkdir", "tee", "pnpm", "swift", "curl", "node"];
@@ -29,7 +29,7 @@ export const trust = parseRule("trust mbp14", env).rule as Rule;
 export const WHATS: What[] = ["exact", "args", "wider"];
 
 export function rulesFor(cmd: string, what: What, host?: string): Rule[] {
-	const p = parseCommand(host ? `ssh ${host} '${cmd}'` : cmd, env.root, env.home);
+	const p = parseCommand(host ? `ssh ${host} '${cmd}'` : cmd, env.root, env);
 	const out: Rule[] = [];
 	for (const s of bashSubjects(p).subjects) {
 		const r = candidate(s, what, env);
@@ -98,8 +98,8 @@ export const pair = fc.oneof(fc.tuple(rule, rule), widened, offered);
 
 /** Parsed bash, ssh and edit/write subjects. */
 export const subjects = fc.oneof(
-	command.map((c) => bashSubjects(parseCommand(c, env.root, env.home)).subjects),
-	simple.map((c) => bashSubjects(parseCommand("ssh mbp14 '" + c + "'", env.root, env.home)).subjects),
+	command.map((c) => bashSubjects(parseCommand(c, env.root, env)).subjects),
+	simple.map((c) => bashSubjects(parseCommand("ssh mbp14 '" + c + "'", env.root, env)).subjects),
 	fc.constantFrom("src/a.ts", "srcX", "src", ".env", "a.ts").map((p) => [{ tool: "edit", path: env.root + "/" + p } as Subject]),
 	fc.constantFrom("/tmp/a.ts", env.root + "/src/x/a.ts").map((p) => [{ tool: "write", path: p } as Subject]),
 );

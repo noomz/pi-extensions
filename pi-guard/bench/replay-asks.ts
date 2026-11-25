@@ -224,7 +224,7 @@ function replaySession(file: string): void {
 		for (const e of logs) if (!until || (e.timestamp ?? "") <= until) rows.push(unknownRow(session, e, CAUSES.noCwd));
 		return;
 	}
-	const env: Env = { root: cwd, home };
+	const env: Env = { root: cwd, home, cdpath: !!process.env.CDPATH };
 	const projectFile = path.join(cwd, ".pi", "pi-guard.json");
 	const trusted = fs.existsSync(projectFile);
 	const store = new RuleStore({ env, globalDir: path.join(agentDir, "pi-guard"), projectFile, trusted: () => trusted, configFile: path.join(agentDir, "pi-guard.json"), fs: readOnlyFs });
@@ -304,7 +304,7 @@ function replaySession(file: string): void {
 			for (const s of deferred) applyState(s);
 			deferred = [];
 			if (found && log.outcome === "allow") {
-				const parsed = log.tool === "bash" ? parseCommand(String(found.input.command ?? ""), cwd, home) : undefined;
+				const parsed = log.tool === "bash" ? parseCommand(String(found.input.command ?? ""), cwd, env) : undefined;
 				mon.observe(parsed ? { tool: "bash", parsed } : { tool: log.tool });
 				mon.noteKnown(JSON.stringify(found.input));
 				if (found.id) ran.add(found.id);

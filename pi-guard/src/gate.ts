@@ -5,7 +5,7 @@
  */
 import type { Prepared } from "./decide.ts";
 import { type Env, isSecretPath, onlySetsDir, REMOTE_COPY, type Tag, tagsOf, within } from "./effects.ts";
-import { REMOTE_ENV } from "./remote.ts";
+import { REMOTE_ENV, remoteSetsDir } from "./remote.ts";
 import { matches, type Rule, type Subject } from "./rules.ts";
 
 export interface Check {
@@ -51,7 +51,7 @@ export function gateOf(s: Subject, rules: Rule[], env: Env): Gate {
 function coveredBash(s: Subject & { tool: "bash" }, tags: Set<Tag>, rules: Rule[], env: Env): Covered {
 	if (!s.host && onlySetsDir(s.cmd)) return { ok: true, why: "only sets the directory", builtin: true };
 	if (!s.host && tags.has("readonly")) return { ok: true, why: "read-only", builtin: true };
-	if (s.host && onlySetsDir(s.cmd) && rules.some((r) => r.effect === "allow" && r.host === s.host)) return { ok: true, why: `cd on ${s.host}, which has a rule`, builtin: false };
+	if (s.host && remoteSetsDir(s.cmd) && rules.some((r) => r.effect === "allow" && r.host === s.host)) return { ok: true, why: `cd on ${s.host}, which has a rule`, builtin: false };
 	const rule = rules.find((r) => r.effect === "allow" && matches(r, s, env));
 	return rule ? { ok: true, why: "covered by a saved rule", rule, builtin: false } : { ok: false, why: "no rule covers it", builtin: false };
 }

@@ -3,7 +3,7 @@ import { analyse } from "../src/decide.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 import { parseRule, type Rule } from "../src/rules.ts";
 
-const env = { root: "/home/dev/proj", home: "/home/dev" };
+const env = { root: "/home/dev/proj", home: "/home/dev", cdpath: false };
 const trust = parseRule("trust mbp14", env).rule as Rule;
 const verdict = (command: string, rules: Rule[] = []) => {
 	const a = analyse({ tool: "bash", input: { command } }, { env, cwd: env.root, rules, monitor: new TraceMonitor(env) });

@@ -6,9 +6,9 @@ import { checkS3 } from "../src/harddeny.ts";
 import { parseRule, type Rule } from "../src/rules.ts";
 import { parseCommand } from "../src/parse.ts";
 
-const env = { root: "/home/dev/proj", home: "/home/dev" };
+const env = { root: "/home/dev/proj", home: "/home/dev", cdpath: false };
 const ROOT = env.root;
-const parsed = (s: string) => parseCommand(s, ROOT, env.home);
+const parsed = (s: string) => parseCommand(s, ROOT, env);
 
 describe("trace monitor", () => {
 	test("secret read taints; later egress is denied", () => {

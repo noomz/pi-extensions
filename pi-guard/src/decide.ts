@@ -114,7 +114,7 @@ export interface Prepared {
 export function prepare(call: Call, deps: Pick<DecideDeps, "env" | "cwd">): Prepared {
 	if (call.tool === "bash") {
 		const command = typeof call.input.command === "string" ? call.input.command : "";
-		const parsed = parseCommand(command, deps.cwd, deps.env.home);
+		const parsed = parseCommand(command, deps.cwd, deps.env);
 		return { parsed, ...bashSubjects(parsed) };
 	}
 	const raw = typeof call.input.path === "string" ? call.input.path : "";

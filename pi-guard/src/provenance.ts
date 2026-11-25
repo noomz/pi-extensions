@@ -49,7 +49,7 @@ export function untrustedSource(tool: string, input: Record<string, unknown>, cw
 		return p !== null && within(p, `${env.home}/Downloads`) ? `read ${input.path}` : undefined;
 	}
 	if (tool !== "bash" || typeof input.command !== "string") return undefined;
-	for (const c of parseCommand(input.command, cwd, env.home).commands) {
+	for (const c of parseCommand(input.command, cwd, env).commands) {
 		if (!tagsOf(c, env).has("net")) continue;
 		const pos = c.args.filter((a) => !a.startsWith("-"));
 		if (c.program === "curl" || c.program === "wget" || c.program === "http" || c.program === "https") {

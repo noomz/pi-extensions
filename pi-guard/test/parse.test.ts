@@ -3,7 +3,7 @@ import { DYN, parseCommand } from "../src/parse.ts";
 
 const ROOT = "/home/dev/proj";
 const HOME = "/home/dev";
-const p = (s: string, cwd = ROOT) => parseCommand(s, cwd, HOME);
+const p = (s: string, cwd = ROOT) => parseCommand(s, cwd, { home: HOME, cdpath: false });
 
 describe("parse", () => {
 	test("splits && chains and tracks cd", () => {
