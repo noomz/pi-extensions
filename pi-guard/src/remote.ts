@@ -3,7 +3,8 @@
  * ran there. Only forms every login shell (sh, bash, zsh, fish) reads the same
  * way are expanded; anything else stays one opaque remote-exec call.
  */
-import { type Env, envKeepsReadonly, pathArgs, readonlyProgram, recursiveContent, SENSITIVE, standardProgram, tagsOf } from "./effects.ts";
+import { type Env, envKeepsReadonly, pathArgs, readonlyProgram, recursiveContent, standardProgram, tagsOf } from "./effects.ts";
+import { sensitiveTags } from "./gate.ts";
 import { DYN, type ParseResult, parseCommand, type Redirect, type SimpleCommand } from "./parse.ts";
 import type { Subject } from "./rules.ts";
 
@@ -117,7 +118,7 @@ export function remoteReadonly(c: SimpleCommand): boolean {
 	const privateDir = (p: string) => p === "/proc" || p.startsWith("/proc/") || /^\/(Users|home)\/[^/]+\/Library(\/|$)/.test(p) || p.startsWith(`${REMOTE_ENV.home}/Library`);
 	if (pathArgs(c, REMOTE_ENV).some((p) => p !== null && privateDir(p))) return false;
 	const tags = tagsOf(c, REMOTE_ENV);
-	return !tags.has("destructive") && !SENSITIVE.some((t) => tags.has(t));
+	return !tags.has("destructive") && sensitiveTags(tags).length === 0;
 }
 
 /** One subject per command; a plain ssh call becomes the commands it runs on its host. */

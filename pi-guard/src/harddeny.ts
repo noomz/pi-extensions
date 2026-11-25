@@ -138,7 +138,7 @@ export function checkS3(rule: Rule, env: Env): S3Result {
 	return { ok: true, rule };
 }
 
-/** The rule's program/argv space reaches remote execution or remote copy (see onceOnly). */
+/** The rule's program/argv space reaches remote execution or remote copy (see gateOf, rememberable). */
 function remoteReach(rule: Rule): string | undefined {
 	const p = rule.program ?? "";
 	const argv = rule.argv ?? [];

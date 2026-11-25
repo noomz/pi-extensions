@@ -12,7 +12,8 @@
 import fs from "node:fs";
 import type { ProvenanceConfig } from "./provenance.ts";
 import path from "node:path";
-import { ambiguousSubcommand, type Env, flagsOf, onceOnly, pathArgs, positional, tagsOf, within, writeTargets } from "./effects.ts";
+import { ambiguousSubcommand, type Env, flagsOf, pathArgs, positional, tagsOf, within, writeTargets } from "./effects.ts";
+import { gateOf } from "./gate.ts";
 import { checkS3, dangerFlags } from "./harddeny.ts";
 import { conflicts, contains, describe, matches, parseRule, type Rule, type Subject } from "./rules.ts";
 
@@ -129,8 +130,8 @@ export function generalise(s: Subject, env: Env, scope: Scope): Rule | undefined
 export function prepareSave(scope: Scope, candidate: Rule, c0: Subject, env: Env): { rule?: Rule; reason?: string; warnings: string[] } {
 	const warnings: string[] = [];
 	if (candidate.effect !== "allow") return { reason: "only allow rules are saved from prompts", warnings };
-	const once = c0.tool === "bash" ? onceOnly(c0.cmd, env) : undefined;
-	if (once) return { reason: `${once}; allow once only`, warnings };
+	const remember = gateOf(c0, [], env).rememberable;
+	if (!remember.ok) return { reason: `${remember.why}; allow once only`, warnings };
 	// S3 (may narrow)
 	const s3 = checkS3(candidate, env);
 	if (!s3.ok || !s3.rule) return { reason: `S3: ${s3.reason}`, warnings };

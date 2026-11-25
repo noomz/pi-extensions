@@ -409,14 +409,11 @@ export function onlySetsDir(c: SimpleCommand): boolean {
 	return shellState && standardProgram(c) && c.redirects.length === 0 && c.via.length === 0 && !c.dynamic;
 }
 
-/** Tags that keep a call outside the classifier envelope: Jev may never auto-allow them. */
-export const SENSITIVE: Tag[] = ["net", "push", "publish", "privileged", "write-outside", "secret-read", "inline-code", "remote-exec"];
-
 // ---------------------------------------------------------------------------
 // Remote execution and remote copy: approved one call at a time
 // ---------------------------------------------------------------------------
 
-const REMOTE_COPY = new Set(["scp", "sftp", "rsync"]);
+export const REMOTE_COPY = new Set(["scp", "sftp", "rsync"]);
 const SSH_VALUE_FLAGS = new Set("BbcDEeFIiJLlmOoPpQRSWw");
 /** ssh -o options that run a command (locally or remotely). */
 const SSH_CODE_OPTION = /^\s*(ProxyCommand|LocalCommand|RemoteCommand|KnownHostsCommand|Match|PermitLocalCommand)\b/i;
@@ -488,15 +485,4 @@ export function remoteExec(c: SimpleCommand): boolean {
 	if (p === "aws") return (pos.includes("ssm") && pos.includes("send-command")) || (pos.includes("ecs") && pos.includes("execute-command"));
 	if (p === "vagrant") return pos[0] === "ssh" && (flags.includes("-c") || flags.includes("--command") || c.args.includes("--"));
 	return false;
-}
-
-/**
- * Why no saved rule may cover this command (Allow once only), or undefined.
- * Remote commands are arbitrary code elsewhere; remote copies read or write
- * paths on another machine that no local path glob can confine.
- */
-export function onceOnly(c: SimpleCommand, env: Env): string | undefined {
-	if (remoteExec(c)) return "runs a command on another machine";
-	if (REMOTE_COPY.has(c.program) && tagsOf(c, env).has("net")) return "copies files to or from another machine";
-	return undefined;
 }

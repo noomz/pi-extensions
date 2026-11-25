@@ -4,7 +4,8 @@
  * only if save() would accept it and it still covers the approved call.
  */
 import path from "node:path";
-import { ambiguousSubcommand, type Env, flagsOf, onceOnly, onlySetsDir, pathArgs, positional, tagsOf, within, writeTargets } from "./effects.ts";
+import { ambiguousSubcommand, type Env, flagsOf, onlySetsDir, pathArgs, positional, tagsOf, within, writeTargets } from "./effects.ts";
+import { gateOf } from "./gate.ts";
 import { dangerFlags } from "./harddeny.ts";
 import { type ParseResult, parseCommand } from "./parse.ts";
 import { bashSubjects, REMOTE_ENV, remoteReadonly } from "./remote.ts";
@@ -75,15 +76,9 @@ export interface OfferPlan {
 	options: { where: Where; what: What; rules: Rule[] }[];
 }
 
-export function needsRule(s: Subject, rules: Rule[], env: Env): boolean {
-	if (s.tool === "bash" && !s.host && (onlySetsDir(s.cmd) || tagsOf(s.cmd, env).has("readonly"))) return false;
-	if (s.tool === "bash" && s.host && onlySetsDir(s.cmd) && rules.some((r) => r.effect === "allow" && r.host === s.host)) return false;
-	return !rules.some((r) => r.effect === "allow" && matches(r, s, env));
-}
-
 export function planOffers(subjects: Subject[], parsed: ParseResult | undefined, rules: Rule[], env: Env, trusted: boolean): OfferPlan {
-	const needing = subjects.filter((s) => needsRule(s, rules, env));
-	// A remote cd needs no rule of its own once its host gets one (see needsRule).
+	const needing = subjects.filter((s) => !gateOf(s, rules, env).covered.ok);
+	// A remote cd needs no rule of its own once its host gets one (see gateOf).
 	const hostCd = (s: Subject) => s.tool === "bash" && !!s.host && onlySetsDir(s.cmd);
 	const uncovered = needing.filter((s) => !hostCd(s) || !needing.some((o) => o !== s && !hostCd(o) && o.tool === "bash" && o.host === (s as { host?: string }).host));
 	const plan: OfferPlan = { uncovered, options: [] };
@@ -92,8 +87,8 @@ export function planOffers(subjects: Subject[], parsed: ParseResult | undefined,
 	if (uncovered.some((s) => s.tool === "bash" && tagsOf(s.cmd, env).has("destructive"))) return { ...plan, reason: "commands that delete are approved one at a time" };
 	const hosts = new Set(uncovered.map((s) => (s.tool === "bash" ? s.host : undefined)).filter(Boolean));
 	for (const s of uncovered) {
-		const once = s.tool === "bash" ? onceOnly(s.cmd, env) : undefined;
-		if (once) return { ...plan, reason: `${once}; approved one at a time` };
+		const remember = gateOf(s, rules, env).rememberable;
+		if (!remember.ok) return { ...plan, reason: `${remember.why}; approved one at a time` };
 	}
 	for (const where of WHERES) {
 		if (where === "project" && (!trusted || hosts.size)) continue;
@@ -130,7 +125,7 @@ export function defaultWhat(plan: OfferPlan, where: Where): What | undefined {
 export function coversText(text: string, rules: Rule[], cwd: string, env: Env): boolean {
 	const parsed = parseCommand(text, cwd, env.home);
 	if (!parsed.ok || parsed.commands.length === 0) return false;
-	return bashSubjects(parsed).subjects.every((s) => !needsRule(s, rules, env));
+	return bashSubjects(parsed).subjects.every((s) => gateOf(s, rules, env).covered.ok);
 }
 
 /** Example calls for the Remember step, split by whether the new rule would cover them. */

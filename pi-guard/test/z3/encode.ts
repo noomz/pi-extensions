@@ -7,7 +7,8 @@
  * read-only, dynamic, ambiguous subcommand) are free booleans, so a check
  * holds for every combination of them, including ones no parsed command has.
  */
-import { ambiguousSubcommand, flagsOf, onceOnly, pathArgs, positional, tagsOf, writeTargets, type Env } from "../../src/effects.ts";
+import { ambiguousSubcommand, flagsOf, pathArgs, positional, tagsOf, writeTargets, type Env } from "../../src/effects.ts";
+import { gateOf } from "../../src/gate.ts";
 import { protectedWrite } from "../../src/harddeny.ts";
 import { DYN } from "../../src/parse.ts";
 import { REMOTE_ENV, remoteReadonly } from "../../src/remote.ts";
@@ -305,7 +306,7 @@ export function features(s: Subject, env: Env): Features {
 		ambiguous: ambiguousSubcommand(c),
 		net: tags.has("net"),
 		privileged: tags.has("privileged"),
-		onceOnly: !!onceOnly(c, e),
+		onceOnly: !gateOf(s, [], env).rememberable.ok,
 		protW: writes.some((p) => p !== null && !!protectedWrite(p, e)),
 		remoteRO: s.host !== undefined && remoteReadonly(c),
 		path: "",
