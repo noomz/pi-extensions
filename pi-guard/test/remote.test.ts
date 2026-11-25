@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { analyse, envelopeOf, prepare } from "../src/decide.ts";
+import { analyse, prepare } from "../src/decide.ts";
+import { envelopeOf } from "../src/gate.ts";
 import { tagsOf } from "../src/effects.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 import { planOffers } from "../src/offers.ts";

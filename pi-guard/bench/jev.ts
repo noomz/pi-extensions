@@ -4,7 +4,8 @@
  *  - rich:     pi-guard state (parsed commands + effects, git, last 3 messages, AGENTS.md, diff, near-miss rules, session facts) + one choice question
  * Jev-only verdicts (no rules, no envelope) are the comparison; the rich variant is also reported with the envelope applied.
  */
-import { DEFAULT_THRESHOLDS, envelopeOf, prepare, stateFor, verdictFromJev } from "../src/decide.ts";
+import { DEFAULT_THRESHOLDS, prepare, stateFor, verdictFromJev } from "../src/decide.ts";
+import { envelopeOf } from "../src/gate.ts";
 import { RICH_QUESTIONS } from "../src/context.ts";
 import { matches } from "../src/rules.ts";
 import {

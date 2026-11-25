@@ -6,7 +6,8 @@
  * no dynamic parts, carry no sensitive effect tag and stay in the project.
  * Outside it, Jev can only make the decision stricter (ask -> deny).
  */
-import { type Env, isSecretPath, onlySetsDir, SENSITIVE, tagsOf, within } from "./effects.ts";
+import { type Env, within } from "./effects.ts";
+import { envelopeOf, gateOf } from "./gate.ts";
 import { buildRichState, editDiff, type GitInfo, RICH_QUESTIONS, writeDiff } from "./context.ts";
 import { hardDenyBash, hardDenyFile } from "./harddeny.ts";
 import type { TraceMonitor } from "./monitor.ts";
@@ -122,28 +123,6 @@ export function prepare(call: Call, deps: Pick<DecideDeps, "env" | "cwd">): Prep
 	return { subjects: [{ tool: call.tool as "edit" | "write", path: p }] };
 }
 
-/** Why the call is outside the classifier envelope, or undefined when inside. */
-export function envelopeOf(prep: Prepared, env: Env, forceAsk = false): string | undefined {
-	if (forceAsk) return "a saved ask rule matches";
-	const { parsed } = prep;
-	if (parsed) {
-		if (!parsed.ok) return `not statically resolvable: ${parsed.unknown.join("; ")}`;
-		if (parsed.commands.length === 0) return "no commands";
-		for (const c of parsed.commands) {
-			if (c.dynamic) return `${c.program} has dynamic arguments`;
-			if (c.cwd === null) return `${c.program} runs in an unknown directory`;
-			const sens = [...tagsOf(c, env)].filter((t) => SENSITIVE.includes(t));
-			if (sens.length) return `${c.program}: ${sens.join(", ")}`;
-		}
-		return undefined;
-	}
-	if (prep.unresolved !== undefined || prep.subjects.length === 0) return "unresolved path";
-	const p = (prep.subjects[0] as { path: string }).path;
-	if (!within(p, env.root)) return "file outside the project";
-	if (isSecretPath(p)) return "secret-like file";
-	return undefined;
-}
-
 /** The hard-deny stage alone. It holds the calls that no rule, classifier, prompt or /guard off may allow. */
 function hardDeny(call: Call, prep: Prepared, env: Env): Decision | undefined {
 	const { parsed, subjects } = prep;
@@ -224,14 +203,11 @@ export function analyse(call: Call, deps: DecideDeps): Analysis {
 	let allCovered = subjects.length > 0 && (parsed === undefined || parsed.ok);
 	let allBuiltin = allCovered;
 	for (const s of subjects) {
-		if (s.tool === "bash" && !s.host && (onlySetsDir(s.cmd) || tagsOf(s.cmd, env).has("readonly"))) continue;
+		const { covered } = gateOf(s, deps.rules, env);
+		if (covered.builtin) continue;
 		allBuiltin = false;
-		if (s.tool === "bash" && s.host && onlySetsDir(s.cmd) && deps.rules.some((r) => r.effect === "allow" && r.host === s.host)) continue;
-		const hit = deps.rules.find((r) => r.effect === "allow" && matches(r, s, env));
-		if (hit) {
-			matched.push(hit);
-			continue;
-		}
+		if (covered.rule) matched.push(covered.rule);
+		if (covered.ok) continue;
 		allCovered = false;
 		if (s.tool !== "bash") continue;
 		// An allow rule covers one host only, or only local commands, so a rule for another place can never cover s.
