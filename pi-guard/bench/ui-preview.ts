@@ -2,7 +2,7 @@
  * Print every pi-guard screen with ANSI colours: `bun bench/ui-preview.ts [width]`.
  * Width defaults to the terminal width (or 100).
  */
-import { renderAsk, renderRules, renderTranscript } from "../src/ui.ts";
+import { OffState, offScreen, renderAsk, renderRules, renderTranscript } from "../src/ui.ts";
 import { ansiTheme as t, mainSample, rmSample, rulesSample, taintSample, transcriptSample } from "./ui-samples.ts";
 
 const width = Number(process.argv[2]) || process.stdout.columns || 100;
@@ -12,6 +12,11 @@ const print = (lines: string[]) => console.log(lines.join("\n"));
 title("Main: ask card");
 const main = mainSample();
 print(renderAsk(main.model, main.state, width, t));
+
+title("Main: → → → moves the focus to Deny");
+const focused = mainSample();
+for (let i = 0; i < 3; i++) focused.state.handle("right");
+print(renderAsk(focused.model, focused.state, width, t));
 
 title("Remember: Always… step");
 main.state.handle("a");
@@ -32,6 +37,13 @@ print(renderAsk(taint.model, taint.state, width, t));
 title("Tainted: d Show diff");
 taint.state.handle("d");
 print(renderAsk(taint.model, taint.state, width, t));
+
+title("/guard off: Keep on has the focus");
+const off = new OffState();
+print(offScreen(off, width, t).lines);
+title("/guard off: → moves the focus to Turn off");
+off.handle("right");
+print(offScreen(off, width, t).lines);
 
 title("Blocked + transcript tags + footer status");
 const tr = transcriptSample();

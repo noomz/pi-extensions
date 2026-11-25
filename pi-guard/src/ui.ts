@@ -107,9 +107,9 @@ export class KeyGuard {
 	}
 }
 
-/** Raw terminal input -> "enter" | "escape" | arrows | "tab" | the typed character. */
+/** Raw terminal input -> "enter" | "escape" | arrows | "tab" | "shift+tab" | the typed character. */
 export function keyName(data: string): string {
-	for (const k of [Key.enter, Key.escape, Key.up, Key.down, Key.left, Key.right, Key.tab] as const) if (matchesKey(data, k)) return k;
+	for (const k of [Key.enter, Key.escape, Key.up, Key.down, Key.left, Key.right, Key.shift("tab"), Key.tab] as const) if (matchesKey(data, k)) return k;
 	return data;
 }
 
@@ -477,8 +477,38 @@ export function buildAskModel(i: AskInput): AskModel {
 export type AskResult = { kind: "once" } | { kind: "save"; where: Where; what: What } | { kind: "deny" } | { kind: "clear" } | { kind: "egress"; host: string };
 export type View = "main" | "remember" | "details";
 
-const PICKER_KEYS: ReadonlySet<string> = new Set(["enter", "escape", "up", "down", "left", "right", "tab"]);
+const PICKER_KEYS: ReadonlySet<string> = new Set(["enter", "escape", "up", "down", "left", "right", "tab", "shift+tab"]);
 const ANSWER_KEYS: ReadonlySet<string> = new Set(["enter", "y", "n", "escape", "e"]);
+const FOCUS_KEYS: ReadonlySet<string> = new Set(["left", "right", "tab", "shift+tab"]);
+
+/** The button focus after a focus key, wrapping at both ends. */
+function moveFocus(focus: number, k: string, n: number): number {
+	return (focus + (k === "left" || k === "shift+tab" ? n - 1 : 1)) % n;
+}
+
+/** A button on the card's key row. Its id is the key that presses it and the region key a click sends. */
+interface Button {
+	id: string;
+	label: string;
+}
+
+/** The ask card's buttons in focus order; Allow once comes first and has the focus when the card opens. */
+function buttons(m: AskModel): Button[] {
+	if (m.tainted)
+		return [
+			{ id: "y", label: m.onceLabel },
+			...(m.egressHost ? [{ id: "s", label: `${m.egressHost} this session` }] : []),
+			{ id: "d", label: "Show diff" },
+			{ id: "n", label: "Deny" },
+			{ id: "u", label: "Clear mark" },
+			{ id: "e", label: "Details" },
+		];
+	const out = [{ id: "y", label: m.onceLabel }];
+	if (m.options.some((o) => o.where === "session")) out.push({ id: "s", label: "This session" });
+	if (m.options.length) out.push({ id: "a", label: "Always…" });
+	out.push({ id: "n", label: "Deny" }, { id: "e", label: "Details" });
+	return out;
+}
 
 export class AskState {
 	view: View = "main";
@@ -486,6 +516,8 @@ export class AskState {
 	whereIdx = 0;
 	whatIdx = 0;
 	showDiff = false;
+	/** Index into buttons(model) of the button Enter presses. */
+	focus = 0;
 	/** Region key under the mouse pointer (fullscreen mode only). */
 	hover?: string;
 
@@ -525,12 +557,12 @@ export class AskState {
 	 */
 	reads(k: string): boolean {
 		if (this.view === "remember") return PICKER_KEYS.has(k);
-		if (ANSWER_KEYS.has(k)) return true;
+		if (ANSWER_KEYS.has(k) || FOCUS_KEYS.has(k)) return true;
 		if (this.model.tainted) return k === "d" || k === "u" || (k === "s" && this.model.egressHost !== undefined);
 		return (k === "s" && this.sessionWhat() !== undefined) || (k === "a" && this.wheres().length > 0);
 	}
 
-	/** key: "enter" | "escape" | "up" | "down" | "left" | "right" | "tab" | a printable char. */
+	/** key: "enter" | "escape" | "up" | "down" | "left" | "right" | "tab" | "shift+tab" | a printable char. */
 	handle(k: string): AskResult | undefined {
 		const m = this.model;
 		if (!this.reads(k)) return undefined;
@@ -540,7 +572,7 @@ export class AskState {
 			else if (k === "enter") {
 				const o = this.selected();
 				if (o) return { kind: "save", where: o.where, what: o.what };
-			} else if (k === "left" || k === "right" || k === "tab") this.col = this.col === 0 ? 1 : 0;
+			} else if (FOCUS_KEYS.has(k)) this.col = this.col === 0 ? 1 : 0;
 			else if (k === "up" || k === "down") {
 				const d = k === "up" ? -1 : 1;
 				if (this.col === 0) {
@@ -550,7 +582,12 @@ export class AskState {
 			}
 			return undefined;
 		}
-		if (k === "enter" || k === "y") return { kind: "once" };
+		if (FOCUS_KEYS.has(k)) {
+			this.focus = moveFocus(this.focus, k, buttons(m).length);
+			return undefined;
+		}
+		if (k === "enter") return this.handle(buttons(m)[this.focus].id);
+		if (k === "y") return { kind: "once" };
 		if (k === "n") return { kind: "deny" };
 		if (k === "escape") {
 			if (this.view === "details") this.view = "main";
@@ -606,22 +643,17 @@ function commandLines(t: ThemeLike, m: AskModel, width: number): string[] {
 	return wrap(`${t.fg(m.tainted ? "warning" : "accent", m.tool === "bash" ? "$" : "›")} ${shown}`, width);
 }
 
-function actionKeys(t: ThemeLike, m: AskModel, hover: string | undefined): Hint[] {
-	const h = (id: string, k: string, label: string, primary: false | Color = false) => hint(t, hover, id, k, label, primary);
-	if (m.tainted)
-		return [
-			h("y", "⏎ y", m.onceLabel, "warning"),
-			...(m.egressHost ? [h("s", "s", `${m.egressHost} this session`)] : []),
-			h("d", "d", "Show diff"),
-			h("n", "n", "Deny"),
-			h("u", "u", "Clear mark"),
-			h("e", "e", "Details"),
-		];
-	const ks = [h("y", "⏎ y", m.onceLabel, "accent")];
-	if (m.options.some((o) => o.where === "session")) ks.push(h("s", "s", "This session"));
-	if (m.options.length) ks.push(h("a", "a", "Always…"));
-	ks.push(h("n", "n", "Deny"), h("e", "e", "Details"));
-	return ks;
+/** A key row whose focused button is filled and carries the ⏎ that presses it. */
+function focusHints(t: ThemeLike, row: (Button & { cap?: string; color: Color })[], focus: number, hover: string | undefined): Hint[] {
+	return row.map((b, i) => {
+		const cap = b.cap ?? b.id;
+		return i === focus ? hint(t, hover, b.id, `⏎ ${cap}`, b.label, b.color) : hint(t, hover, b.id, cap, b.label);
+	});
+}
+
+function actionKeys(t: ThemeLike, m: AskModel, st: AskState): Hint[] {
+	const color: Color = m.tainted ? "warning" : "accent";
+	return focusHints(t, buttons(m).map((b) => ({ ...b, color })), st.focus, st.hover);
 }
 
 export function renderMain(m: AskModel, st: AskState, width: number, t: ThemeLike, regions: Region[] = []): string[] {
@@ -639,7 +671,7 @@ export function renderMain(m: AskModel, st: AskState, width: number, t: ThemeLik
 	}
 	if (m.cantRemember && !m.tainted) out.push(...wrap(t.fg("dim", `Can't remember this one: ${m.cantRemember}.`), width));
 	out.push("");
-	packHints(out, regions, actionKeys(t, m, st.hover), width);
+	packHints(out, regions, actionKeys(t, m, st), width);
 	out.push(rule(width, t, color));
 	return out;
 }
@@ -742,7 +774,7 @@ export function renderDetails(m: AskModel, st: AskState, width: number, t: Theme
 		out.push(...pack(items, width - 2).map((l) => `  ${l}`));
 	}
 	out.push("");
-	packHints(out, regions, actionKeys(t, m, st.hover), width);
+	packHints(out, regions, actionKeys(t, m, st), width);
 	out.push(rule(width, t, color));
 	return out;
 }
@@ -763,14 +795,25 @@ export function renderAsk(m: AskModel, st: AskState, width: number, t: ThemeLike
 // Footer status and transcript tags
 // ---------------------------------------------------------------------------
 
-/** The /guard off confirmation. y turns the guard off, n or esc keeps it on, and enter does nothing. */
+const OFF_BUTTONS = [
+	{ id: "y", label: "Turn off", color: "warning" },
+	{ id: "n", cap: "n/esc", label: "Keep on", color: "accent" },
+] as const;
+
+/** The /guard off confirmation. Enter presses the focused button; focus starts on Keep on. */
 export class OffState {
 	hover?: string;
+	focus = 1;
 	/** The card has one view, so it always reads the same keys. */
 	reads(k: string): boolean {
-		return k === "y" || k === "n" || k === "escape";
+		return k === "y" || k === "n" || k === "escape" || k === "enter" || FOCUS_KEYS.has(k);
 	}
 	handle(k: string): boolean | undefined {
+		if (FOCUS_KEYS.has(k)) {
+			this.focus = moveFocus(this.focus, k, OFF_BUTTONS.length);
+			return undefined;
+		}
+		if (k === "enter") return this.handle(OFF_BUTTONS[this.focus].id);
 		if (k === "y") return true;
 		if (k === "n" || k === "escape") return false;
 		return undefined;
@@ -787,7 +830,7 @@ export function offScreen(st: OffState, width: number, t: ThemeLike): Screen {
 	out.push("");
 	out.push(...wrap(t.fg("text", "Until /guard on or a new session, calls run without asking. A call that names a download program (curl, wget, git pull, npm install) still goes through the guard. Hard rules and your deny rules still block."), width));
 	out.push("");
-	packHints(out, regions, [hint(t, st.hover, "y", "y", "Turn off", "warning"), hint(t, st.hover, "n", "n/esc", "Keep on")], width);
+	packHints(out, regions, focusHints(t, [...OFF_BUTTONS], st.focus, st.hover), width);
 	out.push(rule(width, t, "warning"));
 	return { lines: out, regions };
 }
