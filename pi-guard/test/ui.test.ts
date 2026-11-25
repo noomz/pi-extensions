@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { StdinBuffer, visibleWidth } from "@earendil-works/pi-tui";
 import { ansiTheme as t, askSample, env, mainSample, rmSample, rulesSample, taintSample, transcriptSample } from "../bench/ui-samples.ts";
 import { parseRule, type Rule } from "../src/rules.ts";
-import { type AskState, KEY_GUARD_MS, KEY_SETTLE_MS, KeyGuard, PASTE_GUARD_MS, keyName, renderAsk, renderRules, renderTranscript, statusText, withTag } from "../src/ui.ts";
+import { type AskState, KEY_GUARD_MS, KEY_SETTLE_MS, KeyGuard, OffState, offScreen, PASTE_GUARD_MS, keyName, renderAsk, renderRules, renderTranscript, statusText, withTag } from "../src/ui.ts";
 
 const strip = (lines: string[]) => lines.map((l) => l.replace(/\x1b\[[0-9;]*m/g, ""));
 
@@ -386,6 +386,104 @@ describe("ask card key guard: bursts and pastes", () => {
 	});
 });
 
+describe("card focus from the keyboard", () => {
+	const [RIGHT, LEFT, TAB, BACKTAB, ENTER] = ["\x1b[C", "\x1b[D", "\t", "\x1b[Z", "\r"];
+	/** A card past its quiet time; press sends each key on its own, then lets it settle. */
+	function card<S extends { handle(k: string): unknown; reads(k: string): boolean }>(state: S) {
+		let now = 0;
+		const timers = new Set<() => void>();
+		const answers: unknown[] = [];
+		const g = new KeyGuard(
+			() => now,
+			(fn) => {
+				timers.add(fn);
+				return () => void timers.delete(fn);
+			},
+		);
+		g.shown();
+		now = KEY_GUARD_MS;
+		const chunk = (data: string) => {
+			now += KEY_SETTLE_MS;
+			g.key(data, () => answers.push(state.handle(keyName(data))), state.reads(keyName(data)));
+			now += KEY_SETTLE_MS;
+			for (const run of [...timers]) {
+				timers.delete(run);
+				run();
+			}
+		};
+		const press = (...keys: string[]) => {
+			for (const k of keys) chunk(k);
+			return answers.at(-1);
+		};
+		return { state, answers, press, chunk, wait: (ms: number) => void (now += ms) };
+	}
+	const shown = (st: AskState) => strip(renderAsk(st.model, st, 140, t)).join("\n");
+
+	test("Enter with no arrow presses Allow once, the focused button", () => {
+		const { state, press } = card(mainSample().state);
+		expect(shown(state)).toContain("⏎ y  Allow once");
+		expect(press(ENTER)).toEqual({ kind: "once" });
+	});
+	test("→ moves the ⏎ to each button in turn and Enter presses the one it shows", () => {
+		const buttons: [string, (st: AskState, r: unknown) => void][] = [
+			["⏎ y  Allow once", (_, r) => expect(r).toEqual({ kind: "once" })],
+			["⏎ s  This session", (_, r) => expect(r).toEqual({ kind: "save", where: "session", what: "exact" })],
+			["⏎ a  Always…", (st) => expect(st.view).toBe("remember")],
+			["⏎ n  Deny", (_, r) => expect(r).toEqual({ kind: "deny" })],
+			["⏎ e  Details", (st) => expect(st.view).toBe("details")],
+		];
+		buttons.forEach(([label, check], i) => {
+			const { state, press } = card(mainSample().state);
+			press(...Array(i).fill(RIGHT));
+			const text = shown(state);
+			expect(text).toContain(label);
+			expect(text.match(/⏎/g)).toHaveLength(1);
+			check(state, press(ENTER));
+		});
+	});
+	test("← and Shift-Tab wrap back to Details; Tab moves right like →", () => {
+		for (const k of [LEFT, BACKTAB]) {
+			const { state, press } = card(mainSample().state);
+			press(k, ENTER);
+			expect(state.view).toBe("details");
+		}
+		expect(card(mainSample().state).press(TAB, ENTER)).toEqual({ kind: "save", where: "session", what: "exact" });
+		expect(card(mainSample().state).press(RIGHT, LEFT, ENTER)).toEqual({ kind: "once" });
+	});
+	test("tainted card: → reaches Show diff and Clear mark", () => {
+		const diff = card(taintSample().state);
+		diff.press(RIGHT, ENTER);
+		expect(diff.state.showDiff).toBe(true);
+		const clear = card(taintSample().state);
+		clear.press(RIGHT, RIGHT, RIGHT);
+		expect(shown(clear.state)).toContain("⏎ u  Clear mark");
+		expect(clear.press(ENTER)).toEqual({ kind: "clear" });
+	});
+	test("a paste or text sent with its Enter never presses the focused button", () => {
+		for (const text of ["\x1b[200~ok\r\x1b[201~", "ok\r"]) {
+			const { state, answers, press, chunk, wait } = card(mainSample().state);
+			press(RIGHT, RIGHT, RIGHT);
+			expect(shown(state)).toContain("⏎ n  Deny");
+			const before = answers.length;
+			chunk(text);
+			wait(300);
+			chunk(ENTER);
+			expect(answers.length).toBe(before);
+		}
+	});
+	test("/guard off card: Enter keeps the guard on; → or Tab to Turn off, then Enter turns it off", () => {
+		const off = card(new OffState());
+		expect(strip(offScreen(off.state, 100, t).lines).join("\n")).toContain("⏎ n/esc  Keep on");
+		expect(off.press(ENTER)).toBe(false);
+		for (const k of [RIGHT, LEFT, TAB, BACKTAB]) {
+			const c = card(new OffState());
+			c.press(k);
+			expect(strip(offScreen(c.state, 100, t).lines).join("\n")).toContain("⏎ y  Turn off");
+			expect(c.press(ENTER)).toBe(true);
+		}
+	});
+});
+
 describe("ask card keys", () => {
 	test("enter / y allow once; n / esc deny", () => {
 		for (const k of ["\r", "y"]) expect(mainSample().state.handle(keyName(k))).toEqual({ kind: "once" });
@@ -423,24 +521,24 @@ describe("ask card keys", () => {
 });
 
 describe("the keys each ask view reads", () => {
-	const named = ["enter", "escape", "up", "down", "left", "right", "tab"];
+	const named = ["enter", "escape", "up", "down", "left", "right", "tab", "shift+tab"];
 	const keys = [...named, ..."abcdefghijklmnopqrstuvwxyz 1/"];
 	const open = (state: AskState, k: string) => {
 		state.handle(k);
 		return state;
 	};
 	const views: [string, () => AskState, string[]][] = [
-		["main", () => mainSample().state, ["enter", "escape", "a", "e", "n", "s", "y"]],
-		["details", () => open(mainSample().state, "e"), ["enter", "escape", "a", "e", "n", "s", "y"]],
+		["main", () => mainSample().state, ["enter", "escape", "left", "right", "tab", "shift+tab", "a", "e", "n", "s", "y"]],
+		["details", () => open(mainSample().state, "e"), ["enter", "escape", "left", "right", "tab", "shift+tab", "a", "e", "n", "s", "y"]],
 		["Always picker", () => open(mainSample().state, "a"), named],
-		["nothing to remember", () => rmSample().state, ["enter", "escape", "e", "n", "y"]],
-		["tainted", () => taintSample().state, ["enter", "escape", "d", "e", "n", "u", "y"]],
-		["tainted with one host", () => askSample("rsync -a out/ admin@192.168.64.6:/tmp/x/ && ssh -T admin@192.168.64.6 ls", { taint: true }).state, ["enter", "escape", "d", "e", "n", "s", "u", "y"]],
+		["nothing to remember", () => rmSample().state, ["enter", "escape", "left", "right", "tab", "shift+tab", "e", "n", "y"]],
+		["tainted", () => taintSample().state, ["enter", "escape", "left", "right", "tab", "shift+tab", "d", "e", "n", "u", "y"]],
+		["tainted with one host", () => askSample("rsync -a out/ admin@192.168.64.6:/tmp/x/ && ssh -T admin@192.168.64.6 ls", { taint: true }).state, ["enter", "escape", "left", "right", "tab", "shift+tab", "d", "e", "n", "s", "u", "y"]],
 	];
 	for (const [name, make, reads] of views) {
 		test(`${name}: reads ${reads.join(" ")} and no other key does anything`, () => {
 			expect(keys.filter((k) => make().reads(k))).toEqual(reads);
-			const shape = (s: AskState) => [s.view, s.col, s.whereIdx, s.whatIdx, s.showDiff];
+			const shape = (s: AskState) => [s.view, s.col, s.whereIdx, s.whatIdx, s.showDiff, s.focus];
 			for (const k of keys.filter((k) => !reads.includes(k))) {
 				const state = make();
 				const before = shape(state);
