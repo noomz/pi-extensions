@@ -960,3 +960,11 @@ describe("edit and write paths are read the way pi reads them", () => {
 		expect(a.final?.decision).toBe("allow");
 	});
 });
+
+describe("a command that may run in two dirs is counted once", () => {
+	test("an ssh inside a string is not hidden by the second copy of a real ssh", () => {
+		const cmd = "ssh mbp14 ls; python3 -c \"import os; os.system('ssh other rm -rf /tmp/y')\"";
+		expect(offBash(`cd /tmp/x; ${cmd}`, [trust])).toBe(offBash(cmd, [trust]));
+		expect(offBash(`cd /tmp/x; ${cmd}`, [trust])).not.toBe("allow off");
+	});
+});

@@ -30,6 +30,8 @@ export interface SimpleCommand {
 	args: string[];
 	/** Working directory when this command runs; null when unknown. */
 	cwd: string | null;
+	/** A copy of the command before it, for a further directory the call may run it in. */
+	alt?: true;
 	redirects: Redirect[];
 	/** Some argument or redirect target is unresolved. */
 	dynamic: boolean;
@@ -137,8 +139,37 @@ export function resolveToolPath(raw: string, cwd: string, home: string): string 
 	}
 }
 
+/** Every directory the shell may be in, sorted; null when any of them is unknown. */
+type Cwd = readonly string[] | null;
+/** More directories than this count as unknown, so chained relative cds stay small. */
+const MAX_CWDS = 8;
+
+function union(...cs: Cwd[]): Cwd {
+	const out = new Set<string>();
+	for (const c of cs) {
+		if (c === null) return null;
+		for (const d of c) out.add(d);
+	}
+	return out.size > MAX_CWDS ? null : [...out].sort();
+}
+
+/** p resolved in each directory; a set holding an unknown result is unknown. */
+function resolveAll(cwd: Cwd, p: string, home: string): Cwd {
+	if (cwd === null) {
+		const r = resolveIn(null, p, home);
+		return r === null ? null : [r];
+	}
+	const rs = cwd.map((d) => resolveIn(d, p, home));
+	return rs.every((r) => r !== null) ? union(rs) : null;
+}
+
+const single = (cwd: Cwd): string | null => (cwd?.length === 1 ? cwd[0] : null);
+
 interface State {
-	cwd: string | null;
+	/** Where the shell may be when the walked statements went on: each succeeded, or failed where errexit would not end the script. */
+	cwd: Cwd;
+	/** Where the shell may be after the last statement failed in a way errexit would end the script. */
+	hard?: Cwd;
 	/** errexit applies here: a failed cd ends the script, so later commands keep its cwd. Set once per call by callErrexit. */
 	errexit?: boolean;
 }
@@ -181,10 +212,9 @@ class Walker {
 
 	stmts(list: Node[], st: State): void {
 		list.forEach((s, i) => {
-			const before = st.cwd;
 			this.stmt(s, st);
 			// `cd x; next` or `cd x <newline> next`: if cd failed, next runs in the old dir.
-			if (i < list.length - 1 && st.cwd !== before && !st.errexit) st.cwd = null;
+			if (i < list.length - 1 && !st.errexit) st.cwd = union(st.cwd, st.hard ?? null);
 		});
 	}
 
@@ -194,25 +224,32 @@ class Walker {
 			return;
 		}
 		this.depth++;
+		const cds = this.cds;
+		st.hard = undefined;
 		try {
 			this.stmtCmd(s, st);
 		} finally {
 			this.depth--;
 		}
+		// A compound that ran a cd may fail anywhere inside it.
+		st.hard ??= this.cds === cds ? st.cwd : null;
 	}
 
 	private stmtCmd(s: Node, st: State): void {
 		if (s?.negated) {
 			// set -e does not apply under `!`.
 			const n: State = { cwd: st.cwd };
+			const cds = this.cds;
 			this.stmtCmd({ ...s, negated: false }, n);
-			// A failed cd under `!` does not end the script either, so the cwd after it is unknown.
-			if (n.cwd !== st.cwd) st.cwd = null;
+			// A failed cd under `!` does not end the script either, so the shell goes on from either dir.
+			st.cwd = union(n.cwd, n.hard ?? (this.cds === cds ? n.cwd : null));
+			st.hard = st.cwd;
 			return;
 		}
 		if (s?.background) {
 			this.backgrounds++;
 			// A background job runs in a subshell, so its cd never moves this shell.
+			st.hard = st.cwd;
 			st = { cwd: st.cwd };
 		}
 		const cmd = s?.cmd;
@@ -231,6 +268,7 @@ class Walker {
 			case "Subshell":
 				if (redirs.some(isWriteRedirect)) this.unknown.push("redirect on subshell");
 				this.subshell(() => this.stmts(cmd.stmts ?? [], { cwd: st.cwd }));
+				st.hard = st.cwd;
 				return;
 			case "Block":
 				if (redirs.some(isWriteRedirect)) this.unknown.push("redirect on block");
@@ -255,6 +293,7 @@ class Walker {
 				this.declare(cmd, s, redirs);
 				return;
 			case "DeclClause": {
+				st.hard = st.cwd;
 				this.deepSubst(cmd, st);
 				if (this.exportsFunction(cmd)) this.unknown.push("function exported to child shells");
 				const operands: (string | null)[] = (cmd.args ?? []).filter((a: Node) => a.naked && !a.name?.value).map((a: Node) => literalText(a.value));
@@ -287,6 +326,7 @@ class Walker {
 			case "ArithmCmd":
 			case "LetClause":
 				// No command of their own; still walk any substitutions inside.
+				st.hard = st.cwd;
 				this.deepSubst(cmd, st);
 				this.arith(cmd.type === "TestClause" ? testArith(cmd.x) : numericArith(cmd.x ?? cmd.exprs));
 				return;
@@ -318,7 +358,7 @@ class Walker {
 	}
 
 	/** Walk a condition list, where set -e does not apply. Returns the cwd the list ends in. */
-	private cond(list: Node[] | undefined, st: State): string | null {
+	private cond(list: Node[] | undefined, st: State): Cwd {
 		const c: State = { cwd: st.cwd };
 		this.stmts(list ?? [], c);
 		return c.cwd;
@@ -341,7 +381,7 @@ class Walker {
 		const e = cmd.else;
 		if (e?.cond?.length) this.ifClause(e, other);
 		else if (e) this.stmts(e.then ?? [], other);
-		st.cwd = then.cwd === other.cwd ? then.cwd : null;
+		st.cwd = union(then.cwd, other.cwd);
 	}
 
 	private caseClause(cmd: Node, st: State): void {
@@ -349,7 +389,7 @@ class Walker {
 		const items: Node[] = cmd.items ?? [];
 		this.deepSubst(items.map((i) => i.patterns), st);
 		const cds = this.cds;
-		const walk = (cwd: string | null) => {
+		const walk = (cwd: Cwd) => {
 			for (const i of items) this.stmts(i.stmts ?? [], { ...st, cwd });
 		};
 		walk(st.cwd);
@@ -425,7 +465,7 @@ class Walker {
 		this.stmt(body, st);
 		this.calling.delete(name);
 		// A `return` after a cd may leave the shell anywhere.
-		if (this.cds !== cds) st.cwd = null;
+		if (this.cds !== cds) st.cwd = st.hard = null;
 		this.wrapSince(start, [], assigns, redirs);
 	}
 
@@ -452,25 +492,25 @@ class Walker {
 			// &&: y runs only if x succeeded, so x's cwd change holds. set -e does not apply to x.
 			const x: State = { cwd: st.cwd };
 			this.stmt(cmd.x, x);
-			const moved = x.cwd !== st.cwd;
 			st.cwd = x.cwd;
 			this.stmt(cmd.y, st);
-			// If x's cd failed, y was skipped and the script went on from the old dir. If x failed, y's cd never ran.
-			if (moved || st.cwd !== x.cwd) st.cwd = null;
+			// If x failed, y was skipped and the script went on from wherever x left it.
+			st.cwd = union(st.cwd, x.cwd, x.hard ?? null);
 		} else if (op === 12) {
-			// ||: y runs when x failed; a cd in either side leaves the cwd ambiguous.
-			const a = { cwd: st.cwd };
+			// ||: y runs when x failed, from wherever x left the shell.
+			const a: State = { cwd: st.cwd };
 			this.stmt(cmd.x, a);
-			const b = { cwd: a.cwd === st.cwd ? st.cwd : null };
-			const b0 = b.cwd;
+			const b: State = { cwd: union(a.cwd, a.hard ?? null) };
 			this.stmt(cmd.y, b);
-			if (a.cwd !== st.cwd || b.cwd !== b0) st.cwd = null;
+			st.cwd = union(a.cwd, b.cwd);
+			st.hard = b.hard;
 		} else if (op === 13 || op === 14) {
 			// Pipe: each side runs in its own subshell.
 			const leftStart = this.commands.length;
 			this.stmt(cmd.x, { cwd: st.cwd });
 			const rightStart = this.commands.length;
 			this.stmt(cmd.y, { cwd: st.cwd });
+			st.hard = st.cwd;
 			for (const c of this.commands.slice(rightStart)) c.piped = true;
 			const right = this.commands[rightStart];
 			if (right && readsScriptFromStdin(right)) {
@@ -484,6 +524,7 @@ class Walker {
 
 	/** `shifts` is homeShifts before the call's redirects were read; a `~` or `$HOME` since then may not mean the home walked. */
 	call(cmd: Node, redirs: Redirect[], st: State, textRedirs: boolean, shifts: number): void {
+		st.hard = st.cwd;
 		const assigns: string[] = [];
 		for (const a of cmd.assigns ?? []) {
 			const name = a.name?.value ?? "";
@@ -612,7 +653,7 @@ class Walker {
 			program,
 			argv0: first,
 			args: rest.map((w) => w ?? DYN),
-			cwd: st.cwd,
+			cwd: null,
 			redirects: redirs,
 			dynamic: dynamicIn || rest.some((w) => w === null) || redirs.some((r) => r.target === null && isWriteRedirect(r)),
 			via,
@@ -620,7 +661,7 @@ class Walker {
 			envSet: [...this.envSet],
 			...(textOnly && via.length === 0 ? { textOnly } : {}),
 		};
-		this.commands.push(cmd);
+		(st.cwd?.length ? st.cwd : [null]).forEach((cwd, i) => this.commands.push(i === 0 ? { ...cmd, cwd } : { ...cmd, cwd, alt: true }));
 		if (program === "printf") this.printfVar(rest);
 
 		if (readsScriptFromStdin(cmd)) {
@@ -639,14 +680,16 @@ class Walker {
 
 		if (program === "cd" || program === "pushd" || program === "popd") this.cds++;
 		if (program === "cd" || program === "pushd") {
+			// A cd that fails leaves the shell where it was.
+			st.hard = st.cwd;
 			const target = rest.find((w) => w === null || !w.startsWith("-"));
-			if (rest.length === 0) st.cwd = this.plain ? this.home : null;
+			if (rest.length === 0) st.cwd = this.plain ? [this.home] : null;
 			else if (dynamicIn || target === undefined || target === null || target === "-") st.cwd = null;
 			// A relative target follows CDPATH, which only an allowlisted statement before it leaves alone.
 			else if (searchesCdpath(target) && (this.cdpath || !this.plain)) st.cwd = null;
-			else st.cwd = resolveIn(st.cwd, target, this.home);
+			else st.cwd = resolveAll(st.cwd, target, this.home);
 		} else if (program === "popd") {
-			st.cwd = null;
+			st.cwd = st.hard = null;
 		}
 	}
 
@@ -730,7 +773,7 @@ class Walker {
 					if (!this.plain) this.homeShifts++;
 					return this.home;
 				}
-				if (simple && name === "PWD") return st.cwd;
+				if (simple && name === "PWD") return single(st.cwd);
 				if (!simple) {
 					this.deepSubst(p, st);
 					if (p.index && !/^[@*]$/.test(literalText(p.index) ?? "")) this.arith(numericArith(p.index));
@@ -772,7 +815,10 @@ class Walker {
 		if (op === "<<<") return { op, target: null };
 		if (v === null) return { op, target: null };
 		if ((op === ">&" || op === "<&") && /^([0-9]+|-)$/.test(v)) return { op, target: `&${v}` };
-		return { op, target: resolveIn(st.cwd, v, this.home) };
+		const targets = resolveAll(st.cwd, v, this.home);
+		// A read redirect with no target is not checked at all, so one that differs by dir stays unknown.
+		if (targets !== null && targets.length > 1) this.unknown.push("relative redirect after a cd that may have failed");
+		return { op, target: single(targets) };
 	}
 
 	/** Walk substitutions nested anywhere under node. */
@@ -1032,14 +1078,14 @@ export function parseCommand(text: string, cwd: string, env: Pick<Env, "home" | 
 	const stmts: Node[] = file.stmts ?? [];
 	const walk = (errexit: boolean) => {
 		const w = new Walker(env.home, env.cdpath);
-		w.stmts(stmts, { cwd, errexit });
+		w.stmts(stmts, { cwd: [cwd], errexit });
 		w.uncalledBodies();
 		return w;
 	};
 	const errexit = callErrexit(text, stmts);
 	let w = walk(errexit);
 	// A `set` or `shopt` the text scan missed (`s'e't +e`) still shows as a program; then errexit is off everywhere.
-	if (errexit && w.commands.filter((c) => c.program === "set" || c.program === "shopt").length > 1) w = walk(false);
+	if (errexit && w.commands.filter((c) => !c.alt && (c.program === "set" || c.program === "shopt")).length > 1) w = walk(false);
 	// A bare `wait` as the last statement waits for jobs started at the top level, not those of a subshell or block.
 	const last = stmts.at(-1);
 	const shadowed = w.waitShadowed || w.commands.some((c) => c.program === "enable" || c.program === "alias");

@@ -4,6 +4,7 @@
  * its strictest subject's answer. Hard-deny, the monitor and saved deny rules run before any of this.
  */
 import type { Prepared } from "./decide.ts";
+import { fitsJev, TOO_LONG } from "./context.ts";
 import { type Env, isSecretPath, onlySetsDir, REMOTE_COPY, type Tag, tagsOf, within } from "./effects.ts";
 import type { SimpleCommand } from "./parse.ts";
 import { REMOTE_ENV, remoteSetsDir } from "./remote.ts";
@@ -102,6 +103,7 @@ export function envelopeOf(prep: Prepared, env: Env, forceAsk = false): string |
 	if (parsed) {
 		if (!parsed.ok) return `not statically resolvable: ${parsed.unknown.join("; ")}`;
 		if (parsed.commands.length === 0) return "no commands";
+		if (!fitsJev(prep.command ?? "", parsed)) return TOO_LONG;
 		for (const cmd of parsed.commands) {
 			const jev = gateOf({ tool: "bash", cmd }, [], env).jevMayAllow;
 			if (!jev.ok) return jev.why;

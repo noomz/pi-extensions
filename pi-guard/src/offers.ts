@@ -100,7 +100,8 @@ export function planOffers(subjects: Subject[], parsed: ParseResult | undefined,
 				continue;
 			}
 			const got = uncovered.map((s) => offer(s, what, where, env));
-			if (got.every((g) => g.rule)) plan.options.push({ where, what, rules: got.map((g) => g.rule as Rule) });
+			// A command that may run in several dirs gives the same rule once per dir.
+			if (got.every((g) => g.rule)) plan.options.push({ where, what, rules: [...new Map(got.map((g) => [JSON.stringify(g.rule), g.rule as Rule])).values()] });
 		}
 	}
 	// "wider" that came out identical to "any args" adds nothing.
@@ -131,7 +132,7 @@ export function coversText(text: string, rules: Rule[], cwd: string, env: Env): 
 /** Example calls for the Remember step, split by whether the new rule would cover them. */
 export function examples(call: string, rules: Rule[], cwd: string, env: Env, saved: Rule[] = []): { covers: string[]; asks: string[] } {
 	const parsed = parseCommand(call, cwd, env);
-	const main = parsed.commands.filter((c) => !onlySetsDir(c)).map((c) => [c.program, ...c.args].join(" ")).join(" && ") || call;
+	const main = parsed.commands.filter((c) => !c.alt && !onlySetsDir(c)).map((c) => [c.program, ...c.args].join(" ")).join(" && ") || call;
 	const rel = cwd === env.root ? env.root : cwd;
 	const tilde = within(rel, env.home) ? `~${rel.slice(env.home.length)}` : rel;
 	const all = [...rules, ...saved];

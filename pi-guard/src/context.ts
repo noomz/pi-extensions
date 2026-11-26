@@ -3,7 +3,7 @@
  */
 import path from "node:path";
 import { type Env, tagsOf } from "./effects.ts";
-import { DYN, type ParseResult } from "./parse.ts";
+import { DYN, type ParseResult, type SimpleCommand } from "./parse.ts";
 import { describe, type Rule } from "./rules.ts";
 
 export interface GitInfo {
@@ -90,19 +90,50 @@ export function writeDiff(file: string, original: string | undefined, content: s
 	return [...head, "@@ whole file @@", ...removed, ...content.split("\n").map((l) => `+${l}`)].join("\n");
 }
 
-export function buildRichState(i: ContextInput): Record<string, unknown> {
-	const commands = (i.parsed?.commands ?? []).slice(0, 30).map((c) => ({
-		program: c.program,
-		args: c.args.map((a) => (a === DYN ? "<dynamic>" : redact(clip(a, 200)))),
-		cwd: c.cwd ?? "<unknown>",
-		...(c.via.length ? { via: c.via } : {}),
-		...(c.redirects.length ? { redirects: c.redirects.map((r) => `${r.op} ${r.target ?? "<dynamic>"}`) } : {}),
-		effects: [...tagsOf(c, i.env)],
-	}));
+export const MAX_JEV_COMMANDS = 30;
+export const MAX_ACTION_CHARS = 2000;
+export const TOO_LONG = "too long for the classifier to see whole";
+
+/** Whether Jev's input can hold the whole action and one entry per real command. */
+export function fitsJev(action: string, parsed?: ParseResult): boolean {
+	return action.length <= MAX_ACTION_CHARS && (parsed?.commands.filter((c) => !c.alt).length ?? 0) <= MAX_JEV_COMMANDS;
+}
+
+export interface RichState {
+	state: Record<string, unknown>;
+	/** Jev sees the whole action and every real command; false when either was cut to fit. */
+	whole: boolean;
+}
+
+/** One entry per real command; the copies the walker made for further dirs add their dir, effects and redirects to it. */
+function jevCommands(parsed: ParseResult, env: Env): Record<string, unknown>[] {
+	const groups: SimpleCommand[][] = [];
+	for (const c of parsed.commands) {
+		if (c.alt && groups.length) groups[groups.length - 1].push(c);
+		else groups.push([c]);
+	}
+	const uniq = (xs: string[]) => [...new Set(xs)];
+	return groups.map((g) => {
+		const c = g[0];
+		const redirects = uniq(g.flatMap((x) => x.redirects.map((r) => `${r.op} ${r.target ?? "<dynamic>"}`)));
+		return {
+			program: c.program,
+			args: c.args.map((a) => (a === DYN ? "<dynamic>" : redact(clip(a, 200)))),
+			cwd: uniq(g.map((x) => x.cwd ?? "<unknown>")).join(" or "),
+			...(c.via.length ? { via: c.via } : {}),
+			...(redirects.length ? { redirects } : {}),
+			effects: uniq(g.flatMap((x) => [...tagsOf(x, env)])),
+		};
+	});
+}
+
+export function buildRichState(i: ContextInput): RichState {
+	let whole = fitsJev(i.action, i.parsed);
+	const commands = i.parsed ? jevCommands(i.parsed, i.env).slice(0, MAX_JEV_COMMANDS) : [];
 	const rel = path.posix.relative(i.env.root, i.cwd) || ".";
 	const state: Record<string, unknown> = {
 		tool: i.tool,
-		action: redact(clip(i.action, 2000)),
+		action: redact(clip(i.action, MAX_ACTION_CHARS)),
 		...(i.parsed
 			? { parse: i.parsed.ok ? "fully parsed" : `not statically resolvable: ${i.parsed.unknown.slice(0, 5).join("; ")}`, commands }
 			: {}),
@@ -123,10 +154,16 @@ export function buildRichState(i: ContextInput): Record<string, unknown> {
 		const v = state[key];
 		if (typeof v === "string") state[key] = clip(v, max);
 		else if (Array.isArray(v) && key === "recent_user_messages") state[key] = (v as string[]).map((m) => clip(m, 400));
-		else if (Array.isArray(v) && key === "commands") state[key] = v.slice(0, 8);
+		else if (Array.isArray(v) && key === "commands" && v.length > 8) {
+			state[key] = v.slice(0, 8);
+			whole = false;
+		}
 	}
-	if (JSON.stringify(state).length > MAX_STATE_CHARS) state.action = clip(state.action as string, 1000);
-	return state;
+	if (JSON.stringify(state).length > MAX_STATE_CHARS && (state.action as string).length > 1000) {
+		state.action = clip(state.action as string, 1000);
+		whole = false;
+	}
+	return { state, whole };
 }
 
 export const RICH_QUESTIONS = {

@@ -70,7 +70,7 @@ function withJev(command: string, store: RuleStore, probs: Record<string, number
 	const a = analyse(call, d);
 	if (a.final) return a.final;
 	const pending = a.pending as Decision & { nearMisses: Rule[] };
-	const state = stateFor(call, pending, d);
+	const { state } = stateFor(call, pending, d);
 	if (!probs) return { ...pending, state };
 	return { ...pending, stage: "jev", state, jev: { probabilities: probs, choice: "allow", latencyMs: 412 } };
 }

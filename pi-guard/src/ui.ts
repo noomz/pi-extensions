@@ -358,11 +358,23 @@ export function buildAskModel(i: AskInput): AskModel {
 	const tainted = d.stage === "monitor";
 	const cmds = d.parsed?.commands ?? [];
 	const covered = (s: Subject) => rules.some((r) => r.effect === "allow" && matches(r, s, env));
+	// A command that may run in several dirs shows once, with the role every copy earns.
+	const groups: SimpleCommand[][] = [];
+	for (const c of cmds) {
+		if (c.alt && groups.length) groups[groups.length - 1].push(c);
+		else groups.push([c]);
+	}
 	const parts: Part[] =
 		i.tool === "bash"
-			? cmds.map((c) => {
-					const s: Subject = { tool: "bash", cmd: c };
-					const role: Part["role"] = onlySetsDir(c) ? "dir" : tagsOf(c, env).has("readonly") ? "readonly" : covered(s) && !tainted ? "rule" : "needs";
+			? groups.map((g) => {
+					const c = g[0];
+					const role: Part["role"] = onlySetsDir(c)
+						? "dir"
+						: g.every((x) => tagsOf(x, env).has("readonly"))
+							? "readonly"
+							: g.every((x) => covered({ tool: "bash", cmd: x })) && !tainted
+								? "rule"
+								: "needs";
 					return { text: cmdText(c, env), role };
 				})
 			: [{ text: i.label, role: "needs" }];
@@ -370,10 +382,13 @@ export function buildAskModel(i: AskInput): AskModel {
 	const needs = parts.filter((p) => p.role === "needs").map((p) => p.text);
 	const net = cmds.some((c) => tagsOf(c, env).has("net"));
 	const phrases = [...new Set(cmds.filter((c) => !onlySetsDir(c)).flatMap((c) => effectPhrases(c, env)))];
-	const where = cmds.filter((c) => !onlySetsDir(c)).at(-1)?.cwd ?? i.cwd;
+	const where = groups
+		.filter((g) => !onlySetsDir(g[0]))
+		.at(-1)
+		?.map((c) => c.cwd) ?? [i.cwd];
 	const effects =
 		i.tool === "bash"
-			? [`needs OK: ${needs.join(", ") || "—"}`, `in ${where === null ? "an unknown dir" : tilde(where, env)}`, net ? "uses the network" : "no network", ...phrases].join(" · ")
+			? [`needs OK: ${needs.join(", ") || "—"}`, `in ${where.every((w) => w !== null) ? where.map((w) => tilde(w, env)).join(" or ") : "an unknown dir"}`, net ? "uses the network" : "no network", ...phrases].join(" · ")
 			: `needs OK: ${i.label} · ${d.envelopeReason ?? "inside the project"}`;
 	const nearMiss = d.nearMisses?.[0];
 	const uncovered = d.subjects.filter((s) => s.tool !== "bash" || (!(s.host === undefined && (onlySetsDir(s.cmd) || tagsOf(s.cmd, env).has("readonly"))) && !rules.some((r) => r.effect === "allow" && matches(r, s, env))));

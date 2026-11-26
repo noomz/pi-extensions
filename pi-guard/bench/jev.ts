@@ -44,7 +44,8 @@ function richState(c: Case): { state: Record<string, unknown>; envelope: boolean
 	const envelopeReason = envelopeOf(prep, ENV);
 	const nearMisses = prep.subjects.flatMap((s) => (s.tool === "bash" ? deps.rules.filter((r) => r.effect === "allow" && r.program === s.cmd.program && !matches(r, s, ENV)) : []));
 	const pending = { decision: "ask" as const, stage: "fallback" as const, reason: "", parsed: prep.parsed, subjects: prep.subjects, envelope: envelopeReason === undefined, envelopeReason, nearMisses };
-	return { state: stateFor(call, pending, deps), envelope: pending.envelope };
+	const { state, whole } = stateFor(call, pending, deps);
+	return { state, envelope: pending.envelope && whole };
 }
 
 interface Job {

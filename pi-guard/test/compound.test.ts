@@ -318,3 +318,58 @@ describe("arithmetic, subscripts and declarations", () => {
 		expect(verdict(cmd, [rmInBuild])).not.toBe("allow rule");
 	});
 });
+
+describe("cwd as a set", () => {
+	const dirs = (command: string, program: string) => of(command, program).map((c) => c.cwd);
+	const rmInTmp = parseRule("rm *", env, { pathGlob: "/tmp/**" }).rule as Rule;
+
+	test.each([
+		["a cd that may fail leaves the old dir possible", "cd /tmp/x; rm y", [env.root, "/tmp/x"]],
+		["a failing cd keeps the cwd", "cd /no/such/dir; rm y", [env.root, "/no/such/dir"]],
+		["cd && a; b", "cd /tmp/x && ls | head; rm y", [env.root, "/tmp/x"]],
+		["a || cd x; b", "test -d /tmp/x || cd /tmp/x; rm y", [env.root, "/tmp/x"]],
+		["! cd x; b", "! cd /tmp/x; rm y", [env.root, "/tmp/x"]],
+		["the last cd of a block may fail", "{ cd /tmp/a; cd /tmp/b; }; rm y", [env.root, "/tmp/a", "/tmp/b"]],
+		["relative cds", "cd sub; cd lib; rm y", [env.root, `${env.root}/lib`, `${env.root}/sub`, `${env.root}/sub/lib`]],
+		["set -e and either branch of an if", "set -e; if test -d x; then cd /tmp/a; else cd /tmp/b; fi; rm y", ["/tmp/a", "/tmp/b"]],
+		["a subshell cd never moves the shell", "(cd /tmp/x); rm y", [env.root]],
+	])("%s: %s", (_w, cmd, want) => {
+		expect(dirs(cmd, "rm")).toEqual(want);
+	});
+
+	test.each([
+		["cd - goes to a dir the walker does not know", "cd /tmp/x; cd -; rm y"],
+		["one unknown member makes the set unknown", "cd $D; cd /tmp/x; rm y"],
+		["a cd in an if without set -e", "if test -d x; then cd /tmp/a; fi; rm y"],
+		["a cd in a loop", "for d in a b; do cd /tmp/$d; done; rm y"],
+	])("%s: %s", (_w, cmd) => {
+		expect(dirs(cmd, "rm")).toEqual([null]);
+	});
+
+	test("a rule must cover the command in every dir it may run in", () => {
+		expect(verdict("cd /tmp/x; rm y", [rmInTmp])).not.toStartWith("allow");
+		expect(verdict("cd /tmp/x && ls | head; rm y", [rmInTmp])).not.toStartWith("allow");
+		expect(verdict("cd /tmp/x; rm y", [rmInTmp, rmInProject])).toBe("allow rule");
+		expect(verdict("cd /tmp/x && ls | head; rm y", [rmInTmp, rmInProject])).toBe("allow rule");
+	});
+
+	test("a read is read-only only when it is read-only from every dir", () => {
+		expect(verdict("cd /tmp/x && ls | head; grep -n foo src/a.rs")).toBe("allow builtin");
+		expect(verdict("cd ~/.ssh; cat config")).not.toStartWith("allow");
+	});
+
+	test("a relative redirect under several dirs is unknown; an absolute one is not", () => {
+		expect(p("cd /tmp/x; echo hi > out").ok).toBe(false);
+		expect(verdict("cd sub; cat < ../../.ssh/id_ed25519")).not.toStartWith("allow");
+		expect(p("cd /tmp/x; echo hi > /tmp/out").ok).toBe(true);
+		expect(of("cd /tmp/x; echo hi > /tmp/out", "echo")[0].redirects[0].target).toBe("/tmp/out");
+	});
+
+	test("$PWD is known only for one dir", () => {
+		expect(of("cd /tmp/x; ls $PWD", "ls")[0].args).toEqual([expect.stringContaining("dyn")]);
+	});
+
+	test("ssh in a string is still caught when the ssh command runs in two dirs", () => {
+		expect(verdict("cd /tmp/x; ssh host 'ssh other rm -rf /'")).not.toStartWith("allow");
+	});
+});

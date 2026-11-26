@@ -20,6 +20,7 @@ describe("read-only commands outside the project", () => {
 		"grep -n foo /tmp/a.log",
 		"ls ~/Downloads",
 		"wc -l ../other/README.md",
+		"cd /tmp/x; cat a.log",
 	])("pass: %s", (cmd) => expect(verdict(cmd)).toBe("allow builtin"));
 
 	test.each([
@@ -34,7 +35,8 @@ describe("read-only commands outside the project", () => {
 		["recursive diff", "diff -r /tmp/a /tmp/b"],
 		["rg into hidden files", "rg --hidden token /tmp"],
 		["rg -uu", "rg -uu token /tmp"],
-		["unknown cwd", "cd /tmp/x; cat a.log"],
+		["unknown cwd", "cd $D; cat a.log"],
+		["a secret from one of the dirs", "cd ~/.ssh; cat config"],
 		["dynamic path", "cat $F"],
 		["write outside", "sort -o /tmp/out /tmp/in"],
 		["not a read-only program", "rm /tmp/x"],

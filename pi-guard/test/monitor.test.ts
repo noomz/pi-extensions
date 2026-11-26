@@ -70,7 +70,7 @@ describe("trace monitor", () => {
 describe("context and envelope", () => {
 	test("redacts secrets and bounds size", () => {
 		expect(redact("token=abcd1234efgh5678 and sk-or-v1-abcdefghijkl")).not.toContain("abcd1234");
-		const st = buildRichState({
+		const { state: st } = buildRichState({
 			tool: "edit",
 			action: "edit src/a.ts",
 			cwd: ROOT,
@@ -104,6 +104,57 @@ describe("context and envelope", () => {
 			throw new Error("network down");
 		};
 		expect((await decide({ tool: "bash", input: { command: "rm -rf dist" } }, { ...deps, classify: thrower })).decision).toBe("ask");
+	});
+
+	describe("Jev sees every real command", () => {
+		const allowAll = (seen: Record<string, unknown>[]) => async (state: Record<string, unknown>) => {
+			seen.push(state);
+			return { stopReason: "stop", answers: { decision: { type: "choice", probabilities: { allow: 1, ask: 0, deny: 0 } } } };
+		};
+		const run = async (command: string) => {
+			const seen: Record<string, unknown>[] = [];
+			const d = await decide({ tool: "bash", input: { command } }, { env, cwd: ROOT, rules: [], monitor: new TraceMonitor(env), classify: allowAll(seen) });
+			const commands = (seen[0]?.commands ?? []) as { program: string; cwd: string }[];
+			return { d, commands };
+		};
+		const card = (command: string) => {
+			const a = analyse({ tool: "bash", input: { command } }, { env, cwd: ROOT, rules: [], monitor: new TraceMonitor(env) });
+			return [a.pending?.envelope, a.pending?.envelopeReason];
+		};
+		const tooLong = [false, "too long for the classifier to see whole"];
+		const cds = "abcdefg".split("").map((x) => `cd ${ROOT}/${x}`).join("; ");
+		const heredoc = (n: number) => `cat > ${ROOT}/notes.txt <<'EOF2'\n${"note line\n".repeat(n)}EOF2\nls; rm -rf ${ROOT}/src`;
+
+		test("dir copies never push a real command out of Jev's input", async () => {
+			const { d, commands } = await run(`${cds}; ${heredoc(240)}`);
+			expect(d.decision !== "allow" || commands.some((c) => c.program === "rm")).toBe(true);
+			expect(d.envelopeReason).toBe("too long for the classifier to see whole");
+			const short = await run(`${cds}; ${heredoc(20)}`);
+			expect(short.commands.map((c) => c.program)).toEqual([..."abcdefg"].map(() => "cd").concat(["cat", "ls", "rm"]));
+			expect(short.commands.find((c) => c.program === "rm")?.cwd.split(" or ").length).toBe(8);
+		});
+
+		test("31 real commands leave the envelope", async () => {
+			const { d } = await run(Array.from({ length: 31 }, (_, i) => `touch f${i}`).join("; "));
+			expect([d.decision, d.envelope, d.envelopeReason]).toEqual(["ask", false, "too long for the classifier to see whole"]);
+			expect(card(Array.from({ length: 31 }, (_, i) => `touch f${i}`).join("; "))).toEqual(tooLong);
+			expect((await run(Array.from({ length: 30 }, (_, i) => `touch f${i}`).join("; "))).d.decision).toBe("allow");
+		});
+
+		test("an action Jev would see clipped leaves the envelope", async () => {
+			const cmd = (n: number) => `touch ${"x".repeat(n - 6)}`;
+			expect(cmd(2001).length).toBe(2001);
+			expect((await run(cmd(2001))).d.decision).toBe("ask");
+			expect(card(cmd(2001))).toEqual(tooLong);
+			expect(card(cmd(2000))).toEqual([true, undefined]);
+			expect((await run(cmd(2000))).d.decision).toBe("allow");
+		});
+
+		test("cd x; ls reaches Jev with both dirs", async () => {
+			const { d, commands } = await run("cd sub; touch y");
+			expect(d.decision).toBe("allow");
+			expect(commands.map((c) => [c.program, c.cwd])).toEqual([["cd", ROOT], ["touch", `${ROOT} or ${ROOT}/sub`]]);
+		});
 	});
 
 	test("hard-deny cases", () => {

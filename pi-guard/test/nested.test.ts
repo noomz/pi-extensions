@@ -36,11 +36,14 @@ describe("sh/bash -c with a fixed script is read as nested commands", () => {
 	});
 
 	test("set -e forms", () => {
-		const cwdAfter = (pre: string) => parseCommand(`${pre}\ncd /tmp/x\nls`, env.root, env).commands.at(-1)?.cwd;
-		expect(cwdAfter("set -e")).toBe("/tmp/x");
-		expect(cwdAfter("set -o errexit")).toBe("/tmp/x");
-		expect(cwdAfter("set -u")).toBe(null);
-		expect(cwdAfter("true")).toBe(null);
+		const cwdAfter = (pre: string) =>
+			parseCommand(`${pre}\ncd /tmp/x\nls`, env.root, env)
+				.commands.filter((c) => c.program === "ls")
+				.map((c) => c.cwd);
+		expect(cwdAfter("set -e")).toEqual(["/tmp/x"]);
+		expect(cwdAfter("set -o errexit")).toEqual(["/tmp/x"]);
+		expect(cwdAfter("set -u")).toEqual([env.root, "/tmp/x"]);
+		expect(cwdAfter("true")).toEqual([env.root, "/tmp/x"]);
 	});
 
 	test.each([

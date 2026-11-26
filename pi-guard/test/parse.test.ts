@@ -14,9 +14,12 @@ describe("parse", () => {
 		expect(r.commands[1].args).toEqual(["test", "--filter", "ui"]);
 	});
 
-	test("cd then ; leaves cwd unknown (cd may have failed)", () => {
+	test("cd then ; runs the next command in either dir (cd may have failed)", () => {
 		const r = p("cd /tmp; rm -rf build");
-		expect(r.commands[1].cwd).toBeNull();
+		expect(r.commands.slice(1).map((c) => [c.program, c.cwd])).toEqual([
+			["rm", ROOT],
+			["rm", "/tmp"],
+		]);
 	});
 
 	test("cd in a subshell or pipe does not leak", () => {
@@ -24,8 +27,8 @@ describe("parse", () => {
 		expect(p("cd /tmp | cat && ls").commands[2].cwd).toBe(ROOT);
 	});
 
-	test("|| makes cwd ambiguous", () => {
-		expect(p("cd /nope || true && ls").commands.at(-1)?.cwd).toBeNull();
+	test("|| leaves either dir possible", () => {
+		expect(p("cd /nope || true && ls").commands.filter((c) => c.program === "ls").map((c) => c.cwd)).toEqual([ROOT, "/nope"]);
 	});
 
 	test("quotes, tilde and $HOME resolve; other vars are dynamic", () => {

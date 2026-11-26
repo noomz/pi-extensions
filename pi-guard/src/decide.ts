@@ -8,7 +8,7 @@
  */
 import { type Env, within } from "./effects.ts";
 import { envelopeOf, gateOf } from "./gate.ts";
-import { buildRichState, editDiff, type GitInfo, RICH_QUESTIONS, writeDiff } from "./context.ts";
+import { buildRichState, editDiff, type GitInfo, RICH_QUESTIONS, type RichState, TOO_LONG, writeDiff } from "./context.ts";
 import { hardDenyBash, hardDenyFile } from "./harddeny.ts";
 import type { TraceMonitor } from "./monitor.ts";
 import { offRisk, writableFile } from "./off.ts";
@@ -103,6 +103,8 @@ export interface Analysis {
 
 export interface Prepared {
 	parsed?: ParseResult;
+	/** The bash command as the agent wrote it. */
+	command?: string;
 	subjects: Subject[];
 	/** Path that could not be resolved (edit/write). */
 	unresolved?: string;
@@ -115,7 +117,7 @@ export function prepare(call: Call, deps: Pick<DecideDeps, "env" | "cwd">): Prep
 	if (call.tool === "bash") {
 		const command = typeof call.input.command === "string" ? call.input.command : "";
 		const parsed = parseCommand(command, deps.cwd, deps.env);
-		return { parsed, ...bashSubjects(parsed) };
+		return { parsed, command, ...bashSubjects(parsed) };
 	}
 	const raw = typeof call.input.path === "string" ? call.input.path : "";
 	const p = resolveToolPath(raw, deps.cwd, deps.env.home);
@@ -239,8 +241,8 @@ export function analyse(call: Call, deps: DecideDeps): Analysis {
 	};
 }
 
-/** Build the rich classifier state for a pending call. */
-export function stateFor(call: Call, pending: Decision & { nearMisses: Rule[] }, deps: DecideDeps): Record<string, unknown> {
+/** Build the rich classifier state for a pending call, and whether it shows Jev the whole call. */
+export function stateFor(call: Call, pending: Decision & { nearMisses: Rule[] }, deps: DecideDeps): RichState {
 	let action: string;
 	let diff: string | undefined;
 	if (call.tool === "bash") action = String(call.input.command ?? "");
@@ -292,7 +294,8 @@ export async function decide(call: Call, deps: DecideDeps): Promise<Decision> {
 	if (a.final) return a.final;
 	const pending = a.pending as Decision & { nearMisses: Rule[] };
 	if (!deps.classify) return { ...pending, reason: `${pending.reason}; no classifier` };
-	const state = stateFor(call, pending, deps);
+	const { state, whole } = stateFor(call, pending, deps);
+	if (!whole && pending.envelope) Object.assign(pending, { envelope: false, envelopeReason: TOO_LONG });
 	const t0 = performance.now();
 	let result: ClassifierResultLike | undefined;
 	let error: string | undefined;
