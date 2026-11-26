@@ -96,11 +96,11 @@ describe("dynamic arguments to programs that only print or test", () => {
 
 	test.each([
 		["echo hi > $f", "echo has dynamic arguments"],
-		["echo $((x))", "echo has dynamic arguments"],
+		["echo $((x))", "not statically resolvable: arithmetic on a name or subscript"],
 		['echo "${!x}"', "echo has dynamic arguments"],
 		['echo "${x:=1}"', "echo has dynamic arguments"],
 		["echo ${x:-$(rm -rf build)}", "echo has dynamic arguments"],
-		['echo "${a[$i]}"', "echo has dynamic arguments"],
+		['echo "${a[$i]}"', "not statically resolvable: arithmetic on a name or subscript"],
 		['printf "$fmt" y', "printf has dynamic arguments"],
 		['printf -v X "$y"', "printf has dynamic arguments"],
 		['command echo "$x"', "echo has dynamic arguments"],

@@ -170,8 +170,8 @@ class Walker {
 
 	/** Every statement walked so far is on the allowlist in plainStmt, so none could have set CDPATH or HOME. */
 	private plain = true;
-	/** A word of the current call expanded `~` or `$HOME` after a statement off that allowlist, when HOME may hold anything. */
-	private homeShifted = false;
+	/** Count of `~` and `$HOME` words expanded after a statement off that allowlist, when HOME may hold anything. */
+	private homeShifts = 0;
 
 	/** CDPATH may be set, so a relative cd target can land in another tree. */
 	constructor(
@@ -218,10 +218,11 @@ class Walker {
 		const cmd = s?.cmd;
 		if (!cmd) return;
 		if (!plainStmt(s)) this.plain = false;
+		const shifts = this.homeShifts;
 		const redirs: Redirect[] = (s.redirs ?? []).map((r: Node) => this.redir(r, st));
 		switch (cmd.type) {
 			case "CallExpr":
-				this.call(cmd, redirs, st, (s.redirs ?? []).every((r: Node) => (!r.word || textWord(r.word)) && (!r.hdoc || textWord(r.hdoc))));
+				this.call(cmd, redirs, st, (s.redirs ?? []).every((r: Node) => (!r.word || textWord(r.word)) && (!r.hdoc || textWord(r.hdoc))), shifts);
 				return;
 			case "BinaryCmd":
 				if (redirs.length) this.unknown.push("redirect on compound command");
@@ -229,7 +230,7 @@ class Walker {
 				return;
 			case "Subshell":
 				if (redirs.some(isWriteRedirect)) this.unknown.push("redirect on subshell");
-				this.stmts(cmd.stmts ?? [], { cwd: st.cwd });
+				this.subshell(() => this.stmts(cmd.stmts ?? [], { cwd: st.cwd }));
 				return;
 			case "Block":
 				if (redirs.some(isWriteRedirect)) this.unknown.push("redirect on block");
@@ -253,31 +254,41 @@ class Walker {
 			case "FuncDecl":
 				this.declare(cmd, s, redirs);
 				return;
-			case "DeclClause":
+			case "DeclClause": {
 				this.deepSubst(cmd, st);
 				if (this.exportsFunction(cmd)) this.unknown.push("function exported to child shells");
-				if (cmd.variant?.value !== "export" && namerefFlags((cmd.args ?? []).filter((a: Node) => a.naked && !a.name).map((a: Node) => literalText(a.value)))) {
-					this.unknown.push("nameref");
-				}
+				const operands: (string | null)[] = (cmd.args ?? []).filter((a: Node) => a.naked && !a.name?.value).map((a: Node) => literalText(a.value));
+				const nameref = cmd.variant?.value !== "export" && namerefFlags(operands);
+				if (nameref) this.unknown.push("nameref");
+				this.declOperands(operands);
+				const exports = cmd.variant?.value === "export" || operands.some((o) => o !== null && /^-[^-]*x/.test(o));
 				for (const a of cmd.args ?? []) {
+					if (a.index) this.arith(numericArith(a.index));
+					if (a.array) this.unknown.push("array assignment");
 					if (a.naked && !a.name?.value) {
-						// `export "A=b"` assigns too, and a computed operand (`$'P\x41TH=x'`, `"$v"`) may assign any name.
-						const v = (a.value?.parts ?? []).some((p: Node) => p.dollar) ? null : this.word(a.value, st);
-						if (v === null || (v.includes("=") && !/^[-+]/.test(v))) this.envSet.push(v ?? `${DYN}=${DYN}`);
+						// `export "A=b"` assigns too.
+						const v = literalText(a.value);
+						if (v !== null && v.includes("=") && !/^[-+]/.test(v)) this.envSet.push(v);
 						continue;
 					}
-					// `export FOO` and `declare -a arr` give no value, so the environment keeps what it had.
-					if (!a.name?.value || a.naked) continue;
+					if (!a.name?.value) continue;
+					// `export FOO` exports a value the walker may not know. `declare -a arr` gives no value.
+					if (a.naked) {
+						if (exports) this.envSet.push(`${a.name.value}=${DYN}`);
+						continue;
+					}
 					const parts: Node[] = a.value?.parts ?? [];
-					const literal = !a.array && parts.every((p) => p.type === "Lit" || p.type === "SglQuoted");
+					const literal = !nameref && parts.every((p) => p.type === "Lit" || p.type === "SglQuoted");
 					this.envSet.push(`${a.name.value}=${literal ? parts.map((p) => p.value).join("") : DYN}`);
 				}
 				return;
+			}
 			case "TestClause":
 			case "ArithmCmd":
 			case "LetClause":
 				// No command of their own; still walk any substitutions inside.
 				this.deepSubst(cmd, st);
+				this.arith(cmd.type === "TestClause" ? testArith(cmd.x) : numericArith(cmd.x ?? cmd.exprs));
 				return;
 			default:
 				this.unknown.push(`unsupported construct ${cmd.type}`);
@@ -285,6 +296,25 @@ class Walker {
 				this.deepStmts(cmd, { cwd: null });
 				return;
 		}
+	}
+
+	/** A subshell cannot set CDPATH or HOME for the statements after it. */
+	private subshell(walk: () => void): void {
+		const plain = this.plain;
+		walk();
+		this.plain = plain;
+	}
+
+	/** A word's value, or null when it expanded `~` or `$HOME` after HOME may have changed. */
+	private unshifted(word: () => string | null): string | null {
+		const shifts = this.homeShifts;
+		const v = word();
+		return this.homeShifts === shifts ? v : null;
+	}
+
+	/** Bash reads a name in arithmetic as an expression of its own, and a subscript there can run code. */
+	private arith(known: boolean): void {
+		if (!known) this.unknown.push("arithmetic on a name or subscript");
 	}
 
 	/** Walk a condition list, where set -e does not apply. Returns the cwd the list ends in. */
@@ -335,12 +365,13 @@ class Walker {
 		if (cmd.select || loop?.type !== "WordIter") {
 			if (cmd.select) this.unknown.push("select loop");
 			this.deepSubst(loop, st);
+			this.arith(numericArith(loop));
 			this.repeat(st, (b) => this.stmts(body, b));
 			return;
 		}
 		const name: string = loop.name?.value ?? "";
 		if (DANGEROUS_ENV.has(name) || WALKER_VARS.has(name)) this.unknown.push(`loop variable ${name}`);
-		const items = (loop.items ?? []).map((w: Node) => this.word(w, st));
+		const items = (loop.items ?? []).map((w: Node) => this.unshifted(() => this.word(w, st)));
 		// Bind only when nothing in the body can reassign the variable. Without `in`, the loop runs over "$@".
 		if (items.length === 0 || items.length > MAX_LOOP_ITEMS || this.funcs.size > 0 || mentions(body, name)) {
 			this.envSet.push(`${name}=${DYN}`);
@@ -451,13 +482,15 @@ class Walker {
 		}
 	}
 
-	call(cmd: Node, redirs: Redirect[], st: State, textRedirs: boolean): void {
-		this.homeShifted = false;
+	/** `shifts` is homeShifts before the call's redirects were read; a `~` or `$HOME` since then may not mean the home walked. */
+	call(cmd: Node, redirs: Redirect[], st: State, textRedirs: boolean, shifts: number): void {
 		const assigns: string[] = [];
 		for (const a of cmd.assigns ?? []) {
 			const name = a.name?.value ?? "";
 			if (DANGEROUS_ENV.has(name)) this.unknown.push(`assignment to ${name}`);
 			if (a.array) this.unknown.push("array assignment");
+			this.deepSubst([a.index, a.array], st);
+			if (a.index) this.arith(numericArith(a.index));
 			const v = a.value ? this.word(a.value, st) : "";
 			assigns.push(`${name}=${v ?? DYN}`);
 		}
@@ -471,7 +504,7 @@ class Walker {
 		const words = args.map((w) => this.word(w, st));
 		const subst = this.substProgs;
 		const textOnly = textRedirs && assigns.length === 0 && args.every(textWord) && optionSafe(words, args);
-		this.simple(words, redirs, st, [], false, assigns, subst, textOnly);
+		this.simple(words, redirs, st, [], this.homeShifts !== shifts, assigns, subst, textOnly);
 	}
 
 	simple(
@@ -564,6 +597,7 @@ class Walker {
 		}
 
 		if (DECLARERS.has(program) && namerefFlags(rest)) this.unknown.push("nameref");
+		if (DECLARERS.has(program) || program === "export" || program === "readonly") this.declOperands(rest);
 		if (program === "unset" && rest.some((w) => w === null || this.funcs.has(w))) this.unknown.push("unset of a function");
 		if (program === "eval" || program === "source" || program === ".") {
 			this.unknown.push(program);
@@ -607,13 +641,18 @@ class Walker {
 		if (program === "cd" || program === "pushd") {
 			const target = rest.find((w) => w === null || !w.startsWith("-"));
 			if (rest.length === 0) st.cwd = this.plain ? this.home : null;
-			else if (target === undefined || target === null || target === "-") st.cwd = null;
+			else if (dynamicIn || target === undefined || target === null || target === "-") st.cwd = null;
 			// A relative target follows CDPATH, which only an allowlisted statement before it leaves alone.
-			else if (this.homeShifted || (searchesCdpath(target) && (this.cdpath || !this.plain))) st.cwd = null;
+			else if (searchesCdpath(target) && (this.cdpath || !this.plain)) st.cwd = null;
 			else st.cwd = resolveIn(st.cwd, target, this.home);
 		} else if (program === "popd") {
 			st.cwd = null;
 		}
+	}
+
+	/** A declaration evaluates a subscript in an operand, and with `-i` every value, as arithmetic. A computed operand may hold either. */
+	private declOperands(operands: (string | null)[]): void {
+		if (operands.some((o) => o === null || o.includes("[") || /^-[^-]*i/.test(o))) this.unknown.push("subscript, integer or computed operand in a declaration");
 	}
 
 	/** `printf -v NAME` assigns NAME in this shell, like a bare `NAME=...`. */
@@ -657,7 +696,7 @@ class Walker {
 					if (first && v.startsWith("~")) {
 						const slash = v.indexOf("/");
 						const head = slash < 0 ? v : v.slice(0, slash);
-						if (!this.plain) this.homeShifted = true;
+						if (!this.plain) this.homeShifts++;
 						const e = expandHome(head, this.home);
 						if (e === null) return null;
 						v = e + (slash < 0 ? "" : v.slice(slash));
@@ -688,25 +727,34 @@ class Walker {
 					return v !== null && (quoted || /^[^\s*?[\]]+$/.test(v)) ? v : null;
 				}
 				if (simple && name === "HOME") {
-					if (!this.plain) this.homeShifted = true;
+					if (!this.plain) this.homeShifts++;
 					return this.home;
 				}
 				if (simple && name === "PWD") return st.cwd;
+				if (!simple) {
+					this.deepSubst(p, st);
+					if (p.index && !/^[@*]$/.test(literalText(p.index) ?? "")) this.arith(numericArith(p.index));
+					if (p.slice) this.arith(numericArith(p.slice));
+				}
 				return null;
 			}
 			case "CmdSubst":
 			case "ProcSubst": {
 				// `wait` does not wait for a process substitution.
 				if (p.type === "ProcSubst") this.backgrounds++;
+				// Bash 5.3 runs `${ cmd; }` and `${| cmd; }` in the current shell, so their assignments and cd persist.
+				if (currentShell(p)) this.unknown.push("current-shell command substitution");
 				// A nested call replaces substProgs, so keep the outer list and add to it, or only the last substitution counts.
 				const outer = this.substProgs;
 				const start = this.commands.length;
-				this.stmts(p.stmts ?? [], { cwd: st.cwd });
+				this.subshell(() => this.stmts(p.stmts ?? [], { cwd: st.cwd }));
 				this.substProgs = outer;
 				for (const c of this.commands.slice(start)) outer.push(c.program);
 				return null;
 			}
 			default:
+				this.deepSubst(p, st);
+				if (p.type === "ArithmExp") this.arith(numericArith(p.x));
 				return null;
 		}
 	}
@@ -720,7 +768,7 @@ class Walker {
 			if (!quoted || !parts.every((p) => p.type === "Lit")) return { op, target: null };
 			return { op, target: null, body: parts.map((p) => p.value as string).join("") };
 		}
-		const v = r.word ? this.word(r.word, st) : null;
+		const v = r.word ? this.unshifted(() => this.word(r.word, st)) : null;
 		if (op === "<<<") return { op, target: null };
 		if (v === null) return { op, target: null };
 		if ((op === ">&" || op === "<&") && /^([0-9]+|-)$/.test(v)) return { op, target: `&${v}` };
@@ -770,6 +818,10 @@ const BASH_BUILTINS = new Set([
 	"set", "shift", "shopt", "source", "suspend", "test", "times", "trap", "true", "type", "typeset", "ulimit", "umask", "unalias",
 	"unset", "wait", ".", ":", "[",
 ]);
+/** Wrappers that pass `NAME=value` words on as the environment of the program they run. */
+const ENV_PASSERS = new Set(["env", "sudo", "doas"]);
+/** Builtins that assign no variable whatever their words are. */
+const TEXT_BUILTINS = new Set(["echo", ":", "true", "false"]);
 /** Builtins that assign no variable when every word is literal and none is `-v`. */
 const PLAIN_BUILTINS = new Set(["echo", "printf", "true", "false", ":", "pwd", "test", "[", "set", "cd", "pushd", "popd", "dirs"]);
 
@@ -797,9 +849,15 @@ function textWord(w: Node): boolean {
 }
 
 function textPart(p: Node): boolean {
-	if (p.type === "Lit" || p.type === "SglQuoted" || p.type === "CmdSubst" || p.type === "ProcSubst") return true;
+	if (p.type === "Lit" || p.type === "SglQuoted" || p.type === "ProcSubst") return true;
+	if (p.type === "CmdSubst") return !currentShell(p);
 	if (p.type === "DblQuoted") return (p.parts ?? []).every(textPart);
 	return p.type === "ParamExp" && plainParam(p);
+}
+
+/** `${ cmd; }` or `${| cmd; }`: bash 5.3 runs the commands in the current shell, not a subshell. */
+function currentShell(p: Node): boolean {
+	return p.type === "CmdSubst" && (p.tempFile || p.replyVar);
 }
 
 /** Expands to exactly one word: every expansion is inside double quotes and is not `"$@"`, and no glob is left unquoted. */
@@ -835,7 +893,7 @@ function optionSafe(words: (string | null)[], args: Node[]): boolean {
 function plainAssign(a: Node): boolean {
 	const name: string = a.name?.value ?? "";
 	if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || CD_STEERING.has(name)) return false;
-	return !a.index && !a.array && !a.append && !a.naked && (!a.value || literalText(a.value) !== null);
+	return !a.index && !a.array && !a.append && !a.naked && (!a.value || textWord(a.value));
 }
 
 /**
@@ -849,15 +907,44 @@ function plainStmt(s: Node): boolean {
 	if (!(s.redirs ?? []).every(plainRedir)) return false;
 	const cmd = s.cmd;
 	// These hold only statements, each judged when walked.
-	if (["BinaryCmd", "Block", "Subshell", "TimeClause", "IfClause", "WhileClause"].includes(cmd.type)) return true;
+	if (["BinaryCmd", "Block", "Subshell", "TimeClause", "IfClause", "WhileClause", "FuncDecl"].includes(cmd.type)) return true;
+	// A loop over words assigns only its variable.
+	if (cmd.type === "ForClause") return !cmd.select && cmd.loop?.type === "WordIter" && !CD_STEERING.has(cmd.loop.name?.value) && (cmd.loop.items ?? []).every(textWord);
 	if (cmd.type !== "CallExpr" || !(cmd.assigns ?? []).every(plainAssign)) return false;
-	const words = (cmd.args ?? []).map(literalText);
+	const args: Node[] = cmd.args ?? [];
+	const words: (string | null)[] = args.map(literalText);
 	if (words.length === 0) return true;
-	if (words.some((w: string | null) => w === null)) return false;
-	const program = path.posix.basename(words[0]);
-	if (BASH_BUILTINS.has(program) && !PLAIN_BUILTINS.has(program)) return false;
+	if (words[0] === null) return false;
 	// `env CDPATH=x` and `sudo HOME=x` set the variable for the program they run.
-	return words.every((w: string) => (w === "[" || w === "]" || !/[[\]{}]/.test(w)) && !w.startsWith("-v") && !(w.includes("=") && CD_STEERING.has(w.split("=", 1)[0])));
+	if (words.some((w) => w !== null && w.includes("=") && CD_STEERING.has(w.split("=", 1)[0]))) return false;
+	const program = path.posix.basename(words[0]);
+	if (!BASH_BUILTINS.has(program)) {
+		// A program outside the shell assigns nothing here, and text-only words expand without assigning. A wrapper that passes assignments on needs them literal.
+		return args.every(textWord) && (words.every((w) => w !== null) || !words.some((w) => w !== null && ENV_PASSERS.has(path.posix.basename(w))));
+	}
+	if (TEXT_BUILTINS.has(program)) return args.every(textWord);
+	const lookup = program === "command" && commandLookup(words.slice(1));
+	if (!PLAIN_BUILTINS.has(program) && !lookup) return false;
+	// A builtin reads `name[x]` and `-v name` as variables to set or test.
+	return words.every((w) => w !== null && (w === "[" || w === "]" || !/[[\]{}]/.test(w)) && (lookup || !w.startsWith("-v")));
+}
+
+/** Arithmetic whose every operand is a literal number. A name is read as an expression of its own, and its subscript can run code. */
+function numericArith(n: Node): boolean {
+	if (!n || typeof n !== "object") return true;
+	if (Array.isArray(n)) return n.every(numericArith);
+	if (n.type === "Word") return (n.parts ?? []).every((p: Node) => p.type === "Lit" && /^([0-9]+|0[xX][0-9a-fA-F]+)$/.test(p.value));
+	return Object.entries(n).every(([k, v]) => k === "type" || numericArith(v));
+}
+
+/** `[[ ]]` reads the operands of -eq, -ne, -le, -ge, -lt and -gt as arithmetic, and the name after -v or -R may carry a subscript. */
+function testArith(n: Node): boolean {
+	if (!n || typeof n !== "object") return true;
+	if (Array.isArray(n)) return n.every(testArith);
+	if (n.type === "BinaryTest" && n.op >= 133 && n.op <= 138) return numericArith(n.x) && numericArith(n.y);
+	if (n.type === "UnaryTest" && (n.op === 127 || n.op === 128)) return /^[A-Za-z_][A-Za-z0-9_]*$/.test(literalText(n.x) ?? "");
+	if (n.type === "Word") return true;
+	return Object.entries(n).every(([k, v]) => k === "type" || testArith(v));
 }
 
 /** `$x` or `${x}`, with no operator. */

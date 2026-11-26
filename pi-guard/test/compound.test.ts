@@ -234,3 +234,87 @@ describe("functions", () => {
 		expect(of("f() { ls; }; bash -c f", "f")).toHaveLength(1);
 	});
 });
+
+describe("arithmetic, subscripts and declarations", () => {
+	test.each([
+		"declare 'a[$(touch p)]=1'; ls",
+		"declare a[$(touch p)]=1; ls",
+		"a[$(touch p)]=1; ls",
+		"export 'a[$(touch p)]=1'; ls",
+		"local 'a[$(touch p)]'; ls",
+		"builtin declare 'a[$(touch p)]=1'; ls",
+		"v='a[$(touch p)]=1'; declare \"$v\"; ls",
+		"x='a[$(touch p)]'; (( x )); ls",
+		"x='a[$(touch p)]'; let x; ls",
+		"let 'a[$(touch p)]'; ls",
+		"x='a[$(touch p)]'; [[ x -eq 1 ]]; ls",
+		"[[ -v 'a[$(touch p)]' ]]; ls",
+		"declare -i 'n=a[$(touch p)]'; ls",
+		"x='a[$(touch p)]'; declare -i n; n=x; ls",
+		"x='a[$(touch p)]'; for ((i=x;i<1;i++)); do ls; done",
+		"x='a[$(touch p)]'; y=${z:x}; ls",
+		"x='a[$(touch p)]'; y=$((x)); ls",
+	])("%s may run a command from a subscript", (cmd) => {
+		expect(verdict(cmd)).not.toStartWith("allow");
+	});
+
+	test.each(["x=$((a[$(rm -rf ~)])); ls", "echo ${x:-$(rm -rf ~)}", "a=($(rm -rf ~)); ls", "a[$(rm -rf ~)]=1", "echo ${a[$(rm -rf ~)]}"])(
+		"hard-deny sees the command hidden in %s",
+		(cmd) => {
+			expect(verdict(cmd)).toBe("deny hard-deny");
+		},
+	);
+
+	test.each(["(( 1 + 2 )); ls", "export FOO=1; ls", "declare -a arr; ls"])("%s stays allowed", (cmd) => {
+		expect(verdict(cmd)).toBe("allow builtin");
+	});
+
+	test.each(["printf -v GIT_DIR x; export GIT_DIR; git status", "export GIT_DIR; git status", "declare -x GIT_DIR; git status"])(
+		"%s may change what git reads",
+		(cmd) => {
+			expect(verdict(cmd)).not.toStartWith("allow");
+		},
+	);
+
+	test.each([
+		"HOME=/tmp; rm ~/proj/y",
+		"HOME=/tmp; rm $HOME/proj/y",
+		'read HOME; rm "$HOME/proj/y"',
+		'HOME=/tmp; for f in ~/proj/a; do rm "$f"; done',
+		'HOME=/tmp; for d in ~/proj; do cd "$d" && rm y; done',
+	])("%s may remove outside the project", (cmd) => {
+		expect(verdict(cmd, [rmInProject])).not.toBe("allow rule");
+	});
+
+	test.each([
+		["echo hi; rm ~/proj/y", rmInProject],
+		['for f in ~/proj/a; do rm "$f"; done', rmInProject],
+		["f() { cd build && rm y; }; f", rmInBuild],
+		["(x=$(echo)); cd build && rm y", rmInBuild],
+		["x=$(echo); (cd build && rm y)", rmInBuild],
+	])("%s keeps the rule", (cmd, rule) => {
+		expect(verdict(cmd, [rule])).toBe("allow rule");
+	});
+
+	test.each([
+		"x=${ CDPATH=/tmp; }; cd build && rm y",
+		"y=${| CDPATH=/tmp; }; cd build && rm y",
+		"x=${ HOME=/tmp; }; cd ~/proj && rm y",
+		"x=${ HOME=/tmp; }; rm ~/proj/y",
+		"x=${ cd /tmp; }; rm y",
+	])("%s runs its body in the current shell", (cmd) => {
+		expect(verdict(cmd, [rmInProject, rmInBuild])).not.toStartWith("allow");
+	});
+
+	test("a current-shell substitution is walked for hard-deny", () => {
+		expect(verdict("x=${ rm -rf ~; }")).toBe("deny hard-deny");
+	});
+
+	test("x=$(CDPATH=/tmp); cd build && rm y keeps the rule", () => {
+		expect(verdict("x=$(CDPATH=/tmp); cd build && rm y", [rmInBuild])).toBe("allow rule");
+	});
+
+	test.each(["f() { CDPATH=/tmp; }; f; cd build && rm y", "x=$(echo); CDPATH=$x; cd build && rm y", "(CDPATH=/tmp; cd build && rm y)"])("%s may run rm outside build", (cmd) => {
+		expect(verdict(cmd, [rmInBuild])).not.toBe("allow rule");
+	});
+});
