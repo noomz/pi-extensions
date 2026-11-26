@@ -5,7 +5,7 @@
  * contains() and overlaps() against Z3; src/rules-z3.md explains how.
  */
 import path from "node:path";
-import { ambiguousSubcommand, type Env, flagHits, flagsOf, pathArgs, positional, readonlyPossible, tagsOf, within, writeTargets } from "./effects.ts";
+import { ambiguousSubcommand, type Env, flagHits, flagsOf, pathArgs, positional, readonlyPossible, readTargets, tagsOf, within, writeTargets } from "./effects.ts";
 import { gateOf } from "./gate.ts";
 import { protectedWrite } from "./harddeny.ts";
 import { DYN, type SimpleCommand } from "./parse.ts";
@@ -125,7 +125,7 @@ export function matches(rule: Rule, s: Subject, env: Env): boolean {
 	if (rule.host !== s.host && (strict || rule.host !== undefined)) return false;
 	if (s.host !== undefined) env = REMOTE_ENV;
 	if (rule.readonly) return strict && s.host !== undefined && remoteReadonly(c);
-	if (strict && c.dynamic) return false;
+	if (strict && (c.dynamic || readTargets(c).includes(null))) return false;
 	// Remote commands and remote copies are approved one call at a time.
 	if (strict && !gateOf(s, [], env).rememberable.ok) return false;
 	if (rule.program !== undefined && rule.program !== c.program) return false;
@@ -152,7 +152,7 @@ export function matches(rule: Rule, s: Subject, env: Env): boolean {
 	}
 	if (rule.pathGlob !== undefined) {
 		if (c.cwd === null || !globMatch(rule.pathGlob, c.cwd)) return false;
-		const touched = [...pathArgs(c, env), ...writeTargets(c, env)];
+		const touched = [...pathArgs(c, env), ...readTargets(c), ...writeTargets(c, env)];
 		if (!touched.every((p) => p !== null && globMatch(rule.pathGlob as string, p))) return false;
 	}
 	if (!rule.net && tagsOf(c, env).has("net")) return false;

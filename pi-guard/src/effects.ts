@@ -225,6 +225,14 @@ export function redirectTargets(c: SimpleCommand): (string | null)[] {
 	return out;
 }
 
+/** Paths the command's input redirects read (`<`, `<>`, `<&` a file); null when unknown. A heredoc or here-string reads no file. */
+export function readTargets(c: SimpleCommand): (string | null)[] {
+	return c.redirects.filter((r) => (r.op === "<" || r.op === "<>" || r.op === "<&") && !r.target?.startsWith("&")).map((r) => r.target);
+}
+
+/** Bash opens a socket for a redirect to /dev/tcp or /dev/udp. */
+const netDevice = (p: string | null) => p !== null && (within(p, "/dev/tcp") || within(p, "/dev/udp"));
+
 /** Paths the command writes: writer program arguments plus output redirects. */
 export function writeTargets(c: SimpleCommand, env: Env): (string | null)[] {
 	const out = redirectTargets(c);
@@ -290,6 +298,7 @@ export function tagsOf(c: SimpleCommand, env: Env): Set<Tag> {
 	const paths = pathArgs(c, env);
 	if (paths.some((p) => p !== null && isSecretPath(p))) tags.add("secret-read");
 	for (const r of c.redirects) if (r.target && !r.target.startsWith("&") && isSecretPath(r.target)) tags.add("secret-read");
+	if (c.redirects.some((r) => netDevice(r.target))) tags.add("net");
 
 	if (c.program === "rm" && flags.some((f) => /^-[a-zA-Z]*[rR]/.test(f) || f === "--recursive")) tags.add("destructive");
 	if (c.program === "shred" || c.program === "truncate" || c.program === "dd") tags.add("destructive");
@@ -299,8 +308,9 @@ export function tagsOf(c: SimpleCommand, env: Env): Set<Tag> {
 
 	const isReadonlyProgram = readonlyProgram(c);
 	if (c.program === "git" && sub === "remote" && flags.includes("-v") && pos.length === 1) tags.delete("net");
-	const inProject = c.cwd !== null && within(c.cwd, env.root) && paths.every((p) => p !== null && within(p, env.root));
-	const readableOutside = c.cwd !== null && [c.cwd, ...paths].every((p) => p !== null && (within(p, env.root) || openPath(p, env))) && !recursiveContent(c);
+	const reads = [...paths, ...readTargets(c)];
+	const inProject = c.cwd !== null && within(c.cwd, env.root) && reads.every((p) => p !== null && within(p, env.root));
+	const readableOutside = c.cwd !== null && [c.cwd, ...reads].every((p) => p !== null && (within(p, env.root) || openPath(p, env))) && !recursiveContent(c);
 	if (isReadonlyProgram && !c.dynamic && writes.length === 0 && (inProject || readableOutside) && !tags.has("secret-read") && c.via.length === 0 && envKeepsReadonly(c)) {
 		tags.add("readonly");
 	}
@@ -313,7 +323,7 @@ export function tagsOf(c: SimpleCommand, env: Env): Set<Tag> {
  * ~/Library (mail, browser history, app data) or /proc (process environments).
  */
 function openPath(p: string, env: Env): boolean {
-	if (within(p, `${env.home}/Library`) || within(p, "/proc")) return false;
+	if (within(p, `${env.home}/Library`) || within(p, "/proc") || netDevice(p)) return false;
 	return !p.split("/").some((part) => part.startsWith(".") && part !== "." && part !== "..");
 }
 

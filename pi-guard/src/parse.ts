@@ -266,16 +266,14 @@ class Walker {
 				this.binary(cmd, st);
 				return;
 			case "Subshell":
-				if (redirs.some(isWriteRedirect)) this.unknown.push("redirect on subshell");
-				this.subshell(() => this.stmts(cmd.stmts ?? [], { cwd: st.cwd }));
+				this.wrapped(redirs, () => this.subshell(() => this.stmts(cmd.stmts ?? [], { cwd: st.cwd })));
 				st.hard = st.cwd;
 				return;
 			case "Block":
-				if (redirs.some(isWriteRedirect)) this.unknown.push("redirect on block");
-				this.stmts(cmd.stmts ?? [], st);
+				this.wrapped(redirs, () => this.stmts(cmd.stmts ?? [], st));
 				return;
 			case "TimeClause":
-				if (cmd.stmt) this.stmt(cmd.stmt, st);
+				this.wrapped(redirs, () => cmd.stmt && this.stmt(cmd.stmt, st));
 				return;
 			case "IfClause":
 			case "ForClause":
@@ -293,6 +291,7 @@ class Walker {
 				this.declare(cmd, s, redirs);
 				return;
 			case "DeclClause": {
+				if (redirs.some(opensFile)) this.unknown.push("redirect with no command");
 				st.hard = st.cwd;
 				this.deepSubst(cmd, st);
 				if (this.exportsFunction(cmd)) this.unknown.push("function exported to child shells");
@@ -326,6 +325,7 @@ class Walker {
 			case "ArithmCmd":
 			case "LetClause":
 				// No command of their own; still walk any substitutions inside.
+				if (redirs.some(opensFile)) this.unknown.push("redirect with no command");
 				st.hard = st.cwd;
 				this.deepSubst(cmd, st);
 				this.arith(cmd.type === "TestClause" ? testArith(cmd.x) : numericArith(cmd.x ?? cmd.exprs));
@@ -474,10 +474,17 @@ class Walker {
 		for (const [body, name] of this.bodies) if (!this.called.has(body)) this.callFunction(name, body, [], [], { cwd: null });
 	}
 
+	/** Commands walked inside walk run under the redirects of the block, subshell or time around them. */
+	private wrapped(redirs: Redirect[], walk: () => void): void {
+		const start = this.commands.length;
+		walk();
+		this.wrapSince(start, [], [], redirs);
+	}
+
 	/** Commands walked since start run under the outer wrappers, prefix and redirects. */
 	private wrapSince(start: number, via: string[], assigns: string[], redirs: Redirect[]): void {
 		const inner = this.commands.slice(start);
-		if (inner.length === 0 && redirs.some(isWriteRedirect)) this.unknown.push("write redirect with no command");
+		if (inner.length === 0 && redirs.some(opensFile)) this.unknown.push("redirect with no command");
 		for (const c of inner) {
 			c.via = [...via, ...c.via];
 			c.assigns = [...assigns, ...c.assigns];
@@ -537,6 +544,7 @@ class Walker {
 		}
 		const args: Node[] = cmd.args ?? [];
 		if (args.length === 0) {
+			if (redirs.some(opensFile)) this.unknown.push("redirect with no command");
 			// A bare `X=1` changes an already exported X, or any X under set -a, for later commands.
 			this.envSet.push(...assigns);
 			return;
@@ -816,7 +824,7 @@ class Walker {
 		if (v === null) return { op, target: null };
 		if ((op === ">&" || op === "<&") && /^([0-9]+|-)$/.test(v)) return { op, target: `&${v}` };
 		const targets = resolveAll(st.cwd, v, this.home);
-		// A read redirect with no target is not checked at all, so one that differs by dir stays unknown.
+		// One redirect stands for every copy of the command, so a target that differs by dir stays unknown.
 		if (targets !== null && targets.length > 1) this.unknown.push("relative redirect after a cd that may have failed");
 		return { op, target: single(targets) };
 	}
@@ -1051,6 +1059,9 @@ function loopValue(v: string): string | null {
 	if (/^[-*?[]/.test(v) || /(^|\/)\.[^/]*[*?[]/.test(v)) return null;
 	return v;
 }
+
+/** The redirect opens a file other than /dev/null: not a heredoc, here-string or fd copy. */
+const opensFile = (r: Redirect) => !(r.target === null && r.op.startsWith("<<")) && r.target !== "/dev/null" && !r.target?.startsWith("&");
 
 export function isWriteRedirect(r: Redirect): boolean {
 	return r.op.startsWith(">") || r.op.startsWith("&>") || r.op === "<>";

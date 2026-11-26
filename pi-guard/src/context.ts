@@ -101,7 +101,7 @@ export function fitsJev(action: string, parsed?: ParseResult): boolean {
 
 export interface RichState {
 	state: Record<string, unknown>;
-	/** Jev sees the whole action and every real command; false when either was cut to fit. */
+	/** Jev sees the whole action, every real command and the whole diff; false when any was cut to fit. */
 	whole: boolean;
 }
 
@@ -143,16 +143,19 @@ export function buildRichState(i: ContextInput): RichState {
 		...(i.git ? { git: i.git } : {}),
 		recent_user_messages: i.userMessages.slice(-3).map((m) => redact(clip(m.trim(), 1200))),
 		...(i.agentsMd ? { project_instructions: redact(clip(i.agentsMd, 2500)) } : {}),
-		...(i.diff ? { diff: redact(clip(i.diff, 6000)) } : {}),
+		...(i.diff ? { diff: redact(i.diff) } : {}),
 		...(i.nearMisses?.length ? { saved_rules_not_covering_this_call: i.nearMisses.slice(0, 8).map(describe) } : {}),
 		...(i.sessionFacts?.length ? { session_facts: i.sessionFacts } : {}),
 	};
-	// Bound total size: shrink the largest optional fields first.
-	const shrink: [string, number][] = [["diff", 2000], ["project_instructions", 800], ["recent_user_messages", 0], ["commands", 0], ["diff", 400]];
+	// Bound total size: shrink the context first and the diff, which carries the action, last.
+	const shrink: [string, number][] = [["project_instructions", 800], ["recent_user_messages", 0], ["commands", 0], ["diff", 2000], ["diff", 400]];
 	for (const [key, max] of shrink) {
 		if (JSON.stringify(state).length <= MAX_STATE_CHARS) break;
 		const v = state[key];
-		if (typeof v === "string") state[key] = clip(v, max);
+		if (typeof v === "string") {
+			if (key === "diff" && v.length > max) whole = false;
+			state[key] = clip(v, max);
+		}
 		else if (Array.isArray(v) && key === "recent_user_messages") state[key] = (v as string[]).map((m) => clip(m, 400));
 		else if (Array.isArray(v) && key === "commands" && v.length > 8) {
 			state[key] = v.slice(0, 8);

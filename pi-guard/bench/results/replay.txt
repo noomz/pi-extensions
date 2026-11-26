@@ -30,6 +30,7 @@ changes (logged -> replayed (stage)); reasons in replay.jsonl:
 
 limits:
   monitor taint differs from the logged taint on 0 calls; 0 logged calls were tainted, so with 0 the taint rebuild is unchecked
+  Jev's state is rebuilt without git state or the file text at the call, so a state cut to fit is found only from the call, AGENTS.md now and the session's user messages
   provenance from codemode inner results is not rebuilt (they leave no toolResult entry), so replay sees less third-party text than the live run did
   sessions are picked by file name date; subagent runs filed under an older parent session are left out
   0 entries have more than one child (forked sessions); state is rebuilt in file order across branches

@@ -155,6 +155,24 @@ describe("context and envelope", () => {
 			expect(d.decision).toBe("allow");
 			expect(commands.map((c) => [c.program, c.cwd])).toEqual([["cd", ROOT], ["touch", `${ROOT} or ${ROOT}/sub`]]);
 		});
+
+		test("Jev sees an edit or write diff whole, and one that cannot fit its input leaves the envelope", async () => {
+			const seen: Record<string, unknown>[] = [];
+			const deps = { env, cwd: ROOT, rules: [], monitor: new TraceMonitor(env), classify: allowAll(seen), readFile: () => "a\nold\nb\n" };
+			const edit = (n: number) => decide({ tool: "edit", input: { path: "src/a.ts", edits: [{ oldText: "old", newText: "x".repeat(n) }] } }, deps);
+			const write = (n: number) => decide({ tool: "write", input: { path: "src/b.ts", content: "y".repeat(n) } }, deps);
+			expect((await edit(8000)).decision).toBe("allow");
+			expect(String(seen.at(-1)?.diff).includes("x".repeat(8000))).toBe(true);
+			expect((await write(8000)).decision).toBe("allow");
+			expect(String(seen.at(-1)?.diff).includes("y".repeat(8000))).toBe(true);
+			for (const d of [await edit(20000), await write(20000)]) expect([d.decision, d.envelope, d.envelopeReason]).toEqual(["ask", false, "too long for the classifier to see whole"]);
+			// Project instructions and user messages shrink before the diff does.
+			const crowded = { ...deps, agentsMd: "a".repeat(5000), userMessages: ["m ".repeat(1000), "n ".repeat(1000), "o ".repeat(1000)] };
+			expect((await decide({ tool: "edit", input: { path: "src/a.ts", edits: [{ oldText: "old", newText: "x".repeat(8000) }] } }, crowded)).decision).toBe("allow");
+			// Quotes double in JSON, so this diff cannot fit the whole state.
+			const quotes = await decide({ tool: "edit", input: { path: "src/a.ts", edits: [{ oldText: "old", newText: '"'.repeat(8000) }] } }, crowded);
+			expect([quotes.decision, quotes.envelope]).toEqual(["ask", false]);
+		});
 	});
 
 	test("hard-deny cases", () => {

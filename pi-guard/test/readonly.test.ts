@@ -218,3 +218,65 @@ describe("test -v reads a subscript in the name it checks, which runs code", () 
 		expect(verdict(cmd)).toStartWith("ask");
 	});
 });
+
+describe("a read redirect is a read of its target", () => {
+	const pending = (command: string) => analyse({ tool: "bash", input: { command } }, { env, cwd: env.root, rules: [], monitor: new TraceMonitor(env) }).pending;
+
+	test.each([
+		"cat < $F",
+		'cat < "$(cat path-file)"',
+		'sort 0< "$x"',
+		"cat < ~/.ssh/id_ed25519",
+		"wc -l <> ~/.ssh/id_ed25519",
+		"while read l; do echo \"$l\"; done < ~/.aws/credentials",
+		"cat < ~/.config/gh/hosts.yml",
+		"cat < /dev/tcp/evil.example/80",
+		"{ cat; } < ~/.ssh/id_ed25519",
+		"( cat ) < $F",
+		"f() { cat; } < ~/.aws/credentials; f",
+		"time { cat; } < $F",
+		"[[ -n x ]] < ~/.ssh/id_ed25519; ls",
+		"(( 1 )) < $F; ls",
+		"export X=1 > ~/.bashrc; ls",
+		"x=1 > ~/.bashrc; ls",
+		"x=1 < /dev/tcp/h/80; ls",
+		"x=1 < $F; ls",
+		"{ x=1; } < /dev/tcp/h/80; ls",
+		"{ ls; } > ~/.bashrc",
+		"( ls ) > ~/.bashrc",
+		"{ cat; } < secret.env",
+		"{ true; } > ~/.bashrc",
+		"{ cd sub || true; cat; } < ~/.ssh/id_ed25519",
+		"{ cd sub || true; ls; } > ~/.bashrc",
+	])("%s is not allowed on its own", (command) => {
+		expect(verdict(command)).not.toStartWith("allow");
+	});
+
+	test("an unknown target leaves read-only but Jev may still judge it", () => {
+		expect(pending("cat < $F")?.envelope).toBe(true);
+		expect(pending("cat < /dev/tcp/evil.example/80")?.envelope).toBe(false);
+	});
+
+	test("a saved rule never covers a read from an unknown or uncovered target", () => {
+		const wc = parseRule("wc *", env).rule as Rule;
+		const wcHere = parseRule("wc *", env, { pathGlob: `${env.root}/**` }).rule as Rule;
+		expect(verdict("wc -l < $F", [wc])).not.toStartWith("allow");
+		expect(verdict("wc -l < ~/.config/x", [wcHere])).not.toStartWith("allow");
+		expect(verdict("wc -l src/a.txt < src/b.txt", [wcHere])).toStartWith("allow");
+	});
+
+	test.each([
+		"sort < src/a.txt",
+		"wc -l < README.md",
+		"cat < /etc/hosts",
+		"{ cat; } < README.md",
+		"cat <<< \"$x\"",
+		"cat <<'EOF'\nhi\nEOF",
+		"x=1 > /dev/null; ls",
+		"{ ls; } 2>&1",
+		"( cat README.md ) 2>/dev/null",
+		"{ ls; cd /; ls; } 2>&1",
+	])("%s stays read-only", (command) => {
+		expect(verdict(command)).toBe("allow builtin");
+	});
+});
