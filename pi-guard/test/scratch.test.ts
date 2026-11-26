@@ -46,6 +46,7 @@ describe("writes into a scratch dir run without a card", () => {
 		"/tmp/pi-guard-probe.swift",
 		"/TMP/pi-guard-probe.txt",
 		"/private/tmp/x.log",
+		`/private${T}/notes.txt`,
 	])("write %s", (p) => expect(write(p)).toBe("allow builtin"));
 
 	test("edit", () => expect(verdict("edit", { path: `${T}/notes.txt`, edits: [{ oldText: "a", newText: "b" }] })).toBe("allow builtin"));

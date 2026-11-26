@@ -10,7 +10,7 @@
  * effect table's soundness.
  */
 import fs from "node:fs";
-import { dataWrites, egressHost, type Env, isSecretPath, mayWriteScratch, missingDirs, pathArgs, scratchPlace, scratchWord, tagsOf, underScratch } from "./effects.ts";
+import { dataWrites, egressHost, type Env, isSecretPath, mayWriteScratch, missingDirs, positional, pathArgs, scratchPlace, scratchWord, tagsOf, underScratch, worktreesOf } from "./effects.ts";
 import { type ParseResult, parseCommand, resolveToolPath, type SimpleCommand } from "./parse.ts";
 import { tokens } from "./provenance.ts";
 
@@ -157,6 +157,7 @@ export class TraceMonitor {
 	 */
 	noteWrote(id: string, o: Observation): void {
 		this.noteTaint(o);
+		if (o.parsed?.commands.some((c) => c.program === "git" && positional(c)[0] === "worktree")) this.env.worktrees = worktreesOf(this.env.root);
 		const p = this.pending.get(id);
 		this.pending.delete(id);
 		for (const t of p ? p.before.keys() : this.scratchTargets(o)) {

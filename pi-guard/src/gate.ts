@@ -4,7 +4,7 @@
  * its strictest subject's answer. Hard-deny, the monitor and saved deny rules run before any of this.
  */
 import type { Prepared } from "./decide.ts";
-import { callNames, type Env, isSecretPath, mayWriteScratch, onceOnly, onlySetsDir, runsWritten, scratchFile, sensitiveTags, type Tag, tagsOf, within } from "./effects.ts";
+import { callNames, type Env, freshWorktree, inProject, isSecretPath, mayWriteScratch, onceOnly, onlySetsDir, runsWritten, scratchFile, sensitiveTags, type Tag, tagsOf } from "./effects.ts";
 import { forgeRead } from "./forge.ts";
 import type { ParseResult } from "./parse.ts";
 import { REMOTE_ENV } from "./remote.ts";
@@ -31,7 +31,7 @@ export interface Gate {
 export function gateOf(s: Subject, rules: Rule[], env: Env): Gate {
 	if (s.tool !== "bash") {
 		const rule = rules.find((r) => r.effect === "allow" && matches(r, s, env));
-		const jev = !within(s.path, env.root) ? "file outside the project" : isSecretPath(s.path) ? "secret-like file" : undefined;
+		const jev = !inProject(s.path, env) ? "file outside the project" : isSecretPath(s.path) ? "secret-like file" : undefined;
 		return {
 			covered: rule
 				? { ok: true, why: "covered by a saved rule", rule, builtin: false }
@@ -54,6 +54,7 @@ function coveredBash(s: Subject & { tool: "bash" }, tags: Set<Tag>, rules: Rule[
 	if (!s.host && tags.has("readonly")) return { ok: true, why: "read-only", builtin: true };
 	if (!s.host && tags.has("scratch-write")) return { ok: true, why: "writes only to a scratch dir", builtin: true };
 	if (!s.host && forgeRead(s.cmd, s.envFixed === true, tags, env)) return { ok: true, why: "reads from the forge", builtin: true };
+	if (!s.host && freshWorktree(s.cmd, env)) return { ok: true, why: "adds a worktree of the project in a new dir", builtin: true };
 	if (s.host && onlySetsDir(s.cmd) && rules.some((r) => r.effect === "allow" && r.host === s.host)) return { ok: true, why: `cd on ${s.host}, which has a rule`, builtin: false };
 	const rule = rules.find((r) => r.effect === "allow" && matches(r, s, env));
 	return rule ? { ok: true, why: "covered by a saved rule", rule, builtin: false } : { ok: false, why: "no rule covers it", builtin: false };

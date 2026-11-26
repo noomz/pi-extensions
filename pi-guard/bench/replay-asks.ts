@@ -17,7 +17,7 @@ import os from "node:os";
 import path from "node:path";
 import { redact } from "../src/context.ts";
 import { analyse, type Call, type Decision, decidePaused, DEFAULT_THRESHOLDS, GATED_TOOLS, type Thresholds, verdictFromJev } from "../src/decide.ts";
-import type { Env } from "../src/effects.ts";
+import { type Env, worktreesOf } from "../src/effects.ts";
 import type { LogEntry } from "../src/log.ts";
 import { observationOf, TraceMonitor } from "../src/monitor.ts";
 import { defaultWhat, planOffers } from "../src/offers.ts";
@@ -224,7 +224,7 @@ function replaySession(file: string): void {
 		for (const e of logs) if (!until || (e.timestamp ?? "") <= until) rows.push(unknownRow(session, e, CAUSES.noCwd));
 		return;
 	}
-	const env: Env = { root: cwd, home, written: new Set() };
+	const env: Env = { root: cwd, home, written: new Set(), worktrees: worktreesOf(cwd) };
 	const projectFile = path.join(cwd, ".pi", "pi-guard.json");
 	const trusted = fs.existsSync(projectFile);
 	const store = new RuleStore({ env, globalDir: path.join(agentDir, "pi-guard"), projectFile, trusted: () => trusted, configFile: path.join(agentDir, "pi-guard.json"), fs: readOnlyFs });

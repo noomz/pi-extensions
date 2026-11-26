@@ -22,6 +22,10 @@ export interface Env {
 	callWriters?: SimpleCommand[];
 	/** A word of the call being judged that may name a scratch path: it exposes every command in it but a pure reader. */
 	callNames?: string;
+	/** The project's other git worktrees as its git dir lists them, read at session start and after a git worktree call ran. */
+	worktrees?: string[];
+	/** The worktrees that are still the project's, checked again for the call being judged (see liveRoots), in each spelling. */
+	roots?: string[];
 }
 
 export type Tag =
@@ -40,6 +44,11 @@ export type Tag =
 
 export function within(p: string, root: string): boolean {
 	return p === root || p.startsWith(root.endsWith("/") ? root : `${root}/`);
+}
+
+/** p is in the project or in one of its own worktrees that passed the last check (Env.roots). */
+export function inProject(p: string, env: Env): boolean {
+	return within(p, env.root) || (env.roots ?? []).some((r) => within(p, r));
 }
 
 /**
@@ -74,7 +83,7 @@ export function scratchRoots(env: Env): string[] {
 
 /** The scratch root holding p, by its real path, when p is outside the project. */
 function scratchRootOf(p: string, real: string, env: Env): string | undefined {
-	if (within(p, env.root)) return undefined;
+	if (inProject(p, env) || inProject(real, env)) return undefined;
 	if (!projectReal.has(env.root)) projectReal.set(env.root, physical(env.root));
 	const project = projectReal.get(env.root) ?? null;
 	if (project !== null && within(real, project)) return undefined;
@@ -83,9 +92,133 @@ function scratchRootOf(p: string, real: string, env: Env): string | undefined {
 
 /** p is physically in a scratch dir outside the project, or is a dangling link we cannot place. */
 export function underScratch(p: string, env: Env): boolean {
-	if (within(p, env.root)) return false;
+	if (inProject(p, env)) return false;
 	const real = physical(p);
 	return real === null || scratchRootOf(p, real, env) !== undefined;
+}
+
+/** The git dir shared by every worktree of the repo at dir, as a real path, or null when dir holds no repo. */
+function commonDir(dir: string): string | null {
+	const dotgit = `${dir}/.git`;
+	if (fs.statSync(dotgit, { throwIfNoEntry: false })?.isDirectory()) return physical(dotgit);
+	const admin = gitfileDir(dir);
+	const common = admin === null ? undefined : readTrimmed(`${admin}/commondir`);
+	return admin === null || common === undefined ? null : physical(path.posix.resolve(admin, common));
+}
+
+/** The admin dir a worktree's .git file points at, or null when dir has no such file. */
+function gitfileDir(dir: string): string | null {
+	const m = /^gitdir: (.+)$/.exec(readTrimmed(`${dir}/.git`) ?? "");
+	return m ? path.posix.resolve(dir, m[1]) : null;
+}
+
+function readTrimmed(p: string): string | undefined {
+	try {
+		return fs.readFileSync(p, "utf8").trim();
+	} catch {
+		return undefined;
+	}
+}
+
+/** The other worktrees of the repo at root, as its git dir lists them: linked ones, and the main one when root is linked. */
+export function worktreesOf(root: string): string[] {
+	const common = commonDir(root);
+	if (common === null) return [];
+	let names: string[] = [];
+	try {
+		names = fs.readdirSync(`${common}/worktrees`);
+	} catch {}
+	const out = names.flatMap((n) => {
+		const admin = `${common}/worktrees/${n}`;
+		const g = readTrimmed(`${admin}/gitdir`);
+		return g?.endsWith("/.git") ? [path.posix.dirname(path.posix.resolve(admin, g))] : [];
+	});
+	if (path.posix.basename(common) === ".git") out.push(path.posix.dirname(common));
+	const self = physical(root);
+	return out.filter((d) => physical(d) !== self);
+}
+
+/**
+ * real (a real path) may never count as the project's: at or above home, a secret, guard or system dir (scratch
+ * aside), or inside a dot dir or ~/Library, where tools read files as config or run them.
+ */
+function offLimitsRoot(real: string, env: Env): boolean {
+	if (isSecretPath(real) || isGuardPath(real, env)) return true;
+	if (isSystemPath(real) && !["/private/tmp", "/private/var/folders"].some((r) => within(real, r))) return true;
+	return [...new Set([env.home, physical(env.home) ?? env.home])].some((home) => {
+		if (within(home, real)) return true;
+		if (!within(real, home)) return false;
+		const rel = real.slice(home.length + 1).split("/");
+		return rel[0] === "Library" || rel.some((part) => part.startsWith("."));
+	});
+}
+
+/**
+ * The listed worktrees that are still the project's, in each spelling (/private/tmp and /tmp). A root is never
+ * off limits (see offLimitsRoot), never at or above the project, and never one that holds a file the session wrote
+ * as scratch, which could then run as the project's. A linked root's .git file must point at an admin dir of the
+ * project's git dir that points back at it; the main checkout's .git dir must be that git dir.
+ */
+export function liveRoots(env: Env): string[] {
+	if (!env.worktrees?.length) return [];
+	const common = commonDir(env.root);
+	if (common === null) return [];
+	const project = physical(env.root) ?? env.root;
+	const out: string[] = [];
+	for (const w of env.worktrees) {
+		const real = physical(w);
+		if (real === null || within(env.root, real) || within(project, real) || offLimitsRoot(real, env)) continue;
+		if ([...(env.written ?? [])].some((f) => within(f, real))) continue;
+		if (!ownWorktree(real, common)) continue;
+		out.push(real, real.replace(/^\/private(?=\/)/, ""), w);
+	}
+	return [...new Set(out)];
+}
+
+/** real is a worktree of the repo whose git dir is common: the main checkout, or a linked one whose admin dir points back. */
+function ownWorktree(real: string, common: string): boolean {
+	if (fs.lstatSync(`${real}/.git`, { throwIfNoEntry: false })?.isDirectory()) return physical(`${real}/.git`) === common;
+	const admin = gitfileDir(real);
+	if (admin === null || !within(admin, `${common}/worktrees`)) return false;
+	const common2 = readTrimmed(`${admin}/commondir`);
+	const back = readTrimmed(`${admin}/gitdir`);
+	return common2 !== undefined && back !== undefined && physical(path.posix.resolve(admin, common2)) === common && physical(path.posix.resolve(admin, back)) === `${real}/.git`;
+}
+
+/**
+ * c adds a worktree of the project with no card: `git worktree add <dir> [commit]` with at most -b or --detach, run
+ * plainly in the project, into a dir that does not exist yet, is not off limits, and whose parent is a scratch root or
+ * the project's parent strictly below home. Never home itself, so a repo directly under ~ asks. The commit, if any,
+ * is HEAD or a local branch: FETCH_HEAD, remote refs, tags and SHAs can hold code nobody here wrote.
+ */
+export function freshWorktree(c: SimpleCommand, env: Env): boolean {
+	if (c.program !== "git" || c.dynamic || c.via.length || c.assigns.length || c.envSet.length || gitGlobals(c).length || c.cwd === null || !inProject(c.cwd, env)) return false;
+	if (!standardProgram(c)) return false;
+	const add = worktreeAdd(c);
+	if (add === undefined || add.rest.length > 1 || !add.opts.every((o) => o === "-b" || o === "--detach")) return false;
+	if (add.rest.length === 1 && add.rest[0] !== "HEAD" && !localBranch(add.rest[0], env.root)) return false;
+	const dir = resolveIn(c.cwd, add.dir, env.home);
+	if (dir === null || path.posix.basename(dir).startsWith(".") || fs.lstatSync(dir, { throwIfNoEntry: false })) return false;
+	const parent = physical(path.posix.dirname(dir));
+	if (parent === null || !fs.statSync(parent, { throwIfNoEntry: false })?.isDirectory()) return false;
+	if (offLimitsRoot(`${parent}/${path.posix.basename(dir)}`, env)) return false;
+	const home = physical(env.home) ?? env.home;
+	const beside = path.posix.dirname(physical(env.root) ?? env.root);
+	return scratchRoots(env).includes(parent) || (parent === beside && parent !== home && within(parent, home));
+}
+
+/**
+ * name resolves to refs/heads/name in the repo at root and to nothing git would pick first: no file of that name in
+ * the git dirs, no refs/name and no tag. A full SHA, or a name git cannot hold as a branch, is not one.
+ */
+function localBranch(name: string, root: string): boolean {
+	if (!/^\w[\w./-]*$/.test(name) || /\.\.|\/\/|\/\.|\.lock$|[/.]$/.test(name) || /^[0-9a-f]{40}([0-9a-f]{24})?$/i.test(name)) return false;
+	const common = commonDir(root);
+	if (common === null) return false;
+	const own = gitfileDir(root) ?? common;
+	const packed = readTrimmed(`${common}/packed-refs`)?.split("\n").map((l) => l.split(" ")[1]) ?? [];
+	const has = (ref: string) => packed.includes(ref) || !!fs.statSync(`${common}/${ref}`, { throwIfNoEntry: false })?.isFile();
+	return !fs.existsSync(`${own}/${name}`) && !fs.existsSync(`${common}/${name}`) && !has(`refs/${name}`) && !has(`refs/tags/${name}`) && has(`refs/heads/${name}`);
 }
 
 /** Spellings of the scratch dirs: a write must name one before its real path is read, so a link from elsewhere into scratch still asks. */
@@ -107,7 +240,7 @@ const SCRATCH_RESERVED = [/^xcrun_db/, /^node-compile-cache(\/|$)/, /^jest_\w+(\
  * .envrc: files a tool there reads as config or runs). Returns its real path.
  */
 export function scratchPlace(p: string, env: Env): string | undefined {
-	if (within(p, env.root) || !spelledScratch(p)) return undefined;
+	if (inProject(p, env) || !spelledScratch(p)) return undefined;
 	const real = physical(p);
 	const root = real === null ? undefined : scratchRootOf(p, real, env);
 	if (real === null || root === undefined || real === root || isSecretPath(real)) return undefined;
@@ -298,7 +431,42 @@ export function pathArgs(c: SimpleCommand, env: Env): (string | null)[] {
 }
 
 /** Git subcommands that write files in the work tree. */
-export const GIT_WORKTREE_WRITERS = new Set(["checkout", "restore", "reset", "clean", "stash", "rm", "mv", "apply"]);
+export const GIT_WORKTREE_WRITERS = new Set(["checkout", "restore", "reset", "clean", "stash", "rm", "mv", "apply", "worktree"]);
+
+/** `git worktree add` options: those that take a value, and flags. */
+const WORKTREE_ADD_VALUES = new Set(["-b", "-B", "--orphan", "--reason"]);
+const WORKTREE_ADD_FLAGS = new Set(["--detach", "-d", "-f", "--force", "-q", "--quiet", "--checkout", "--no-checkout", "--lock", "--track", "--no-track", "--guess-remote", "--no-guess-remote", "--relative-paths", "--no-relative-paths"]);
+
+/** The operands and options of `git worktree add`, or undefined for another call or an option this does not know. */
+function worktreeAdd(c: SimpleCommand): { dir: string; rest: string[]; opts: string[] } | undefined {
+	const a = afterGlobal(c).args;
+	if (c.program !== "git" || a[0] !== "worktree" || a[1] !== "add") return undefined;
+	const ops: string[] = [];
+	const opts: string[] = [];
+	for (let i = 2; i < a.length; i++) {
+		const x = a[i];
+		if (x === "--") {
+			ops.push(...a.slice(i + 1));
+			break;
+		}
+		if (WORKTREE_ADD_VALUES.has(x) && i + 1 < a.length) opts.push(a[i++]);
+		else if (WORKTREE_ADD_FLAGS.has(x)) opts.push(x);
+		else if (x.startsWith("-")) return undefined;
+		else ops.push(x);
+	}
+	return ops.length === 0 ? undefined : { dir: ops[0], rest: ops.slice(1), opts };
+}
+
+/** The dirs a git worktree call creates, moves, repairs or removes, resolved from base; unresolved for an add it cannot read. */
+export function gitWorktreeTargets(c: SimpleCommand, base: string | null, env: Env): (string | null)[] {
+	const a = afterGlobal(c).args;
+	if (a[0] !== "worktree" || a[1] === "list") return [];
+	if (a[1] === "add") {
+		const add = worktreeAdd(c);
+		return [add === undefined || base === null ? null : resolveIn(base, add.dir, env.home)];
+	}
+	return a.slice(2).filter((x) => !x.startsWith("-")).map((x) => (base === null ? null : resolveIn(base, x, env.home)));
+}
 
 /** Paths the command's output redirects write. */
 export function redirectTargets(c: SimpleCommand): (string | null)[] {
@@ -330,6 +498,7 @@ export function writeTargets(c: SimpleCommand, env: Env): (string | null)[] {
 	}
 	if (c.program === "git" && GIT_WORKTREE_WRITERS.has(positional(c)[0] ?? "")) {
 		out.push(c.cwd);
+		out.push(...gitWorktreeTargets(c, gitGlobals(c).length ? null : c.cwd, env));
 	}
 	return out;
 }
@@ -352,6 +521,7 @@ export function tagsOf(c: SimpleCommand, env: Env): Set<Tag> {
 		if ((sub === "checkout" || sub === "restore") && pos.includes(".")) tags.add("destructive");
 		if (sub === "stash" && (pos[1] === "drop" || pos[1] === "clear")) tags.add("destructive");
 		if (sub === "branch" && flags.includes("-D")) tags.add("destructive");
+		if (sub === "worktree" && pos[1] === "remove" && flags.some((f) => f === "--force" || /^-[a-zA-Z]*f/.test(f))) tags.add("destructive");
 	}
 	if (c.program === "git" && c.args.some((a) => a === "-c" || a === "--config-env" || a === "--exec-path" || /^--(config-env|exec-path)=/.test(a))) tags.add("inline-code");
 	// Unknown option before the subcommand: assume the worst reachable subcommand (push/publish).
@@ -383,15 +553,15 @@ export function tagsOf(c: SimpleCommand, env: Env): Set<Tag> {
 
 	const writes = writeTargets(c, env);
 	const scratch = dataWrites(c, env).filter((p) => scratchFile(p, env));
-	if (writes.some((p) => p === null || (!within(p, env.root) && !scratch.includes(p)))) tags.add("write-outside");
+	if (writes.some((p) => p === null || (!inProject(p, env) && !scratch.includes(p)))) tags.add("write-outside");
 
 	const isReadonlyProgram = readonlyProgram(c);
 	if (c.program === "git" && sub === "remote" && flags.includes("-v") && pos.length === 1) tags.delete("net");
-	const inProject = c.cwd !== null && within(c.cwd, env.root) && paths.every((p) => p !== null && within(p, env.root));
-	const readableOutside = c.cwd !== null && [c.cwd, ...paths].every((p) => p !== null && (within(p, env.root) || openPath(p, env))) && !recursiveContent(c);
+	const inside = c.cwd !== null && inProject(c.cwd, env) && paths.every((p) => p !== null && inProject(p, env));
+	const readableOutside = c.cwd !== null && [c.cwd, ...paths].every((p) => p !== null && (inProject(p, env) || openPath(p, env))) && !recursiveContent(c);
 	// A git dir in scratch may hold config the agent wrote there (core.fsmonitor runs a program on `git status`).
 	const gitInScratch = c.program === "git" && gitDirs(c, env).some((p) => p === null || underScratch(p, env));
-	const quiet = !c.dynamic && (inProject || readableOutside) && !tags.has("secret-read") && c.via.length === 0 && envKeepsReadonly(c) && !gitInScratch;
+	const quiet = !c.dynamic && (inside || readableOutside) && !tags.has("secret-read") && c.via.length === 0 && envKeepsReadonly(c) && !gitInScratch;
 	if (quiet && isReadonlyProgram && writes.length === 0) tags.add("readonly");
 	else if (quiet && (isReadonlyProgram || plainTee(c)) && writes.length > 0 && writes.every((p) => p !== null && scratch.includes(p))) tags.add("scratch-write");
 	if (runsWritten(c, env)) tags.add("runs-written");
@@ -428,7 +598,7 @@ function exposure(c: SimpleCommand, env: Env): string | undefined {
 	if (w !== undefined) return `handed ${w.replaceAll(DYN, "$…")}, which may name a scratch path, while scratch may hold a file the agent wrote`;
 	if (c.cwd === null) return "run in an unknown directory while scratch may hold a file the agent wrote";
 	const dir = folded(c.cwd);
-	if (!within(c.cwd, env.root) && scratchSpellings(env).some((s) => dir.includes(s) || within(s, dir))) return `run in ${c.cwd}, in or above a scratch dir, while scratch may hold a file the agent wrote`;
+	if (!inProject(c.cwd, env) && scratchSpellings(env).some((s) => dir.includes(s) || within(s, dir))) return `run in ${c.cwd}, in or above a scratch dir, while scratch may hold a file the agent wrote`;
 	return undefined;
 }
 
@@ -490,12 +660,15 @@ function pureReader(c: SimpleCommand, env: Env): boolean {
 	return known && !runs && !copies && quiet && standardProgram(c);
 }
 
-/** A project in a scratch dir is not scratch: t with the project root, as a path prefix, spelled `/project`. */
+/** A project or own worktree in a scratch dir is not scratch: t with each root, as a path prefix, spelled `/project`. */
 function unproject(t: string, env: Env): string {
-	const root = env.root.toLowerCase();
-	let re = projectSpelling.get(root);
-	if (!re) projectSpelling.set(root, (re = new RegExp(`${root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![^/:,=\\s'"])`, "g")));
-	return t.replace(re, "/project");
+	for (const r of [env.root, ...(env.roots ?? [])]) {
+		const root = r.toLowerCase();
+		let re = projectSpelling.get(root);
+		if (!re) projectSpelling.set(root, (re = new RegExp(`${root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![^/:,=\\s'"])`, "g")));
+		t = t.replace(re, "/project");
+	}
+	return t;
 }
 const projectSpelling = new Map<string, RegExp>();
 
@@ -513,7 +686,9 @@ function folded(s: string): string {
 function ownWords(c: SimpleCommand, env: Env): string[] {
 	const mine = new Set<string>([...dataWrites(c, env), ...(DELETERS.has(c.program) ? pathArgs(c, env).filter((p): p is string => p !== null) : [])]);
 	const out = [c.argv0, ...(c.wrapperArgs ?? [])];
-	const local = REMOTE_COPY.has(c.program) ? c.args.filter((a) => !isRemoteOperand(a)) : c.program === "ssh" ? c.args.slice(0, c.args.length - sshArgs(c.args).rest.length) : c.args;
+	// The dir a new worktree goes to: git makes it and checks the project out there, running nothing from it.
+	const add = worktreeAdd(c)?.dir;
+	const local = REMOTE_COPY.has(c.program) ? c.args.filter((a) => !isRemoteOperand(a)) : c.program === "ssh" ? c.args.slice(0, c.args.length - sshArgs(c.args).rest.length) : c.args.filter((a) => a !== add);
 	out.push(...(c.program === "tee" || DELETERS.has(c.program) ? local.filter((a) => a.startsWith("-") || !mine.has(resolveIn(c.cwd, a, env.home) ?? "")) : local));
 	for (const r of c.redirects) {
 		if (isWriteRedirect(r)) continue;

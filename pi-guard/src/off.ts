@@ -12,7 +12,7 @@
  */
 import os from "node:os";
 import path from "node:path";
-import { type Env, GIT_WORKTREE_WRITERS, gitGlobals, netByTable, positional, redirectTargets, tagsOf, within, writeTargets } from "./effects.ts";
+import { type Env, GIT_WORKTREE_WRITERS, gitGlobals, gitWorktreeTargets, netByTable, positional, redirectTargets, tagsOf, within, writeTargets } from "./effects.ts";
 import { DYN, type ParseResult, resolveIn, type SimpleCommand } from "./parse.ts";
 
 /** A whole word, not part of a longer name or file name (`fetch.ts`, `--curl-opt`, `http/`). `/usr/bin/curl` still counts. */
@@ -305,6 +305,7 @@ function writesOf(c: SimpleCommand, env: Env): Target[] {
 		const known = sub !== "apply" || readOptions(c.args, GIT_APPLY, gitGlobals(c).length + 1) !== undefined;
 		// A patch may add files anywhere below the work tree, such as .husky/pre-commit.
 		if (GIT_WORKTREE_WRITERS.has(sub)) out.push((sub === "apply" ? tree : file)(known ? gitWorkTree(c, env) : null));
+		if (sub === "worktree") out.push(...gitWorktreeTargets(c, gitWorkTree(c, env), env).map(tree));
 		if (sub === "init") {
 			const read = readOptions(c.args, GIT_INIT, gitGlobals(c).length + 1);
 			const dir = gitWorkTree(c, env);

@@ -20,7 +20,8 @@ export function protectedWrite(p: string, env: Env): string | undefined {
 	if (isGuardPath(p, env)) return "guard policy or pi credentials (self-protection)";
 	if (within(p, `${env.home}/.ssh`)) return "~/.ssh";
 	if (/^\/dev\/(sd|nvme|disk|hd|mmcblk|xvd)/.test(p)) return "raw disk device";
-	if (isSystemPath(p) && !p.startsWith("/dev/") && !within(p, "/private/tmp") && !within(p, "/var/tmp") && !within(p, "/var/folders")) return "system directory";
+	const plain = p.replace(/^\/private(?=\/)/, "");
+	if (isSystemPath(p) && !p.startsWith("/dev/") && !["/tmp", "/var/tmp", "/var/folders"].some((d) => within(plain, d))) return "system directory";
 	return undefined;
 }
 

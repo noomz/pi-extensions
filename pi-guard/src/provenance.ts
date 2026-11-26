@@ -5,7 +5,7 @@
  * Heuristic, not CaMeL's interpreter-level guarantee: an argument copied from
  * a web page is caught, a paraphrase or an edit that a later command runs is not.
  */
-import { type Env, tagsOf, within } from "./effects.ts";
+import { type Env, inProject, tagsOf, within } from "./effects.ts";
 import { parseCommand, resolveToolPath } from "./parse.ts";
 import { remoteReadonly } from "./remote.ts";
 import type { Subject } from "./rules.ts";
@@ -71,7 +71,7 @@ export function untrustedSource(tool: string, input: Record<string, unknown>, cw
 
 /** A command or file change that could do harm if an injected argument steered it. */
 export function risky(s: Subject, env: Env): boolean {
-	if (s.tool !== "bash") return !within(s.path, env.root);
+	if (s.tool !== "bash") return !inProject(s.path, env);
 	if (s.host) return !remoteReadonly(s.cmd);
 	const tags = tagsOf(s.cmd, env);
 	return ["net", "push", "publish", "remote-exec", "privileged", "destructive", "write-outside", "secret-read", "inline-code"].some((t) => tags.has(t as never));

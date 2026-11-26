@@ -6,7 +6,7 @@
  * no dynamic parts, carry no sensitive effect tag and stay in the project.
  * Outside it, Jev can only make the decision stricter (ask -> deny).
  */
-import { type Env, within } from "./effects.ts";
+import { type Env, liveRoots, within } from "./effects.ts";
 import { callEnv, envelopeOf, gateOf } from "./gate.ts";
 import { buildRichState, editDiff, type GitInfo, RICH_QUESTIONS, writeDiff } from "./context.ts";
 import { hardDenyBash, hardDenyFile } from "./harddeny.ts";
@@ -172,6 +172,7 @@ export function decidePaused(call: Call, deps: Pick<DecideDeps, "env" | "cwd" | 
 
 export function analyse(call: Call, deps: DecideDeps): Analysis {
 	const { env } = deps;
+	if (env.worktrees?.length || env.roots?.length) env.roots = liveRoots(env);
 	if (!GATED_TOOLS.has(call.tool)) return { final: { decision: "allow", stage: "not-gated", reason: `${call.tool} is not gated`, subjects: [], envelope: true } };
 	const prep = prepare(call, deps);
 	const { parsed, subjects } = prep;

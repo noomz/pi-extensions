@@ -4,7 +4,7 @@
  * subcommand, flag or operand shape is not a read.
  */
 import { parse as shParse } from "sh-syntax/sync";
-import { type Env, envDisplayOnly, envKeepsReadonly, sensitiveTags, standardProgram, type Tag, within, writeTargets } from "./effects.ts";
+import { type Env, envDisplayOnly, envKeepsReadonly, sensitiveTags, inProject, standardProgram, type Tag, writeTargets } from "./effects.ts";
 import { DYN, type ParseResult, type SimpleCommand } from "./parse.ts";
 
 /** A flag and whether it takes the next argument (or `=value`) as its value. */
@@ -147,5 +147,5 @@ export function forgeRead(c: SimpleCommand, envFixed: boolean, tags: Set<Tag>, e
 	if (writeTargets(c, env).length > 0 || tags.has("destructive") || sensitiveTags(tags).some((t) => t !== "net")) return false;
 	if (!c.assigns.every(envDisplayOnly)) return false;
 	if (c.program === "gh") return repoOnGithub(c.args) && ghRead(c.args);
-	return c.program === "git" && within(c.cwd, env.root) && gitRemoteRead(c.args);
+	return c.program === "git" && inProject(c.cwd, env) && gitRemoteRead(c.args);
 }
