@@ -40,6 +40,8 @@ export interface SimpleCommand {
 	assigns: string[];
 	/** Values an earlier statement in the call set (`X=1`, `export X=1`), which may reach this command's environment. */
 	envSet: string[];
+	/** Words the stripped wrappers consumed (`env -C dir`, `xargs -a file`), with DYN for unresolved ones. */
+	wrapperArgs?: string[];
 	/** Stdin comes from a pipe. */
 	piped?: boolean;
 }
@@ -253,6 +255,7 @@ class Walker {
 		dynamicIn: boolean,
 		assigns: string[],
 		subst: string[],
+		wrapped: string[] = [],
 	): void {
 		if (words.length === 0) return;
 		const first = words[0];
@@ -293,7 +296,7 @@ class Walker {
 			}
 			const inner = rest.slice(i);
 			if (inner.length > 0) {
-				this.simple(inner, redirs, st, [...via, program], dynamicIn || program === "xargs", assigns, subst);
+				this.simple(inner, redirs, st, [...via, program], dynamicIn || program === "xargs", assigns, subst, [...wrapped, ...rest.slice(0, i).map((w) => w ?? DYN)]);
 				return;
 			}
 			// Bare wrapper (e.g. `env`, `xargs` -> echo): record it as is.
@@ -317,6 +320,7 @@ class Walker {
 				for (const c of this.commands.slice(start)) {
 					c.via = [...via, ...c.via];
 					c.assigns = [...assigns, ...c.assigns];
+					if (wrapped.length) c.wrapperArgs = [...wrapped, ...(c.wrapperArgs ?? [])];
 					c.redirects = [...c.redirects, ...redirs];
 					if (redirs.some((r) => r.target === null && isWriteRedirect(r))) c.dynamic = true;
 				}
@@ -343,6 +347,7 @@ class Walker {
 			via,
 			assigns,
 			envSet: [...this.envSet],
+			...(wrapped.length ? { wrapperArgs: wrapped } : {}),
 		};
 		this.commands.push(cmd);
 

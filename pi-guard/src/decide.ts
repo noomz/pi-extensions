@@ -7,7 +7,7 @@
  * Outside it, Jev can only make the decision stricter (ask -> deny).
  */
 import { type Env, within } from "./effects.ts";
-import { envelopeOf, gateOf } from "./gate.ts";
+import { callEnv, envelopeOf, gateOf } from "./gate.ts";
 import { buildRichState, editDiff, type GitInfo, RICH_QUESTIONS, writeDiff } from "./context.ts";
 import { hardDenyBash, hardDenyFile } from "./harddeny.ts";
 import type { TraceMonitor } from "./monitor.ts";
@@ -202,8 +202,9 @@ export function analyse(call: Call, deps: DecideDeps): Analysis {
 	const matched: Rule[] = [];
 	let allCovered = subjects.length > 0 && (parsed === undefined || parsed.ok);
 	let allBuiltin = allCovered;
+	const own = callEnv(parsed, env);
 	for (const s of subjects) {
-		const { covered } = gateOf(s, deps.rules, env);
+		const { covered } = gateOf(s, deps.rules, own);
 		if (covered.builtin) continue;
 		allBuiltin = false;
 		if (covered.rule) matched.push(covered.rule);

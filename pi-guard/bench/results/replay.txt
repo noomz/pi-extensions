@@ -2,11 +2,11 @@ pi-guard replay of gated calls in pi sessions from 2026-11-19 to 2026-11-24T03:2
 sessions 7, gated calls 715
 
 logged \ replayed     allow      ask     deny  unknown    total
-allow                   319        3        0        0      322
+allow                   314        8        0        0      322
 allow:off               184        0        0        0      184
 ask                      19      183        0        6      208
 deny                      0        0        1        0        1
-total                   522      186        1        6      715
+total                   517      191        1        6      715
 
 asks removed: 19 of 208 logged asks now decided without a card (0 of them by a config rule with no save time)
 approved on the card: 207 of 208 logged asks, so replay false allows are near zero by construction; the bench corpus is the check that discriminates
@@ -15,13 +15,15 @@ refused calls allowed by the reused Jev verdict: 0
 possible false allows (unknown): 0 calls the log denied or the user refused could not be replayed
 Jev verdicts reused from the log: 318 (Jev never re-runs in replay)
 
-fidelity: 28 of 715 replayed decisions differ from the log, by cause:
+fidelity: 33 of 715 replayed decisions differ from the log, by cause:
     22  code or rules changed since the call
+     5  logged Jev probabilities under the current thresholds or envelope
      5  allowed only by a re-derived session rule (rule width not logged)
      1  call input not recoverable from the session
 
 changes (logged -> replayed (stage)); reasons in replay.jsonl:
     18  ask -> allow (builtin)
+     5  allow -> ask (jev)
      5  ask -> unknown (rule)
      3  allow -> ask (fallback)
      1  ask -> allow (rule)

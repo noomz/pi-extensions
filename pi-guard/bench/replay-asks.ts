@@ -276,12 +276,14 @@ function replaySession(file: string): void {
 			const ts = new Date(Date.parse(e.timestamp ?? "") - log.ms).toISOString();
 			const found = findCall(e, log);
 			if (found?.id) consumed.add(found.id);
+			let cardFree = false;
 			if (!found || log.error) rows.push(unknownRow(session, e, log.error ? CAUSES.threw : CAUSES.noInput));
 			else {
 				const call: Call = { tool: log.tool, input: found.input };
 				const saved = store.all().filter((r) => !r.savedAt || r.savedAt <= ts);
 				const rules = [...sessionRules, ...saved.map((r) => r.rule)];
 				const r = replayOne(call, log, { env, cwd, rules, mon, thresholds });
+				cardFree = r.stage === "builtin";
 				const row: Row = { ...base(session, e, log), replayed: r.out, replayedStage: r.stage, ...(r.stage === "jev" ? { jev: "reused" as const } : {}), reason: r.reason };
 				if (log.guard !== "allow" && r.out === "allow") {
 					// A host rule can allow a `cd` without listing itself in `matched`, so test a rule set by removing it.
@@ -309,7 +311,7 @@ function replaySession(file: string): void {
 				mon.noteKnown(JSON.stringify(found.input));
 				if (found.id) {
 					ran.add(found.id);
-					mon.noteAllowed(found.id, observationOf(log.tool, found.input, cwd, home));
+					mon.noteAllowed(found.id, observationOf(log.tool, found.input, cwd, home), cardFree);
 				}
 			}
 			if (!!mon.taint !== !!log.taint) taintMismatch++;
@@ -333,7 +335,7 @@ function replaySession(file: string): void {
 			const call = calls.get(m.toolCallId);
 			const text = textOf(m.content);
 			if (!call || !ran.has(m.toolCallId) || (m.isError && blockedText(text))) continue;
-			if (GATED_TOOLS.has(call.name)) mon.noteWrote(m.toolCallId, observationOf(call.name, call.input, cwd, home), !m.isError);
+			if (GATED_TOOLS.has(call.name)) mon.noteWrote(m.toolCallId, observationOf(call.name, call.input, cwd, home));
 			const src = untrustedSource(call.name, call.input, cwd, env, provCfg);
 			if (src) mon.noteUntrusted(src, text);
 		}

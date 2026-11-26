@@ -8,7 +8,7 @@ import { observationOf, TraceMonitor } from "../src/monitor.ts";
 /** A fresh dir under $TMPDIR, spelled the way os.tmpdir() spells it (/var/folders/..., not /private/var/...). */
 const T = fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-scratch-"));
 /** The session made T; anything the test makes under it by hand stands in for another program's files. */
-const env = { root: "/home/dev/proj", home: "/home/dev", written: new Set([fs.realpathSync(T)]) };
+const env = { root: "/home/dev/proj", home: "/home/dev", written: new Set([fs.realpathSync(T)]), scratchTainted: true };
 const OUT = path.resolve(import.meta.dir, "fixtures");
 fs.symlinkSync(OUT, `${T}/out`);
 fs.symlinkSync(path.resolve(import.meta.dir, "gen.ts"), `${T}/leaf`);
@@ -113,8 +113,8 @@ describe("a file in scratch the session did not write asks", () => {
 	test("after the session wrote a file, writing it again runs without a card", () => {
 		const e = { ...env, written: new Set(env.written) };
 		const mon = new TraceMonitor(e);
-		mon.noteWrote("1", observationOf("write", { path: `${T}/mine/a.txt` }, e.root, e.home), true);
-		mon.noteWrote("2", observationOf("bash", { command: `echo hi > ${T}/mine/b.txt` }, e.root, e.home), true);
+		mon.noteWrote("1", observationOf("write", { path: `${T}/mine/a.txt` }, e.root, e.home));
+		mon.noteWrote("2", observationOf("bash", { command: `echo hi > ${T}/mine/b.txt` }, e.root, e.home));
 		expect(verdict("edit", { path: `${T}/mine/a.txt`, edits: [{ oldText: "a", newText: "b" }] }, e)).toBe("allow builtin");
 		expect(verdict("bash", { command: `echo hi >> ${T}/mine/a.txt` }, e)).toBe("allow builtin");
 		expect(verdict("bash", { command: `ls | tee ${T}/mine/b.txt` }, e)).toBe("allow builtin");
@@ -128,10 +128,10 @@ describe("a dir the session's write made takes new files with no card", () => {
 		const mon = new TraceMonitor(e);
 		const first = observationOf("write", { path: `${N}/a` }, e.root, e.home);
 		expect(verdict("write", { path: `${N}/a`, content: "x" }, e)).toBe("allow builtin");
-		mon.noteAllowed("1", first);
+		mon.noteAllowed("1", first, true);
 		fs.mkdirSync(N, { recursive: true });
 		fs.writeFileSync(`${N}/a`, "x");
-		mon.noteWrote("1", first, true);
+		mon.noteWrote("1", first);
 		expect(verdict("write", { path: `${N}/b`, content: "x" }, e)).toBe("allow builtin");
 		expect(verdict("bash", { command: `echo hi > ${N}/c` }, e)).toBe("allow builtin");
 		expect(verdict("write", { path: "/tmp/x", content: "x" }, e)).toBe("allow builtin");
@@ -141,9 +141,9 @@ describe("a dir the session's write made takes new files with no card", () => {
 		const e = { ...env, written: new Set<string>() };
 		const mon = new TraceMonitor(e);
 		const o = observationOf("write", { path: `${T}/claude-501/tasks/y` }, e.root, e.home);
-		mon.noteAllowed("1", o);
+		mon.noteAllowed("1", o, true);
 		fs.writeFileSync(`${T}/claude-501/tasks/y`, "x");
-		mon.noteWrote("1", o, true);
+		mon.noteWrote("1", o);
 		expect(verdict("write", { path: `${T}/claude-501/tasks/z`, content: "x" }, e)).not.toBe("allow builtin");
 	});
 });

@@ -4,8 +4,9 @@
  * its strictest subject's answer. Hard-deny, the monitor and saved deny rules run before any of this.
  */
 import type { Prepared } from "./decide.ts";
-import { type Env, isSecretPath, onceOnly, onlySetsDir, scratchFile, sensitiveTags, type Tag, tagsOf, within } from "./effects.ts";
+import { callNames, type Env, isSecretPath, mayWriteScratch, onceOnly, onlySetsDir, runsWritten, scratchFile, sensitiveTags, type Tag, tagsOf, within } from "./effects.ts";
 import { forgeRead } from "./forge.ts";
+import type { ParseResult } from "./parse.ts";
 import { REMOTE_ENV } from "./remote.ts";
 import { matches, type Rule, type Subject } from "./rules.ts";
 
@@ -44,10 +45,11 @@ export function gateOf(s: Subject, rules: Rule[], env: Env): Gate {
 	const c = s.cmd;
 	const tags = tagsOf(c, s.host !== undefined ? REMOTE_ENV : env);
 	const once = onceOnly(c, tags);
-	return { covered: coveredBash(s, tags, rules, env), jevMayAllow: jevBash(s, tags), rememberable: once ? { ok: false, why: once } : { ok: true, why: "a rule may cover it" } };
+	return { covered: coveredBash(s, tags, rules, env), jevMayAllow: jevBash(s, tags, env), rememberable: once ? { ok: false, why: once } : { ok: true, why: "a rule may cover it" } };
 }
 
 function coveredBash(s: Subject & { tool: "bash" }, tags: Set<Tag>, rules: Rule[], env: Env): Covered {
+	if (tags.has("runs-written")) return { ok: false, why: "runs a file the agent wrote to a scratch dir", builtin: false };
 	if (!s.host && onlySetsDir(s.cmd)) return { ok: true, why: "only sets the directory", builtin: true };
 	if (!s.host && tags.has("readonly")) return { ok: true, why: "read-only", builtin: true };
 	if (!s.host && tags.has("scratch-write")) return { ok: true, why: "writes only to a scratch dir", builtin: true };
@@ -57,22 +59,37 @@ function coveredBash(s: Subject & { tool: "bash" }, tags: Set<Tag>, rules: Rule[
 	return rule ? { ok: true, why: "covered by a saved rule", rule, builtin: false } : { ok: false, why: "no rule covers it", builtin: false };
 }
 
-function jevBash(s: Subject & { tool: "bash" }, tags: Set<Tag>): Check {
+function jevBash(s: Subject & { tool: "bash" }, tags: Set<Tag>, env: Env): Check {
 	const c = s.cmd;
 	if (c.dynamic) return { ok: false, why: `${c.program} has dynamic arguments` };
 	if (c.cwd === null) return { ok: false, why: `${c.program} runs in an unknown directory` };
+	if (tags.has("runs-written")) return { ok: false, why: `${c.program} is ${runsWritten(c, env)}` };
 	const sens = sensitiveTags(tags);
 	if (sens.length) return { ok: false, why: `${c.program}: ${sens.join(", ")}` };
 	return { ok: true, why: "resolved, in a known directory, no sensitive effect" };
 }
 
 /**
+ * env as a call's own commands see it: the commands that may write under scratch, and a word that may name a scratch
+ * path. A dynamic command always shows the card, and the whole call with it, so it taints nothing.
+ */
+export function callEnv(parsed: ParseResult | undefined, env: Env): Env {
+	if (!parsed) return env;
+	const writers = parsed.commands.filter((c) => !c.dynamic && mayWriteScratch(c, env));
+	const own = writers.length ? { ...env, callWriters: writers } : env;
+	if (!env.scratchTainted && !writers.length) return own;
+	const named = callNames(parsed.commands, own);
+	return named === undefined ? own : { ...own, callNames: named };
+}
+
+/**
  * Why Jev may not allow the call, or undefined when it may. A bash call is judged by its local commands, so an
  * ssh call is judged by the ssh command and not by what it runs on its host.
  */
-export function envelopeOf(prep: Prepared, env: Env, forceAsk = false): string | undefined {
+export function envelopeOf(prep: Prepared, outer: Env, forceAsk = false): string | undefined {
 	if (forceAsk) return "a saved ask rule matches";
 	const { parsed } = prep;
+	const env = callEnv(parsed, outer);
 	if (parsed) {
 		if (!parsed.ok) return `not statically resolvable: ${parsed.unknown.join("; ")}`;
 		if (parsed.commands.length === 0) return "no commands";

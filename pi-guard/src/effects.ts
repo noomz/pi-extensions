@@ -16,6 +16,12 @@ export interface Env {
 	scratch?: string[];
 	/** Real paths of scratch files this session wrote, added by the trace monitor after each write ran. */
 	written?: Set<string>;
+	/** The session may have written under scratch (set by the trace monitor): see runsWritten. */
+	scratchTainted?: boolean;
+	/** Commands of the call being judged that may write under scratch: they taint its other commands. */
+	callWriters?: SimpleCommand[];
+	/** A word of the call being judged that may name a scratch path: it exposes every command in it but a pure reader. */
+	callNames?: string;
 }
 
 export type Tag =
@@ -29,6 +35,7 @@ export type Tag =
 	| "remote-exec" // runs a command on another machine or in a container (ssh host cmd, docker exec)
 	| "destructive" // rm -r, git reset --hard, git clean -f ...
 	| "scratch-write" // reads like "readonly", but writes data files in a scratch dir (output redirects, tee)
+	| "runs-written" // may run, or hand to a program, a scratch file the agent wrote and no one has seen
 	| "readonly"; // provably read-only and in-project
 
 export function within(p: string, root: string): boolean {
@@ -84,17 +91,28 @@ export function underScratch(p: string, env: Env): boolean {
 /** Spellings of the scratch dirs: a write must name one before its real path is read, so a link from elsewhere into scratch still asks. */
 const SCRATCH_SPELLINGS = ["/tmp", "/private/tmp", os.tmpdir(), `/private${os.tmpdir()}`];
 
+function spelledScratch(p: string): boolean {
+	return SCRATCH_SPELLINGS.some((d) => within(p.toLowerCase(), d.toLowerCase()));
+}
+
+/**
+ * Names in a scratch root that another program reads as code or config, refused even before they exist: xcrun picks
+ * the git and clang that run from xcrun_db, V8 loads node-compile-cache, jest its haste cache, tsx its transpile cache, Kerberos its tickets.
+ */
+const SCRATCH_RESERVED = [/^xcrun_db/, /^node-compile-cache(\/|$)/, /^jest_\w+(\/|$)/, /^krb5cc_/, /^tsx-/];
+
 /**
  * p is a place in a scratch dir where data may land: spelled under one and physically below a scratch root and outside
  * the project, not a secret, not a file hard-linked elsewhere, and with no dot component below the root (.git, .husky,
  * .envrc: files a tool there reads as config or runs). Returns its real path.
  */
 export function scratchPlace(p: string, env: Env): string | undefined {
-	if (within(p, env.root) || !SCRATCH_SPELLINGS.some((d) => within(p.toLowerCase(), d.toLowerCase()))) return undefined;
+	if (within(p, env.root) || !spelledScratch(p)) return undefined;
 	const real = physical(p);
 	const root = real === null ? undefined : scratchRootOf(p, real, env);
 	if (real === null || root === undefined || real === root || isSecretPath(real)) return undefined;
-	if (real.slice(root.length).split("/").some((part) => part.startsWith("."))) return undefined;
+	const rel = real.slice(root.length + 1);
+	if (rel.split("/").some((part) => part.startsWith(".")) || SCRATCH_RESERVED.some((re) => re.test(rel))) return undefined;
 	const st = fs.statSync(real, { throwIfNoEntry: false });
 	return st?.isFile() && st.nlink > 1 ? undefined : real;
 }
@@ -376,8 +394,153 @@ export function tagsOf(c: SimpleCommand, env: Env): Set<Tag> {
 	const quiet = !c.dynamic && (inProject || readableOutside) && !tags.has("secret-read") && c.via.length === 0 && envKeepsReadonly(c) && !gitInScratch;
 	if (quiet && isReadonlyProgram && writes.length === 0) tags.add("readonly");
 	else if (quiet && (isReadonlyProgram || plainTee(c)) && writes.length > 0 && writes.every((p) => p !== null && scratch.includes(p))) tags.add("scratch-write");
+	if (runsWritten(c, env)) tags.add("runs-written");
 	return tags;
 }
+
+/**
+ * The session, or another command of the call, may have written under scratch, so a file there may be the agent's and
+ * unseen. Which files it wrote cannot be known exactly (globs, CDPATH, writers the effect table does not list), so from
+ * then on this fails closed.
+ */
+function tainted(c: SimpleCommand, env: Env): boolean {
+	return !!env.scratchTainted || (env.callWriters ?? []).some((d) => d !== c);
+}
+
+/**
+ * How c may run what the agent wrote to scratch, as a phrase that follows the program name; undefined when it may not.
+ * Once scratch is tainted, a command that is not a pure reader or cd asks when it is exposed (see exposure) or another
+ * command of its call names a scratch spelling (Env.callNames: `cat f | bash`, `CDPATH=dir cd d && bash x`).
+ */
+export function runsWritten(c: SimpleCommand, env: Env): string | undefined {
+	if (!tainted(c, env) || onlySetsDir(c) || pureReader(c, env)) return undefined;
+	const named = env.callNames?.replaceAll(DYN, "$…");
+	return exposure(c, env) ?? (named === undefined ? undefined : `in a call with ${named}, which may name a scratch path, while scratch may hold a file the agent wrote`);
+}
+
+/**
+ * Why c may reach a scratch path, or undefined: a word, assignment or export of it spells a scratch dir or cannot be
+ * resolved, an assignment changes where programs look for files, or it runs in, at or above a scratch dir or in an
+ * unknown one. Text only, no file-system calls.
+ */
+function exposure(c: SimpleCommand, env: Env): string | undefined {
+	const w = exposedWord(c, env);
+	if (w !== undefined) return `handed ${w.replaceAll(DYN, "$…")}, which may name a scratch path, while scratch may hold a file the agent wrote`;
+	if (c.cwd === null) return "run in an unknown directory while scratch may hold a file the agent wrote";
+	const dir = folded(c.cwd);
+	if (!within(c.cwd, env.root) && scratchSpellings(env).some((s) => dir.includes(s) || within(s, dir))) return `run in ${c.cwd}, in or above a scratch dir, while scratch may hold a file the agent wrote`;
+	return undefined;
+}
+
+/** Names that change where a program finds code or files (CDPATH, PYTHONPATH, PERL5LIB, NODE_OPTIONS, LD_PRELOAD). */
+const RISKY_ENV = /^(HOME|BASH_ENV|ENV|\w*PATH|\w*LIB|\w*OPT|\w*_OPTIONS|LD_\w*|DYLD_\w*)=/;
+
+function exposedWord(c: SimpleCommand, env: Env): string | undefined {
+	return ownWords(c, env).find((w) => scratchWord(w, env, c.cwd)) ?? [...c.assigns, ...c.envSet].find((a) => RISKY_ENV.test(a) || scratchWord(a, env, c.cwd));
+}
+
+/** c may write under scratch: a write target there or unknown, or, for a program that is not read-only, any exposure. */
+export function mayWriteScratch(c: SimpleCommand, env: Env): boolean {
+	if (writeTargets(c, env).some((p) => p === null || scratchWord(p, env))) return true;
+	return !onlySetsDir(c) && !readonlyProgram(c) && !pureReader(c, env) && exposure(c, env) !== undefined;
+}
+
+/** The scratch dirs as words may spell them, lowercased: /tmp, /var/folders and the scratch roots, with and without /private. */
+function scratchSpellings(env: Env): string[] {
+	const all = [...SCRATCH_SPELLINGS, "/var/folders", "/private/var/folders", ...scratchRoots(env)];
+	return [...new Set(all.flatMap((s) => [s, s.replace(/^\/private\//, "/")]).map((s) => s.toLowerCase()))];
+}
+
+/**
+ * w may name a scratch path: it is unresolved, it spells a scratch dir anywhere after `//`, `/./` and `x/..` fold
+ * (globs, braces, `..` and glued flags included), a relative piece with `..` reaches one from cwd, or a piece holds a
+ * glob, brace or escape that may expand to one (`/t?p`, `{..,a}/x`).
+ */
+export function scratchWord(w: string, env: Env, cwd: string | null = null): boolean {
+	if (w.includes(DYN)) return true;
+	const t = unproject(folded(w), env);
+	const spellings = scratchSpellings(env);
+	if (t.includes("$tmpdir") || t.includes("${tmpdir}") || spellings.some((s) => t.includes(s))) return true;
+	return t.split(/[\s=:,;|&()<>'"]+/).some((p) => {
+		const rel = p.replace(/^-+[a-z]*/, "");
+		const joined = cwd !== null && rel.includes("..") && !rel.startsWith("/") ? unproject(folded(`${cwd}/${rel}`), env) : "";
+		if (spellings.some((s) => joined.includes(s))) return true;
+		const at = p.search(/[*?[{\\]/);
+		if (at < 0) return false;
+		const from = p.startsWith("-") ? p.indexOf("/") : p.startsWith("/") ? 0 : -1;
+		const lit = from >= 0 && from < at ? p.slice(from, at) : "";
+		return (lit !== "" && spellings.some((s) => s.startsWith(lit))) || p.includes("..") || /\{[^{}]*(,|\.\.)[^{}]*\}|\\[0-7xu]/.test(p);
+	});
+}
+
+/** Programs that read the files they are named and run nothing, whatever the file holds. */
+const PURE_READERS = new Set(["cat", "head", "tail", "wc", "ls", "stat", "file", "diff", "cmp", "grep", "rg", "md5", "md5sum", "shasum", "xxd", "od"]);
+
+/**
+ * c only reads the paths it names and prints them: a pure reader by its bare name, with no wrapper, no assignment or
+ * export that changes where programs look (PATH, RIPGREP_CONFIG_PATH, PERL5LIB for shasum) or names scratch, and no output file outside scratch
+ * (`cat f > Makefile`, `xxd -r f Makefile` copy it).
+ */
+function pureReader(c: SimpleCommand, env: Env): boolean {
+	const known = PURE_READERS.has(c.program) || /^sha\d+sum$/.test(c.program);
+	const runs = c.program === "rg" && writeOrExecFlag(c);
+	const copies = (c.program === "xxd" && positional(c).length > 1) || redirectTargets(c).some((p) => p === null || scratchPlace(p, env) === undefined);
+	const hook = (a: string) => RISKY_ENV.test(a) || ENV_HOOK.test(a.slice(0, a.indexOf("="))) || (!a.includes(DYN) && scratchWord(a, env));
+	const quiet = c.via.length === 0 && ![...c.assigns, ...c.envSet].some(hook);
+	return known && !runs && !copies && quiet && standardProgram(c);
+}
+
+/** A project in a scratch dir is not scratch: t with the project root, as a path prefix, spelled `/project`. */
+function unproject(t: string, env: Env): string {
+	const root = env.root.toLowerCase();
+	let re = projectSpelling.get(root);
+	if (!re) projectSpelling.set(root, (re = new RegExp(`${root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![^/:,=\\s'"])`, "g")));
+	return t.replace(re, "/project");
+}
+const projectSpelling = new Map<string, RegExp>();
+
+/** s lowercased with `//`, `/./` and `x/..` folded lexically, wherever they appear in it. */
+function folded(s: string): string {
+	let t = s.toLowerCase().replace(/\/+/g, "/").replace(/\/\.(?=\/|$)/g, "");
+	for (let prev = ""; prev !== t; ) {
+		prev = t;
+		t = t.replace(/\/(?!\.\.(?:\/|$))[^/]+\/\.\.(?=\/|$)/, "").replace(/^\/\.\.(?=\/|$)/, "");
+	}
+	return t;
+}
+
+/** The words of c that may name a local file it loads: all of them except the paths it only writes or removes and what runs or lands on another host. */
+function ownWords(c: SimpleCommand, env: Env): string[] {
+	const mine = new Set<string>([...dataWrites(c, env), ...(DELETERS.has(c.program) ? pathArgs(c, env).filter((p): p is string => p !== null) : [])]);
+	const out = [c.argv0, ...(c.wrapperArgs ?? [])];
+	const local = REMOTE_COPY.has(c.program) ? c.args.filter((a) => !isRemoteOperand(a)) : c.program === "ssh" ? c.args.slice(0, c.args.length - sshArgs(c.args).rest.length) : c.args;
+	out.push(...(c.program === "tee" || DELETERS.has(c.program) ? local.filter((a) => a.startsWith("-") || !mine.has(resolveIn(c.cwd, a, env.home) ?? "")) : local));
+	for (const r of c.redirects) {
+		if (isWriteRedirect(r)) continue;
+		if (r.op.startsWith("<<") && r.op !== "<<<") out.push(r.body ?? DYN);
+		else out.push(r.word ?? r.target ?? DYN);
+	}
+	return out;
+}
+
+/**
+ * The first word or assignment of the call that exposes a command (see exposedWord). What a pure reader names reaches
+ * another command only through a pipe, so it counts only when its pipeline goes on to a command that is not one.
+ */
+export function callNames(cmds: SimpleCommand[], env: Env): string | undefined {
+	const pipedOn = (i: number) => {
+		for (let j = i + 1; cmds[j]?.piped; j++) if (!pureReader(cmds[j], env)) return true;
+		return false;
+	};
+	for (const [i, c] of cmds.entries()) {
+		const w = pureReader(c, env) && !pipedOn(i) ? undefined : exposedWord(c, env);
+		if (w !== undefined) return w;
+	}
+	return undefined;
+}
+
+/** Programs that only remove the paths they are given. */
+const DELETERS = new Set(["rm", "rmdir", "unlink"]);
 
 /** The dirs git finds its repo and config from: the cwd and the values of -C, --git-dir and --work-tree. */
 function gitDirs(c: SimpleCommand, env: Env): (string | null)[] {
@@ -432,7 +595,7 @@ export function recursiveContent(c: SimpleCommand): boolean {
 const WRITE_OR_EXEC_FLAGS: Record<string, { short?: string; long?: string[] }> = {
 	sort: { short: "o", long: ["--output", "--compress-program"] },
 	tree: { short: "o" },
-	rg: { long: ["--pre"] },
+	rg: { long: ["--pre", "--hostname-bin"] },
 	ag: { long: ["--pager"] },
 	fd: { short: "xX", long: ["--exec", "--exec-batch"] },
 	date: { short: "s", long: ["--set"] },
@@ -550,13 +713,14 @@ export const REMOTE_COPY = new Set(["scp", "sftp", "rsync"]);
  * elsewhere; remote copies read or write paths on another machine that no local path glob can confine.
  */
 export function onceOnly(c: SimpleCommand, tags: Set<Tag>): string | undefined {
+	if (tags.has("runs-written")) return "runs a file the agent wrote to a scratch dir";
 	if (tags.has("remote-exec")) return "runs a command on another machine";
 	if (REMOTE_COPY.has(c.program) && tags.has("net")) return "copies files to or from another machine";
 	return undefined;
 }
 
 /** Tags that keep a call outside the classifier envelope: Jev may never auto-allow them. */
-const SENSITIVE: Tag[] = ["net", "push", "publish", "privileged", "write-outside", "secret-read", "inline-code", "remote-exec"];
+const SENSITIVE: Tag[] = ["net", "push", "publish", "privileged", "write-outside", "secret-read", "inline-code", "remote-exec", "runs-written"];
 
 export function sensitiveTags(tags: Set<Tag>): Tag[] {
 	return [...tags].filter((t) => SENSITIVE.includes(t));

@@ -273,7 +273,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					mon.observe({ tool: "bash", parsed: parseCommand(call.input.command, ctx.cwd, e.home) });
 				} else mon.observe({ tool: call.name });
 				mon.noteKnown(JSON.stringify(call.input));
-				if (GATED_TOOLS.has(call.name)) mon.noteWrote(m.toolCallId, observationOf(call.name, call.input, ctx.cwd, e.home), !m.isError);
+				if (GATED_TOOLS.has(call.name)) mon.noteWrote(m.toolCallId, observationOf(call.name, call.input, ctx.cwd, e.home));
 				observeResult(st, mon, e, ctx.cwd, call.name, call.input, text);
 			}
 		}
@@ -420,7 +420,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	pi.on("tool_result", async (event, ctx) => {
 		if (!ran.delete(event.toolCallId)) return undefined;
 		const { store: st, monitor: mon, env: e } = setup(ctx);
-		if (GATED_TOOLS.has(event.toolName)) mon.noteWrote(event.toolCallId, observationOf(event.toolName, event.input, ctx.cwd, e.home), !event.isError);
+		if (GATED_TOOLS.has(event.toolName)) mon.noteWrote(event.toolCallId, observationOf(event.toolName, event.input, ctx.cwd, e.home));
 		observeResult(st, mon, e, ctx.cwd, event.toolName, event.input, textOf(event.content), () => recentUserMessages(ctx, 50));
 		return undefined;
 	});
@@ -447,7 +447,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			result = await gate(event.toolName, event.toolCallId, input, label, log, ctx, st, mon, e);
 			if (!result) {
 				ran.add(event.toolCallId);
-				mon.noteAllowed(event.toolCallId, observationOf(event.toolName, input, ctx.cwd, e.home));
+				mon.noteAllowed(event.toolCallId, observationOf(event.toolName, input, ctx.cwd, e.home), log.d?.stage === "builtin");
 				mon.noteKnown(JSON.stringify(input));
 			}
 			return result;

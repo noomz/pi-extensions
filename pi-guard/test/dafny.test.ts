@@ -26,7 +26,7 @@ import fc from "fast-check";
 import { analyse, type Call, prepare } from "../src/decide.ts";
 import { flagHits, onlySetsDir, positional, within } from "../src/effects.ts";
 import { checkS3, dangerFlags, hardDenyBash, hardDenyFile } from "../src/harddeny.ts";
-import { gateOf } from "../src/gate.ts";
+import { callEnv, gateOf } from "../src/gate.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 import { DYN, parseCommand, SHELLS } from "../src/parse.ts";
 import { risky, traceableArgs } from "../src/provenance.ts";
@@ -359,6 +359,7 @@ test("analyse() reaches the verdict Decide.Decide gives for the same facts", () 
 			const prep = prepare(call, deps);
 			const { parsed, subjects } = prep;
 			const unresolved = prep.unresolved !== undefined;
+			const own = callEnv(parsed, env);
 			const hardDenied = unresolved
 				? false
 				: parsed
@@ -366,8 +367,8 @@ test("analyse() reaches the verdict Decide.Decide gives for the same facts", () 
 					: !!hardDenyFile((subjects[0] as { path: string }).path, env);
 			const q: ModelReq = {
 				subjects: subjects.map((s) => ({
-					f: features(s, env),
-					builtin: gateOf(s, [], env).covered.builtin,
+					f: features(s, own),
+					builtin: gateOf(s, [], own).covered.builtin,
 					onlySetsDir: s.tool === "bash" && onlySetsDir(s.cmd),
 				})),
 				unresolved,

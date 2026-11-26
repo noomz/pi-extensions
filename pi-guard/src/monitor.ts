@@ -9,7 +9,8 @@
  * safety property, so a blocking monitor enforces it exactly, up to the
  * effect table's soundness.
  */
-import { dataWrites, egressHost, type Env, isSecretPath, missingDirs, pathArgs, scratchPlace, tagsOf } from "./effects.ts";
+import fs from "node:fs";
+import { dataWrites, egressHost, type Env, isSecretPath, mayWriteScratch, missingDirs, pathArgs, scratchPlace, scratchWord, tagsOf, underScratch } from "./effects.ts";
 import { type ParseResult, parseCommand, resolveToolPath, type SimpleCommand } from "./parse.ts";
 import { tokens } from "./provenance.ts";
 
@@ -29,6 +30,12 @@ export interface Observation {
 export function observationOf(tool: string, input: Record<string, unknown>, cwd: string, home: string): Observation {
 	if (tool === "bash") return { tool, parsed: parseCommand(String(input.command ?? ""), cwd, home) };
 	return { tool, path: typeof input.path === "string" ? (resolveToolPath(input.path, cwd, home) ?? undefined) : undefined };
+}
+
+/** What a file is now (inode, mtime, size), or undefined when it does not exist. */
+function stampOf(real: string): string | undefined {
+	const st = fs.lstatSync(real, { throwIfNoEntry: false });
+	return st ? `${st.ino}:${st.mtimeMs}:${st.size}` : undefined;
 }
 
 function egresses(c: SimpleCommand, env: Env): boolean {
@@ -55,8 +62,8 @@ export class TraceMonitor {
 	/** Hosts the user let this tainted session send data to. */
 	private egress = new Set<string>();
 
-	/** Scratch dirs an allowed write will create, by toolCallId, until its result arrives. */
-	private dirsToMake = new Map<string, string[]>();
+	/** By toolCallId until its result arrives: the scratch places an allowed call may write, as they were before it ran. */
+	private pending = new Map<string, { cardFree: boolean; before: Map<string, string | undefined> }>();
 
 	constructor(private env: Env) {}
 
@@ -121,22 +128,43 @@ export class TraceMonitor {
 		if (this.taint) this.taintStep = this.steps;
 	}
 
-	/** A gated call was allowed: note the scratch dirs its write will create, since they exist by the time it ran. */
-	noteAllowed(id: string, o: Observation): void {
+	/** The scratch places a call writes, as real paths: the dirs a write tool makes, then the files. */
+	private scratchTargets(o: Observation): string[] {
 		const real = o.tool === "write" && o.path ? scratchPlace(o.path, this.env) : undefined;
 		const dirs = real === undefined ? [] : missingDirs(real).filter((d) => scratchPlace(d, this.env) !== undefined);
-		if (dirs.length > 0) this.dirsToMake.set(id, dirs);
+		const files = o.tool === "bash" ? (o.parsed?.commands ?? []).flatMap((c) => dataWrites(c, this.env)) : (o.tool === "write" || o.tool === "edit") && o.path ? [o.path] : [];
+		return [...dirs, ...files.map((p) => scratchPlace(p, this.env)).filter((p): p is string => p !== undefined)];
 	}
 
-	/** A gated call finished: when it succeeded, remember the scratch files and dirs it made, so the session may write there with no card. */
-	noteWrote(id: string, o: Observation, ok: boolean): void {
-		const dirs = this.dirsToMake.get(id) ?? [];
-		this.dirsToMake.delete(id);
-		if (!ok) return;
-		const targets = o.tool === "bash" ? (o.parsed?.commands ?? []).flatMap((c) => dataWrites(c, this.env)) : (o.tool === "write" || o.tool === "edit") && o.path ? [o.path] : [];
-		for (const p of [...dirs, ...targets]) {
-			const real = scratchPlace(p, this.env);
-			if (real !== undefined) this.env.written?.add(real);
+	/** An allowed call may have written under scratch, by any writer or stage: from then on scratch is tainted (see runsWritten). */
+	private noteTaint(o: Observation): void {
+		const cmds = o.parsed?.ok ? o.parsed.commands : undefined;
+		const file = (o.tool === "write" || o.tool === "edit") && !!o.path && (scratchWord(o.path, this.env) || underScratch(o.path, this.env));
+		if (o.tool === "bash" ? !cmds || cmds.some((c) => mayWriteScratch(c, this.env)) : file) this.env.scratchTainted = true;
+	}
+
+	/** A gated call was allowed (cardFree: no card and no saved rule let it through): note what its scratch targets are now. */
+	noteAllowed(id: string, o: Observation, cardFree: boolean): void {
+		this.noteTaint(o);
+		const targets = this.scratchTargets(o);
+		if (targets.length > 0) this.pending.set(id, { cardFree, before: new Map(targets.map((t) => [t, stampOf(t)])) });
+	}
+
+	/**
+	 * A gated call finished, failed or not (a write lands before a later command fails). Remember each scratch place it
+	 * made, or changed with no card, so the session may write there with no card and running it asks. A call with no
+	 * allow note (a resumed session) counts every target that exists.
+	 */
+	noteWrote(id: string, o: Observation): void {
+		this.noteTaint(o);
+		const p = this.pending.get(id);
+		this.pending.delete(id);
+		for (const t of p ? p.before.keys() : this.scratchTargets(o)) {
+			const now = stampOf(t);
+			const before = p?.before.get(t);
+			if (now === undefined || (p && before !== undefined && !(p.cardFree && now !== before))) continue;
+			this.env.written?.add(t);
+			this.env.scratchTainted = true;
 		}
 	}
 
