@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { analyse } from "../src/decide.ts";
+import { analyse, decidePaused } from "../src/decide.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 import { parseCommand } from "../src/parse.ts";
 import { parseRule, type Rule } from "../src/rules.ts";
@@ -14,6 +14,24 @@ const p = (command: string) => parseCommand(command, env.root, env);
 const of = (command: string, program: string) => p(command).commands.filter((c) => c.program === program);
 const rmInProject = parseRule("rm *", env, { pathGlob: `${env.root}/**` }).rule as Rule;
 const rmInBuild = parseRule("rm *", env, { pathGlob: `${env.root}/build/**` }).rule as Rule;
+
+test.each([["/tmp/x/break", "break"], ["./continue", "continue"], ["./return", "return"], ["./exit", "exit"]])("a path-qualified %s keeps its subject and saved deny", (argv0, program) => {
+	const cmd = `ls; ${argv0}`;
+	expect(p(cmd).commands.map(c => c.argv0)).toEqual(["ls", argv0]);
+	expect(verdict(cmd, [{ effect: "deny", tool: "bash", program }])).toBe("deny deny-rule");
+});
+
+test("an exhausted walk blocks a saved-denied suffix, including on a host or while paused", () => {
+	const script = ":; ".repeat(20_000) + "blocked-task";
+	const rules: Rule[] = [{ effect: "deny", tool: "bash", program: "blocked-task" }];
+	const deps = { env, cwd: env.root, rules, monitor: new TraceMonitor(env) };
+	for (const command of [script, `ssh build '${script}'`]) {
+		const call = { tool: "bash", input: { command } };
+		for (const decision of [analyse(call, deps).final, decidePaused(call, deps)]) {
+			expect(decision).toMatchObject({ decision: "deny", stage: "hard-deny", reason: expect.stringMatching(/walk.*budget/i) });
+		}
+	}
+}, 30_000);
 
 describe("for loops", () => {
 	test("a loop over literals runs its body once per item", () => {

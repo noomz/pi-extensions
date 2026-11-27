@@ -51,18 +51,22 @@ async function git(cwd: string, args: string[]): Promise<string> {
 }
 
 /** Inspect effective key names, including includes, without reading helper command lines. */
-async function configKeys(cwd: string): Promise<string[]> {
-	return (await git(cwd, ["config", "--null", "--name-only", "--list"])).split("\0");
+async function configKeys(cwd: string) {
+	const fields = (await git(cwd, ["config", "--show-scope", "--null", "--name-only", "--list"])).split("\0");
+	const keys = [];
+	for (let i = 0; i + 1 < fields.length; i += 2) keys.push({ scope: fields[i], name: fields[i + 1] });
+	return keys;
 }
 
-async function hasWorktreeFilter(cwd: string): Promise<boolean> {
-	return (await configKeys(cwd)).some(key => /^filter\..*\.(clean|process)$/s.test(key));
+export function hasWorktreeFilter(keys: { scope: string; name: string }[]): boolean {
+	return keys.some(({ scope, name }) =>
+		(scope === "local" || scope === "worktree" || scope === "command") && /^filter\..*\.(clean|process)$/s.test(name));
 }
 
 export async function readGitInfo(cwd: string): Promise<GitInfo | undefined> {
 	try {
 		const branch = (await git(cwd, ["branch", "--show-current"])).trim();
-		if (await hasWorktreeFilter(cwd)) return { branch };
+		if (hasWorktreeFilter(await configKeys(cwd))) return { branch };
 		const status = await git(cwd, ["status", "--porcelain"]);
 		const lines = status.split("\n").filter(Boolean);
 		const mod = lines.filter(l => !l.startsWith("??")).length;
@@ -129,7 +133,7 @@ async function pushRange(cwd: string, args: string[]): Promise<string | undefine
 	]);
 	const url = pushUrls.replace(/\n$/, "");
 	if (fetchUrls !== pushUrls || /[\r\n]/.test(url) || mirror.trim() !== "false" || followTags.trim() !== "false" || mapping.trim()) return undefined;
-	if (/^[a-z][a-z0-9+.-]*::/i.test(url) || keys.includes(`remote.${remote}.vcs`) || keys.includes(`remote.${remote}.receivepack`)) return undefined;
+	if (/^[a-z][a-z0-9+.-]*::/i.test(url) || keys.some(({ name }) => name === `remote.${remote}.vcs` || name === `remote.${remote}.receivepack`)) return undefined;
 	const dir = url.startsWith("file://") ? fileURLToPath(url) : url;
 	if (!path.isAbsolute(dir)) return undefined;
 	const gitDir = (await git(cwd, ["rev-parse", "--resolve-git-dir", dir]).catch(() => git(cwd, ["rev-parse", "--resolve-git-dir", path.join(dir, ".git")]))).trim();
@@ -148,7 +152,7 @@ export async function readGitDiff({ kind, cwd, args }: GitReview): Promise<strin
 	try {
 		if (kind === "commit") {
 			const source = commitSource(args);
-			if (source === "HEAD" && await hasWorktreeFilter(cwd)) return undefined;
+			if (source === "HEAD" && hasWorktreeFilter(await configKeys(cwd))) return undefined;
 			return source && await git(cwd, ["diff", source, ...patchOptions, "--"]);
 		}
 		if (kind !== "push") return undefined;

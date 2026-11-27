@@ -99,12 +99,12 @@ export interface Remote extends RemoteScript {
 	parsed: ParseResult;
 }
 
-/** Read the remote script of a plain ssh call, when it parses fully. */
+/** Keep complete remote scripts for policy and exhausted walks for hard-deny. */
 export function expandRemote(c: SimpleCommand): Remote | undefined {
 	const r = remoteScript(c);
 	if (!r) return undefined;
 	const parsed = parseCommand(r.script, REMOTE_ENV.root, REMOTE_ENV);
-	if (!parsed.ok || parsed.commands.length === 0) return undefined;
+	if (!parsed.budgetExhausted && (!parsed.ok || parsed.commands.length === 0)) return undefined;
 	return { ...r, parsed };
 }
 
@@ -145,7 +145,7 @@ export function bashSubjects(parsed: ParseResult, text?: string): { subjects: Su
 		const r = expandRemote(cmd);
 		if (r) remotes.push(r);
 		// Hard-deny reads every remote script, but only a real ssh with a clean environment speaks for the host.
-		if (!r || !standardProgram(cmd) || !envKeepsReadonly(cmd)) {
+		if (!r?.parsed.ok || !standardProgram(cmd) || !envKeepsReadonly(cmd)) {
 			subjects.push({ tool: "bash", cmd, ...fixed });
 			continue;
 		}

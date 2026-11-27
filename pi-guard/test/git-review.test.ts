@@ -6,9 +6,10 @@ import path from "node:path";
 import { askSample } from "../bench/ui-samples.ts";
 import { buildAskModel } from "../src/ui.ts";
 import { DEFAULT_THRESHOLDS, decide } from "../src/decide.ts";
-import { pushSummary, readGitDiff, readGitInfo } from "../src/git-review.ts";
+import { hasWorktreeFilter, pushSummary, readGitDiff, readGitInfo } from "../src/git-review.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 import { parseRule, type Rule } from "../src/rules.ts";
+import { globalGitConfig } from "./git-config.ts";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "guard-review-"));
 const destination = path.join(root, "destination.git");
@@ -185,6 +186,59 @@ test.each(["clean", "process"])("an included filter.%s makes only the worktree p
 		expect((await review("git commit -m typo")).state?.diff).toContain("+staged typo fix");
 	} finally {
 		git("config", "--unset", "include.path");
+	}
+});
+
+test("system filters and local smudge-only filters permit worktree evidence", () => {
+	expect(hasWorktreeFilter([
+		{ scope: "system", name: "filter.lfs.clean" },
+		{ scope: "system", name: "filter.lfs.process" },
+		{ scope: "local", name: "filter.lfs.smudge" },
+	])).toBe(false);
+});
+
+test("a global filter permits worktree evidence until the repository overrides the same key", async () => {
+	const key = "filter.lfs.clean";
+	git("config", "--file", globalGitConfig, key, "cat");
+	try {
+		expect((await readGitInfo(root))?.dirty).toContain("login");
+		expect((await review("git commit -am typo")).state?.diff).toContain("+unstaged change");
+		git("config", "--local", key, "cat");
+		try {
+			expect(await readGitInfo(root)).toEqual({ branch: "topic" });
+			expect((await review("git commit -am typo")).state?.diff).toBeUndefined();
+		} finally {
+			git("config", "--local", "--unset", key);
+		}
+	} finally {
+		git("config", "--file", globalGitConfig, "--unset", key);
+	}
+});
+
+test("a worktree filter disables status and worktree patch collection", async () => {
+	git("config", "extensions.worktreeConfig", "true");
+	try {
+		git("config", "--worktree", "filter.example.clean", "cat");
+		try {
+			expect(await readGitInfo(root)).toEqual({ branch: "topic" });
+			expect((await review("git commit -am typo")).state?.diff).toBeUndefined();
+		} finally {
+			git("config", "--worktree", "--unset", "filter.example.clean");
+		}
+	} finally {
+		git("config", "--unset", "extensions.worktreeConfig");
+	}
+});
+
+test("a command-scope filter disables status and worktree patch collection", async () => {
+	const previous = process.env.GIT_CONFIG_PARAMETERS;
+	process.env.GIT_CONFIG_PARAMETERS = "'filter.example.process'=''";
+	try {
+		expect(await readGitInfo(root)).toEqual({ branch: "topic" });
+		expect((await review("git commit -am typo")).state?.diff).toBeUndefined();
+	} finally {
+		if (previous === undefined) delete process.env.GIT_CONFIG_PARAMETERS;
+		else process.env.GIT_CONFIG_PARAMETERS = previous;
 	}
 });
 

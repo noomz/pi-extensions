@@ -57,6 +57,7 @@ function commandHardDeny(c: SimpleCommand, env: Env): string | undefined {
 
 /** Reason the bash call is hard-denied, or undefined. */
 export function hardDenyBash(raw: string, parsed: ParseResult, env: Env): string | undefined {
+	if (parsed.budgetExhausted) return "shell walk exceeded its work budget before every command could be checked";
 	if (/:\s*\(\s*\)\s*\{[^}]*:\s*\|\s*:/.test(raw)) return "fork bomb";
 	const net = parsed.shellFeeders.find((p) => NET_FEEDERS.has(p));
 	if (net) return `remote code execution: output of ${net} runs in a shell`;

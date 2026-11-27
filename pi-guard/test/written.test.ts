@@ -295,6 +295,16 @@ describe("once the session may have written to scratch, a word that may name scr
 		expect(asksWithoutJev(`bash ${R}/relative.txt`, after(writer, false), rules)).toBe(true);
 	});
 
+	test("a scratch writer can load its own output on a later iteration", () => {
+		const writer = `make -C ${R}`;
+		expect(verdict({ command: writer }, clean(), rules)).toBe("allow rule");
+		expect(verdict({ command: `cd ${R}; ${writer}` }, clean(), rules)).toBe("allow rule");
+		expect(verdict({ command: `for item in one; do ${writer}; done` }, clean(), rules)).toBe("allow rule");
+		for (const loop of ["while true", "for item in *", "for item in one two"]) {
+			expect(asksWithoutJev(`${loop}; do ${writer}; done`, clean(), rules)).toBe(true);
+		}
+	});
+
 	test("a dynamic exit status alone does not taint scratch", () => {
 		expect(decision({ command: 'make; exit "$rc"' }, clean()).envelope).toBe(true);
 		expect(after('exit "$rc"', false).scratchTainted).toBeFalsy();

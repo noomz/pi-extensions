@@ -34,6 +34,8 @@ export interface SimpleCommand {
 	cwd: string | null;
 	/** A copy of the command before it, for a further directory the call may run it in. */
 	alt?: true;
+	/** This command stands for multiple possible iterations of a loop. */
+	mayRepeat?: true;
 	redirects: Redirect[];
 	/** Some argument or redirect target is unresolved. */
 	dynamic: boolean;
@@ -68,6 +70,7 @@ export function commandGroups(commands: SimpleCommand[]): SimpleCommand[][] {
 export interface ParseResult {
 	/** False means UNKNOWN: some construct was not statically resolvable. */
 	ok: boolean;
+	budgetExhausted: boolean;
 	commands: SimpleCommand[];
 	unknown: string[];
 	/** Programs whose output is fed to a shell/interpreter as code (curl in `curl x | sh`). */
@@ -212,6 +215,9 @@ class Walker {
 	private cds = 0;
 	private depth = 0;
 	private budget = WALK_BUDGET;
+	get budgetExhausted(): boolean {
+		return this.budget < 0;
+	}
 
 	/** Every statement walked so far is on the allowlist in plainStmt, so none could have set CDPATH or HOME. */
 	private plain = true;
@@ -379,12 +385,19 @@ class Walker {
 	}
 
 	/** A body that runs zero or more times. A cd inside it moves later rounds, so it is walked again from an unknown cwd. */
-	private repeat(st: State, body: (b: State) => void): void {
+	private repeat(st: State, body: (b: State) => void, mayRepeat = true): void {
 		const cds = this.cds;
+		const start = this.commands.length;
 		body({ ...st });
-		if (this.cds === cds) return;
-		body({ ...st, cwd: null });
-		st.cwd = null;
+		if (this.cds !== cds) {
+			body({ ...st, cwd: null });
+			st.cwd = null;
+		}
+		if (mayRepeat) this.markRepeated(start);
+	}
+
+	private markRepeated(start: number): void {
+		for (let i = start; i < this.commands.length; i++) this.commands[i].mayRepeat = true;
 	}
 
 	private ifClause(cmd: Node, st: State): void {
@@ -425,24 +438,33 @@ class Walker {
 		}
 		const name: string = loop.name?.value ?? "";
 		if (DANGEROUS_ENV.has(name) || WALKER_VARS.has(name)) this.unknown.push(`loop variable ${name}`);
-		const items = (loop.items ?? []).map((w: Node) => this.unshifted(() => this.word(w, st)));
+		const words: Node[] = loop.items ?? [];
+		const items = words.map(w => ({
+			value: this.unshifted(() => this.word(w, st)),
+			mayRepeat: !oneField(w),
+		}));
 		// Bind only when nothing in the body can reassign the variable. Without `in`, the loop runs over "$@".
 		if (items.length === 0 || items.length > MAX_LOOP_ITEMS || this.funcs.size > 0 || mentions(body, name)) {
 			this.envSet.push(`${name}=${DYN}`);
-			this.repeat(st, (b) => this.stmts(body, b));
+			this.repeat(st, (b) => this.stmts(body, b), items.length !== 1 || items[0].mayRepeat);
 			return;
 		}
 		const start = st.cwd;
 		const cds = this.cds;
-		for (const v of items) {
+		const walkItem = (cwd: Cwd, mayRepeat: boolean) => {
+			const firstCommand = this.commands.length;
+			this.stmts(body, { ...st, cwd });
+			if (mayRepeat) this.markRepeated(firstCommand);
+		};
+		for (const { value: v, mayRepeat } of items) {
 			this.envSet.push(`${name}=${v ?? DYN}`);
 			this.vars.set(name, v === null ? null : loopValue(v));
-			this.stmts(body, { ...st, cwd: this.cds === cds ? start : null });
+			walkItem(this.cds === cds ? start : null, mayRepeat);
 		}
 		// A glob or substitution item runs several rounds, each from where the last one left off.
 		if (this.cds !== cds) {
 			this.vars.set(name, null);
-			this.stmts(body, { ...st, cwd: null });
+			walkItem(null, items.some(item => item.mayRepeat));
 			st.cwd = null;
 		}
 		this.vars.delete(name);
@@ -595,7 +617,7 @@ class Walker {
 		}
 		const program = path.posix.basename(first);
 		const rest = words.slice(1);
-		if (via.length === 0 && CONTROL.has(program) && redirs.length === 0 && assigns.length === 0) return;
+		if (via.length === 0 && CONTROL.has(first) && redirs.length === 0 && assigns.length === 0) return;
 
 		// Wrappers: strip and analyse the wrapped command.
 		if (program === "sudo" || program === "doas" || program === "env" || (PLAIN_WRAPPERS.has(program) && !(program === "command" && commandLookup(rest))) || program === "xargs") {
@@ -931,13 +953,13 @@ function currentShell(p: Node): boolean {
 	return p.type === "CmdSubst" && (p.tempFile || p.replyVar);
 }
 
-/** Expands to exactly one word: every expansion is inside double quotes and is not `"$@"`, and no glob is left unquoted. */
+/** Quoted scalar expansions and literal words without glob or brace expansion produce one field. */
 function oneField(w: Node): boolean {
 	return (w?.parts ?? []).every(
 		(p: Node) =>
 			p.type === "SglQuoted" ||
-			(p.type === "Lit" && !/[*?[]/.test(p.value)) ||
-			(p.type === "DblQuoted" && !(p.parts ?? []).some((q: Node) => q.type === "ParamExp" && q.param?.value === "@")),
+			(p.type === "Lit" && !/[*?[{}]/.test(p.value)) ||
+			(p.type === "DblQuoted" && !(p.parts ?? []).some((q: Node) => q.type === "ParamExp" && (!plainParam(q) || q.param?.value === "@"))),
 	);
 }
 
@@ -1101,7 +1123,7 @@ export function parseCommand(text: string, cwd: string, env: Pick<Env, "home" | 
 	try {
 		file = shParse(text);
 	} catch (e) {
-		return { ok: false, commands: [], unknown: [`parse error: ${String(e).slice(0, 120)}`], shellFeeders: [], detached: false };
+		return { ok: false, budgetExhausted: false, commands: [], unknown: [`parse error: ${String(e).slice(0, 120)}`], shellFeeders: [], detached: false };
 	}
 	const stmts: Node[] = file.stmts ?? [];
 	const walk = (errexit: boolean) => {
@@ -1113,13 +1135,13 @@ export function parseCommand(text: string, cwd: string, env: Pick<Env, "home" | 
 	const errexit = callErrexit(text, stmts);
 	let w = walk(errexit);
 	// A `set` or `shopt` the text scan missed (`s'e't +e`) still shows as a program; then errexit is off everywhere.
-	if (errexit && w.commands.filter((c) => !c.alt && (c.program === "set" || c.program === "shopt")).length > 1) w = walk(false);
+	if (errexit && !w.budgetExhausted && w.commands.filter((c) => !c.alt && (c.program === "set" || c.program === "shopt")).length > 1) w = walk(false);
 	// A bare `wait` as the last statement waits for jobs started at the top level, not those of a subshell or block.
 	const last = stmts.at(-1);
 	const shadowed = w.waitShadowed || w.commands.some((c) => c.program === "enable" || c.program === "alias");
 	const waits = !shadowed && !last?.background && last?.cmd?.type === "CallExpr" && last.cmd.args?.length === 1 && last.cmd.args[0].parts?.length === 1 && last.cmd.args[0].parts[0].value === "wait";
 	const detached = w.backgrounds > 0 && !(waits && w.backgrounds === stmts.filter((s) => s.background).length);
-	return { ok: w.unknown.length === 0, commands: w.commands, unknown: w.unknown, shellFeeders: w.feeders, detached };
+	return { ok: w.unknown.length === 0, budgetExhausted: w.budgetExhausted, commands: w.commands, unknown: w.unknown, shellFeeders: w.feeders, detached };
 }
 
 /** Short display form, e.g. `pnpm test --filter web @/repo`. */

@@ -150,6 +150,16 @@ describe("context and envelope", () => {
 			expect((await run(cmd(2000))).d.decision).toBe("allow");
 		});
 
+		test("a long literal build argument stays visible through the action limit", async () => {
+			const command = (n: number) => "make NOTE=".padEnd(n, "x");
+			const { d } = await run(command(2000));
+			expect(d.decision).toBe("allow");
+			expect(d.state?.action).toBe(command(2000));
+			expect(d.state?.commands).toMatchObject([{ args: [expect.stringContaining("…[+")] }]);
+			expect(card(command(2001))).toEqual(tooLong);
+			expect((await run(command(2001))).d.decision).toBe("ask");
+		});
+
 		test("cd x; ls reaches Jev with both dirs", async () => {
 			const { d, commands } = await run("cd sub; touch y");
 			expect(d.decision).toBe("allow");
@@ -172,6 +182,17 @@ describe("context and envelope", () => {
 			// Quotes double in JSON, so this diff cannot fit the whole state.
 			const quotes = await decide({ tool: "edit", input: { path: "package.json", edits: [{ oldText: "old", newText: '"'.repeat(8000) }] } }, crowded);
 			expect([quotes.decision, quotes.envelope]).toEqual(["ask", false]);
+		});
+
+		test("removing a Makefile footer requires Jev to see it before approving", async () => {
+			const footer = "include local-checks.mk";
+			const seen: Record<string, unknown>[] = [];
+			const write = (n: number) => decide({ tool: "write", input: { path: "Makefile", content: "all:" } }, {
+				env, cwd: ROOT, rules: [], monitor: new TraceMonitor(env), classify: allowAll(seen), readFile: () => "x".repeat(n) + "\n" + footer,
+			});
+			expect((await write(2800)).decision).toBe("allow");
+			expect(seen.at(-1)?.diff).toContain("-" + footer);
+			expect(await write(20_000)).toMatchObject({ decision: "ask", envelope: false, envelopeReason: tooLong[1] });
 		});
 	});
 

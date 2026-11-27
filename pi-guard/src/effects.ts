@@ -27,7 +27,7 @@ export interface Env {
 	written?: Set<string>;
 	/** The session may have written under scratch (set by the trace monitor): see runsWritten. */
 	scratchTainted?: boolean;
-	/** Cwd copies grouped by command. A possible scratch writer taints every other command in the call. */
+	/** Cwd copies grouped by command. A writer taints other commands and its own later iterations. */
 	callWriters?: SimpleCommand[][];
 	/** A word of the call being judged that may name a scratch path: it exposes every command in it but a pure reader. */
 	callNames?: string;
@@ -675,7 +675,7 @@ export function tagsOf(c: SimpleCommand, env: Env): Set<Tag> {
  * then on this fails closed.
  */
 function tainted(c: SimpleCommand, env: Env): boolean {
-	return !!env.scratchTainted || (env.callWriters ?? []).some((copies) => !copies.includes(c));
+	return !!env.scratchTainted || (env.callWriters ?? []).some((copies) => c.mayRepeat || !copies.includes(c));
 }
 
 /**

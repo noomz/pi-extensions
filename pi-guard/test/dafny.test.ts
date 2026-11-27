@@ -28,15 +28,18 @@ import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
 import { analyse, type Call, prepare } from "../src/decide.ts";
-import { type Env, flagHits, onlySetsDir, positional, within, worktreesOf } from "../src/effects.ts";
+import { type Env, flagHits, freshWorktree, inProject, onceOnly, onlySetsDir, positional, readableInputs, scratchFile, tagsOf, within, worktreesOf } from "../src/effects.ts";
+import { codeBearingWrite } from "../src/code-bearing.ts";
+import { forgeRead } from "../src/forge.ts";
 import { checkS3, dangerFlags, hardDenyBash, hardDenyFile } from "../src/harddeny.ts";
-import { callEnv, gateOf } from "../src/gate.ts";
+import { callEnv } from "../src/gate.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 import { DYN, parseCommand, SHELLS } from "../src/parse.ts";
 import { risky, traceableArgs } from "../src/provenance.ts";
 import { bashSubjects, REMOTE_ENV, remoteSetsDir } from "../src/remote.ts";
 import { contains, globMatch, matches, parseRule, type Rule, type Subject } from "../src/rules.ts";
 import { prepareSave, type Scope } from "../src/store.ts";
+import { projectFileReview } from "../src/trusted-dirs.ts";
 import { candidate } from "../src/offers.ts";
 import { command, env, pair, ROOT_GLOBS, rooted, rootedSubjects, rule as ruleArb, rulesFor, runs, simple, subjects, trust, WHATS } from "./gen.ts";
 import { type Canon, loadModel, type Model, type ModelReq, type Verdict } from "./dafny/model.ts";
@@ -386,6 +389,16 @@ const decisionCase = (env: Env, calls: fc.Arbitrary<Call>) => calls.chain((call)
 });
 const VERDICT: Record<string, Verdict> = { allow: "Allowed", deny: "Denied", ask: "Asked" };
 
+function builtinFact(s: Subject, env: Env): boolean {
+	if (s.tool !== "bash") return !projectFileReview(s.path, env) && (inProject(s.path, env) || scratchFile(s.path, env, s.tool === "write"));
+	if (s.host !== undefined) return false;
+	const c = s.cmd;
+	const tags = tagsOf(c, env);
+	if (codeBearingWrite(c, env) || onceOnly(c, tags)) return false;
+	return onlySetsDir(c) || tags.has("readonly") || tags.has("scratch-write") ||
+		(readableInputs(c, env) && (forgeRead(c, s.envFixed === true, tags, env) || freshWorktree(c, env)));
+}
+
 const decisionAgrees =
 	(env: Env) =>
 	({ call, rules, taint, untrusted }: { call: Call; rules: Rule[]; taint: boolean; untrusted: boolean }) => {
@@ -407,7 +420,7 @@ const decisionAgrees =
 		const q: ModelReq = {
 			subjects: subjects.map((s) => ({
 				f: features(s, own),
-				builtin: gateOf(s, [], own).covered.builtin,
+				builtin: builtinFact(s, own),
 				onlySetsDir: s.tool === "bash" && (s.host ? remoteSetsDir(s.cmd) : onlySetsDir(s.cmd)),
 			})),
 			unresolved,

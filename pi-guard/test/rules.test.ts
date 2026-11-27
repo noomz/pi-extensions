@@ -189,6 +189,15 @@ group("holes the Z3 oracle found (test/z3.test.ts)", () => {
 		const hd = (cmd: string) => hardDenyBash(cmd, parseCommand(cmd, ROOT, env), env);
 		for (const cmd of ["rm --recur -f /", "rm -r9 /", "chmod --rec 777 /", "git push --force-w origin main", "git push -4f origin main"]) expect([cmd, hd(cmd)]).toEqual([cmd, expect.any(String)]);
 		expect(hd("rm -f /tmp/x")).toBeUndefined();
+		const push = checkS3(rule("git push *", {}), env).rule as Rule;
+		for (const cmd of ["git push --force-w origin dev", "git push --no-v origin dev", "git push origin dev"])
+			expect([cmd, m(push, cmd)]).toEqual([cmd, false]);
+		const status = { ...push, argv: ["status"] };
+		expect(m(status, "git status")).toBe(true);
+		for (const flag of ["--force-w", "--no-v"]) {
+			expect(m({ ...status, flags: {} }, `git status ${flag}`)).toBe(true);
+			expect([flag, m(status, `git status ${flag}`)]).toEqual([flag, false]);
+		}
 		const rm = checkS3(rule("rm *", {}), env).rule as Rule;
 		expect([m(rm, "rm --recur x"), m(rm, "rm -r9 x"), m(rm, "rm -f x")]).toEqual([false, false, true]);
 	});

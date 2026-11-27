@@ -86,7 +86,7 @@ export function editDiff(file: string, original: string | undefined, edits: { ol
 
 export function writeDiff(file: string, original: string | undefined, content: string): string {
 	const head = original === undefined ? [`--- /dev/null`, `+++ b/${file}`] : [`--- a/${file}`, `+++ b/${file}`];
-	const removed = original === undefined ? [] : clip(original, 2000).split("\n").map((l) => `-${l}`);
+	const removed = original === undefined ? [] : original.split("\n").map((l) => `-${l}`);
 	return [...head, "@@ whole file @@", ...removed, ...content.split("\n").map((l) => `+${l}`)].join("\n");
 }
 

@@ -3,7 +3,7 @@
  * gets a temp home (createGuard's home option), so no real ~/.pi is touched:
  * os.homedir() ignores HOME on macOS.
  */
-import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -16,7 +16,26 @@ const home = fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-home-"));
 const root = path.join(home, "proj");
 fs.mkdirSync(root, { recursive: true });
 const decoyHome = fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-default-home-"));
+const accountHome = fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-account-home-"));
+const agentDir = path.join(accountHome, ".pi", "agent");
+const accountFiles = [path.join(agentDir, "pi-guard", "rules.json"), path.join(agentDir, "pi-guard.json")];
+fs.mkdirSync(path.dirname(accountFiles[0]), { recursive: true });
+for (const file of accountFiles) fs.writeFileSync(file, JSON.stringify({ rules: [], sentinel: path.basename(file) }));
+const accountSnapshot = () => accountFiles.map(file => [fs.readFileSync(file, "utf8"), fs.statSync(file).mtimeMs]);
+const initialAccount = accountSnapshot();
+const previousHome = process.env.HOME;
 process.env.HOME = decoyHome;
+const user = os.userInfo();
+const homedir = spyOn(os, "homedir").mockReturnValue(accountHome);
+const userInfo = spyOn(os, "userInfo").mockReturnValue({ ...user, homedir: accountHome });
+
+afterAll(() => {
+	userInfo.mockRestore();
+	homedir.mockRestore();
+	if (previousHome === undefined) delete process.env.HOME;
+	else process.env.HOME = previousHome;
+	fs.rmSync(accountHome, { recursive: true, force: true });
+});
 
 type Handler = (event: unknown, ctx: unknown) => Promise<unknown>;
 const handlers = new Map<string, Handler>();
@@ -1408,5 +1427,6 @@ describe("extension wiring", () => {
 
 	test("the injected home owns the store", () => {
 		expect(fs.existsSync(path.join(decoyHome, ".pi"))).toBe(false);
+		expect(accountSnapshot()).toEqual(initialAccount);
 	});
 });
