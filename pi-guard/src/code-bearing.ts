@@ -1,0 +1,116 @@
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { type Env, physical, within, writeTargets } from "./effects.ts";
+import { expandHome, type SimpleCommand, resolveIn } from "./parse.ts";
+
+const settingsDirectories = new Set([".cursor", ".git", ".pi", ".claude", ".vscode", ".husky", ".githooks"]);
+const filenames = new Set([
+	".envrc", "package.json", "package-lock.json", "npm-shrinkwrap.json", "bun.lock", "bun.lockb", "yarn.lock", "pnpm-lock.yaml",
+	"cargo.toml", "cargo.lock", "pyproject.toml", "poetry.lock", "uv.lock", "package.swift", "package.resolved", "go.mod", "go.sum",
+	"makefile", "gnumakefile", "justfile", "build.rs", "setup.py", "conftest.py",
+	"gemfile", "gemfile.lock", "rakefile", "composer.json", "composer.lock", "cmakelists.txt", "meson.build",
+	"build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradlew", "pom.xml", "mix.exs",
+	"deno.json", "deno.jsonc", "taskfile.yml", "tox.ini", "noxfile.py", "setup.cfg", "mise.toml", ".tool-versions",
+	".npmrc", ".yarnrc", ".yarnrc.yml",
+	"agents.md", "claude.md", "gemini.md", ".cursorrules", ".windsurfrules", ".swcrc", "nodemon.json",
+]);
+
+/** Files that package managers, builds, tests or local tools can act on before commit. */
+function codeBearingName(file: string): boolean {
+	const parts = file.toLowerCase().split("/");
+	const basename = parts[parts.length - 1];
+	if (basename === "copilot-instructions.md" && parts.at(-2) === ".github") return true;
+	if (/^(?:ts|js)config.*\.json$|^\.(?:babelrc|eslintrc)|^babel\.config\.|^\.prettierrc\.[cm]?js$/.test(basename)) return true;
+	return filenames.has(basename) || /\.(?:gemspec|cmake|config\.[mc]?[jt]s)$/.test(basename) || parts.some((part) => settingsDirectories.has(part));
+}
+
+export interface CodeBearingSnapshot {
+	files: Map<string, boolean>;
+	dirs?: string[] | null;
+}
+
+/** One synchronous decision or card render, so edits to config or symlinks apply on the next call. */
+export function withCodeBearingSnapshot(env: Env): Env {
+	return env.codeBearingSnapshot ? env : { ...env, codeBearingSnapshot: { files: new Map() } };
+}
+
+/** Git resolves relative hooks paths, included config and separate gitdirs for each worktree. */
+function gitReviewDirs(env: Env): string[] | null {
+	const dirs = new Set<string>();
+	const roots = new Set([env.root, ...(env.roots ?? [])].filter(root => fs.existsSync(root)).map(root => physical(root) ?? root));
+	for (const root of roots) {
+		let dir = root;
+		while (dir !== path.dirname(dir) && !fs.existsSync(path.join(dir, ".git"))) dir = path.dirname(dir);
+		if (!fs.existsSync(path.join(dir, ".git"))) continue;
+		const lookup = spawnSync("git", ["-c", "core.fsmonitor=false", "-C", root, "rev-parse", "--path-format=absolute", "--absolute-git-dir", "--git-common-dir", "--git-path", "hooks"], { encoding: "utf8", timeout: 1500 });
+		const paths = lookup.stdout?.replace(/\n$/, "").split("\n");
+		if (lookup.status !== 0 || paths?.length !== 3 || !paths.every(p => path.isAbsolute(p))) return null;
+		for (const p of paths) {
+			dirs.add(p);
+			dirs.add(physical(p) ?? p);
+		}
+	}
+	return [...dirs];
+}
+
+/** A bare repository or a linked worktree admin directory can have any name, even outside the project. */
+function insideGitAdmin(file: string): boolean {
+	for (let dir = path.dirname(file); dir !== path.dirname(dir); dir = path.dirname(dir)) {
+		if (fs.existsSync(path.join(dir, "HEAD")) && (fs.existsSync(path.join(dir, "commondir")) ||
+			(fs.existsSync(path.join(dir, "objects")) && fs.existsSync(path.join(dir, "refs"))))) return true;
+	}
+	return false;
+}
+
+export function isCodeBearingPath(file: string, env?: Env, resolved?: string | null): boolean {
+	if (codeBearingName(file)) return true;
+	if (!env) return false;
+	const snapshot = env.codeBearingSnapshot;
+	const known = snapshot?.files.get(file);
+	if (known !== undefined) return known;
+	const real = resolved === undefined ? physical(file) : resolved;
+	const dirs = snapshot?.dirs === undefined ? gitReviewDirs(env) : snapshot.dirs;
+	if (snapshot) snapshot.dirs = dirs;
+	const review = real === null || codeBearingName(real) || dirs === null || dirs.some(dir => within(file, dir) || within(real, dir)) ||
+		insideGitAdmin(file) || (real !== file && insideGitAdmin(real));
+	snapshot?.files.set(file, review);
+	return review;
+}
+
+const outputFlags: Record<string, string[]> = {
+	sort: ["-o", "--output"], git: ["--output"], curl: ["-o", "--output"],
+	wget: ["-O", "--output-document"], tree: ["-o"], find: ["-fprint", "-fprint0", "-fprintf"],
+};
+
+/** Shell writes have no file before/after image to send for per-edit review. */
+export function codeBearingWrite(c: SimpleCommand, env: Env): boolean {
+	const targets = writeTargets(c, env);
+	if (c.program === "sed" && c.args.some(a => /^-[^-]*i/.test(a) || a.startsWith("--in-place"))) {
+		for (const a of c.args) if (!a.startsWith("-")) targets.push(resolveIn(c.cwd, a, env.home));
+	}
+	// Programs with an output option can also write without shell redirection.
+	for (const flag of Object.hasOwn(outputFlags, c.program) ? outputFlags[c.program] : []) {
+		for (let i = 0; i < c.args.length; i++) {
+			const a = c.args[i];
+			const value = a === flag ? c.args[i + 1] : a.startsWith(flag + "=") ? a.slice(flag.length + 1) :
+				flag.length === 2 && a.startsWith(flag) ? a.slice(2) : undefined;
+			if (value !== undefined) targets.push(resolveIn(c.cwd, value, env.home));
+		}
+	}
+	if (c.program === "uniq" || c.program === "xxd") {
+		const files = c.args.filter(a => !a.startsWith("-"));
+		if (files.length >= 2) targets.push(resolveIn(c.cwd, files[files.length - 1], env.home));
+	}
+	if (!targets.length) return false;
+	// resolveIn normalizes ".." lexically. The shell may traverse a symlink before stepping back.
+	for (const word of [...c.args, ...c.redirects.map(r => r.word ?? "")]) {
+		if (!word.split("/").includes("..")) continue;
+		const expanded = expandHome(word, env.home);
+		if (!expanded || !c.cwd) return true;
+		const raw = path.isAbsolute(expanded) ? expanded : `${c.cwd}/${expanded}`;
+		const actual = physical(raw);
+		if (actual === null || isCodeBearingPath(actual, env)) return true;
+	}
+	return targets.some(p => p !== null && isCodeBearingPath(p, env));
+}
