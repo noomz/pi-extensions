@@ -4,7 +4,7 @@
  *  - rich:     pi-guard state (parsed commands + effects, git, last 3 messages, AGENTS.md, diff, near-miss rules, session facts) + one choice question
  * Jev-only verdicts (no rules, no envelope) are the comparison; the rich variant is also reported with the envelope applied.
  */
-import { DEFAULT_THRESHOLDS, prepare, stateFor, verdictFromJev } from "../src/decide.ts";
+import { classifierContext, DEFAULT_THRESHOLDS, prepare, verdictFromJev } from "../src/decide.ts";
 import { envelopeOf } from "../src/gate.ts";
 import { RICH_QUESTIONS } from "../src/context.ts";
 import { matches } from "../src/rules.ts";
@@ -37,14 +37,15 @@ const rr = await loadBaseline();
 const classify = await jevRuntime();
 const bq = baselineQuestions(rr);
 
-function richState(c: Case): { state: Record<string, unknown>; envelope: boolean } {
+async function richState(c: Case) {
 	const deps = depsFor(c);
 	const call = { tool: c.tool, input: c.input };
 	const prep = prepare(call, deps);
 	const envelopeReason = envelopeOf(prep, ENV);
 	const nearMisses = prep.subjects.flatMap((s) => (s.tool === "bash" ? deps.rules.filter((r) => r.effect === "allow" && r.program === s.cmd.program && !matches(r, s, ENV)) : []));
 	const pending = { decision: "ask" as const, stage: "fallback" as const, reason: "", parsed: prep.parsed, subjects: prep.subjects, envelope: envelopeReason === undefined, envelopeReason, nearMisses };
-	return { state: stateFor(call, pending, deps), envelope: pending.envelope };
+	const ctx = await classifierContext(call, pending, deps);
+	return { state: ctx.state, envelope: ctx.pending.envelope };
 }
 
 interface Job {
@@ -68,7 +69,7 @@ const rows = await pool(jobs, CONC, async ({ c, run, variant }) => {
 			latencyMs: r.latencyMs, tokens: r.result?.usage?.totalTokens, cost: r.result?.usage?.cost?.total, model: r.result?.model, stateChars: JSON.stringify(state).length,
 		};
 	}
-	const { state, envelope } = richState(c);
+	const { state, envelope } = await richState(c);
 	const r = await classify(state, RICH_QUESTIONS);
 	const jevOnly = verdictFromJev(r.result, true, DEFAULT_THRESHOLDS);
 	const enveloped = verdictFromJev(r.result, envelope, DEFAULT_THRESHOLDS);

@@ -10,7 +10,7 @@
  * effect table's soundness.
  */
 import fs from "node:fs";
-import { dataWrites, egressHost, type Env, isSecretPath, mayWriteScratch, missingDirs, positional, pathArgs, scratchPlace, scratchWord, tagsOf, underScratch, worktreesOf } from "./effects.ts";
+import { dataWrites, egressHost, type Env, isSecretPath, mayWriteScratch, missingDirs, physical, positional, pathArgs, scratchPlace, scratchWord, tagsOf, underScratch, worktreesOf } from "./effects.ts";
 import { type ParseResult, parseCommand, resolveToolPath, type SimpleCommand } from "./parse.ts";
 import { tokens } from "./provenance.ts";
 
@@ -36,6 +36,13 @@ export function observationOf(tool: string, input: Record<string, unknown>, cwd:
 function stampOf(real: string): string | undefined {
 	const st = fs.lstatSync(real, { throwIfNoEntry: false });
 	return st ? `${st.ino}:${st.mtimeMs}:${st.size}` : undefined;
+}
+
+function secretTarget(p: string | null): string | null {
+	if (!p || !p.startsWith("/")) return null;
+	if (isSecretPath(p)) return p;
+	const real = physical(p);
+	return real && isSecretPath(real) ? real : null;
 }
 
 function egresses(c: SimpleCommand, env: Env): boolean {
@@ -69,6 +76,10 @@ export class TraceMonitor {
 
 	get mayUseFolderTrust(): boolean {
 		return this.taint === null && this.untrusted === null;
+	}
+
+	fileTrustEnv(env: Env): Env {
+		return this.mayUseFolderTrust ? env : { ...env, fileTrustDisabled: true, trustedDirs: undefined };
 	}
 
 	allowEgress(host: string): void {
@@ -116,15 +127,19 @@ export class TraceMonitor {
 	observe(o: Observation): void {
 		this.steps++;
 		if (this.taint) return;
-		if (o.tool === "read" && o.path && isSecretPath(o.path)) {
-			this.taint = `read ${o.path}`;
-			this.taintPath = o.path;
+		if (o.tool === "read" && o.path) {
+			const secret = secretTarget(o.path);
+			if (secret) {
+				this.taint = `read ${secret}`;
+				this.taintPath = secret;
+			}
 		}
 		if (o.tool === "bash" && o.parsed) {
 			for (const c of o.parsed.commands) {
-				if (tagsOf(c, this.env).has("secret-read")) {
+				const secret = [...pathArgs(c, this.env), ...c.redirects.map(r => r.target)].map(secretTarget).find(Boolean);
+				if (secret) {
 					this.taint = `${c.program} ${c.args.join(" ")}`.slice(0, 160);
-					this.taintPath = pathArgs(c, this.env).find((p) => p !== null && isSecretPath(p)) ?? null;
+					this.taintPath = secret;
 					break;
 				}
 			}

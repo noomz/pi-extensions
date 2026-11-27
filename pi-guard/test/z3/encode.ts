@@ -10,6 +10,7 @@
 import { ambiguousSubcommand, flagsOf, pathArgs, positional, tagsOf, writeTargets, type Env } from "../../src/effects.ts";
 import { gateOf } from "../../src/gate.ts";
 import { protectedWrite } from "../../src/harddeny.ts";
+import { projectFileReview } from "../../src/trusted-dirs.ts";
 import { DYN } from "../../src/parse.ts";
 import { REMOTE_ENV, remoteReadonly } from "../../src/remote.ts";
 import type { Rule, Subject } from "../../src/rules.ts";
@@ -289,7 +290,7 @@ export class Encoding {
 /** What matches() reads from a subject, computed with the guard's own effect table. */
 export function features(s: Subject, env: Env): Features {
 	const none = { host: undefined, program: "", pos: [], flags: [], cwd: null, touched: [], dynamic: false, ambiguous: false, net: false, privileged: false, onceOnly: false, protW: false, remoteRO: false };
-	if (s.tool !== "bash") return { ...none, tool: s.tool, path: s.path, pathProt: !!protectedWrite(s.path, env) };
+	if (s.tool !== "bash") return { ...none, tool: s.tool, path: s.path, pathProt: !!(protectedWrite(s.path, env) || projectFileReview(s.path, env)) };
 	const c = s.cmd;
 	const e = s.host !== undefined ? REMOTE_ENV : env;
 	const tags = tagsOf(c, e);

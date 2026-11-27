@@ -160,16 +160,17 @@ describe("programs that read files from their directory or environment", () => {
 	const W = `${R}/pgw2`;
 	const env: Env = { root: ROOT, home: "/home/dev", scratch: [fs.realpathSync(R)], written: new Set() };
 	const mon = new TraceMonitor(env);
-	const write = (file: string) => {
+	const write = (file: string, cardFree: boolean) => {
 		const o = observationOf("write", { path: file }, ROOT, env.home);
-		expect(verdict({ path: file, content: "x" }, env, [], "write")).toBe("allow builtin");
-		mon.noteAllowed(file, o, true);
+		expect(verdict({ path: file, content: "x" }, env, [], "write")).toBe(cardFree ? "allow builtin" : "ask fallback");
+		mon.noteAllowed(file, o, cardFree);
 		fs.mkdirSync(path.dirname(file), { recursive: true });
 		fs.writeFileSync(file, "x\n");
 		mon.noteWrote(file, o);
 	};
-	for (const f of ["Makefile", "package.json", "conftest.py", "pgm.py", "x.js"]) write(`${W}/${f}`);
-	write(`${R}/Makefile`);
+	for (const f of ["Makefile", "package.json", "conftest.py"]) write(`${W}/${f}`, false);
+	for (const f of ["pgm.py", "x.js"]) write(`${W}/${f}`, true);
+	write(`${R}/Makefile`, false);
 	const rules = ["make *", "npm *", "pytest *", "python3 *", "node *"].map((s) => parseRule(s, env).rule as Rule);
 
 	test.each([

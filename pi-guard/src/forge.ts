@@ -125,14 +125,14 @@ function keepsEnv(c: SimpleCommand): boolean {
  * No statement of the call can change the environment its commands inherit. Decided by shape, not by tracing
  * what each statement sets: the parser does not follow `export X` after `printf -v X`, nor `declare -n`.
  */
-export function callKeepsEnv(text: string, parsed: ParseResult): boolean {
+export function callKeepsEnv(text: string, parsed: ParseResult, allowCd = false): boolean {
 	let file: { stmts?: unknown[] };
 	try {
 		file = shParse(text);
 	} catch {
 		return false;
 	}
-	return !setsVariable(file.stmts) && parsed.commands.every(keepsEnv);
+	return !setsVariable(file.stmts) && parsed.commands.every(c => keepsEnv(c) || (allowCd && c.program === "cd" && !c.envSet.length && !c.assigns.length));
 }
 
 /**

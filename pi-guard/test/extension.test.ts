@@ -5,6 +5,7 @@
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
@@ -187,6 +188,19 @@ describe("extension wiring", () => {
 		expect(await handlers.get("tool_call")?.(call("git push origin feat", "p1"), ctx)).toBeUndefined();
 		expect(rendered[0].join("\n")).toContain("wants to send data out");
 		expect(String(ctx.status.get("pi-guard"))).toContain("● guard");
+	});
+
+	test("a tainted commit card reports a staged binary even without Jev", async () => {
+		const cwd = fs.mkdtempSync(path.join(home, "binary-commit-"));
+		execFileSync("git", ["-C", cwd, "init", "-q"]);
+		fs.writeFileSync(path.join(cwd, "icon"), Buffer.from([0, 1]));
+		execFileSync("git", ["-C", cwd, "add", "icon"]);
+		const rendered: string[][] = [];
+		const ctx = { ...mkCtx({ hasUI: true, keys: ["n"], rendered }), cwd };
+		await handlers.get("session_start")?.({}, ctx);
+		await handlers.get("tool_call")?.({ toolName: "read", toolCallId: "b1", input: { path: ".env" } }, ctx);
+		await handlers.get("tool_call")?.(call("git commit -m icon", "b2"), ctx);
+		expect(rendered.flat().join("\n")).toContain("binary contents were not scanned");
 	});
 
 	test("tainted session without a UI stays blocked", async () => {
@@ -986,6 +1000,25 @@ describe("extension wiring", () => {
 			}
 		}
 
+		test.each(["live", "replay"])("a %s read through a benign link marks the session", async mode => {
+			const secret = path.join(root, ".env");
+			fs.writeFileSync(secret, "");
+			const alias = path.join(root, `notes-${mode}`);
+			fs.symlinkSync(secret, alias);
+			const rendered: string[][] = [];
+			const call = { type: "toolCall", id: "link", name: "read", arguments: { path: alias } };
+			const history = [
+				{ type: "message", message: { role: "assistant", content: [call] } },
+				{ type: "message", message: { role: "toolResult", toolCallId: "link", content: [] } },
+			];
+			const ctx = { ...mkCtx({ hasUI: true, keys: ["n"], rendered }), sessionManager: { getBranch: () => mode === "replay" ? history : [] } };
+			await handlers.get("session_start")?.({}, ctx);
+			if (mode === "live") await handlers.get("tool_call")?.({ toolName: "read", toolCallId: call.id, input: call.arguments }, ctx);
+			await handlers.get("tool_call")?.({ toolName: "bash", toolCallId: "send", input: { command: "git send-email change.patch" } }, ctx);
+			expect(rendered.at(-1)?.join("\n")).toContain("wants to send data out");
+			expect(lastTaint()).toBe(`read ${fs.realpathSync.native(secret)}`);
+		});
+
 		test("a resumed session replays a read of @~/.aws/credentials as a taint", async () => {
 			const rendered: string[][] = [];
 			const ctx = mkCtx({ hasUI: true, rendered, keys: ["n"] });
@@ -1039,7 +1072,8 @@ describe("extension wiring", () => {
 		function rpc(dir: string) {
 			const ctx = mkCtx({ hasUI: true });
 			ctx.mode = "rpc";
-			ctx.cwd = folder(path.join(home, dir));
+			const files = folder(path.join(home, dir));
+			ctx.cwd = folder(path.join(home, dir + "-project"));
 			const messages: string[] = [];
 			const choices: string[][] = [];
 			const titles: string[] = [];
@@ -1049,30 +1083,30 @@ describe("extension wiring", () => {
 				choices.push(options);
 				return "Deny";
 			} });
-			return { ctx, messages, choices, titles };
+			return { ctx, files, messages, choices, titles };
 		}
 
 		test("edit and write resolve trailing separators before checking the leaf", async () => {
-			const { ctx, choices } = rpc("trailing");
+			const { ctx, files, choices } = rpc("trailing");
 			await handlers.get("session_start")!({}, ctx);
-			await guard("trust " + ctx.cwd, ctx);
-			fs.writeFileSync(path.join(ctx.cwd, "existing.txt"), "");
-			fs.symlinkSync("absent.txt", path.join(ctx.cwd, "pending.txt"));
+			await guard("trust " + files, ctx);
+			fs.writeFileSync(path.join(files, "existing.txt"), "");
+			fs.symlinkSync("absent.txt", path.join(files, "pending.txt"));
 			for (const toolName of ["edit", "write"]) {
 				const check = (p: string) => handlers.get("tool_call")!({ toolName, toolCallId: toolName, input: { path: p } }, ctx);
-				expect(await check(path.join(ctx.cwd, "existing.txt") + "///")).toBeUndefined();
-				expect(await check("new.txt/")).toBeUndefined();
-				expect(await check("pending.txt/")).toHaveProperty("block", true);
+				expect(await check(path.join(files, "existing.txt") + "///")).toBeUndefined();
+				expect(await check(path.join(files, "new.txt") + "/")).toBeUndefined();
+				expect(await check(path.join(files, "pending.txt") + "/")).toHaveProperty("block", true);
 				expect(choices.at(-1)?.join(" ")).not.toContain("Trust folder");
 			}
 		});
 
 		for (const mark of ["secret", "third-party"]) {
 			test(mark + " mark disables coverage and prevents a pending folder card from granting", async () => {
-				const { ctx, choices, messages } = rpc("marked-" + mark);
-				const dir = folder(path.join(ctx.cwd, "notes"));
+				const { ctx, files, choices, messages } = rpc("marked-" + mark);
+				const dir = folder(path.join(files, "notes"));
 				await handlers.get("session_start")!({}, ctx);
-				const pending = folder(path.join(ctx.cwd, "drafts"));
+				const pending = folder(path.join(files, "drafts"));
 				await guard("trust " + dir, ctx);
 				expect(await edit(path.join(dir, "plain.txt"), ctx)).toBeUndefined();
 				let offered = "";
@@ -1101,32 +1135,32 @@ describe("extension wiring", () => {
 		}
 
 		test("code-bearing edits keep review for both the given and the physical name", async () => {
-			const { ctx, choices } = rpc("code-bearing");
+			const { ctx, files, choices } = rpc("code-bearing");
 			await handlers.get("session_start")!({}, ctx);
-			await guard("trust " + ctx.cwd, ctx);
-			const data = path.join(ctx.cwd, "plain.txt");
+			await guard("trust " + files, ctx);
+			const data = path.join(files, "plain.txt");
 			fs.writeFileSync(data, "");
-			fs.symlinkSync(data, path.join(ctx.cwd, "Cargo.toml"));
-			fs.writeFileSync(path.join(ctx.cwd, "Makefile"), "");
-			fs.symlinkSync("Makefile", path.join(ctx.cwd, "alias.txt"));
+			fs.symlinkSync(data, path.join(files, "Cargo.toml"));
+			fs.writeFileSync(path.join(files, "Makefile"), "");
+			fs.symlinkSync("Makefile", path.join(files, "alias.txt"));
 			for (const file of ["alias.txt", "Cargo.toml", "Makefile", "package.json", "package-lock.json", "bun.lock", "yarn.lock",
 				"pnpm-lock.yaml", "Cargo.lock", "pyproject.toml", "Package.swift", "go.mod", "justfile", "build.rs", "setup.py",
 				"conftest.py", ".envrc", ".git/config", ".pi/settings.json", ".claude/settings.json", ".vscode/tasks.json",
 				"GemFile", "composer.json", "cmakelists.TXT", "pkg/Example.GEMSPEC", "Modules/Find.cmake",
 				"build.gradle.kts", "Taskfile.yml", "web/VITE.CONFIG.MTS"]) {
-				const result = await edit(path.join(ctx.cwd, file), ctx);
+				const result = await edit(path.join(files, file), ctx);
 				expect([file, result]).toEqual([file, expect.objectContaining({ block: true })]);
 				expect(choices.at(-1)?.join(" ")).not.toContain("Trust folder");
 			}
 			expect(await edit(data, ctx)).toBeUndefined();
-			expect(await edit("vite.config.mts.bak", ctx)).toBeUndefined();
+			expect(await edit(path.join(files, "vite.config.mts.bak"), ctx)).toBeUndefined();
 		});
 
 		test("a home-relative PATH protects the expanded tools directory and leaves other folders eligible", async () => {
-			const { ctx, messages } = rpc("tilde-path");
-			const tools = folder(path.join(ctx.cwd, "tools"));
+			const { ctx, files, messages } = rpc("tilde-path");
+			const tools = folder(path.join(files, "tools"));
 			fs.symlinkSync(tools, path.join(folder(path.join(home, ".dotnet")), "tools"));
-			const notes = folder(path.join(ctx.cwd, "notes"));
+			const notes = folder(path.join(files, "notes"));
 			for (const prefix of ["~", "~" + os.userInfo().username]) {
 				process.env.PATH = "/usr/bin:" + prefix + "/.dotnet/tools";
 				await guard("trust " + notes, ctx);
@@ -1138,30 +1172,30 @@ describe("extension wiring", () => {
 		});
 
 		test("a relative or empty PATH entry explains why folder trust is unavailable", async () => {
-			const { ctx, messages, choices, titles } = rpc("path-entries");
+			const { ctx, files, messages, choices, titles } = rpc("path-entries");
 			await handlers.get("session_start")!({}, ctx);
-			await guard("trust " + ctx.cwd, ctx);
+			await guard("trust " + files, ctx);
 			for (const value of ["/usr/bin:bin", "/usr/bin:.", ":/usr/bin", "/usr/bin:", ""]) {
 				process.env.PATH = value;
-				await guard("trust " + ctx.cwd, ctx);
+				await guard("trust " + files, ctx);
 				expect(messages.at(-1)).toMatch(/refused.*PATH.*relative or empty/i);
 				expect(messages.at(-1)).toContain(JSON.stringify(value.split(":").find((part) => !part.startsWith("/"))));
 				await guard("list", ctx);
 				expect(messages.at(-1)).toMatch(/PATH.*relative or empty/i);
-				expect(messages.at(-1)?.split("\n").find((line) => line.includes(ctx.cwd))).toMatch(/inactive.*PATH/i);
-				expect(await edit(path.join(ctx.cwd, "notes.txt"), ctx)).toHaveProperty("block", true);
+				expect(messages.at(-1)?.split("\n").find((line) => line.includes(files))).toMatch(/inactive.*PATH/i);
+				expect(await edit(path.join(files, "notes.txt"), ctx)).toHaveProperty("block", true);
 				expect(titles.at(-1)).toMatch(/PATH.*relative or empty/i);
 				expect(choices.at(-1)?.join(" ")).not.toContain("Trust folder");
 			}
 		});
 
 		test("PATH protects the physical parent of a search directory even before it exists", async () => {
-			const { ctx, messages } = rpc("path-physical");
-			const tools = folder(path.join(ctx.cwd, "tools"));
-			fs.symlinkSync(folder(path.join(tools, "current")), path.join(ctx.cwd, "link"));
+			const { ctx, files, messages } = rpc("path-physical");
+			const tools = folder(path.join(files, "tools"));
+			fs.symlinkSync(folder(path.join(tools, "current")), path.join(files, "link"));
 			await handlers.get("session_start")!({}, ctx);
 			await guard("trust " + tools, ctx);
-			process.env.PATH = ctx.cwd + "/link/../future/bin";
+			process.env.PATH = files + "/link/../future/bin";
 			expect(await edit(path.join(tools, "notes.txt"), ctx)).toHaveProperty("block", true);
 			await guard("list", ctx);
 			expect(messages.at(-1)?.split("\n").find((line) => line.includes(tools))).toMatch(/inactive.*protected/i);
@@ -1171,10 +1205,10 @@ describe("extension wiring", () => {
 
 		for (const variable of ["GNUPGHOME", "XDG_CONFIG_HOME"]) {
 			test(variable + " protects its effective location at grant, load and use", async () => {
-				const { ctx, messages, choices } = rpc("relocated-" + variable);
+				const { ctx, files, messages, choices } = rpc("relocated-" + variable);
 				const old = process.env[variable];
-				const dir = folder(path.join(ctx.cwd, "moved"));
-				const link = path.join(ctx.cwd, "settings");
+				const dir = folder(path.join(files, "moved"));
+				const link = path.join(files, "settings");
 				if (variable === "GNUPGHOME") fs.symlinkSync(dir, link);
 				else fs.symlinkSync(dir, path.join(folder(link), "autostart"));
 				try {

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { checkS3 } from "../src/harddeny.ts";
 import { analyse } from "../src/decide.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 import { defaultWhat, examples, planOffers } from "../src/offers.ts";
@@ -27,10 +28,10 @@ describe("offers never include a rule that misses the approved call", () => {
 		expect(p.options).toEqual([]);
 		expect(p.reason).toContain("delete");
 	});
-	test("git push --force: the any-args rule (which would exclude --force) is not offered", () => {
+	test("each git push needs its own diff review", () => {
 		const { p } = plan("git push --force origin feat");
-		expect(p.options.some((o) => o.what === "args")).toBe(false);
-		expect(p.options.some((o) => o.what === "exact")).toBe(true);
+		expect(p.options).toEqual([]);
+		expect(p.reason).toContain("diff");
 	});
 	test("project scope hidden when untrusted", () => {
 		const { p } = plan("pnpm test", [], false);
@@ -68,7 +69,7 @@ describe("cd never gets a rule", () => {
 
 describe("human labels", () => {
 	test("project glob as ./**, home as ~, force deny-list summarised", () => {
-		const push = plan("git push origin feat").p.options.find((o) => o.where === "project" && o.what === "args")?.rules[0] as Rule;
+		const push = checkS3(parseRule("git push *", env, { pathGlob: `${ROOT}/**` }).rule as Rule, env).rule as Rule;
 		expect(describeHuman(push, env)).toBe("git push … (no force) +network in ./**");
 		expect(describeHuman({ effect: "allow", tool: "bash", program: "ls", argv: [], extraArgs: true, pathGlob: "/home/dev/other/**" }, env)).toBe("ls … in ~/other/**");
 		expect(describeHuman({ effect: "deny", tool: "bash", program: "rm", argv: [], extraArgs: true }, env)).toBe("deny rm … anywhere");

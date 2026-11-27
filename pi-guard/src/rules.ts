@@ -7,6 +7,8 @@
 import path from "node:path";
 import { ambiguousSubcommand, type Env, flagHits, flagsOf, onceOnly, pathArgs, positional, tagsOf, within, writeTargets } from "./effects.ts";
 import { protectedWrite } from "./harddeny.ts";
+import { codeBearingWrite } from "./code-bearing.ts";
+import { projectFileReview } from "./trusted-dirs.ts";
 import { DYN, type SimpleCommand } from "./parse.ts";
 import { REMOTE_ENV, remoteReadonly } from "./remote.ts";
 
@@ -116,7 +118,7 @@ export function matches(rule: Rule, s: Subject, env: Env): boolean {
 		// A readonly (trust host) rule covers read-only commands, never file writes.
 		if (rule.readonly || rule.program || rule.argv) return false;
 		// S3 by construction: allow rules never cover protected paths.
-		if (rule.effect === "allow" && protectedWrite(s.path, env)) return false;
+		if (rule.effect === "allow" && (protectedWrite(s.path, env) || projectFileReview(s.path, env))) return false;
 		return rule.pathGlob === undefined || globMatch(rule.pathGlob, s.path);
 	}
 	const c = s.cmd;
@@ -159,7 +161,7 @@ export function matches(rule: Rule, s: Subject, env: Env): boolean {
 	if (tagsOf(c, env).has("privileged")) return false;
 	// S3 by construction: allow rules never cover writes to protected paths.
 	if (writeTargets(c, env).some((p) => p !== null && protectedWrite(p, env))) return false;
-	return true;
+	return !codeBearingWrite(c, env);
 }
 
 function refspecPush(program: string, pos: string[]): boolean {

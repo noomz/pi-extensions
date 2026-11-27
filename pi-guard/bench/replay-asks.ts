@@ -17,7 +17,7 @@ import os from "node:os";
 import path from "node:path";
 import { redact } from "../src/context.ts";
 import { analyse, type Call, type Decision, decidePaused, DEFAULT_THRESHOLDS, GATED_TOOLS, type Thresholds, verdictFromJev } from "../src/decide.ts";
-import { type Env, pathDirsOf, worktreesOf } from "../src/effects.ts";
+import { type Env, gitReviewKind, pathDirsOf, worktreesOf } from "../src/effects.ts";
 import type { LogEntry } from "../src/log.ts";
 import { observationOf, TraceMonitor } from "../src/monitor.ts";
 import { defaultWhat, planOffers } from "../src/offers.ts";
@@ -296,7 +296,7 @@ function replaySession(file: string): void {
 				}
 				rows.push(row);
 				if (log.user === "session" && log.outcome === "allow" && r.decision) {
-					const plan = planOffers(r.decision.subjects, r.decision.parsed, rules, env, trusted);
+					const plan = planOffers(r.decision.subjects, r.decision.parsed, rules, mon.fileTrustEnv(env), trusted);
 					const what = defaultWhat(plan, "session");
 					const o = plan.options.find((x) => x.where === "session" && x.what === what);
 					if (o) sessionRules.push(...o.rules);
@@ -353,6 +353,9 @@ function replayOne(
 	const a = analyse(call, deps);
 	if (a.final) return { out: a.final.decision, stage: a.final.stage, reason: a.final.reason, decision: a.final };
 	const pending = a.pending as Decision;
+	if (pending.subjects.some(s => s.tool === "bash" && gitReviewKind(s.cmd))) {
+		return { out: "ask", stage: "fallback", reason: "the historical git diff is unavailable for review", decision: pending };
+	}
 	const p = log.jev?.probabilities;
 	if (!p) return { out: "ask", stage: "fallback", reason: `no logged Jev; ${pending.envelope ? "inside envelope" : `outside envelope: ${pending.envelopeReason}`}`, decision: pending };
 	const v = verdictFromJev({ stopReason: "stop", answers: { decision: { type: "choice", probabilities: p } } }, pending.envelope, d.thresholds);

@@ -4,6 +4,7 @@
  * only if save() would accept it and it still covers the approved call.
  */
 import path from "node:path";
+import { withCodeBearingSnapshot } from "./code-bearing.ts";
 import { ambiguousSubcommand, type Env, flagsOf, onlySetsDir, pathArgs, positional, tagsOf, within, writeTargets } from "./effects.ts";
 import { callEnv, gateOf } from "./gate.ts";
 import { dangerFlags } from "./harddeny.ts";
@@ -77,7 +78,7 @@ export interface OfferPlan {
 }
 
 export function planOffers(subjects: Subject[], parsed: ParseResult | undefined, rules: Rule[], outer: Env, trusted: boolean): OfferPlan {
-	const env = callEnv(parsed, outer);
+	const env = withCodeBearingSnapshot(callEnv(parsed, outer));
 	const needing = subjects.filter((s) => !gateOf(s, rules, env).covered.ok);
 	// A remote cd needs no rule of its own once its host gets one (see gateOf).
 	const hostCd = (s: Subject) => s.tool === "bash" && !!s.host && onlySetsDir(s.cmd);

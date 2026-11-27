@@ -2,6 +2,7 @@
  * pi-guard screens as pure functions: model -> lines for a width and a theme.
  * The extension wraps them in ctx.ui.custom components; tests call them directly.
  */
+import { withCodeBearingSnapshot } from "./code-bearing.ts";
 import { Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { Decision, Thresholds } from "./decide.ts";
 import { callEnv, gateOf } from "./gate.ts";
@@ -225,6 +226,7 @@ export interface PushDiff {
 	commits: number;
 	files: string[];
 	secretFound: boolean;
+	binary?: boolean;
 	lines: string[];
 }
 
@@ -335,7 +337,7 @@ function nearMissWhy(r: Rule, s: Subject | undefined): string {
 	return "different args, flags or place";
 }
 
-function sawFromState(state: Record<string, unknown> | undefined, env: Env): [string, string][] {
+function sawFromState(state: Record<string, unknown> | undefined, env: Env, binaryPatch?: boolean): [string, string][] {
 	if (!state) return [];
 	const msgs = Array.isArray(state.recent_user_messages) ? (state.recent_user_messages as string[]) : [];
 	const out: [string, string][] = [];
@@ -345,7 +347,7 @@ function sawFromState(state: Record<string, unknown> | undefined, env: Env): [st
 	const git = state.git as { branch?: string; dirty?: string } | undefined;
 	if (git) {
 		const n = (git.dirty?.match(/\d+/g) ?? []).slice(0, 2).reduce((a, b) => a + Number(b), 0);
-		out.push(["git", `${git.branch || "detached"} · ${git.dirty === "clean" ? "clean" : `${n} changed`}`]);
+		out.push(["git", `${git.branch || "detached"} · ${git.dirty === undefined ? "status unavailable" : git.dirty === "clean" ? "clean" : `${n} changed`}`]);
 	}
 	if (typeof state.project_instructions === "string") {
 		const line = state.project_instructions.split("\n").find((l) => l.trim() && !l.startsWith("#")) ?? "";
@@ -353,12 +355,13 @@ function sawFromState(state: Record<string, unknown> | undefined, env: Env): [st
 	}
 	if (typeof state.working_directory === "string") out.push(["cwd", tilde(state.working_directory, env)]);
 	const redacted = (JSON.stringify(state).match(/\[REDACTED\]/g) ?? []).length;
-	out.push(["secrets", redacted ? `${redacted} values redacted` : "none found"]);
+	out.push(["secrets", redacted ? `${redacted} values redacted` : binaryPatch ? "binary contents were not scanned" : "none found"]);
 	return out;
 }
 
 export function buildAskModel(i: AskInput): AskModel {
-	const { decision: d, env, plan } = i;
+	const { decision: d, plan } = i;
+	const env = withCodeBearingSnapshot(i.env);
 	const rules = i.saved.map((s) => s.rule);
 	const tainted = d.stage === "monitor";
 	const cmds = d.parsed?.commands ?? [];
@@ -445,7 +448,7 @@ export function buildAskModel(i: AskInput): AskModel {
 
 	// Tainted
 	let taintNote: string | undefined;
-	let diffSummary: string | undefined;
+	let diffSummary = i.taint && d.binaryPatch ? "binary contents were not scanned" : undefined;
 	if (tainted && i.taint) {
 		const paused = i.saved.find((s) => s.rule.effect === "allow" && d.subjects.some((x) => matches(s.rule, x, env)));
 		const file = i.taint.file ? (within(i.taint.file, env.root) ? i.taint.file.slice(env.root.length + 1) : tilde(i.taint.file, env)) : i.taint.what;
@@ -453,10 +456,15 @@ export function buildAskModel(i: AskInput): AskModel {
 		taintNote = `${paused ? `Your “always: ${ruleLabel(paused.rule, env)} (${scopeName(paused.source ?? paused.scope)})” rule is paused. ` : ""}This session read ${file} ${ago}, so anything that sends data out asks first.`;
 		if (i.pushDiff) {
 			const f = i.pushDiff.files;
-			diffSummary = `diff to push: ${i.pushDiff.commits} commit${i.pushDiff.commits === 1 ? "" : "s"} · ${f.slice(0, 3).join(", ")}${f.length > 3 ? ` +${f.length - 3}` : ""} · ${i.pushDiff.secretFound ? "secret-like values found in the diff" : "no secret values found in the diff"}`;
+			const scan = [
+				i.pushDiff.secretFound ? "secret-like values found in the diff" : undefined,
+				i.pushDiff.binary ? "binary contents were not scanned" : undefined,
+			].filter(Boolean).join(" · ") || "no secret values found in the diff";
+			diffSummary = `diff to push: ${i.pushDiff.commits} commit${i.pushDiff.commits === 1 ? "" : "s"} · ${f.slice(0, 3).join(", ")}${f.length > 3 ? ` +${f.length - 3}` : ""} · ${scan}`;
 		}
 	}
 	const isPush = cmds.some((c) => tagsOf(c, env).has("push"));
+	if (tainted && isPush && !i.pushDiff) diffSummary = "Outgoing patch unavailable.";
 	return {
 		tool: i.tool,
 		folder: i.folder,
@@ -470,7 +478,7 @@ export function buildAskModel(i: AskInput): AskModel {
 		cantRemember: plan.options.length ? undefined : plan.reason,
 		options,
 		whereLabels: { project: `this project  ${tilde(env.root, env)}`, global: "everywhere", session: "until pi exits" },
-		details: { parsed, checks, saw: sawFromState(d.state, env), probs: p ? { allow: p.allow ?? 0, ask: p.ask ?? 0, deny: p.deny ?? 0 } : undefined },
+		details: { parsed, checks, saw: sawFromState(d.state, env, d.binaryPatch), probs: p ? { allow: p.allow ?? 0, ask: p.ask ?? 0, deny: p.deny ?? 0 } : undefined },
 		taintNote,
 		egressHost: tainted ? i.egressHost : undefined,
 		diffSummary,
@@ -862,7 +870,7 @@ export function statusText(c: Counters, tainted: boolean, t: ThemeLike, off = fa
 /** Why a call was allowed, for the dim tag on its tool line. */
 export function allowTag(d: Decision, saved: SavedRule[], asked?: { where?: Where | "once" }): string | undefined {
 	if (asked) return asked.where === undefined || asked.where === "once" ? "you · once" : asked.where === "session" ? "you · session" : `you · always · ${asked.where}`;
-	if (d.stage === "builtin") return "read-only";
+	if (d.stage === "builtin") return d.subjects[0]?.tool === "bash" ? "read-only" : d.reason;
 	if (d.stage === "folder-trust") return "trusted folder";
 	if (d.stage === "off") return "guard off";
 	if (d.stage === "host-trust") return `read-only · ${d.matched?.find((r) => r.readonly)?.host ?? "host"}`;

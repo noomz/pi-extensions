@@ -3,9 +3,10 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { analyse, decidePaused } from "../src/decide.ts";
+import { analyse, decide, decidePaused } from "../src/decide.ts";
 import { buildRichState } from "../src/context.ts";
 import { type Env, liveRoots, pathDirsOf, worktreesOf } from "../src/effects.ts";
+import { readGitDiff } from "../src/git-review.ts";
 import { observationOf, TraceMonitor } from "../src/monitor.ts";
 
 /** A home under /tmp, so only $TMPDIR is scratch: the project and its sibling worktree sit outside scratch. */
@@ -56,9 +57,139 @@ const verdict = (command: string, e = envOf()) => {
 };
 
 describe("the project's own worktrees count as the project", () => {
-	test("an edit in a sibling worktree may go to Jev; one in another repo's worktree may not", () => {
-		expect(judge("edit", { path: `${SIB}/a.txt`, edits: [] }).envelope).toBe(true);
+	test("an ordinary file is covered in the project and its sibling worktree", () => {
+		for (const root of [P, SIB]) {
+			expect(judge("edit", { path: `${root}/a.txt`, edits: [] })).toMatchObject({ decision: "allow", stage: "builtin" });
+			expect(judge("write", { path: `${root}/new/sub/file.ts`, content: "text" })).toMatchObject({ decision: "allow", stage: "builtin" });
+			expect(judge("edit", { path: `${root}/package.json` })).toMatchObject({ decision: "ask", envelope: true });
+			expect(judge("edit", { path: `${root}/.env` })).toMatchObject({ decision: "ask", envelope: false });
+			expect(judge("write", { path: `${root}/.pi/pi-guard.json` })).toMatchObject({ decision: "deny", stage: "hard-deny" });
+		}
 		expect(judge("edit", { path: `${OTHER_WT}/a.txt`, edits: [] }).envelopeReason).toBe("file outside the project");
+	});
+
+	test("a secret read or third-party result sends ordinary project edits and writes back to Jev", async () => {
+		const e = envOf();
+		for (const source of ["secret", "third-party"]) {
+			const monitor = new TraceMonitor(e);
+			if (source === "secret") monitor.observe({ tool: "read", path: `${P}/.env` });
+			else monitor.noteUntrusted("web_search", "reference");
+			for (const tool of ["edit", "write"]) {
+				const input = { path: `${SIB}/a.txt`, edits: [{ oldText: "a", newText: "updated" }], content: "updated" };
+				const d = await decide({ tool, input }, {
+					env: e, cwd: P, rules: [{ effect: "allow", tool: "*" }], monitor,
+					readFile: (p) => fs.readFileSync(p, "utf8"),
+					classify: async () => ({ stopReason: "stop", answers: { decision: { type: "choice", probabilities: { deny: 1 } } } }),
+				});
+				expect(d).toMatchObject({ decision: "deny", stage: "jev", envelope: true });
+				expect(d.state?.diff).toContain("-a\n+updated");
+			}
+		}
+	});
+
+	test("project coverage checks the physical file as well as the given name", () => {
+		fs.writeFileSync(`${P}/Makefile`, "");
+		fs.symlinkSync("Makefile", `${P}/alias.txt`);
+		fs.symlinkSync("a.txt", `${P}/Cargo.toml`);
+		fs.symlinkSync(OTHER, `${P}/outside`);
+		fs.linkSync(`${OTHER}/a.txt`, `${P}/linked.txt`);
+		fs.symlinkSync("absent.txt", `${P}/dangling.txt`);
+		fs.writeFileSync(`${P}/.env`, "");
+		fs.symlinkSync(".env", `${P}/settings.txt`);
+		fs.mkdirSync(`${P}/.pi`, { recursive: true });
+		fs.writeFileSync(`${P}/.pi/pi-guard.json`, "{}");
+		fs.symlinkSync(".pi/pi-guard.json", `${P}/policy.json`);
+		expect(judge("write", { path: "policy.json" })).toMatchObject({ decision: "deny", stage: "hard-deny" });
+		for (const file of ["alias.txt", "Cargo.toml"]) {
+			expect(judge("write", { path: file })).toMatchObject({ decision: "ask", envelope: true });
+		}
+		for (const file of ["outside/new/a.txt", "linked.txt", "dangling.txt", "settings.txt"]) {
+			expect(judge("write", { path: file })).toMatchObject({ decision: "ask", envelope: false });
+		}
+	});
+
+	test("sibling -C review gets that worktree's patch, branch and status", async () => {
+		fs.writeFileSync(`${SIB}/only-in-sibling`, "sibling change\n");
+		git(SIB, "add", "only-in-sibling");
+		const env = envOf();
+		const d = await decide({ tool: "bash", input: { command: `git -C ${SIB} commit -m fix` } }, {
+			env, cwd: P, monitor: new TraceMonitor(env), rules: [], readGitDiff,
+			readGitInfo: async cwd => {
+				const read = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+				return { branch: read("branch", "--show-current"), dirty: read("status", "--porcelain") };
+			},
+			classify: async () => ({ stopReason: "stop", answers: {} }),
+		});
+		expect(d.state?.git).toEqual({ branch: path.basename(SIB), dirty: "A  only-in-sibling" });
+		expect(d.state?.diff).toContain("+sibling change");
+	});
+
+	test("saved rules cannot cover writes to hooks, metadata or code-bearing links", async () => {
+		const project = `${HOME}/work/separate`;
+		const common = `${HOME}/work/admin`;
+		const external = `${HOME}/work/external-bare`;
+		git(HOME, "init", "-q", "--bare", external);
+		const sibling = project + "-sibling";
+		git(HOME, "init", "-q", "--separate-git-dir", common, project);
+		git(project, "worktree", "add", "-q", "--orphan", sibling);
+		git(project, "config", "extensions.worktreeConfig", "true");
+		git(project, "config", "--worktree", "core.hooksPath", "primary-hooks");
+		git(sibling, "config", "--worktree", "core.hooksPath", `${HOME}/shared-hooks`);
+		const admin = fs.readFileSync(`${sibling}/.git`, "utf8").trim().slice(8);
+		const env = { root: sibling, home: HOME, worktrees: [project] };
+		fs.symlinkSync(common, `${sibling}/innocent`);
+		fs.writeFileSync(`${sibling}/package.json`, "{}");
+		fs.symlinkSync("package.json", `${sibling}/alias`);
+		for (const target of [`${sibling}/.githooks/pre-commit`, `${sibling}/.husky/pre-push`, `${sibling}/.git`,
+			`${admin}/index`, `${common}/refs/heads/main`, `${sibling}/innocent/HEAD`, `${HOME}/shared-hooks/pre-commit`,
+			`${sibling}/alias`, `${OTHER}/.git/config`, `${external}/refs/heads/main`]) {
+			for (const [tool, input] of [
+				["edit", { path: target }], ["write", { path: target, content: "new" }],
+				["bash", { command: `tee ${target}` }], ["bash", { command: `echo x > ${target}` }],
+			] as const) {
+				const result = analyse({ tool, input }, { env, cwd: sibling, monitor: new TraceMonitor(env), rules: [{ tool: "*", effect: "allow" }] });
+				expect([tool, target, result.pending?.decision]).toEqual([tool, target, "ask"]);
+				if (tool === "bash") expect(result.pending?.envelope).toBe(false);
+			}
+		}
+		const primary = envOf({ root: project, worktrees: [sibling] });
+		expect(judge("write", { path: `${project}/primary-hooks/pre-commit` }, primary, project).decision).toBe("ask");
+		expect(judge("write", { path: `${sibling}/primary-hooks/pre-commit` }, env, sibling).decision).toBe("allow");
+	});
+
+	test("a sibling's relative hooksPath is resolved from that sibling", () => {
+		git(P, "config", "extensions.worktreeConfig", "true");
+		git(SIB, "config", "--worktree", "core.hooksPath", "local-hooks");
+		try {
+			const env = envOf();
+			expect(bash(`echo changed > ${SIB}/local-hooks/pre-commit`, env).envelope).toBe(false);
+			expect(judge("edit", { path: `${SIB}/local-hooks/pre-commit` }, env).decision).toBe("ask");
+			expect(judge("edit", { path: `${P}/local-hooks/pre-commit` }, env).decision).toBe("allow");
+		} finally {
+			git(SIB, "config", "--worktree", "--unset", "core.hooksPath");
+			git(P, "config", "--unset", "extensions.worktreeConfig");
+		}
+	});
+
+	test("a shell read through a non-secret name marks subsequent edits", () => {
+		fs.writeFileSync(`${P}/.env.local`, "");
+		fs.symlinkSync(".env.local", `${P}/settings-link`);
+		for (const command of ["cat settings-link", "cat < settings-link"]) {
+			const env = envOf();
+			const monitor = new TraceMonitor(env);
+			monitor.observe(observationOf("bash", { command }, P, HOME));
+			expect(monitor.taintPath).toBe(`${P}/.env.local`);
+			const result = analyse({ tool: "edit", input: { path: "a.txt" } }, { env, cwd: P, monitor, rules: [{ tool: "edit", effect: "allow" }] });
+			expect(result.pending?.decision).toBe("ask");
+		}
+	});
+
+	test("saved ask and deny rules take precedence over project coverage", () => {
+		const e = envOf();
+		for (const effect of ["ask", "deny"] as const) {
+			const a = analyse({ tool: "edit", input: { path: "a.txt" } }, { env: e, cwd: P, rules: [{ effect, tool: "edit" }], monitor: new TraceMonitor(e) });
+			expect(a.final ?? a.pending).toMatchObject({ decision: effect, envelope: false });
+		}
 	});
 
 	test("a worktree with relative links counts too", () => {
@@ -109,11 +240,11 @@ describe("the project's own worktrees count as the project", () => {
 		const e: Env = { root: P, home: HOME, written: new Set(), worktrees: [] };
 		const mon = new TraceMonitor(e);
 		const dir = `${HOME}/work/proj-late`;
-		const edit = () => analyse({ tool: "edit", input: { path: `${dir}/a.txt`, edits: [] } }, { env: e, cwd: P, rules: [], monitor: mon }).pending?.envelope;
-		expect(edit()).toBe(false);
+		const edit = () => analyse({ tool: "edit", input: { path: `${dir}/a.txt`, edits: [] } }, { env: e, cwd: P, rules: [], monitor: mon });
+		expect(edit().pending?.envelope).toBe(false);
 		git(P, "worktree", "add", "-q", dir);
 		mon.noteWrote("1", observationOf("bash", { command: `git worktree add ${dir}` }, P, HOME));
-		expect(edit()).toBe(true);
+		expect(edit().final).toMatchObject({ decision: "allow", stage: "builtin" });
 	});
 });
 

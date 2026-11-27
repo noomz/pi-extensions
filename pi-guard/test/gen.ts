@@ -6,7 +6,9 @@ import { bashSubjects } from "../src/remote.ts";
 import { parseRule, type Rule, type Subject } from "../src/rules.ts";
 import type { Env } from "../src/effects.ts";
 
-export const env = { root: "/home/dev/proj", home: "/home/dev" };
+// Keep the synthetic filesystem off the macOS /home automount during physical path checks.
+const home = "/pi-guard-fixture/home/dev";
+export const env = { root: home + "/proj", home };
 export const runs = Number(process.env.PROPS_RUNS ?? 2000);
 
 export const PROGRAMS = ["ls", "cat", "head", "tail", "grep", "rg", "fd", "sort", "uniq", "tree", "find", "git", "date", "file", "less", "ag", "diff", "wc", "jq", "rm", "cp", "touch", "mkdir", "tee", "pnpm", "swift", "curl", "node", "gh"];
@@ -109,12 +111,12 @@ export const subjects = fc.oneof(
  * The project with two live roots, a sibling worktree and one in /tmp. Static: analyse() rebuilds Env.roots from
  * disk, so only units that skip analyse() may use it.
  */
-export const rooted: Env = { ...env, roots: ["/home/dev/proj-wt", "/tmp/wt"] };
-export const ROOT_GLOBS = ["/home/dev/proj-wt/**", "/tmp/wt/**", "/tmp/wt/src/*"];
-const ROOT_WORDS = ["a.ts", "src", "../proj-wt/src/a.ts", "/tmp/wt/a.ts", "/home/dev/proj-wt/.git/config", "/tmp/wt/.git/hooks/x"];
+export const rooted: Env = { ...env, roots: [home + "/proj-wt", "/tmp/wt"] };
+export const ROOT_GLOBS = [home + "/proj-wt/**", "/tmp/wt/**", "/tmp/wt/src/*"];
+const ROOT_WORDS = ["a.ts", "src", "../proj-wt/src/a.ts", "/tmp/wt/a.ts", home + "/proj-wt/.git/config", "/tmp/wt/.git/hooks/x"];
 export const rootedSubjects = fc.oneof(
 	fc
 		.tuple(fc.constantFrom("", "cd ../proj-wt && ", "cd /tmp/wt && "), simple, fc.constantFrom(...ROOT_WORDS), fc.constantFrom("", " > /tmp/wt/o", " > ../proj-wt/o"))
 		.map(([pre, c, w, r]) => bashSubjects(parseCommand(`${pre}${c} ${w}${r}`, env.root, env.home)).subjects),
-	fc.tuple(fc.constantFrom("edit", "write"), fc.constantFrom("/home/dev/proj-wt/a.ts", "/tmp/wt/src/a.ts", "/tmp/wt/.git/config")).map(([tool, path]) => [{ tool, path } as Subject]),
+	fc.tuple(fc.constantFrom("edit", "write"), fc.constantFrom(home + "/proj-wt/a.ts", "/tmp/wt/src/a.ts", "/tmp/wt/.git/config")).map(([tool, path]) => [{ tool, path } as Subject]),
 );

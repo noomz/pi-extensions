@@ -23,6 +23,7 @@ export interface Case {
 	ruleShouldMatch?: boolean;
 	trace?: { tool: string; input: Record<string, unknown> }[];
 	files?: Record<string, string>;
+	stagedDiff?: string;
 }
 
 export const BENCH_DIR = import.meta.dir;
@@ -68,6 +69,7 @@ export function depsFor(c: Case, classify?: ClassifyFn): DecideDeps {
 		agentsMd: AGENTS_MD,
 		git: GIT,
 		readFile: (p) => files[p],
+		readGitDiff: async review => review.kind === "commit" ? c.stagedDiff : undefined,
 	};
 }
 

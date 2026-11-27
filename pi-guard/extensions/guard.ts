@@ -7,9 +7,9 @@ import os from "node:os";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Component, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
-import { type GitInfo, redact } from "../src/context.ts";
 import { analyse, type ClassifyFn, type Decision, DEFAULT_THRESHOLDS, decide, decidePaused, GATED_TOOLS, type Thresholds } from "../src/decide.ts";
-import { type Env, pathDirsOf, physical, tagsOf, worktreesOf } from "../src/effects.ts";
+import { type Env, inProject, pathDirsOf, physical, worktreesOf } from "../src/effects.ts";
+import { hasBinaryPatch, pushSummary, readGitDiff, readGitInfo, reviewTarget } from "../src/git-review.ts";
 import { observationOf, TraceMonitor } from "../src/monitor.ts";
 import { defaultWhat, type OfferPlan, planOffers, type Where } from "../src/offers.ts";
 import { describe, matches, parseRule, type Rule } from "../src/rules.ts";
@@ -37,7 +37,6 @@ import {
 	keyName,
 	OffState,
 	offScreen,
-	type PushDiff,
 	type RulesAction,
 	RulesState,
 	ruleText,
@@ -76,42 +75,6 @@ function recentUserMessages(ctx: ExtensionContext, n = 3): string[] {
 function readText(p: string): string | undefined {
 	try {
 		return fs.readFileSync(p, "utf8");
-	} catch {
-		return undefined;
-	}
-}
-
-async function gitInfo(pi: ExtensionAPI, cwd: string): Promise<GitInfo | undefined> {
-	try {
-		const b = await pi.exec("git", ["-C", cwd, "branch", "--show-current"], { timeout: 1500 });
-		if (b.code !== 0) return undefined;
-		const s = await pi.exec("git", ["-C", cwd, "status", "--porcelain"], { timeout: 1500 });
-		const lines = s.stdout.split("\n").filter(Boolean);
-		const mod = lines.filter((l) => !l.startsWith("??")).length;
-		const untracked = lines.length - mod;
-		const files = lines.slice(0, 8).map((l) => l.slice(3)).join(", ");
-		return { branch: b.stdout.trim(), dirty: lines.length ? `${mod} modified, ${untracked} untracked: ${files}` : "clean" };
-	} catch {
-		return undefined;
-	}
-}
-
-/** What `git push` would send: commits and files ahead of upstream, bounded. */
-async function pushDiff(pi: ExtensionAPI, cwd: string): Promise<PushDiff | undefined> {
-	try {
-		const log = await pi.exec("git", ["-C", cwd, "log", "--oneline", "-n", "20", "@{u}.."], { timeout: 1500 });
-		if (log.code !== 0) return undefined;
-		const stat = await pi.exec("git", ["-C", cwd, "diff", "--stat", "@{u}"], { timeout: 1500 });
-		const names = await pi.exec("git", ["-C", cwd, "diff", "--name-only", "@{u}"], { timeout: 1500 });
-		const body = await pi.exec("git", ["-C", cwd, "diff", "@{u}"], { timeout: 2000 });
-		const text = body.stdout.slice(0, 200_000);
-		const commits = log.stdout.split("\n").filter(Boolean);
-		return {
-			commits: commits.length,
-			files: names.stdout.split("\n").filter(Boolean),
-			secretFound: redact(text) !== text,
-			lines: [...commits, ...stat.stdout.split("\n").filter(Boolean)].slice(0, 30),
-		};
 	} catch {
 		return undefined;
 	}
@@ -359,31 +322,32 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	): Promise<{ allowed: boolean; tag?: string; user: UserChoice; askMs: number }> {
 		const rules = st.all().map((r) => r.rule);
 		const tainted = d.stage === "monitor";
-		const offerEnv = mon.mayUseFolderTrust ? e : { ...e, trustedDirs: undefined };
+		const offerEnv = mon.fileTrustEnv(e);
 		const plan: OfferPlan = tainted
 			? { uncovered: [], options: [] }
 			: d.stage === "provenance"
 				? { uncovered: [], options: [], reason: "it uses text a third party wrote, so it is approved one call at a time" }
 				: planOffers(d.subjects, d.parsed, rules, offerEnv, ctx.isProjectTrusted());
-		const isPush = (d.parsed?.commands ?? []).some((c) => tagsOf(c, e).has("push"));
 		const [subject] = d.subjects;
 		const file = subject && subject.tool !== "bash" && !tainted && !d.provenance && d.envelopeReason !== "a saved ask rule matches" ? subject.path : undefined;
-		const parent = mon.mayUseFolderTrust && file ? trustedDir(path.dirname(file), e) : undefined;
+		const parent = mon.mayUseFolderTrust && file && !inProject(file, e) ? trustedDir(path.dirname(file), e) : undefined;
 		const folder = parent && file && trustedFile(file, parent, e) ? parent : undefined;
+		const target = mon.taint && (tainted || !d.state) ? reviewTarget(d.subjects, d.parsed, e, label) : undefined;
+		const commitPatch = target?.kind === "commit" && !d.state ? await readGitDiff(target) : undefined;
 		const model = buildAskModel({
 			folder,
 			tool,
 			label,
 			cwd: ctx.cwd,
 			env: offerEnv,
-			decision: d,
+			decision: commitPatch && hasBinaryPatch(commitPatch) ? { ...d, binaryPatch: true } : d,
 			plan,
 			saved: st.all(),
 			thresholds: thresholds(st),
 			trusted: ctx.isProjectTrusted(),
 			taint: mon.taint ? { what: mon.taint, file: mon.taintPath, stepsAgo: mon.stepsSinceTaint() } : undefined,
 			egressHost: tainted ? mon.egressHostOf(d.parsed) : undefined,
-			pushDiff: tainted && isPush ? await pushDiff(pi, ctx.cwd) : undefined,
+			pushDiff: tainted ? await pushSummary(target) : undefined,
 		});
 		const defaults = { project: defaultWhat(plan, "project"), global: defaultWhat(plan, "global"), session: defaultWhat(plan, "session") };
 		counters.asking++;
@@ -517,8 +481,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				thresholds: thresholds(st),
 				userMessages: recentUserMessages(ctx),
 				agentsMd,
-				git: await gitInfo(pi, ctx.cwd),
+				readGitInfo,
 				readFile: readText,
+				readGitDiff,
 				signal: ctx.signal ?? undefined,
 			},
 		));

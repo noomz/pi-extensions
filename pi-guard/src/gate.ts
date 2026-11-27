@@ -3,9 +3,10 @@
  * (covered), may Jev allow it (jevMayAllow), and may an answer be saved as a rule (rememberable). A call takes
  * its strictest subject's answer. Hard-deny, the monitor and saved deny rules run before any of this.
  */
-import { trustedFile, type TrustedDir } from "./trusted-dirs.ts";
+import { codeBearingWrite } from "./code-bearing.ts";
+import { projectFileReview, trustedFile, type TrustedDir } from "./trusted-dirs.ts";
 import type { Prepared } from "./decide.ts";
-import { callNames, type Env, freshWorktree, inProject, isSecretPath, mayWriteScratch, onceOnly, onlySetsDir, runsWritten, scratchFile, sensitiveTags, type Tag, tagsOf } from "./effects.ts";
+import { callNames, type Env, freshWorktree, inProject, mayWriteScratch, onceOnly, onlySetsDir, runsWritten, scratchFile, sensitiveTags, type Tag, tagsOf } from "./effects.ts";
 import { forgeRead } from "./forge.ts";
 import type { ParseResult } from "./parse.ts";
 import { REMOTE_ENV } from "./remote.ts";
@@ -21,7 +22,7 @@ export interface Covered extends Check {
 	role?: "dir" | "readonly";
 	/** The saved allow rule that covers the subject. */
 	rule?: Rule;
-	/** Covered by the guard itself (read-only, a forge read, a scratch write, or only sets the directory), not by a rule or a trusted host. */
+	/** Covered by the guard's built-in policy. */
 	builtin: boolean;
 }
 
@@ -33,27 +34,36 @@ export interface Gate {
 
 export function gateOf(s: Subject, rules: Rule[], env: Env): Gate {
 	if (s.tool !== "bash") {
-		const rule = rules.find((r) => r.effect === "allow" && matches(r, s, env));
-		const dir = env.trustedDirs?.(env).find((d) => trustedFile(s.path, d, env));
-		const jev = !inProject(s.path, env) ? "file outside the project" : isSecretPath(s.path) ? "secret-like file" : undefined;
+		const review = projectFileReview(s.path, env);
+		const project = inProject(s.path, env);
+		const jev = !project ? "file outside the project" : review?.by === "human" ? review.why : undefined;
 		let covered: Covered = { ok: false, why: "no rule covers it", builtin: false };
-		if (rule) covered = { ok: true, why: "covered by a saved rule", rule, builtin: false };
-		else if (dir) covered = { ok: true, why: `file in trusted folder ${dir.path}`, dir, builtin: false };
-		else if (scratchFile(s.path, env, s.tool === "write")) covered = { ok: true, why: "a file in a scratch dir", builtin: true };
+		if (review) covered.why = review.why;
+		else {
+			const rule = rules.find((r) => r.effect === "allow" && matches(r, s, env));
+			const dir = env.trustedDirs?.(env).find((d) => trustedFile(s.path, d, env));
+			if (rule) covered = { ok: true, why: "covered by a saved rule", rule, builtin: false };
+			else if (dir) covered = { ok: true, why: `file in trusted folder ${dir.path}`, dir, builtin: false };
+			else if (project) covered = { ok: true, why: "ordinary project file", builtin: true };
+			else if (scratchFile(s.path, env, s.tool === "write")) covered = { ok: true, why: "a file in a scratch dir", builtin: true };
+		}
 		return {
 			covered,
 			jevMayAllow: jev ? { ok: false, why: jev } : { ok: true, why: "file inside the project" },
-			rememberable: { ok: true, why: "a rule may cover it" },
+			rememberable: review ? { ok: false, why: review.why } : { ok: true, why: "a rule may cover it" },
 		};
 	}
 	const c = s.cmd;
+	if (codeBearingWrite(c, s.host !== undefined ? REMOTE_ENV : env)) {
+		const check = { ok: false, why: "shell write to a code-bearing file needs individual review" };
+		return { covered: { ...check, builtin: false }, jevMayAllow: check, rememberable: check };
+	}
 	const tags = tagsOf(c, s.host !== undefined ? REMOTE_ENV : env);
 	const once = onceOnly(c, tags);
-	return { covered: coveredBash(s, tags, rules, env), jevMayAllow: jevBash(s, tags, env), rememberable: once ? { ok: false, why: once } : { ok: true, why: "a rule may cover it" } };
+	return { covered: once ? { ok: false, why: once, builtin: false } : coveredBash(s, tags, rules, env), jevMayAllow: jevBash(s, tags, env), rememberable: once ? { ok: false, why: once } : { ok: true, why: "a rule may cover it" } };
 }
 
 function coveredBash(s: Subject & { tool: "bash" }, tags: Set<Tag>, rules: Rule[], env: Env): Covered {
-	if (tags.has("runs-written")) return { ok: false, why: "runs a file the agent wrote to a scratch dir", builtin: false };
 	if (!s.host && onlySetsDir(s.cmd)) return { ok: true, why: "only sets the directory", role: "dir", builtin: true };
 	if (!s.host && tags.has("readonly")) return { ok: true, why: "read-only", role: "readonly", builtin: true };
 	if (!s.host && tags.has("scratch-write")) return { ok: true, why: "writes only to a scratch dir", builtin: true };

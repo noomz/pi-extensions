@@ -88,12 +88,14 @@ describe("screen content", () => {
 		expect(r).not.toContain("Always…");
 		expect(r).toContain("Can't remember this one: commands that delete are approved one at a time.");
 	});
-	test("tainted: warning header, chip, file + steps, paused rule, diff, keys", () => {
+	test("tainted: warning header, chip, file + steps, diff, keys", () => {
+		const missing = askSample("git push origin topic", { taint: true });
+		expect(text(renderAsk(missing.model, missing.state, 120, t))).toContain("Outgoing patch unavailable.");
 		const r = text(s.tainted(120));
 		expect(r).toContain("wants to send data out");
 		expect(r).toContain("[after secret read]");
 		expect(r).toContain("This session read .env.production 2 steps ago");
-		expect(r).toContain("rule is paused");
+		expect(r).not.toContain("rule is paused");
 		expect(r).toContain("diff to push: 1 commit · deploy/config.ts · no secret values found in the diff");
 		expect(r).toContain(" ⏎ y  Push once     d  Show diff    n  Deny    u  Clear mark");
 		expect(s.tainted(120)[1]).toContain(t.bold(t.fg("warning", "◆ pi-guard")));
@@ -544,10 +546,10 @@ describe("the keys each ask view reads", () => {
 	];
 	for (const [name, make, reads] of views) {
 		test(`${name}: reads ${reads.join(" ")} and no other key does anything`, () => {
-			expect(keys.filter((k) => make().reads(k))).toEqual(reads);
+			const state = make();
+			expect(keys.filter((k) => state.reads(k))).toEqual(reads);
 			const shape = (s: AskState) => [s.view, s.col, s.whereIdx, s.whatIdx, s.showDiff, s.focus];
 			for (const k of keys.filter((k) => !reads.includes(k))) {
-				const state = make();
 				const before = shape(state);
 				expect(state.handle(k)).toBeUndefined();
 				expect(shape(state)).toEqual(before);

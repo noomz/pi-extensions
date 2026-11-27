@@ -23,7 +23,7 @@ const subj = (s: string, cwd = ROOT): Subject => ({ tool: "bash", cmd: parseComm
 
 describe("generalise", () => {
 	test("covers the approved call (S1) and is shown in full", () => {
-		for (const c of ["pnpm test", "pnpm test --filter web", "git commit -m wip", "npm run build -- --prod", "rm build/a.txt"]) {
+		for (const c of ["pnpm test", "pnpm test --filter web", "git add notes", "npm run build -- --prod", "rm build/a.txt"]) {
 			const s = subj(c);
 			for (const scope of ["session", "project", "global"] as const) {
 				const g = generalise(s, env, scope) as Rule;
@@ -35,8 +35,9 @@ describe("generalise", () => {
 		expect(generalise(subj("cat $F"), env, "session")).toBeUndefined();
 		expect(generalise(subj("sudo pnpm test"), env, "session")).toBeUndefined();
 	});
-	test("dangerous flags are excluded unless used by c0", () => {
-		expect(generalise(subj("git push origin x"), env, "project")?.flags?.deny).toContain("--force");
+	test("a commit or push approval cannot be generalised to another patch", () => {
+		expect(generalise(subj("git push origin x"), env, "project")).toBeUndefined();
+		expect(generalise(subj("git commit -m wip"), env, "project")).toBeUndefined();
 		expect(generalise(subj("pnpm test"), env, "project")?.extraArgs).toBe(false);
 	});
 });

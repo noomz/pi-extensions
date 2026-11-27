@@ -3,14 +3,19 @@
  * risk tags it carries. Sound only over this table; unknown programs get no
  * special tags beyond what their arguments and redirects show.
  */
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { commandLookup, DYN, isWriteRedirect, resolveIn, type SimpleCommand } from "./parse.ts";
+import type { CodeBearingSnapshot } from "./code-bearing.ts";
 import type { TrustedDir } from "./trusted-dirs.ts";
 
 export interface Env {
+	codeBearingSnapshot?: CodeBearingSnapshot;
 	trustedDirs?: (env: Env) => TrustedDir[];
+	/** Secret or third-party input suspended automatic file trust for this call. */
+	fileTrustDisabled?: boolean;
 	gnupgHome?: string;
 	xdgConfigHome?: string;
 	/** Project root (absolute, no trailing slash). */
@@ -572,7 +577,7 @@ export function tagsOf(c: SimpleCommand, env: Env): Set<Tag> {
 		if (c.program !== "rsync" || c.args.some((a) => /^[\w.-]*@?[\w.-]+:/.test(a) || /^rsync:\/\//.test(a))) tags.add("net");
 	}
 	if (c.program === "git") {
-		if (GIT_NET.has(sub)) tags.add("net");
+		if (GIT_NET.has(sub) || sub === "send-email") tags.add("net");
 		if (sub === "push") tags.add("push");
 		if (sub === "reset" && flags.includes("--hard")) tags.add("destructive");
 		if (sub === "clean" && flags.some((f) => /^-[a-zA-Z]*f/.test(f) || f === "--force")) tags.add("destructive");
@@ -941,12 +946,109 @@ export function onlySetsDir(c: SimpleCommand): boolean {
 
 export const REMOTE_COPY = new Set(["scp", "sftp", "rsync"]);
 
+const gitChanges = new Set(["commit-tree", "fast-import", "update-ref", "merge", "pull", "rebase", "cherry-pick", "revert", "am", "send-email"]);
+let gitBuiltins: Set<string> | undefined;
+
+function forgePublication(args: string[]): boolean {
+	const [group, verb] = args.filter((arg, i) => !arg.startsWith("-") && !["-R", "--repo"].includes(args[i - 1]));
+	if (group === "pr") return verb === "create";
+	if (group === "repo") return verb === "sync";
+	if (group === "release") return verb === "create" || verb === "upload";
+	if (group !== "api") return false;
+
+	for (let i = 0; i < args.length; i++) {
+		const a = args[i];
+		if (a === "graphql" || /^--header(?:=|$)/.test(a)) return true;
+		if (/^--(?:field|raw-field|input)(?:=|$)/.test(a)) return true;
+		if (a === "--method" && args[i + 1] !== "GET") return true;
+		if (a.startsWith("--method=") && a !== "--method=GET") return true;
+		if (/^-[^-]/.test(a)) {
+			// Boolean short options can precede a value option in the same word.
+			const option = a.slice(1).replace(/^i+/, "");
+			if (["H", "f", "F"].includes(option[0])) return true;
+			if (option[0] === "X" && (option.slice(1) || args[i + 1]) !== "GET") return true;
+		}
+	}
+	return false;
+}
+
+export function gitReviewKind(c: SimpleCommand): "commit" | "push" | "other" | undefined {
+	if (c.program === "gh") return forgePublication(c.args) ? "other" : undefined;
+	if (c.program !== "git") return undefined;
+	const [sub, verb] = afterGlobal(c).args;
+	if (sub === "commit" || sub === "push") return sub;
+	if (!sub || (sub === "--version" && c.args.length === 1)) return undefined;
+	if (ambiguousSubcommand(c) || gitChanges.has(sub) ||
+		(sub === "stash" && !["list", "show"].includes(verb))) return "other";
+	// An unrecognised subcommand can expand to any configured alias.
+	gitBuiltins ??= new Set((spawnSync("git", ["-c", "core.fsmonitor=false", "--list-cmds=builtins"], { encoding: "utf8" }).stdout ?? "").trim().split("\n"));
+	return gitBuiltins.has(sub) ? undefined : "other";
+}
+
+const configReadModifiers = new Set([
+	"--local", "--global", "--system", "--worktree", "--includes", "--no-includes", "--null", "-z", "--name-only",
+	"--fixed-value", "--bool", "--int", "--bool-or-int", "--bool-or-str", "--path", "--expiry-date",
+]);
+
+function configReads(args: string[]): boolean {
+	let read = false;
+	let show = false;
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i];
+		if (arg === "--" || !arg.startsWith("-")) {
+			// Config stops parsing options at the key. A second operand sets its value.
+			const operands = arg === "--" ? args.slice(i + 1) : args.slice(i);
+			return read || (show && operands.length === 1 && operands[0].includes("."));
+		}
+		if (["--get", "--list", "--get-regexp"].includes(arg)) read = true;
+		else if (["--show-origin", "--show-scope", "--show-names"].includes(arg)) show = true;
+		else if (["-f", "--file", "--blob", "--type", "--default"].includes(arg)) i++;
+		else if (!configReadModifiers.has(arg) && !/^(?:--(?:file|blob|type|default)=|-f.)/.test(arg)) return false;
+	}
+	return read || show;
+}
+
+const applyModifiers = new Set([
+	"index", "cached", "reverse", "ignore-whitespace", "ignore-space-change", "unidiff-zero", "recount", "summary",
+	"verbose", "quiet", "allow-empty", "binary", "allow-binary-replacement", "add", "intent-to-add", "unsafe-paths",
+	"3way", "ours", "theirs", "union", "reject", "allow-overlap", "inaccurate-eof",
+]);
+
+function applyOnlyChecks(args: string[]): boolean {
+	const modes = new Set<string>();
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i];
+		if (arg === "--") break;
+		if (!arg.startsWith("-") || arg === "-") continue;
+		if (["-C", "-p", "--include", "--exclude", "--directory", "--whitespace"].includes(arg)) {
+			i++;
+			continue;
+		}
+		if (/^(?:-[Cp]\d+$|-[3NqRvz]+$|--(?:include|exclude|directory|whitespace)=)/.test(arg)) continue;
+		const flag = arg.replace(/^--(?:no-)?/, "");
+		if (["check", "stat", "numstat"].includes(flag)) {
+			if (arg.startsWith("--no-")) modes.delete(flag);
+			else modes.add(flag);
+		} else if (!applyModifiers.has(flag)) return false;
+	}
+	return modes.size > 0;
+}
+
+/** A config edit or applied patch can write files not named by the command. */
+function unverifiedGitWrite(c: SimpleCommand): boolean {
+	if (c.program !== "git") return false;
+	const [sub, ...args] = afterGlobal(c).args;
+	return sub === "am" || (sub === "config" && !configReads(args)) || (sub === "apply" && !applyOnlyChecks(args));
+}
+
 /**
  * Why no saved rule may cover the command, or undefined when one may. Remote commands are arbitrary code
  * elsewhere; remote copies read or write paths on another machine that no local path glob can confine.
  */
 export function onceOnly(c: SimpleCommand, tags: Set<Tag>): string | undefined {
 	if (tags.has("runs-written")) return "runs a file the agent wrote to a scratch dir";
+	if (unverifiedGitWrite(c)) return "the git write destination is unverified";
+	if (gitReviewKind(c)) return "each git diff needs review";
 	if (tags.has("remote-exec")) return "runs a command on another machine";
 	if (REMOTE_COPY.has(c.program) && tags.has("net")) return "copies files to or from another machine";
 	return undefined;

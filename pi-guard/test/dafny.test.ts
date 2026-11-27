@@ -76,7 +76,7 @@ test("hand cases: matches() and Rules.Matches agree", () => {
 	const push = rule("git push *");
 	for (const [cmd, want] of [
 		["git push origin +main", false],
-		["git push origin main", true],
+		["git push origin main", false],
 	] as const) {
 		const s = bash(cmd);
 		expect([cmd, matches(push, s, env), M.matches(push, features(s, env))]).toEqual([cmd, want, want]);
@@ -398,7 +398,7 @@ const decisionAgrees =
 		const prep = prepare(call, deps);
 		const { parsed, subjects } = prep;
 		const unresolved = prep.unresolved !== undefined;
-		const own = callEnv(parsed, env);
+		const own = callEnv(parsed, monitor.fileTrustEnv(env));
 		const hardDenied = unresolved
 			? false
 			: parsed

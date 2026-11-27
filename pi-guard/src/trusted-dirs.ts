@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { isCodeBearingPath } from "./code-bearing.ts";
-import { type Env, offLimitsRoot, physical, within } from "./effects.ts";
+import { type Env, inProject, isSecretPath, offLimitsRoot, physical, within } from "./effects.ts";
 
 export interface TrustedDir {
 	path: string;
@@ -26,10 +26,15 @@ export function folderTrustRefusal(env: Env): string | undefined {
 
 function forbidden(spelled: string, real: string, env: Env): boolean {
 	if (offLimitsRoot(real, env) || [spelled, real].some((p) => p.split("/").some((part) => part.startsWith(".")))) return true;
+	return overlapsProtectedDir(spelled, real, env);
+}
+
+function overlapsProtectedDir(spelled: string, real: string, env: Env): boolean {
 	const dirs = [...protectedDirs.map((d) => path.join(env.home, d)), ...(env.pathDirs ?? [])];
 	if (env.gnupgHome) dirs.push(path.isAbsolute(env.gnupgHome) ? env.gnupgHome : `${env.root}/${env.gnupgHome}`);
 	if (env.xdgConfigHome && path.isAbsolute(env.xdgConfigHome)) dirs.push(`${env.xdgConfigHome}/autostart`);
-	return dirs.some((d) => {
+	return dirs.some((entry) => {
+		const d = path.isAbsolute(entry) ? entry : path.resolve(env.root, entry);
 		const target = physical(d);
 		return within(spelled, d) || within(d, spelled) || (target !== null && (within(real, target) || within(target, real)));
 	});
@@ -57,9 +62,39 @@ const unsafeDisplay = (p: string) => /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2
 export function trustedFile(p: string, dir: TrustedDir, env: Env): boolean {
 	if (trustedDir(dir.path, env)?.path !== dir.path) return false;
 	const real = physical(p);
-	if (real === null || isCodeBearingPath(p) || isCodeBearingPath(real) || real === dir.path || !within(real, dir.path) || forbidden(p, real, env)) return false;
+	if (real === null || real === dir.path || !within(real, dir.path) || forbidden(p, real, env)) return false;
+	return !fileReview(p, real) && !isCodeBearingPath(p, env, real);
+}
+
+interface FileReview {
+	why: string;
+	by: "human" | "jev";
+}
+
+function fileReview(p: string, real: string): FileReview | undefined {
+	if (isSecretPath(p.toLowerCase()) || isSecretPath(real.toLowerCase())) return { why: "secret-like file", by: "human" };
 	const st = fs.lstatSync(real, { throwIfNoEntry: false });
-	return !st || (st.isFile() && st.nlink === 1);
+	if (st && (!st.isFile() || st.nlink !== 1)) return { why: "not a single regular file", by: "human" };
+	return undefined;
+}
+
+/** Why this project file still needs individual review, including when a saved allow matches its name. */
+export function projectFileReview(p: string, env: Env): FileReview | undefined {
+	const real = physical(p);
+	const code = isCodeBearingPath(p, env, real) ? { why: "code-bearing project file", by: "jev" as const } : undefined;
+	if (!inProject(p, env)) return code;
+	if (real === null) return { why: "unresolved path", by: "human" };
+	const home = physical(env.home) ?? env.home;
+	const contained = [env.root, ...(env.roots ?? [])].some((root) => {
+		const dir = physical(root);
+		return dir !== null && !within(home, dir) && real !== dir && within(real, dir);
+	});
+	if (!contained) return { why: "file outside the project", by: "human" };
+	if (overlapsProtectedDir(p, real, env)) return { why: "protected directory", by: "human" };
+	const review = fileReview(p, real);
+	if (review || code) return review ?? code;
+	if (env.fileTrustDisabled) return { why: "the session read secret or third-party content", by: "jev" };
+	return undefined;
 }
 
 const key = (dir: TrustedDir) => createHash("sha256").update(dir.path).digest("hex");

@@ -190,9 +190,7 @@ group("holes the Z3 oracle found (test/z3.test.ts)", () => {
 		for (const cmd of ["rm --recur -f /", "rm -r9 /", "chmod --rec 777 /", "git push --force-w origin main", "git push -4f origin main"]) expect([cmd, hd(cmd)]).toEqual([cmd, expect.any(String)]);
 		expect(hd("rm -f /tmp/x")).toBeUndefined();
 		const rm = checkS3(rule("rm *", {}), env).rule as Rule;
-		const push = checkS3(rule("git push *", {}), env).rule as Rule;
 		expect([m(rm, "rm --recur x"), m(rm, "rm -r9 x"), m(rm, "rm -f x")]).toEqual([false, false, true]);
-		expect([m(push, "git push --force-w origin dev"), m(push, "git push --no-v origin dev"), m(push, "git push origin dev")]).toEqual([false, false, true]);
 	});
 
 	test("S3 narrows chgrp, and reads an allow list the way getopt does (found by the Dafny proof)", () => {
@@ -202,9 +200,9 @@ group("holes the Z3 oracle found (test/z3.test.ts)", () => {
 		expect([m(rm, "rm -rf x"), m(rm, "rm -f x")]).toEqual([false, true]);
 	});
 
-	test("a saved git push rule never covers a + (force) or : (delete) refspec", () => {
+	test("a saved git push approval cannot skip diff review, including for force and delete refspecs", () => {
 		const push = checkS3(rule("git push *", {}), env).rule as Rule;
-		expect([m(push, "git push origin +feature"), m(push, "git push origin :old"), m(push, "git --git-dir x push origin +HEAD:f"), m(push, "git push origin feature")]).toEqual([false, false, false, true]);
+		expect([m(push, "git push origin +feature"), m(push, "git push origin :old"), m(push, "git --git-dir x push origin +HEAD:f"), m(push, "git push origin feature")]).toEqual([false, false, false, false]);
 		expect(m({ effect: "deny", tool: "bash", program: "git", argv: ["push"] }, "git push origin +feature")).toBe(true);
 	});
 
@@ -225,10 +223,10 @@ group("holes the Z3 oracle found (test/z3.test.ts)", () => {
 	});
 
 	test("a bash deny rule applies in every directory, so it conflicts with an allow elsewhere", () => {
-		const allow: Rule = { effect: "allow", tool: "bash", program: "git", argv: ["push"], extraArgs: true, net: true, pathGlob: "/q/**" };
-		const deny: Rule = { effect: "deny", tool: "bash", program: "git", argv: ["push"], pathGlob: `${ROOT}/**` };
-		expect(m(allow, "cd /q && git push")).toBe(true);
-		expect(m(deny, "cd /q && git push")).toBe(true);
+		const allow: Rule = { effect: "allow", tool: "bash", program: "git", argv: ["fetch"], extraArgs: true, net: true, pathGlob: "/q/**" };
+		const deny: Rule = { effect: "deny", tool: "bash", program: "git", argv: ["fetch"], pathGlob: `${ROOT}/**` };
+		expect(m(allow, "cd /q && git fetch")).toBe(true);
+		expect(m(deny, "cd /q && git fetch")).toBe(true);
 		expect(conflicts([allow, deny])).toHaveLength(1);
 	});
 
