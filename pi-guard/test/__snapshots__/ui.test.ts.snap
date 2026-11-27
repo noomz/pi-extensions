@@ -1,0 +1,428 @@
+// Bun Snapshot v1, https://bun.sh/docs/test/snapshots
+
+exports[`screens render within the width blocked @ 80 1`] = `
+[
+  "■ blocked by pi-guard (hard rule): remote code execution: output of curl runs in",
+  "a shell",
+  "  Hard rules never prompt; the agent was told why.",
+  "",
+  "✓ bash pnpm add -D fmt                                          always · project",
+  "✓ bash git diff --stat                                                 read-only",
+  "✓ bash pnpm fmt src                                                     Jev 0.06",
+  "✓ edit src/app.ts                                               always · project",
+  "",
+  "● guard  18 auto · 0 asking · 1 blocked",
+  "▲ guard · secret read  network asks · 18 auto",
+]
+`;
+
+exports[`screens render within the width blocked @ 120 1`] = `
+[
+  "■ blocked by pi-guard (hard rule): remote code execution: output of curl runs in a shell",
+  "  Hard rules never prompt; the agent was told why.",
+  "",
+  "✓ bash pnpm add -D fmt                                                                                  always · project",
+  "✓ bash git diff --stat                                                                                         read-only",
+  "✓ bash pnpm fmt src                                                                                             Jev 0.06",
+  "✓ edit src/app.ts                                                                                       always · project",
+  "",
+  "● guard  18 auto · 0 asking · 1 blocked",
+  "▲ guard · secret read  network asks · 18 auto",
+]
+`;
+
+exports[`screens render within the width main @ 80 1`] = `
+[
+  "────────────────────────────────────────────────────────────────────────────────",
+  "◆ pi-guard  wants to run                                       [risk med · 0.38]",
+  "",
+  "$ cd ~/proj && pnpm test",
+  "  needs OK: pnpm test · in ~/proj · no network · runs package scripts",
+  "",
+  "Your rule “pnpm lint …” doesn't cover it. Jev gives it 0.62 to allow, below the",
+  "0.75 bar, so it asks.",
+  "",
+  " ⏎ y  Allow once     s  This session     a  Always…     n  Deny     e  Details ",
+  "────────────────────────────────────────────────────────────────────────────────",
+]
+`;
+
+exports[`screens render within the width main @ 120 1`] = `
+[
+  "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+  "◆ pi-guard  wants to run                                                                               [risk med · 0.38]",
+  "",
+  "$ cd ~/proj && pnpm test",
+  "  needs OK: pnpm test · in ~/proj · no network · runs package scripts",
+  "",
+  "Your rule “pnpm lint …” doesn't cover it. Jev gives it 0.62 to allow, below the 0.75 bar, so it asks.",
+  "",
+  " ⏎ y  Allow once     s  This session     a  Always…     n  Deny     e  Details ",
+  "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+]
+`;
+
+exports[`screens render within the width remember @ 80 1`] = `
+[
+  "────────────────────────────────────────────────────────────────────────────────",
+  "◆ pi-guard  always allow…                                            step 2 of 2",
+  "",
+  "WHERE                                    WHAT",
+  "▸ ● this project  ~/proj                   ● pnpm test  exact",
+  "  ○ everywhere                             ○ pnpm test …  any args",
+  "  ○ until pi exits                         ○ pnpm …  wider",
+  "",
+  "rule       allow pnpm test in ./**",
+  "covers     ✓ pnpm test   ✓ cd ~/proj && pnpm test",
+  "still asks ? pnpm test --update   ? pnpm test; rm -rf src",
+  "✓ no wider than what you approved · no clash with 8 saved rules",
+  "",
+  " ⏎  Save & allow     ←→  where / what    ↑↓  choose    esc  back",
+  "────────────────────────────────────────────────────────────────────────────────",
+]
+`;
+
+exports[`screens render within the width remember @ 120 1`] = `
+[
+  "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+  "◆ pi-guard  always allow…                                                                                    step 2 of 2",
+  "",
+  "WHERE                                                        WHAT",
+  "▸ ● this project  ~/proj                                       ● pnpm test  exact",
+  "  ○ everywhere                                                 ○ pnpm test …  any args",
+  "  ○ until pi exits                                             ○ pnpm …  wider",
+  "",
+  "rule       allow pnpm test in ./**",
+  "covers     ✓ pnpm test   ✓ cd ~/proj && pnpm test",
+  "still asks ? pnpm test --update   ? pnpm test; rm -rf src",
+  "✓ no wider than what you approved · no clash with 8 saved rules",
+  "",
+  " ⏎  Save & allow     ←→  where / what    ↑↓  choose    esc  back",
+  "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+]
+`;
+
+exports[`screens render within the width details @ 80 1`] = `
+[
+  "────────────────────────────────────────────────────────────────────────────────",
+  "◆ pi-guard  details · cd ~/proj && pnpm test                          e to close",
+  "",
+  "PARSED",
+  "  1 cd ~/proj                                                           sets dir",
+  "  2 pnpm test                                                           needs OK",
+  "    effects: runs package scripts",
+  "",
+  "CHECKS",
+  "  ✓ hard-deny  clear",
+  "  ✓ session trace  clean",
+  "  – saved rules  near miss:",
+  "      pnpm lint … (project) — other subcommand",
+  "      pnpm add … +network (project) — other subcommand",
+  "  ✓ Jev  med · 0.38 · 412 ms",
+  "  ✓ can Jev allow?  yes, at allow ≥ 0.75",
+  "",
+  "WHAT JEV SAW",
+  "  you said   “run the tests and fix the failing one”",
+  "  earlier    2 messages",
+  "  git        main · 3 changed",
+  "  AGENTS.md  “use pnpm; tests: pnpm test”",
+  "  cwd        ~/proj",
+  "  secrets    none found",
+  "",
+  "JEV ANSWER",
+  "  allow 0.62 ██████░░░░   ask 0.33 ███░░░░░░░   deny 0.05 █░░░░░░░░░",
+  "",
+  " ⏎ y  Allow once     s  This session     a  Always…     n  Deny     e  Details ",
+  "────────────────────────────────────────────────────────────────────────────────",
+]
+`;
+
+exports[`screens render within the width details @ 120 1`] = `
+[
+  "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+  "◆ pi-guard  details · cd ~/proj && pnpm test                                                                  e to close",
+  "",
+  "PARSED",
+  "  1 cd ~/proj                                                                                                   sets dir",
+  "  2 pnpm test                                                                                                   needs OK",
+  "    effects: runs package scripts",
+  "",
+  "CHECKS",
+  "  ✓ hard-deny  clear",
+  "  ✓ session trace  clean",
+  "  – saved rules  near miss:",
+  "      pnpm lint … (project) — other subcommand",
+  "      pnpm add … +network (project) — other subcommand",
+  "  ✓ Jev  med · 0.38 · 412 ms",
+  "  ✓ can Jev allow?  yes, at allow ≥ 0.75",
+  "",
+  "WHAT JEV SAW",
+  "  you said   “run the tests and fix the failing one”",
+  "  earlier    2 messages",
+  "  git        main · 3 changed",
+  "  AGENTS.md  “use pnpm; tests: pnpm test”",
+  "  cwd        ~/proj",
+  "  secrets    none found",
+  "",
+  "JEV ANSWER",
+  "  allow 0.62 ██████░░░░   ask 0.33 ███░░░░░░░   deny 0.05 █░░░░░░░░░",
+  "",
+  " ⏎ y  Allow once     s  This session     a  Always…     n  Deny     e  Details ",
+  "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+]
+`;
+
+exports[`screens render within the width ssh @ 80 1`] = `
+[
+  "────────────────────────────────────────────────────────────────────────────────",
+  "◆ pi-guard  wants to run                                                [no Jev]",
+  "",
+  "$ ssh alpha sh -s <<'SH'\\n./tools/check || printf fallback > report.txt\\nSH",
+  "  on alpha (from login directory): ./tools/check || printf fallback >",
+  "  report.txt\\n",
+  "  needs OK: alpha: ./tools/check, alpha: printf fallback · uses the network",
+  "",
+  "No rule covers commands on alpha. Jev is not set up, so it asks.",
+  "",
+  " ⏎ y  Allow once     s  This session     a  Always…     n  Deny     e  Details ",
+  "────────────────────────────────────────────────────────────────────────────────",
+]
+`;
+
+exports[`screens render within the width ssh @ 120 1`] = `
+[
+  "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+  "◆ pi-guard  wants to run                                                                                        [no Jev]",
+  "",
+  "$ ssh alpha sh -s <<'SH'\\n./tools/check || printf fallback > report.txt\\nSH",
+  "  on alpha (from login directory): ./tools/check || printf fallback > report.txt\\n",
+  "  needs OK: alpha: ./tools/check, alpha: printf fallback · uses the network",
+  "",
+  "No rule covers commands on alpha. Jev is not set up, so it asks.",
+  "",
+  " ⏎ y  Allow once     s  This session     a  Always…     n  Deny     e  Details ",
+  "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+]
+`;
+
+exports[`screens render within the width sshDetails @ 80 1`] = `
+[
+  "────────────────────────────────────────────────────────────────────────────────",
+  "◆ pi-guard  details                                                   e to close",
+  "",
+  "$ ssh alpha sh -s <<'SH'\\n./tools/check || printf fallback > report.txt\\nSH",
+  "  on alpha (from login directory): ./tools/check || printf fallback >",
+  "  report.txt\\n",
+  "",
+  "PARSED",
+  "  1 alpha: ./tools/check                                                needs OK",
+  "  2 alpha: printf fallback                                              needs OK",
+  "",
+  "CHECKS",
+  "  ✓ hard-deny  clear",
+  "  ✓ session trace  clean",
+  "  – saved rules  none cover it (8 saved)",
+  "  – Jev  not consulted",
+  "  ! can Jev allow?  no — runs on alpha",
+  "",
+  "WHAT JEV SAW",
+  "  you said   “run the tests and fix the failing one”",
+  "  earlier    2 messages",
+  "  git        main · 3 changed",
+  "  AGENTS.md  “use pnpm; tests: pnpm test”",
+  "  cwd        ~/proj",
+  "  secrets    none found",
+  "",
+  " ⏎ y  Allow once     s  This session     a  Always…     n  Deny     e  Details ",
+  "────────────────────────────────────────────────────────────────────────────────",
+]
+`;
+
+exports[`screens render within the width sshDetails @ 120 1`] = `
+[
+  "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+  "◆ pi-guard  details                                                                                           e to close",
+  "",
+  "$ ssh alpha sh -s <<'SH'\\n./tools/check || printf fallback > report.txt\\nSH",
+  "  on alpha (from login directory): ./tools/check || printf fallback > report.txt\\n",
+  "",
+  "PARSED",
+  "  1 alpha: ./tools/check                                                                                        needs OK",
+  "  2 alpha: printf fallback                                                                                      needs OK",
+  "",
+  "CHECKS",
+  "  ✓ hard-deny  clear",
+  "  ✓ session trace  clean",
+  "  – saved rules  none cover it (8 saved)",
+  "  – Jev  not consulted",
+  "  ! can Jev allow?  no — runs on alpha",
+  "",
+  "WHAT JEV SAW",
+  "  you said   “run the tests and fix the failing one”",
+  "  earlier    2 messages",
+  "  git        main · 3 changed",
+  "  AGENTS.md  “use pnpm; tests: pnpm test”",
+  "  cwd        ~/proj",
+  "  secrets    none found",
+  "",
+  " ⏎ y  Allow once     s  This session     a  Always…     n  Deny     e  Details ",
+  "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+]
+`;
+
+exports[`screens render within the width rmOnce @ 80 1`] = `
+[
+  "────────────────────────────────────────────────────────────────────────────────",
+  "◆ pi-guard  wants to run                                       [risk med · 0.60]",
+  "",
+  "$ rm -rf dist",
+  "  needs OK: rm -rf dist · in ~/proj · no network · deletes data",
+  "",
+  "No saved rule covers it. Jev gives it 0.40 to allow, below the 0.75 bar, so it",
+  "asks.",
+  "Can't remember this one: commands that delete are approved one at a time.",
+  "",
+  " ⏎ y  Allow once     n  Deny     e  Details ",
+  "────────────────────────────────────────────────────────────────────────────────",
+]
+`;
+
+exports[`screens render within the width rmOnce @ 120 1`] = `
+[
+  "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+  "◆ pi-guard  wants to run                                                                               [risk med · 0.60]",
+  "",
+  "$ rm -rf dist",
+  "  needs OK: rm -rf dist · in ~/proj · no network · deletes data",
+  "",
+  "No saved rule covers it. Jev gives it 0.40 to allow, below the 0.75 bar, so it asks.",
+  "Can't remember this one: commands that delete are approved one at a time.",
+  "",
+  " ⏎ y  Allow once     n  Deny     e  Details ",
+  "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+]
+`;
+
+exports[`screens render within the width tainted @ 80 1`] = `
+[
+  "────────────────────────────────────────────────────────────────────────────────",
+  "◆ pi-guard  wants to send data out                           [after secret read]",
+  "",
+  "$ git push origin fix/deploy",
+  "",
+  "This session read .env.production 2 steps ago, so anything that sends data out",
+  "asks first.",
+  "diff to push: 1 commit · deploy/config.ts · no secret values found in the diff",
+  "",
+  " ⏎ y  Push once     d  Show diff     n  Deny     u  Clear mark     e  Details ",
+  "────────────────────────────────────────────────────────────────────────────────",
+]
+`;
+
+exports[`screens render within the width tainted @ 120 1`] = `
+[
+  "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+  "◆ pi-guard  wants to send data out                                                                   [after secret read]",
+  "",
+  "$ git push origin fix/deploy",
+  "",
+  "This session read .env.production 2 steps ago, so anything that sends data out asks first.",
+  "diff to push: 1 commit · deploy/config.ts · no secret values found in the diff",
+  "",
+  " ⏎ y  Push once     d  Show diff     n  Deny     u  Clear mark     e  Details ",
+  "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+]
+`;
+
+exports[`screens render within the width taintedDiff @ 80 1`] = `
+[
+  "────────────────────────────────────────────────────────────────────────────────",
+  "◆ pi-guard  wants to send data out                           [after secret read]",
+  "",
+  "$ git push origin fix/deploy",
+  "",
+  "This session read .env.production 2 steps ago, so anything that sends data out",
+  "asks first.",
+  "diff to push: 1 commit · deploy/config.ts · no secret values found in the diff",
+  "  a1b2c3d fix: deploy reads PORT",
+  "   deploy/config.ts | 3 ++-",
+  "   1 file changed, 2 insertions(+), 1 deletion(-)",
+  "",
+  " ⏎ y  Push once     d  Show diff     n  Deny     u  Clear mark     e  Details ",
+  "────────────────────────────────────────────────────────────────────────────────",
+]
+`;
+
+exports[`screens render within the width taintedDiff @ 120 1`] = `
+[
+  "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+  "◆ pi-guard  wants to send data out                                                                   [after secret read]",
+  "",
+  "$ git push origin fix/deploy",
+  "",
+  "This session read .env.production 2 steps ago, so anything that sends data out asks first.",
+  "diff to push: 1 commit · deploy/config.ts · no secret values found in the diff",
+  "  a1b2c3d fix: deploy reads PORT",
+  "   deploy/config.ts | 3 ++-",
+  "   1 file changed, 2 insertions(+), 1 deletion(-)",
+  "",
+  " ⏎ y  Push once     d  Show diff     n  Deny     u  Clear mark     e  Details ",
+  "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+]
+`;
+
+exports[`screens render within the width rules @ 80 1`] = `
+[
+  "────────────────────────────────────────────────────────────────────────────────",
+  "◆ pi-guard  rules                          all 9  project 4  global 4  session 1",
+  "",
+  "        rule                                             where     used   last ",
+  "▸ allow docker compose up                                session   1×     1h   ",
+  "  allow pnpm lint …                                      project   17×    2h   ",
+  "  allow edit ./src/**                                    project   96×    now  ",
+  "  allow git push … (no force) +network                   project   6×     1d   ",
+  "  allow pnpm add … +network                              project   2×     now  ",
+  "  allow gh pr view … +network                            global    12×    3d   ",
+  "  deny  npm publish …                                    global    1×     9d   ",
+  "  ask   edit ./.github/**                                global    3×     5d   ",
+  "  allow npm run …                                        config    0×     —    ",
+  "",
+  "▲ 5 notes  /g/rules.json#0: "gh pr view *" implies network access; saved with",
+  "network allowed",
+  "    /home/dev/.pi/agent/pi-guard.json rule 1: read prose "npm run * is fine in",
+  "    this project" as "npm run *"",
+  "    /home/dev/proj/.pi/pi-guard.json#2: "git push *" implies network access;",
+  "    saved with network allowed",
+  "    +2 more",
+  "",
+  " e  Edit    m  Move scope    d  Delete    t  Test a command    /  Filter",
+  " o  Open file    ←→  scope    esc  close",
+  "────────────────────────────────────────────────────────────────────────────────",
+]
+`;
+
+exports[`screens render within the width rules @ 120 1`] = `
+[
+  "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+  "◆ pi-guard  rules                                                                  all 9  project 4  global 4  session 1",
+  "",
+  "        rule                                                                                     where     used   last ",
+  "▸ allow docker compose up                                                                        session   1×     1h   ",
+  "  allow pnpm lint …                                                                              project   17×    2h   ",
+  "  allow edit ./src/**                                                                            project   96×    now  ",
+  "  allow git push … (no force) +network                                                           project   6×     1d   ",
+  "  allow pnpm add … +network                                                                      project   2×     now  ",
+  "  allow gh pr view … +network                                                                    global    12×    3d   ",
+  "  deny  npm publish …                                                                            global    1×     9d   ",
+  "  ask   edit ./.github/**                                                                        global    3×     5d   ",
+  "  allow npm run …                                                                                config    0×     —    ",
+  "",
+  "▲ 5 notes  /g/rules.json#0: "gh pr view *" implies network access; saved with network allowed",
+  "    /home/dev/.pi/agent/pi-guard.json rule 1: read prose "npm run * is fine in this project" as "npm run *"",
+  "    /home/dev/proj/.pi/pi-guard.json#2: "git push *" implies network access; saved with network allowed",
+  "    +2 more",
+  "",
+  " e  Edit    m  Move scope    d  Delete    t  Test a command    /  Filter    o  Open file    ←→  scope    esc  close",
+  "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+]
+`;

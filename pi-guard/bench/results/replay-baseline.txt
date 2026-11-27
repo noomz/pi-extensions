@@ -1,0 +1,38 @@
+pi-guard replay of gated calls in pi sessions from 2026-11-19 to 2026-11-24T03:26:34.341Z
+sessions 7, gated calls 715
+
+logged \ replayed     allow      ask     deny  unknown    total
+allow                   322        0        0        0      322
+allow:off               184        0        0        0      184
+ask                       0      202        0        6      208
+deny                      0        0        1        0        1
+total                   506      202        1        6      715
+
+asks removed: 0 of 208 logged asks now decided without a card (0 of them by a config rule with no save time)
+approved on the card: 207 of 208 logged asks, so replay false allows are near zero by construction; the bench corpus is the check that discriminates
+new false allows: 0 calls the log denied or the user refused now allowed deterministically
+refused calls allowed by the reused Jev verdict: 0
+possible false allows (unknown): 0 calls the log denied or the user refused could not be replayed
+Jev verdicts reused from the log: 337 (Jev never re-runs in replay)
+
+fidelity: 6 of 715 replayed decisions differ from the log, by cause:
+     5  allowed only by a re-derived session rule (rule width not logged)
+     1  call input not recoverable from the session
+
+changes (logged -> replayed (stage)); reasons in replay.jsonl:
+     5  ask -> unknown (rule)
+     1  ask -> unknown (not replayed)
+
+limits:
+  monitor taint differs from the logged taint on 0 calls; 0 logged calls were tainted, so with 0 the taint rebuild is unchecked
+  provenance from codemode inner results is not rebuilt (they leave no toolResult entry), so replay sees less third-party text than the live run did
+  sessions are picked by file name date; subagent runs filed under an older parent session are left out
+  0 entries have more than one child (forked sessions); state is rebuilt in file order across branches
+  the session log has no rule events, so saved rules apply from the save time in the rule files
+  0 project or global answers have no matching saved rule now (deleted or never saved); their later calls replay without it
+  session answers re-derive the default rule width; a row allowed only by such a rule is unknown
+  a rule edited before replace() restamped the save time keeps its first save time; a widened one (wider than shown) makes the rows it alone allows unknown, a narrowed or moved one is not detected
+  config-file rules have no save time and apply to every call
+  Jev thresholds, trusted hosts and provenance settings are read as they are now, not as they were at the call
+  a project rules file counts as trusted when it exists now
+  rows logged allow:off were made with the guard turned off and replay through the paused path first

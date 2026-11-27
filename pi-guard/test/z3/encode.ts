@@ -1,0 +1,333 @@
+/**
+ * SMT-LIB2 encoding of matches() (src/rules.ts) for the Z3 oracle in
+ * test/z3.test.ts. Design and bounds: src/rules-z3.md.
+ *
+ * A call is abstracted to the features matches() reads. Facts that come from
+ * the effect table (net, privileged, onceOnly, protected writes, remote
+ * read-only, dynamic, ambiguous subcommand) are free booleans, so a check
+ * holds for every combination of them, including ones no parsed command has.
+ * Remote read-only is constrained only by what remoteReadonly() guarantees.
+ */
+import { ambiguousSubcommand, flagsOf, pathArgs, positional, READONLY_SHAPE, readTargets, tagsOf, writeTargets, type Env } from "../../src/effects.ts";
+import { gateOf } from "../../src/gate.ts";
+import { protectedWrite } from "../../src/harddeny.ts";
+import { projectFileReview } from "../../src/trusted-dirs.ts";
+import { DYN } from "../../src/parse.ts";
+import { REMOTE_ENV, remoteReadonly } from "../../src/remote.ts";
+import type { Rule, Subject } from "../../src/rules.ts";
+
+export interface Bounds {
+	/** Positional args the call may have. */
+	pos: number;
+	flags: number;
+	touched: number;
+}
+
+/** A concrete call reduced to the encoded features. */
+export interface Features {
+	tool: "bash" | "edit" | "write";
+	host?: string;
+	program: string;
+	pos: string[];
+	flags: string[];
+	cwd: string | null;
+	touched: (string | null)[];
+	dynamic: boolean;
+	ambiguous: boolean;
+	net: boolean;
+	privileged: boolean;
+	onceOnly: boolean;
+	protW: boolean;
+	remoteRO: boolean;
+	path: string;
+	pathProt: boolean;
+}
+
+const TOOL = { bash: 0, edit: 1, write: 2 } as const;
+export const BOOL_VARS = ["dynamic", "ambiguous", "net", "privileged", "onceOnly", "protW", "remoteRO", "pathProt"] as const;
+
+/** SMT-LIB string literal: quotes doubled, the backslash and everything outside printable ASCII as \u{..}. */
+export function lit(s: string): string {
+	let out = "";
+	for (const ch of s) {
+		const code = ch.codePointAt(0) as number;
+		if (ch === '"') out += '""';
+		else if (code < 0x20 || code > 0x7e || ch === "\\") out += "\\u{" + code.toString(16) + "}";
+		else out += ch;
+	}
+	return '"' + out + '"';
+}
+
+const and = (xs: string[]) => (xs.length === 0 ? "true" : xs.length === 1 ? xs[0] : "(and " + xs.join(" ") + ")");
+const or = (xs: string[]) => (xs.length === 0 ? "false" : xs.length === 1 ? xs[0] : "(or " + xs.join(" ") + ")");
+const range = (n: number) => Array.from({ length: n }, (_, i) => i);
+
+const NOT_SLASH = '(re.inter re.allchar (re.comp (str.to_re "/")))';
+
+/** globRe() semantics: a star or ? stays inside one segment, a double star crosses segments, a trailing slash plus double star also matches the directory. */
+export function globRegex(glob: string): string {
+	const parts: string[] = [];
+	let buf = "";
+	const flush = () => {
+		if (buf) parts.push("(str.to_re " + lit(buf) + ")");
+		buf = "";
+	};
+	for (let i = 0; i < glob.length; i++) {
+		const ch = glob[i];
+		if (ch === "*" && glob[i + 1] === "*") {
+			if (glob[i + 2] === undefined && buf.endsWith("/")) {
+				buf = buf.slice(0, -1);
+				flush();
+				parts.push('(re.opt (re.++ (str.to_re "/") (re.* re.allchar)))');
+			} else {
+				flush();
+				parts.push("(re.* re.allchar)");
+			}
+			i++;
+		} else if (ch === "*") {
+			flush();
+			parts.push("(re.* " + NOT_SLASH + ")");
+		} else if (ch === "?") {
+			flush();
+			parts.push(NOT_SLASH);
+		} else buf += ch;
+	}
+	flush();
+	if (parts.length === 0) return '(str.to_re "")';
+	return parts.length === 1 ? parts[0] : "(re.++ " + parts.join(" ") + ")";
+}
+
+const LONG = /^--[^-=]/;
+const SHORT = /^-[a-zA-Z0-9]$/;
+
+/** flagHits() restated: a long option is hit by a prefix of three or more characters, a short one by a cluster holding its letter. */
+function hitsRef(v: string, d: string): boolean {
+	if (LONG.test(d)) return v.length > 2 && v.startsWith("--") && d.startsWith(v);
+	if (SHORT.test(d)) return v.length > 1 && v[0] === "-" && v[1] !== "-" && v.includes(d[1]);
+	return false;
+}
+
+/**
+ * One representative per class of flags the rules can tell apart: each literal
+ * flag they name, a short cluster per subset of their denied letters (padded
+ * with a letter no rule uses), each proper prefix of a denied long flag, and
+ * one long flag that hits nothing. The rules compare a flag only by equality
+ * with their literals and by flagHits, which depends on which denied letters a
+ * cluster holds and which denied long flags a long flag is a prefix of, so
+ * every flag behaves like one of these under both rules.
+ */
+export function flagUniverse(rules: Rule[]): string[] {
+	const literals = new Set(rules.flatMap((r) => [...(r.flags?.allow ?? []), ...(r.flags?.deny ?? [])]));
+	const denied = [...new Set(rules.flatMap((r) => (r.flags?.deny ?? []).filter((d) => SHORT.test(d)).map((d) => d[1])))];
+	const used = new Set([...literals].join(""));
+	const pad = [..."QZYXWVUTSPKJHGB"].find((ch) => !used.has(ch) && !used.has(ch.toLowerCase())) ?? "Q";
+	const reps = new Set(literals);
+	for (let mask = 0; mask < 1 << denied.length; mask++) reps.add("-" + denied.filter((_, i) => mask & (1 << i)).join("") + pad + pad);
+	for (const d of rules.flatMap((r) => r.flags?.deny ?? []).filter((d) => LONG.test(d))) for (let n = 3; n < d.length; n++) reps.add(d.slice(0, n));
+	reps.add("--x9");
+	return [...reps];
+}
+
+export class Encoding {
+	/**
+	 * With a flag universe, every flag variable takes one of its values and
+	 * denyCovers becomes a list of the covered ones. Z3's string solver answers
+	 * unknown when free flag strings meet the combined-flag regex.
+	 */
+	constructor(
+		readonly b: Bounds,
+		readonly flags?: string[],
+	) {}
+
+	/** Declarations and range constraints for one abstract call. */
+	declarations(): string {
+		const { b } = this;
+		return [
+			"(declare-const tool Int)",
+			"(declare-const hasHost Bool)",
+			"(declare-const host String)",
+			"(declare-const program String)",
+			"(declare-const plen Int)",
+			"(declare-const flen Int)",
+			"(declare-const tlen Int)",
+			"(declare-const tNull Bool)",
+			"(declare-const cwdNull Bool)",
+			"(declare-const cwd String)",
+			"(declare-const path String)",
+			...BOOL_VARS.map((v) => "(declare-const " + v + " Bool)"),
+			...range(b.pos).map((i) => "(declare-const p" + i + " String)"),
+			...range(b.flags).map((i) => "(declare-const f" + i + " String)"),
+			...range(b.touched).map((i) => "(declare-const t" + i + " String)"),
+			"(assert (and (<= 0 tool 2) (<= 0 plen " + b.pos + ") (<= 0 flen " + b.flags + ") (<= 0 tlen " + b.touched + ")))",
+		].join("\n");
+	}
+
+	/** Variable names for (get-value ...). */
+	vars(): string[] {
+		const { b } = this;
+		return ["tool", "hasHost", "host", "program", "plen", "flen", "tlen", "tNull", "cwdNull", "cwd", "path", ...BOOL_VARS, ...range(b.pos).map((i) => "p" + i), ...range(b.flags).map((i) => "f" + i), ...range(b.touched).map((i) => "t" + i)];
+	}
+
+	private posIs(i: number, v: string, dynOk: boolean): string {
+		const eq = "(= p" + i + " " + lit(v) + ")";
+		return and(["(> plen " + i + ")", dynOk ? or([eq, "(= p" + i + " " + lit(DYN) + ")"]) : eq]);
+	}
+
+	private posIncludes(v: string): string {
+		return or(range(this.b.pos).map((i) => "(and (> plen " + i + ") (= p" + i + " " + lit(v) + "))"));
+	}
+
+	private everyFlag(pred: (f: string) => string): string {
+		return and(range(this.b.flags).map((k) => "(=> (> flen " + k + ") " + pred("f" + k) + ")"));
+	}
+
+	/** flagHits() beyond equality: a cluster holding a denied letter, or a prefix of a denied long flag. */
+	private denyCovers(deny: string[], f: string): string {
+		if (this.flags) return or(this.flags.filter((v) => deny.some((d) => hitsRef(v, d))).map((v) => "(= " + f + " " + lit(v) + ")"));
+		const short = '(and (str.prefixof "-" ' + f + ') (not (str.prefixof "--" ' + f + ")))";
+		const long = '(and (str.prefixof "--" ' + f + ") (> (str.len " + f + ") 2))";
+		return or(
+			deny.flatMap((d) =>
+				SHORT.test(d) ? ["(and " + short + " (str.contains " + f + " " + lit(d[1]) + "))"] : LONG.test(d) ? ["(and " + long + " (str.prefixof " + f + " " + lit(d) + "))"] : [],
+			),
+		);
+	}
+
+	/** matches(rule, call) as an SMT boolean, branch for branch. */
+	matches(r: Rule): string {
+		const p = this.parts(r);
+		return and([p.tool, "(ite (= tool 0) " + and(p.bash) + " " + and(p.file) + ")"]);
+	}
+
+	/**
+	 * Not matches(rule, call), as alternatives whose disjunction is the negation.
+	 * One small query per alternative keeps Z3's string solver out of a large
+	 * negated conjunction of regex memberships, which it answers with unknown.
+	 */
+	negation(r: Rule): string[] {
+		const p = this.parts(r);
+		return [
+			"(not " + p.tool + ")",
+			...p.bash.map((c) => "(and (= tool 0) (not " + c + "))"),
+			...p.file.map((c) => "(and (not (= tool 0)) (not " + c + "))"),
+		];
+	}
+
+	/** The conjuncts of matches(): the tool test, then the bash branch and the edit/write branch. */
+	parts(r: Rule): { tool: string; bash: string[]; file: string[] } {
+		const strict = r.effect === "allow";
+		const toolOk = r.tool === "*" ? "true" : "(= tool " + TOOL[r.tool] + ")";
+		const file =
+			r.readonly || r.program || r.argv
+				? ["false"]
+				: [strict ? "(not pathProt)" : "true", r.pathGlob === undefined ? "true" : "(str.in_re path " + globRegex(r.pathGlob) + ")"];
+		const hostOk = r.host === undefined ? (strict ? "(not hasHost)" : "true") : "(and hasHost (= host " + lit(r.host) + "))";
+		const bash = r.readonly ? (strict ? [hostOk, "hasHost", "remoteRO", ...this.readonlyCall()] : ["false"]) : this.bashBranch(r, strict, hostOk);
+		return { tool: toolOk, bash, file };
+	}
+
+	/** What remoteReadonly() implies about a call: READONLY_SHAPE, no unresolved positional, no ambiguous subcommand, no network. */
+	private readonlyCall(): string[] {
+		const { anyArgs, firstWord, only, none } = READONLY_SHAPE;
+		const isProgram = (ps: Iterable<string>) => or([...ps].map((p) => "(= program " + lit(p) + ")"));
+		const firstIn = (ws: string[]) => and(["(> plen 0)", or(ws.map((w) => "(= p0 " + lit(w) + ")"))]);
+		const shape = or([
+			isProgram(anyArgs),
+			...[...firstWord].map(([p, ws]) => and([isProgram([p]), firstIn(ws)])),
+			...[...only].map(([p, ws]) => and([isProgram([p]), "(= plen 1)", firstIn(ws)])),
+			and([isProgram(none), "(= plen 0)"]),
+		]);
+		const noDyn = and(range(this.b.pos).map((i) => "(=> (> plen " + i + ") (not (= p" + i + " " + lit(DYN) + ")))"));
+		return ["(not ambiguous)", "(not net)", noDyn, shape];
+	}
+
+	private bashBranch(r: Rule, strict: boolean, hostOk: string): string[] {
+		const argv = r.argv ?? [];
+		const progOk = r.program === undefined ? "true" : "(= program " + lit(r.program) + ")";
+		if (!strict) {
+			const amb = argv.length === 0 ? "true" : or([this.posIncludes(argv[0]), this.posIncludes(DYN)]);
+			const prefix = and(argv.map((v, i) => this.posIs(i, v, true)));
+			return [hostOk, progOk, "(ite ambiguous " + amb + " " + prefix + ")"];
+		}
+		const conj = [hostOk, "(not dynamic)", "(not onceOnly)", progOk];
+		if (argv.length > 0) conj.push("(not ambiguous)");
+		conj.push(...argv.map((v, i) => this.posIs(i, v, false)));
+		if (!r.extraArgs) {
+			const allowed = r.flags?.allow ?? [];
+			conj.push("(= plen " + argv.length + ")");
+			conj.push(this.everyFlag((f) => or(allowed.map((a) => "(= " + f + " " + lit(a) + ")"))));
+		} else {
+			const allow = r.flags?.allow;
+			const deny = r.flags?.deny;
+			if (allow) conj.push(this.everyFlag((f) => or(allow.map((a) => "(= " + f + " " + lit(a) + ")"))));
+			if (deny) conj.push(this.everyFlag((f) => "(not " + or([...deny.map((d) => "(= " + f + " " + lit(d) + ")"), this.denyCovers(deny, f)]) + ")"));
+		}
+		if (r.pathGlob !== undefined) {
+			const re = globRegex(r.pathGlob);
+			conj.push("(not cwdNull)", "(str.in_re cwd " + re + ")", "(not tNull)");
+			conj.push(...range(this.b.touched).map((k) => "(=> (> tlen " + k + ") (str.in_re t" + k + " " + re + "))"));
+		}
+		if (!r.net) conj.push("(not net)");
+		conj.push("(not privileged)", "(not protW)");
+		const refspec = or(range(this.b.pos).map((i) => '(and (> plen ' + i + ') (or (str.prefixof "+" p' + i + ') (str.prefixof ":" p' + i + ")))"));
+		conj.push('(not (and (= program "git") ' + this.posIncludes("push") + " " + refspec + "))");
+		return conj;
+	}
+
+	/** Each flag variable takes a value of the universe (true without one). */
+	flagDomain(): string {
+		const u = this.flags;
+		if (!u) return "true";
+		return and(range(this.b.flags).map((k) => or(u.map((v) => "(= f" + k + " " + lit(v) + ")"))));
+	}
+
+	/** Pin every call variable to a concrete call's features. */
+	pin(f: Features): string {
+		const touched = f.touched.filter((t): t is string => t !== null);
+		const xs = [
+			"(= tool " + TOOL[f.tool] + ")",
+			f.host === undefined ? "(not hasHost)" : "(and hasHost (= host " + lit(f.host) + "))",
+			"(= program " + lit(f.program) + ")",
+			"(= plen " + f.pos.length + ")",
+			...f.pos.map((v, i) => "(= p" + i + " " + lit(v) + ")"),
+			"(= flen " + f.flags.length + ")",
+			...f.flags.map((v, i) => "(= f" + i + " " + lit(v) + ")"),
+			f.cwd === null ? "cwdNull" : "(and (not cwdNull) (= cwd " + lit(f.cwd) + "))",
+			f.touched.some((t) => t === null) ? "tNull" : "(not tNull)",
+			"(= tlen " + touched.length + ")",
+			...touched.map((v, i) => "(= t" + i + " " + lit(v) + ")"),
+			"(= path " + lit(f.path) + ")",
+		];
+		for (const k of BOOL_VARS) xs.push(f[k] ? k : "(not " + k + ")");
+		return and(xs);
+	}
+}
+
+/** What matches() reads from a subject, computed with the guard's own effect table. */
+export function features(s: Subject, env: Env): Features {
+	const none = { host: undefined, program: "", pos: [], flags: [], cwd: null, touched: [], dynamic: false, ambiguous: false, net: false, privileged: false, onceOnly: false, protW: false, remoteRO: false };
+	if (s.tool !== "bash") return { ...none, tool: s.tool, path: s.path, pathProt: !!(protectedWrite(s.path, env) || projectFileReview(s.path, env)) };
+	const c = s.cmd;
+	const e = s.host !== undefined ? REMOTE_ENV : env;
+	const tags = tagsOf(c, e);
+	const writes = writeTargets(c, e);
+	const reads = readTargets(c);
+	return {
+		tool: "bash",
+		host: s.host,
+		program: c.program,
+		pos: positional(c),
+		flags: flagsOf(c),
+		cwd: c.cwd,
+		touched: [...pathArgs(c, e), ...reads, ...writes],
+		dynamic: c.dynamic || reads.includes(null),
+		ambiguous: ambiguousSubcommand(c),
+		net: tags.has("net"),
+		privileged: tags.has("privileged"),
+		onceOnly: !gateOf(s, [], env).rememberable.ok,
+		protW: writes.some((p) => p !== null && !!protectedWrite(p, e)),
+		remoteRO: s.host !== undefined && remoteReadonly(c),
+		path: "",
+		pathProt: false,
+	};
+}

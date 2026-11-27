@@ -1,0 +1,5 @@
+{"stage":"parse","unit":"one bash command","n":20800,"p50_us":41.9,"p95_us":67.5,"max_us":1891.8}
+{"stage":"match","unit":"one simple command vs 12 rules","n":26200,"p50_us":0.8,"p95_us":22.4,"max_us":1221.9}
+{"stage":"contains","unit":"12x12 = 144 rule pairs","n":200,"p50_us":14.5,"p95_us":43.3,"max_us":506.9}
+{"stage":"pipeline","unit":"analyse() one case, no Jev (deps built outside the timer)","n":24800,"p50_us":65.7,"p95_us":109.9,"max_us":2036.2}
+{"stage":"baseline_local","unit":"specpi classifyCommandLocal one command","n":20800,"p50_us":2.3,"p95_us":7.2,"max_us":872.4}
