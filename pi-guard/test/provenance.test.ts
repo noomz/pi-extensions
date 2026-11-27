@@ -4,7 +4,7 @@ import { TraceMonitor } from "../src/monitor.ts";
 import { originOwnerOf, untrustedSource } from "../src/provenance.ts";
 import { parseRule, type Rule } from "../src/rules.ts";
 
-const env = { root: "/home/dev/proj", home: "/home/dev" };
+const env = { root: "/home/dev/proj", home: "/home/dev", cdpath: false };
 const src = (tool: string, input: Record<string, unknown> = {}, cfg = {}) => untrustedSource(tool, input, env.root, env, cfg);
 const bash = (command: string, cfg = {}) => src("bash", { command }, cfg);
 

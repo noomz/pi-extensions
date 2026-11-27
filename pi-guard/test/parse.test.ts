@@ -3,7 +3,7 @@ import { DYN, parseCommand } from "../src/parse.ts";
 
 const ROOT = "/home/dev/proj";
 const HOME = "/home/dev";
-const p = (s: string, cwd = ROOT) => parseCommand(s, cwd, HOME);
+const p = (s: string, cwd = ROOT) => parseCommand(s, cwd, { home: HOME, cdpath: false });
 
 describe("parse", () => {
 	test("splits && chains and tracks cd", () => {
@@ -14,9 +14,12 @@ describe("parse", () => {
 		expect(r.commands[1].args).toEqual(["test", "--filter", "ui"]);
 	});
 
-	test("cd then ; leaves cwd unknown (cd may have failed)", () => {
+	test("cd then ; runs the next command in either dir (cd may have failed)", () => {
 		const r = p("cd /tmp; rm -rf build");
-		expect(r.commands[1].cwd).toBeNull();
+		expect(r.commands.slice(1).map((c) => [c.program, c.cwd])).toEqual([
+			["rm", ROOT],
+			["rm", "/tmp"],
+		]);
 	});
 
 	test("cd in a subshell or pipe does not leak", () => {
@@ -24,14 +27,31 @@ describe("parse", () => {
 		expect(p("cd /tmp | cat && ls").commands[2].cwd).toBe(ROOT);
 	});
 
-	test("|| makes cwd ambiguous", () => {
-		expect(p("cd /nope || true && ls").commands.at(-1)?.cwd).toBeNull();
+	test("|| leaves either dir possible", () => {
+		expect(p("cd /nope || true && ls").commands.filter((c) => c.program === "ls").map((c) => c.cwd)).toEqual([ROOT, "/nope"]);
 	});
 
 	test("quotes, tilde and $HOME resolve; other vars are dynamic", () => {
 		const r = p(`cat "~/x" ~/y '$HOME' $HOME/z "$FOO"`);
 		expect(r.commands[0].args).toEqual(["~/x", `${HOME}/y`, "$HOME", `${HOME}/z`, DYN]);
 		expect(r.commands[0].dynamic).toBe(true);
+	});
+
+	test("~user in a shell word is another user's home, so it stays unknown", () => {
+		expect(p("cat ~other/x").commands[0].dynamic).toBe(true);
+		expect(p("cd ~other && ls").commands[1].cwd).toBeNull();
+	});
+
+	test("printf -v sets a variable later commands may see", () => {
+		expect(p("printf -v X '%s' 1; ls").commands[1].envSet).toEqual([`X=${DYN}`]);
+		expect(p("printf -vX 1; ls").commands[1].envSet).toEqual(["X=1"]);
+		expect(p("printf -v X 'a b'; ls").commands[1].envSet).toEqual(["X=a b"]);
+		expect(p("printf -v X '\\x41'; ls").commands[1].envSet).toEqual([`X=${DYN}`]);
+		expect(p('printf -v X "$y"; ls').commands[1].envSet).toEqual([`X=${DYN}`]);
+		expect(p('printf "$f" X 1; ls').commands[1].envSet).toEqual([`${DYN}=${DYN}`]);
+		expect(p("printf -v X 1").commands[0].envSet).toEqual([]);
+		expect(p("printf -v PATH /tmp/evil; ls").ok).toBe(false);
+		expect(p("printf -v 'a[$(id)]' 1").ok).toBe(false);
 	});
 
 	test("redirects are resolved against cwd", () => {
@@ -66,7 +86,7 @@ describe("parse", () => {
 		expect(p("bash <<EOF\nrm -rf x\nEOF").ok).toBe(false);
 		expect(p("source ./env.sh").ok).toBe(false);
 		expect(p("PATH=/tmp/evil:$PATH ls").ok).toBe(false);
-		expect(p("for f in *; do rm $f; done").ok).toBe(false);
+		expect(p("select f in *; do rm $f; done").ok).toBe(false);
 		expect(p("echo $((").ok).toBe(false);
 	});
 
@@ -82,9 +102,14 @@ describe("parse", () => {
 	});
 
 	test("unsupported constructs still expose nested commands", () => {
-		const r = p("if true; then rm -rf /; fi");
+		const r = p("select x in a; do rm -rf /; done");
 		expect(r.ok).toBe(false);
 		expect(r.commands.some((c) => c.program === "rm")).toBe(true);
+	});
+
+	test("a loop over an unquoted glob leaves its variable dynamic", () => {
+		const r = p("for f in *; do rm $f; done");
+		expect(r.commands.find((c) => c.program === "rm")?.dynamic).toBe(true);
 	});
 
 	test("find -exec yields a dynamic inner command", () => {

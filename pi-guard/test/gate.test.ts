@@ -6,13 +6,13 @@ import { parseCommand } from "../src/parse.ts";
 import { bashSubjects } from "../src/remote.ts";
 import { parseRule, type Rule } from "../src/rules.ts";
 
-const env = { root: "/home/dev/proj", home: "/home/dev" };
+const env = { root: "/home/dev/proj", home: "/home/dev", cdpath: false };
 const rule = (text: string, effect: Rule["effect"] = "allow") => ({ ...(parseRule(text, env).rule as Rule), effect });
 
 function run(command: string, rules: Rule[] = []) {
 	const a = analyse({ tool: "bash", input: { command } }, { env, cwd: env.root, rules, monitor: new TraceMonitor(env) });
 	const d = (a.final ?? a.pending) as NonNullable<typeof a.final>;
-	const parsed = parseCommand(command, env.root, env.home);
+	const parsed = parseCommand(command, env.root, env);
 	const offers = planOffers(bashSubjects(parsed).subjects, parsed, rules, env, true);
 	return { d, offers };
 }
@@ -67,5 +67,58 @@ describe("a call takes its strictest subject's gate", () => {
 	test("a saved ask rule keeps a call of covered commands out of the envelope", () => {
 		const { d } = run("ls && pnpm test", [rule("pnpm test"), rule("pnpm test", "ask")]);
 		expect([d.decision, d.envelope, d.envelopeReason]).toEqual(["ask", false, "a saved ask rule matches"]);
+	});
+});
+
+describe("dynamic arguments to programs that only print or test", () => {
+	const envelope = (command: string) => {
+		const { d } = run(command);
+		return d.envelope ? "in" : `out: ${d.envelopeReason}`;
+	};
+
+	test.each([
+		'echo "branch: $(git branch --show-current)"',
+		"echo EXIT:$?",
+		"tart list; echo EXIT:$?",
+		'echo "$x" > out.txt',
+		"printf '%s\\n' \"$x\"",
+		'printf -- "$x"',
+		"exit $rc",
+		'[ -n "$x" ]',
+		'test -z "$x"',
+		'[ "$a" = "$b" ]',
+		'[ "$#" -gt 0 ]',
+		'[ -n "$x" -a -z "$y" ]',
+		'echo "${HOME}" "$1" $@',
+	])("%s stays inside the envelope", (cmd) => {
+		expect(envelope(cmd)).toBe("in");
+	});
+
+	test.each([
+		["echo hi > $f", "echo has dynamic arguments"],
+		["echo $((x))", "not statically resolvable: arithmetic on a name or subscript"],
+		['echo "${!x}"', "echo has dynamic arguments"],
+		['echo "${x:=1}"', "echo has dynamic arguments"],
+		["echo ${x:-$(rm -rf build)}", "echo has dynamic arguments"],
+		['echo "${a[$i]}"', "not statically resolvable: arithmetic on a name or subscript"],
+		['printf "$fmt" y', "printf has dynamic arguments"],
+		['printf -v X "$y"', "printf has dynamic arguments"],
+		['command echo "$x"', "echo has dynamic arguments"],
+		['./echo "$x"', "echo has dynamic arguments"],
+		['xargs echo "$x"', "echo has dynamic arguments"],
+		["test $x", "test has dynamic arguments"],
+		['test "$a" "$b"', "test has dynamic arguments"],
+		['[ ! "$a" "$b" ]', "[ has dynamic arguments"],
+		['test -v "$x"', "test has dynamic arguments"],
+		["[ \"$a\" 'b[0]' ]", "[ has dynamic arguments"],
+		['ls "$d"', "ls has dynamic arguments"],
+		['echo "$(cat ~/.ssh/id_rsa)"', "cat: secret-read"],
+	])("%s stays outside the envelope", (cmd, why) => {
+		expect(envelope(cmd)).toBe(`out: ${why}`);
+	});
+
+	test("a nameref can make a plain $r run code, so declaring one is not resolvable", () => {
+		expect(envelope("declare -n r='a[$(touch p)]'; echo \"$r\"")).toStartWith("out: not statically resolvable");
+		expect(envelope("f() { local -n r=$1; echo \"$r\"; }; f x")).toStartWith("out: not statically resolvable");
 	});
 });

@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { analyse } from "../src/decide.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 
-const env = { root: "/home/dev/proj", home: "/home/dev" };
+const env = { root: "/home/dev/proj", home: "/home/dev", cdpath: false };
 
 function decide(command: string, monitor = new TraceMonitor(env)) {
 	const a = analyse({ tool: "bash", input: { command } }, { env, cwd: env.root, rules: [], monitor });
@@ -43,6 +43,7 @@ describe("gh reads run without asking", () => {
 		"NO_COLOR=1 gh pr view 3",
 		"gh pr view https://github.com/o/r/pull/3",
 		"gh repo view o/r",
+		"gh pr view 3 < README.md",
 	])("%s", (cmd) => {
 		expect(verdict(cmd)).toBe("allow builtin");
 	});
@@ -50,6 +51,8 @@ describe("gh reads run without asking", () => {
 
 describe("gh calls that write, run code, open a browser or leave the read table ask", () => {
 	test.each([
+		["unknown input redirect", "gh pr view 3 < $F"],
+		["private input redirect", "gh pr view 3 < ~/.config/project/input"],
 		["api with -X", "gh api -X DELETE repos/a/b"],
 		["api with -X attached", "gh api -XDELETE repos/a/b"],
 		["api with -X GET", "gh api -X GET repos/a/b"],

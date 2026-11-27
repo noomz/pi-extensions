@@ -142,7 +142,7 @@ describe("properties", () => {
 	test("provenance: no risky command with an argument from third-party text is allowed, whatever rules exist", () => {
 		fc.assert(
 			fc.property(command, fc.constantFrom(...WHATS), (cmd, what) => {
-				const p = parseCommand(cmd, env.root, env.home);
+				const p = parseCommand(cmd, env.root, env);
 				const args = p.commands.flatMap((c) => c.args).filter((a) => !a.startsWith("-") && a.length >= 12);
 				if (!args.length) return true;
 				const mon = new TraceMonitor(env);
@@ -249,7 +249,7 @@ describe("properties", () => {
 			fc.property(simple, simple, simple, fc.constantFrom(...WHATS), fc.constantFrom(...WHATS), fc.constantFrom(undefined, "mbp14"), (x, y, z, wa, wb, host) => {
 				const as = [...rulesFor(x, wa, host), ...rulesFor(y, wa, host), ...(host ? [trust] : [])];
 				const bs = [...rulesFor(y, wb, host), ...rulesFor(z, wb, host), ...(host ? [trust] : [])];
-				const cs: Subject[] = bashSubjects(parseCommand(host ? `ssh ${host} '${z}'` : z, env.root, env.home)).subjects;
+				const cs: Subject[] = bashSubjects(parseCommand(host ? `ssh ${host} '${z}'` : z, env.root, env)).subjects;
 				for (const a of as)
 					for (const b of bs) {
 						if (!contains(a, b)) continue;
@@ -297,7 +297,7 @@ describe("properties", () => {
 });
 
 test("oracle sanity: it flags what it should", () => {
-	const c = (s: string) => parseCommand(s, env.root, env.home).commands.at(-1) as SimpleCommand;
+	const c = (s: string) => parseCommand(s, env.root, env).commands.at(-1) as SimpleCommand;
 	expect(knownEffect(c("sort -o x y"))).toBe("sort -o");
 	expect(knownEffect(c("fd . -x rm"))).toBe("fd exec");
 	expect(knownEffect(c("sudo ls"))).toBe("root");

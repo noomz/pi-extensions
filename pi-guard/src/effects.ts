@@ -27,8 +27,8 @@ export interface Env {
 	written?: Set<string>;
 	/** The session may have written under scratch (set by the trace monitor): see runsWritten. */
 	scratchTainted?: boolean;
-	/** Commands of the call being judged that may write under scratch: they taint its other commands. */
-	callWriters?: SimpleCommand[];
+	/** Cwd copies grouped by command. A possible scratch writer taints every other command in the call. */
+	callWriters?: SimpleCommand[][];
 	/** A word of the call being judged that may name a scratch path: it exposes every command in it but a pure reader. */
 	callNames?: string;
 	/** The project's other git worktrees as its git dir lists them, read at session start and after a git worktree call ran. */
@@ -37,6 +37,8 @@ export interface Env {
 	roots?: string[];
 	/** The dirs on $PATH: a root may never be or hold one, or a committed file would run as a tool. */
 	pathDirs?: string[];
+	/** The shell inherits a non-empty CDPATH, so a relative cd may land in another tree. */
+	cdpath: boolean;
 }
 
 export type Tag =
@@ -220,7 +222,7 @@ function ownWorktree(real: string, common: string): boolean {
  */
 export function freshWorktree(c: SimpleCommand, env: Env): boolean {
 	if (c.program !== "git" || c.dynamic || c.via.length || c.assigns.length || c.envSet.length || gitGlobals(c).length || c.cwd === null || !inProject(c.cwd, env)) return false;
-	if (!standardProgram(c)) return false;
+	if (!standardProgram(c) || redirectTargets(c).length > 0) return false;
 	const add = worktreeAdd(c);
 	if (add === undefined || add.rest.length > 1 || !add.opts.every((o) => o === "-b" || o === "--detach")) return false;
 	if (add.rest.length === 1 && add.rest[0] !== "HEAD" && !localBranch(add.rest[0], env.root)) return false;
@@ -564,6 +566,19 @@ export function redirectTargets(c: SimpleCommand): (string | null)[] {
 	return out;
 }
 
+/** Paths the command's input redirects read (`<`, `<>`, `<&` a file); null when unknown. A heredoc or here-string reads no file. */
+export function readTargets(c: SimpleCommand): (string | null)[] {
+	return c.redirects.filter((r) => (r.op === "<" || r.op === "<>" || r.op === "<&") && !r.target?.startsWith("&")).map((r) => r.target);
+}
+
+/** Input redirects on a built-in action must name files a local reader may open. */
+export function readableInputs(c: SimpleCommand, env: Env): boolean {
+	return readTargets(c).every((p) => p !== null && !isSecretPath(p) && (inProject(p, env) || openPath(p, env)));
+}
+
+/** Bash opens a socket for a redirect to /dev/tcp or /dev/udp. */
+const netDevice = (p: string | null) => p !== null && (within(p, "/dev/tcp") || within(p, "/dev/udp"));
+
 /** Paths the command writes: writer program arguments plus output redirects. */
 export function writeTargets(c: SimpleCommand, env: Env): (string | null)[] {
 	const out = redirectTargets(c);
@@ -641,8 +656,10 @@ export function tagsOf(c: SimpleCommand, env: Env): Set<Tag> {
 
 	const isReadonlyProgram = readonlyProgram(c);
 	if (c.program === "git" && sub === "remote" && flags.includes("-v") && pos.length === 1) tags.delete("net");
-	const inside = c.cwd !== null && inProject(c.cwd, env) && paths.every((p) => p !== null && inProject(p, env));
-	const readableOutside = c.cwd !== null && [c.cwd, ...paths].every((p) => p !== null && (inProject(p, env) || openPath(p, env))) && !recursiveContent(c);
+	if (c.redirects.some((r) => netDevice(r.target))) tags.add("net");
+	const reads = [...paths, ...readTargets(c)];
+	const inside = c.cwd !== null && inProject(c.cwd, env) && reads.every((p) => p !== null && inProject(p, env));
+	const readableOutside = c.cwd !== null && [c.cwd, ...reads].every((p) => p !== null && (inProject(p, env) || openPath(p, env))) && !recursiveContent(c);
 	// A git dir in scratch may hold config the agent wrote there (core.fsmonitor runs a program on `git status`).
 	const gitInScratch = c.program === "git" && gitDirs(c, env).some((p) => p === null || underScratch(p, env));
 	const quiet = !c.dynamic && (inside || readableOutside) && !tags.has("secret-read") && c.via.length === 0 && envKeepsReadonly(c) && !gitInScratch;
@@ -658,7 +675,7 @@ export function tagsOf(c: SimpleCommand, env: Env): Set<Tag> {
  * then on this fails closed.
  */
 function tainted(c: SimpleCommand, env: Env): boolean {
-	return !!env.scratchTainted || (env.callWriters ?? []).some((d) => d !== c);
+	return !!env.scratchTainted || (env.callWriters ?? []).some((copies) => !copies.includes(c));
 }
 
 /**
@@ -693,9 +710,24 @@ function exposedWord(c: SimpleCommand, env: Env): string | undefined {
 	return ownWords(c, env).find((w) => scratchWord(w, env, c.cwd)) ?? [...c.assigns, ...c.envSet].find((a) => RISKY_ENV.test(a) || scratchWord(a, env, c.cwd));
 }
 
+/** Programs that only print, test or exit, so an unresolved word to them stands for text. */
+const OUTPUT_ONLY = new Set(["echo", "printf", "test", "[", "exit"]);
+
+/** Unresolved only in words the program prints or compares, with every redirect resolved (a heredoc has no target). */
+export function textOnlyDynamic(c: SimpleCommand): boolean {
+	return (
+		c.textOnly === true &&
+		OUTPUT_ONLY.has(c.program) &&
+		c.argv0 === c.program &&
+		!(c.program === "printf" && c.args[0]?.startsWith("-v")) &&
+		c.redirects.every((r) => r.target !== null || r.op.startsWith("<<"))
+	);
+}
+
 /** c may write under scratch: a write target there or unknown, or, for a program that is not read-only, any exposure. */
 export function mayWriteScratch(c: SimpleCommand, env: Env): boolean {
 	if (writeTargets(c, env).some((p) => p === null || scratchWord(p, env))) return true;
+	if (c.dynamic && textOnlyDynamic(c)) return false;
 	return !onlySetsDir(c) && !readonlyProgram(c) && !pureReader(c, env) && exposure(c, env) !== undefined;
 }
 
@@ -786,14 +818,16 @@ function ownWords(c: SimpleCommand, env: Env): string[] {
  * The first word or assignment of the call that exposes a command (see exposedWord). What a pure reader names reaches
  * another command only through a pipe, so it counts only when its pipeline goes on to a command that is not one.
  */
-export function callNames(cmds: SimpleCommand[], env: Env): string | undefined {
+export function callNames(groups: SimpleCommand[][], env: Env): string | undefined {
 	const pipedOn = (i: number) => {
-		for (let j = i + 1; cmds[j]?.piped; j++) if (!pureReader(cmds[j], env)) return true;
+		for (let j = i + 1; groups[j]?.[0].piped; j++) if (groups[j].some((c) => !pureReader(c, env))) return true;
 		return false;
 	};
-	for (const [i, c] of cmds.entries()) {
-		const w = pureReader(c, env) && !pipedOn(i) ? undefined : exposedWord(c, env);
-		if (w !== undefined) return w;
+	for (const [i, group] of groups.entries()) {
+		for (const c of group) {
+			const w = pureReader(c, env) && !pipedOn(i) ? undefined : exposedWord(c, env);
+			if (w !== undefined) return w;
+		}
 	}
 	return undefined;
 }
@@ -837,7 +871,7 @@ function plainTee(c: SimpleCommand): boolean {
  * ~/Library (mail, browser history, app data) or /proc (process environments).
  */
 function openPath(p: string, env: Env): boolean {
-	if (within(p, `${env.home}/Library`) || within(p, "/proc")) return false;
+	if (within(p, `${env.home}/Library`) || within(p, "/proc") || netDevice(p)) return false;
 	return !p.split("/").some((part) => part.startsWith(".") && part !== "." && part !== "..");
 }
 
@@ -938,6 +972,8 @@ export function readonlyProgram(c: SimpleCommand): boolean {
 	const flags = flagsOf(c);
 	if (!readonlyPossible(c.program, pos) || writeOrExecFlag(c)) return false;
 	if (c.program === "uniq" && pos.length > 1) return false;
+	// `test -v 'a[$(id)]'` expands the subscript in the name, which runs code.
+	if ((c.program === "test" || c.program === "[") && c.args.some((a, i) => (a === "-v" || a === "-R") && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(c.args[i + 1] ?? "x"))) return false;
 	return (
 		(READONLY.has(c.program) && !(c.program === "find")) ||
 		(c.program === "git" && GIT_READONLY.has(sub)) ||

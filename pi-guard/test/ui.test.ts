@@ -625,3 +625,12 @@ describe("footer and transcript", () => {
 		expect(withTag(["x".repeat(55)], "read-only", 60, t)[0]).toBe("x".repeat(55));
 	});
 });
+
+describe("a command that may run in two dirs", () => {
+	test("shows once, with both dirs", () => {
+		const s = askSample("cd /tmp/x; rm y");
+		const m = strip(renderAsk(s.model, s.state, 120, t)).join("\n");
+		expect(m).toContain("needs OK: rm y · in ~/proj or /tmp/x ·");
+		expect(m.match(/rm y/g)?.length).toBe(2);
+	});
+});

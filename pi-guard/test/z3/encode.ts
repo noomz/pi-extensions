@@ -8,7 +8,7 @@
  * holds for every combination of them, including ones no parsed command has.
  * Remote read-only is constrained only by what remoteReadonly() guarantees.
  */
-import { ambiguousSubcommand, flagsOf, pathArgs, positional, READONLY_SHAPE, tagsOf, writeTargets, type Env } from "../../src/effects.ts";
+import { ambiguousSubcommand, flagsOf, pathArgs, positional, READONLY_SHAPE, readTargets, tagsOf, writeTargets, type Env } from "../../src/effects.ts";
 import { gateOf } from "../../src/gate.ts";
 import { protectedWrite } from "../../src/harddeny.ts";
 import { projectFileReview } from "../../src/trusted-dirs.ts";
@@ -311,6 +311,7 @@ export function features(s: Subject, env: Env): Features {
 	const e = s.host !== undefined ? REMOTE_ENV : env;
 	const tags = tagsOf(c, e);
 	const writes = writeTargets(c, e);
+	const reads = readTargets(c);
 	return {
 		tool: "bash",
 		host: s.host,
@@ -318,8 +319,8 @@ export function features(s: Subject, env: Env): Features {
 		pos: positional(c),
 		flags: flagsOf(c),
 		cwd: c.cwd,
-		touched: [...pathArgs(c, e), ...writes],
-		dynamic: c.dynamic,
+		touched: [...pathArgs(c, e), ...reads, ...writes],
+		dynamic: c.dynamic || reads.includes(null),
 		ambiguous: ambiguousSubcommand(c),
 		net: tags.has("net"),
 		privileged: tags.has("privileged"),

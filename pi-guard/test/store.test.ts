@@ -6,7 +6,7 @@ import { parseCommand } from "../src/parse.ts";
 import { contains, matches, parseRule, type Rule, type Subject } from "../src/rules.ts";
 import { type FsLike, generalise, RuleStore } from "../src/store.ts";
 
-const env = { root: "/home/dev/proj", home: "/home/dev" };
+const env = { root: "/home/dev/proj", home: "/home/dev", cdpath: false };
 const ROOT = env.root;
 
 function memFs(init: Record<string, string> = {}): FsLike & { files: Record<string, string> } {
@@ -19,7 +19,7 @@ function mkStore(files: Record<string, string> = {}, trusted = true) {
 	store.load();
 	return { store, fs };
 }
-const subj = (s: string, cwd = ROOT): Subject => ({ tool: "bash", cmd: parseCommand(s, cwd, env.home).commands.at(-1)! });
+const subj = (s: string, cwd = ROOT): Subject => ({ tool: "bash", cmd: parseCommand(s, cwd, env).commands.at(-1)! });
 
 describe("generalise", () => {
 	test("covers the approved call (S1) and is shown in full", () => {

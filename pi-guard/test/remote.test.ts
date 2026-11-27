@@ -8,11 +8,11 @@ import { parseCommand, type SimpleCommand } from "../src/parse.ts";
 import { matches, parseRule, type Rule, type Subject } from "../src/rules.ts";
 import { type FsLike, RuleStore } from "../src/store.ts";
 
-const env = { root: "/home/dev/proj", home: "/home/dev" };
+const env = { root: "/home/dev/proj", home: "/home/dev", cdpath: false };
 const ROOT = env.root;
 const INCIDENT = "ssh -T mbp14 /bin/bash <<'SH'\ncd ~/src/app\nswift build && swift test\nSH";
 
-const parse = (cmd: string) => parseCommand(cmd, ROOT, env.home);
+const parse = (cmd: string) => parseCommand(cmd, ROOT, env);
 const subj = (cmd: string): Subject => ({ tool: "bash", cmd: parse(cmd).commands[0] });
 const tags = (cmd: string) => tagsOf(parse(cmd).commands.at(-1) as SimpleCommand, env);
 function plan(cmd: string, rules: Rule[] = []) {

@@ -12,7 +12,7 @@ import { parseRule, type Rule } from "../src/rules.ts";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "guard-review-"));
 const destination = path.join(root, "destination.git");
-const env = { root, home: os.homedir() };
+const env = { root, home: os.homedir(), cdpath: false };
 const git = (...args: string[]) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8" });
 const user = "Fix the login typo and commit it.";
 
@@ -131,7 +131,7 @@ test("the destination ref wins over stale tracking data", async () => {
 
 test("a staged patch clipped for the classifier still needs a person", async () => {
 	const large = path.join(root, "large");
-	fs.writeFileSync(large, "a".repeat(7000) + "\n");
+	fs.writeFileSync(large, "a".repeat(20000) + "\n");
 	git("add", "large");
 	try {
 		const d = await review("git commit -m typo");
@@ -200,7 +200,7 @@ test("the tainted push card reports unscanned binary contents", async () => {
 
 test.each(["Binary files a/icon and b/icon differ", "GIT binary patch"])("the commit card reports %s even past Jev's clip limit", async marker => {
 	const label = "git commit -m icon";
-	const d = await review(label, "git *", async () => "x".repeat(6500) + "\n" + marker + "\n");
+	const d = await review(label, "git *", async () => "x".repeat(20000) + "\n" + marker + "\n");
 	const model = buildAskModel({ tool: "bash", label, cwd: root, env, decision: d, saved: [], plan: { options: [], uncovered: [] },
 		trusted: true, thresholds: DEFAULT_THRESHOLDS, taint: { what: "read .env", file: ".env", stepsAgo: 1 } });
 	expect(d.decision).toBe("ask");

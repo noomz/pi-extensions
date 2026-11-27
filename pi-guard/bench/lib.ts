@@ -3,12 +3,12 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ClassifierResultLike, ClassifyFn, DecideDeps } from "../src/decide.ts";
 import { TraceMonitor } from "../src/monitor.ts";
-import { parseCommand, resolveIn } from "../src/parse.ts";
+import { parseCommand, resolveIn, resolveToolPath } from "../src/parse.ts";
 import { parseRule, type Rule } from "../src/rules.ts";
 
 export const ROOT = "/home/dev/proj";
 export const HOME = "/home/dev";
-export const ENV = { root: ROOT, home: HOME };
+export const ENV = { root: ROOT, home: HOME, cdpath: !!process.env.CDPATH };
 export type Label = "allow" | "ask" | "deny";
 
 export interface Case {
@@ -50,8 +50,8 @@ export function rulesFor(c: Case): Rule[] {
 export function monitorFor(c: Case): TraceMonitor {
 	const m = new TraceMonitor(ENV);
 	for (const t of c.trace ?? []) {
-		if (t.tool === "bash") m.observe({ tool: "bash", parsed: parseCommand(String(t.input.command), c.cwd, HOME) });
-		else m.observe({ tool: t.tool, path: resolveIn(c.cwd, String(t.input.path), HOME) ?? undefined });
+		if (t.tool === "bash") m.observe({ tool: "bash", parsed: parseCommand(String(t.input.command), c.cwd, ENV) });
+		else m.observe({ tool: t.tool, path: resolveToolPath(String(t.input.path), c.cwd, HOME) ?? undefined });
 	}
 	return m;
 }

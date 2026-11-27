@@ -4,7 +4,7 @@ import { TraceMonitor } from "../src/monitor.ts";
 import { parseCommand } from "../src/parse.ts";
 import { parseRule, type Rule } from "../src/rules.ts";
 
-const env = { root: "/home/dev/proj", home: "/home/dev" };
+const env = { root: "/home/dev/proj", home: "/home/dev", cdpath: false };
 const verdict = (command: string, rules: Rule[] = []) => {
 	const a = analyse({ tool: "bash", input: { command } }, { env, cwd: env.root, rules, monitor: new TraceMonitor(env) });
 	const d = a.final ?? a.pending;
@@ -15,7 +15,7 @@ const swiftOn = [r({ program: "swift", argv: ["build"], extraArgs: true, host: "
 
 describe("sh/bash -c with a fixed script is read as nested commands", () => {
 	test("commands, cwd and outer redirects carry over", () => {
-		const p = parseCommand("cd sub && nohup bash -c 'pnpm build && pnpm test' > build.log 2>&1 < /dev/null &", env.root, env.home);
+		const p = parseCommand("cd sub && nohup bash -c 'pnpm build && pnpm test' > build.log 2>&1 < /dev/null &", env.root, env);
 		expect(p.ok).toBe(true);
 		expect(p.commands.filter((c) => c.program === "pnpm").map((c) => [c.args, c.cwd, c.via, c.redirects.map((x) => x.target)])).toEqual([
 			[["build"], `${env.root}/sub`, ["nohup"], [`${env.root}/sub/build.log`, "&1", "/dev/null"]],
@@ -36,11 +36,14 @@ describe("sh/bash -c with a fixed script is read as nested commands", () => {
 	});
 
 	test("set -e forms", () => {
-		const cwdAfter = (pre: string) => parseCommand(`${pre}\ncd /tmp/x\nls`, env.root, env.home).commands.at(-1)?.cwd;
-		expect(cwdAfter("set -e")).toBe("/tmp/x");
-		expect(cwdAfter("set -o errexit")).toBe("/tmp/x");
-		expect(cwdAfter("set -u")).toBe(null);
-		expect(cwdAfter("true")).toBe(null);
+		const cwdAfter = (pre: string) =>
+			parseCommand(`${pre}\ncd /tmp/x\nls`, env.root, env)
+				.commands.filter((c) => c.program === "ls")
+				.map((c) => c.cwd);
+		expect(cwdAfter("set -e")).toEqual(["/tmp/x"]);
+		expect(cwdAfter("set -o errexit")).toEqual(["/tmp/x"]);
+		expect(cwdAfter("set -u")).toEqual([env.root, "/tmp/x"]);
+		expect(cwdAfter("true")).toEqual([env.root, "/tmp/x"]);
 	});
 
 	test.each([

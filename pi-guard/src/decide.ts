@@ -9,7 +9,7 @@
 import { type Env, gitReviewKind, liveRoots, within } from "./effects.ts";
 import { withCodeBearingSnapshot } from "./code-bearing.ts";
 import { callEnv, envelopeOf, gateOf } from "./gate.ts";
-import { buildRichState, editDiff, type GitInfo, redact, RICH_QUESTIONS, writeDiff } from "./context.ts";
+import { buildRichState, editDiff, type GitInfo, redact, RICH_QUESTIONS, type RichState, TOO_LONG, writeDiff } from "./context.ts";
 import { commitSource, hasBinaryPatch, type GitReview, reviewTarget } from "./git-review.ts";
 import { hardDenyBash, hardDenyFile } from "./harddeny.ts";
 import type { TraceMonitor } from "./monitor.ts";
@@ -109,6 +109,8 @@ export interface Analysis {
 
 export interface Prepared {
 	parsed?: ParseResult;
+	/** The bash command as the agent wrote it. */
+	command?: string;
 	subjects: Subject[];
 	/** Path that could not be resolved (edit/write). */
 	unresolved?: string;
@@ -120,8 +122,8 @@ export interface Prepared {
 export function prepare(call: Call, deps: Pick<DecideDeps, "env" | "cwd">): Prepared {
 	if (call.tool === "bash") {
 		const command = typeof call.input.command === "string" ? call.input.command : "";
-		const parsed = parseCommand(command, deps.cwd, deps.env.home);
-		return { parsed, ...bashSubjects(parsed, command) };
+		const parsed = parseCommand(command, deps.cwd, deps.env);
+		return { parsed, command, ...bashSubjects(parsed, command) };
 	}
 	const raw = typeof call.input.path === "string" ? call.input.path : "";
 	const p = resolveToolPath(raw, deps.cwd, deps.env.home);
@@ -254,8 +256,8 @@ export function analyse(call: Call, deps: DecideDeps): Analysis {
 	};
 }
 
-/** Build the rich classifier state for a pending call. */
-export function stateFor(call: Call, pending: Decision & { nearMisses: Rule[] }, deps: DecideDeps, gitDiff?: string): Record<string, unknown> {
+/** Build the rich classifier state for a pending call, and whether it shows Jev the whole call. */
+export function stateFor(call: Call, pending: Decision & { nearMisses: Rule[] }, deps: DecideDeps, gitDiff?: string): RichState {
 	let action: string;
 	let diff = gitDiff;
 	if (call.tool === "bash") action = String(call.input.command ?? "");
@@ -299,7 +301,8 @@ export async function classifierContext(call: Call, pending: NonNullable<Analysi
 		deps.readGitInfo ? deps.readGitInfo(cwd) : deps.git,
 	]);
 	const patch = diff === "" ? "(empty git diff)" : diff;
-	const state = stateFor(call, pending, { ...deps, cwd, git }, patch);
+	const { state, whole } = stateFor(call, pending, { ...deps, cwd, git }, patch);
+	if (!whole && pending.envelope) pending = { ...pending, envelope: false, envelopeReason: TOO_LONG };
 	if (!needsPatch) return { pending, state };
 	const binaryPatch = !!patch && hasBinaryPatch(patch);
 	if (!patch || state.diff !== redact(patch) || binaryPatch) {

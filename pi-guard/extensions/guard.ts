@@ -236,10 +236,10 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				if (!call || (m.isError && blockedText(text))) continue;
 				if (call.name === "read" && typeof call.input.path === "string") mon.observe({ tool: "read", path: resolveToolPath(call.input.path, ctx.cwd, e.home) ?? undefined });
 				else if (call.name === "bash" && typeof call.input.command === "string") {
-					mon.observe({ tool: "bash", parsed: parseCommand(call.input.command, ctx.cwd, e.home) });
+					mon.observe({ tool: "bash", parsed: parseCommand(call.input.command, ctx.cwd, e) });
 				} else mon.observe({ tool: call.name });
 				mon.noteKnown(JSON.stringify(call.input));
-				if (GATED_TOOLS.has(call.name)) mon.noteWrote(m.toolCallId, observationOf(call.name, call.input, ctx.cwd, e.home));
+				if (GATED_TOOLS.has(call.name)) mon.noteWrote(m.toolCallId, observationOf(call.name, call.input, ctx.cwd, e));
 				observeResult(st, mon, e, ctx.cwd, call.name, call.input, text);
 			}
 		}
@@ -247,7 +247,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 
 	function setup(ctx: ExtensionContext): { store: RuleStore; monitor: TraceMonitor; env: Env } {
 		if (!store || !monitor || !env || env.root !== ctx.cwd) {
-			env = { root: ctx.cwd, home, written: new Set(), worktrees: worktreesOf(ctx.cwd), pathDirs: pathDirsOf(process.env.PATH, home), trustedDirs: (e) => folders.list(e) };
+			env = { root: ctx.cwd, home, cdpath: !!process.env.CDPATH, written: new Set(), worktrees: worktreesOf(ctx.cwd), pathDirs: pathDirsOf(process.env.PATH, home), trustedDirs: (e) => folders.list(e) };
 			lastPath = process.env.PATH;
 			store = new RuleStore({
 				env,
@@ -415,7 +415,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	pi.on("tool_result", async (event, ctx) => {
 		if (!ran.delete(event.toolCallId)) return undefined;
 		const { store: st, monitor: mon, env: e } = setup(ctx);
-		if (GATED_TOOLS.has(event.toolName)) mon.noteWrote(event.toolCallId, observationOf(event.toolName, event.input, ctx.cwd, e.home));
+		if (GATED_TOOLS.has(event.toolName)) mon.noteWrote(event.toolCallId, observationOf(event.toolName, event.input, ctx.cwd, e));
 		observeResult(st, mon, e, ctx.cwd, event.toolName, event.input, textOf(event.content), () => recentUserMessages(ctx, 50));
 		return undefined;
 	});
@@ -442,7 +442,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			result = await gate(event.toolName, event.toolCallId, input, label, log, ctx, st, mon, e);
 			if (!result) {
 				ran.add(event.toolCallId);
-				mon.noteAllowed(event.toolCallId, observationOf(event.toolName, input, ctx.cwd, e.home), log.d?.stage === "builtin" || log.d?.stage === "folder-trust");
+				mon.noteAllowed(event.toolCallId, observationOf(event.toolName, input, ctx.cwd, e), log.d?.stage === "builtin" || log.d?.stage === "folder-trust");
 				mon.noteKnown(JSON.stringify(input));
 			}
 			return result;

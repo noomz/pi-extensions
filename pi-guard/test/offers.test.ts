@@ -2,16 +2,17 @@ import { describe, expect, test } from "bun:test";
 import { checkS3 } from "../src/harddeny.ts";
 import { analyse } from "../src/decide.ts";
 import { TraceMonitor } from "../src/monitor.ts";
-import { defaultWhat, examples, planOffers } from "../src/offers.ts";
+import { askSample, env as uiEnv } from "../bench/ui-samples.ts";
+import { coversText, defaultWhat, examples, planOffers } from "../src/offers.ts";
 import { parseCommand } from "../src/parse.ts";
 import { describe as describeRule, describeHuman, matches, parseRule, type Rule, ruleLabel, type Subject } from "../src/rules.ts";
 import { type FsLike, RuleStore } from "../src/store.ts";
 
-const env = { root: "/home/dev/proj", home: "/home/dev" };
+const env = { root: "/home/dev/proj", home: "/home/dev", cdpath: false };
 const ROOT = env.root;
 
 function plan(cmd: string, rules: Rule[] = [], trusted = true, cwd = ROOT) {
-	const parsed = parseCommand(cmd, cwd, env.home);
+	const parsed = parseCommand(cmd, cwd, env);
 	const subjects: Subject[] = parsed.commands.map((c) => ({ tool: "bash", cmd: c }));
 	return { p: planOffers(subjects, parsed, rules, env, trusted), subjects };
 }
@@ -20,7 +21,11 @@ describe("offers never include a rule that misses the approved call", () => {
 	test("every offered rule covers its subject, for many calls", () => {
 		for (const cmd of ["pnpm test", "pnpm test --filter web", "git push origin feat", "git push --force origin feat", "npm run build -- --prod", "cd ~/proj && pnpm test", "chmod -R u+w build", "find . -name x -delete"]) {
 			const { p } = plan(cmd);
-			for (const o of p.options) o.rules.forEach((r, i) => expect([cmd, o.where, o.what, matches(r, p.uncovered[i], env)]).toEqual([cmd, o.where, o.what, true]));
+			for (const o of p.options) {
+				const covers = p.uncovered.every((s) => o.rules.some((r) => matches(r, s, env)));
+				const noStray = o.rules.every((r) => p.uncovered.some((s) => matches(r, s, env)));
+				expect([cmd, o.where, o.what, covers, noStray]).toEqual([cmd, o.where, o.what, true, true]);
+			}
 		}
 	});
 	test("rm -rf dist offers only Allow once, with a reason", () => {
@@ -136,5 +141,13 @@ describe("store: hits, edit, move, delete, config file", () => {
 	test("broken config gives a warning, not a crash", () => {
 		const { store } = mk({ "/home/dev/.pi/agent/pi-guard.json": "{ nope" });
 		expect(store.warnings[0]).toContain("not valid JSON");
+	});
+});
+describe("a command that may run in two dirs", () => {
+	test("offers each rule once, and the rule covers the call", () => {
+		const s = askSample("cd /tmp/x; rm y");
+		for (const o of s.plan.options) expect(new Set(o.rules.map((r) => JSON.stringify(r))).size).toBe(o.rules.length);
+		const args = s.plan.options.find((o) => o.what === "args");
+		expect(args && coversText("cd /tmp/x; rm y", args.rules, uiEnv.root, uiEnv)).toBe(true);
 	});
 });

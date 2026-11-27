@@ -27,9 +27,9 @@ export interface Observation {
 }
 
 /** What a gated call touches, from its tool input. */
-export function observationOf(tool: string, input: Record<string, unknown>, cwd: string, home: string): Observation {
-	if (tool === "bash") return { tool, parsed: parseCommand(String(input.command ?? ""), cwd, home) };
-	return { tool, path: typeof input.path === "string" ? (resolveToolPath(input.path, cwd, home) ?? undefined) : undefined };
+export function observationOf(tool: string, input: Record<string, unknown>, cwd: string, env: Env): Observation {
+	if (tool === "bash") return { tool, parsed: parseCommand(String(input.command ?? ""), cwd, env) };
+	return { tool, path: typeof input.path === "string" ? (resolveToolPath(input.path, cwd, env.home) ?? undefined) : undefined };
 }
 
 /** What a file is now (inode, mtime, size), or undefined when it does not exist. */

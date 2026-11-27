@@ -6,10 +6,11 @@
 import { codeBearingWrite } from "./code-bearing.ts";
 import { projectFileReview, trustedFile, type TrustedDir } from "./trusted-dirs.ts";
 import type { Prepared } from "./decide.ts";
-import { callNames, type Env, freshWorktree, inProject, mayWriteScratch, onceOnly, onlySetsDir, runsWritten, scratchFile, sensitiveTags, type Tag, tagsOf } from "./effects.ts";
+import { fitsJev, TOO_LONG } from "./context.ts";
+import { callNames, type Env, freshWorktree, inProject, mayWriteScratch, onceOnly, onlySetsDir, readableInputs, runsWritten, scratchFile, sensitiveTags, type Tag, tagsOf, textOnlyDynamic } from "./effects.ts";
 import { forgeRead } from "./forge.ts";
-import type { ParseResult } from "./parse.ts";
-import { REMOTE_ENV } from "./remote.ts";
+import { commandGroups, type ParseResult } from "./parse.ts";
+import { REMOTE_ENV, remoteSetsDir } from "./remote.ts";
 import { matches, type Rule, type Subject } from "./rules.ts";
 
 export interface Check {
@@ -67,16 +68,19 @@ function coveredBash(s: Subject & { tool: "bash" }, tags: Set<Tag>, rules: Rule[
 	if (!s.host && onlySetsDir(s.cmd)) return { ok: true, why: "only sets the directory", role: "dir", builtin: true };
 	if (!s.host && tags.has("readonly")) return { ok: true, why: "read-only", role: "readonly", builtin: true };
 	if (!s.host && tags.has("scratch-write")) return { ok: true, why: "writes only to a scratch dir", builtin: true };
-	if (!s.host && forgeRead(s.cmd, s.envFixed === true, tags, env)) return { ok: true, why: "reads from the forge", role: "readonly", builtin: true };
-	if (!s.host && freshWorktree(s.cmd, env)) return { ok: true, why: "adds a worktree of the project in a new dir", builtin: true };
-	if (s.host && onlySetsDir(s.cmd) && rules.some((r) => r.effect === "allow" && r.host === s.host)) return { ok: true, why: `cd on ${s.host}, which has a rule`, role: "dir", builtin: false };
+	if (!s.host && readableInputs(s.cmd, env)) {
+		if (forgeRead(s.cmd, s.envFixed === true, tags, env)) return { ok: true, why: "reads from the forge", role: "readonly", builtin: true };
+		if (freshWorktree(s.cmd, env)) return { ok: true, why: "adds a worktree of the project in a new dir", builtin: true };
+	}
+	if (s.host && remoteSetsDir(s.cmd) && rules.some((r) => r.effect === "allow" && r.host === s.host)) return { ok: true, why: `cd on ${s.host}, which has a rule`, role: "dir", builtin: false };
 	const rule = rules.find((r) => r.effect === "allow" && matches(r, s, env));
 	return rule ? { ok: true, why: "covered by a saved rule", rule, builtin: false } : { ok: false, why: "no rule covers it", builtin: false };
 }
 
 function jevBash(s: Subject & { tool: "bash" }, tags: Set<Tag>, env: Env): Check {
 	const c = s.cmd;
-	if (c.dynamic) return { ok: false, why: `${c.program} has dynamic arguments` };
+	if (s.host) return { ok: false, why: `runs on ${s.host}` };
+	if (c.dynamic && !textOnlyDynamic(c)) return { ok: false, why: `${c.program} has dynamic arguments` };
 	if (c.cwd === null) return { ok: false, why: `${c.program} runs in an unknown directory` };
 	if (tags.has("runs-written")) return { ok: false, why: `${c.program} is ${runsWritten(c, env)}` };
 	const sens = sensitiveTags(tags);
@@ -86,14 +90,15 @@ function jevBash(s: Subject & { tool: "bash" }, tags: Set<Tag>, env: Env): Check
 
 /**
  * env as a call's own commands see it: the commands that may write under scratch, and a word that may name a scratch
- * path. A dynamic command always shows the card, and the whole call with it, so it taints nothing.
+ * path. Include dynamic output commands whose resolved redirect may write before a later command runs.
  */
 export function callEnv(parsed: ParseResult | undefined, env: Env): Env {
 	if (!parsed) return env;
-	const writers = parsed.commands.filter((c) => !c.dynamic && mayWriteScratch(c, env));
+	const groups = commandGroups(parsed.commands);
+	const writers = groups.filter((group) => group.some((c) => (!c.dynamic || textOnlyDynamic(c)) && mayWriteScratch(c, env)));
 	const own = writers.length ? { ...env, callWriters: writers } : env;
 	if (!env.scratchTainted && !writers.length) return own;
-	const named = callNames(parsed.commands, own);
+	const named = callNames(groups, own);
 	return named === undefined ? own : { ...own, callNames: named };
 }
 
@@ -108,6 +113,7 @@ export function envelopeOf(prep: Prepared, outer: Env, forceAsk = false): string
 	if (parsed) {
 		if (!parsed.ok) return `not statically resolvable: ${parsed.unknown.join("; ")}`;
 		if (parsed.commands.length === 0) return "no commands";
+		if (!fitsJev(prep.command ?? "", parsed)) return TOO_LONG;
 		for (const cmd of parsed.commands) {
 			const jev = gateOf({ tool: "bash", cmd }, [], env).jevMayAllow;
 			if (!jev.ok) return jev.why;

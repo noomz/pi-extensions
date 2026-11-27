@@ -97,7 +97,7 @@ function replay(m: Model): Subject[] {
 	]) {
 		const inner = (m.cwdNull ? "" : "cd " + shq(String(m.cwd)) + " && ") + [String(m.program), ...words].map(shq).join(" ");
 		const cmd = m.hasHost ? "ssh " + String(m.host) + " " + shq(inner) : inner;
-		const s = bashSubjects(parseCommand(cmd, env.root, env.home)).subjects.at(-1);
+		const s = bashSubjects(parseCommand(cmd, env.root, env)).subjects.at(-1);
 		if (s) out.push(s);
 	}
 	return out;

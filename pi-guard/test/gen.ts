@@ -8,7 +8,7 @@ import type { Env } from "../src/effects.ts";
 
 // Keep the synthetic filesystem off the macOS /home automount during physical path checks.
 const home = "/pi-guard-fixture/home/dev";
-export const env = { root: home + "/proj", home };
+export const env = { root: home + "/proj", home, cdpath: false };
 export const runs = Number(process.env.PROPS_RUNS ?? 2000);
 
 export const PROGRAMS = ["ls", "cat", "head", "tail", "grep", "rg", "fd", "sort", "uniq", "tree", "find", "git", "date", "file", "less", "ag", "diff", "wc", "jq", "rm", "cp", "touch", "mkdir", "tee", "pnpm", "swift", "curl", "node", "gh"];
@@ -32,7 +32,7 @@ export const trust = parseRule("trust mbp14", env).rule as Rule;
 export const WHATS: What[] = ["exact", "args", "wider"];
 
 export function rulesFor(cmd: string, what: What, host?: string): Rule[] {
-	const p = parseCommand(host ? `ssh ${host} '${cmd}'` : cmd, env.root, env.home);
+	const p = parseCommand(host ? `ssh ${host} '${cmd}'` : cmd, env.root, env);
 	const out: Rule[] = [];
 	for (const s of bashSubjects(p).subjects) {
 		const r = candidate(s, what, env);
@@ -101,8 +101,8 @@ export const pair = fc.oneof(fc.tuple(rule, rule), widened, offered);
 
 /** Parsed bash, ssh and edit/write subjects. */
 export const subjects = fc.oneof(
-	command.map((c) => bashSubjects(parseCommand(c, env.root, env.home)).subjects),
-	simple.map((c) => bashSubjects(parseCommand("ssh mbp14 '" + c + "'", env.root, env.home)).subjects),
+	command.map((c) => bashSubjects(parseCommand(c, env.root, env)).subjects),
+	simple.map((c) => bashSubjects(parseCommand("ssh mbp14 '" + c + "'", env.root, env)).subjects),
 	fc.constantFrom("src/a.ts", "srcX", "src", ".env", "a.ts").map((p) => [{ tool: "edit", path: env.root + "/" + p } as Subject]),
 	fc.constantFrom("/tmp/a.ts", env.root + "/src/x/a.ts").map((p) => [{ tool: "write", path: p } as Subject]),
 );
@@ -117,6 +117,6 @@ const ROOT_WORDS = ["a.ts", "src", "../proj-wt/src/a.ts", "/tmp/wt/a.ts", home +
 export const rootedSubjects = fc.oneof(
 	fc
 		.tuple(fc.constantFrom("", "cd ../proj-wt && ", "cd /tmp/wt && "), simple, fc.constantFrom(...ROOT_WORDS), fc.constantFrom("", " > /tmp/wt/o", " > ../proj-wt/o"))
-		.map(([pre, c, w, r]) => bashSubjects(parseCommand(`${pre}${c} ${w}${r}`, env.root, env.home)).subjects),
+		.map(([pre, c, w, r]) => bashSubjects(parseCommand(`${pre}${c} ${w}${r}`, env.root, env)).subjects),
 	fc.tuple(fc.constantFrom("edit", "write"), fc.constantFrom(home + "/proj-wt/a.ts", "/tmp/wt/src/a.ts", "/tmp/wt/.git/config")).map(([tool, path]) => [{ tool, path } as Subject]),
 );

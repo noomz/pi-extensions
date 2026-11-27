@@ -45,7 +45,7 @@ afterAll(() => {
 	for (const d of [B, S, FRESH]) fs.rmSync(d, { recursive: true, force: true });
 });
 
-const envOf = (extra: Partial<Env> = {}): Env => ({ root: P, home: HOME, written: new Set(), worktrees: worktreesOf(P), ...extra });
+const envOf = (extra: Partial<Env> = {}): Env => ({ root: P, home: HOME, cdpath: false, written: new Set(), worktrees: worktreesOf(P), ...extra });
 const judge = (tool: string, input: Record<string, unknown>, e = envOf(), cwd = P) => {
 	const a = analyse({ tool, input }, { env: e, cwd, rules: [], monitor: new TraceMonitor(e) });
 	return (a.final ?? a.pending)!;
@@ -136,7 +136,7 @@ describe("the project's own worktrees count as the project", () => {
 		git(project, "config", "--worktree", "core.hooksPath", "primary-hooks");
 		git(sibling, "config", "--worktree", "core.hooksPath", `${HOME}/shared-hooks`);
 		const admin = fs.readFileSync(`${sibling}/.git`, "utf8").trim().slice(8);
-		const env = { root: sibling, home: HOME, worktrees: [project] };
+		const env = { root: sibling, home: HOME, cdpath: false, worktrees: [project] };
 		fs.symlinkSync(common, `${sibling}/innocent`);
 		fs.writeFileSync(`${sibling}/package.json`, "{}");
 		fs.symlinkSync("package.json", `${sibling}/alias`);
@@ -177,7 +177,7 @@ describe("the project's own worktrees count as the project", () => {
 		for (const command of ["cat settings-link", "cat < settings-link"]) {
 			const env = envOf();
 			const monitor = new TraceMonitor(env);
-			monitor.observe(observationOf("bash", { command }, P, HOME));
+			monitor.observe(observationOf("bash", { command }, P, env));
 			expect(monitor.taintPath).toBe(`${P}/.env.local`);
 			const result = analyse({ tool: "edit", input: { path: "a.txt" } }, { env, cwd: P, monitor, rules: [{ tool: "edit", effect: "allow" }] });
 			expect(result.pending?.decision).toBe("ask");
@@ -231,19 +231,19 @@ describe("the project's own worktrees count as the project", () => {
 	});
 
 	test("from a linked worktree, the main checkout counts too", () => {
-		const e: Env = { root: SIB, home: HOME, written: new Set(), worktrees: worktreesOf(SIB) };
+		const e: Env = { root: SIB, home: HOME, cdpath: false, written: new Set(), worktrees: worktreesOf(SIB) };
 		expect(judge("edit", { path: `${P}/a.txt`, edits: [] }, e, SIB).envelope).toBe(true);
 		expect(judge("edit", { path: `${OTHER}/a.txt`, edits: [] }, e, SIB).envelopeReason).toBe("file outside the project");
 	});
 
 	test("a worktree added during the session counts once the call has run", () => {
-		const e: Env = { root: P, home: HOME, written: new Set(), worktrees: [] };
+		const e: Env = { root: P, home: HOME, cdpath: false, written: new Set(), worktrees: [] };
 		const mon = new TraceMonitor(e);
 		const dir = `${HOME}/work/proj-late`;
 		const edit = () => analyse({ tool: "edit", input: { path: `${dir}/a.txt`, edits: [] } }, { env: e, cwd: P, rules: [], monitor: mon });
 		expect(edit().pending?.envelope).toBe(false);
 		git(P, "worktree", "add", "-q", dir);
-		mon.noteWrote("1", observationOf("bash", { command: `git worktree add ${dir}` }, P, HOME));
+		mon.noteWrote("1", observationOf("bash", { command: `git worktree add ${dir}` }, P, e));
 		expect(edit().final).toMatchObject({ decision: "allow", stage: "builtin" });
 	});
 });
@@ -261,6 +261,7 @@ describe("git worktree add", () => {
 		expect(verdict(`git worktree add ~/x`)).toBe("ask fallback");
 		expect(verdict(`git worktree add ${HOME}/work/deeper/x`)).toBe("ask fallback");
 		expect(verdict(`git worktree add ${S} HEAD`)).toBe("ask fallback");
+		expect(verdict(`git worktree add ${FRESH} < $F`)).toBe("ask fallback");
 		expect(verdict(`git worktree add -f ${FRESH}`)).toBe("ask fallback");
 		expect(verdict(`git -C ${P} worktree add ${FRESH}`)).toBe("ask fallback");
 		expect(verdict(`git worktree add ${FRESH}/.git`)).toBe("ask fallback");
@@ -279,7 +280,7 @@ describe("git worktree add", () => {
 			[`${HOME}/Library/Application Support/x`, "../y"],
 		]) {
 			fs.mkdirSync(project, { recursive: true });
-			const e: Env = { root: project, home: HOME, written: new Set(), worktrees: [] };
+			const e: Env = { root: project, home: HOME, cdpath: false, written: new Set(), worktrees: [] };
 			const d = judge("bash", { command: `git worktree add ${target}` }, e, project);
 			expect(`${d.decision} ${d.stage}`).toBe("ask fallback");
 		}
@@ -295,7 +296,7 @@ describe("git worktree add", () => {
 	});
 
 	test("with the guard off, adding a worktree in home still goes through the normal pipeline", () => {
-		const e = { root: "/home/dev/proj", home: "/home/dev" };
+		const e = { root: "/home/dev/proj", home: "/home/dev", cdpath: false };
 		const d = decidePaused({ tool: "bash", input: { command: "git worktree add ~/x" } }, { env: e, cwd: e.root, rules: [], monitor: new TraceMonitor(e) });
 		expect(d?.decision).not.toBe("allow");
 	});
@@ -330,7 +331,7 @@ describe("Jev's context", () => {
 	const state = (cwd: string) => {
 		const e = envOf();
 		e.roots = liveRoots(e);
-		return buildRichState({ tool: "bash", action: "ls", cwd, env: e, userMessages: [] });
+		return buildRichState({ tool: "bash", action: "ls", cwd, env: e, userMessages: [] }).state;
 	};
 
 	test("a cwd in the project's own worktree is in the project", () => {

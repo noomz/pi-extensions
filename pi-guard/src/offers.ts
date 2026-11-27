@@ -9,7 +9,7 @@ import { ambiguousSubcommand, type Env, flagsOf, onlySetsDir, pathArgs, position
 import { callEnv, gateOf } from "./gate.ts";
 import { dangerFlags } from "./harddeny.ts";
 import { type ParseResult, parseCommand } from "./parse.ts";
-import { bashSubjects, REMOTE_ENV, remoteReadonly } from "./remote.ts";
+import { bashSubjects, REMOTE_ENV, remoteReadonly, remoteSetsDir } from "./remote.ts";
 import { matches, type Rule, type Subject } from "./rules.ts";
 import { prepareSave, type Scope, SUBCOMMAND_PROGRAMS } from "./store.ts";
 
@@ -81,7 +81,7 @@ export function planOffers(subjects: Subject[], parsed: ParseResult | undefined,
 	const env = withCodeBearingSnapshot(callEnv(parsed, outer));
 	const needing = subjects.filter((s) => !gateOf(s, rules, env).covered.ok);
 	// A remote cd needs no rule of its own once its host gets one (see gateOf).
-	const hostCd = (s: Subject) => s.tool === "bash" && !!s.host && onlySetsDir(s.cmd);
+	const hostCd = (s: Subject) => s.tool === "bash" && !!s.host && remoteSetsDir(s.cmd);
 	const uncovered = needing.filter((s) => !hostCd(s) || !needing.some((o) => o !== s && !hostCd(o) && o.tool === "bash" && o.host === (s as { host?: string }).host));
 	const plan: OfferPlan = { uncovered, options: [] };
 	if (parsed && !parsed.ok) return { ...plan, reason: "parts of it can't be checked ahead of time" };
@@ -102,7 +102,8 @@ export function planOffers(subjects: Subject[], parsed: ParseResult | undefined,
 				continue;
 			}
 			const got = uncovered.map((s) => offer(s, what, where, env));
-			if (got.every((g) => g.rule)) plan.options.push({ where, what, rules: got.map((g) => g.rule as Rule) });
+			// A command that may run in several dirs gives the same rule once per dir.
+			if (got.every((g) => g.rule)) plan.options.push({ where, what, rules: [...new Map(got.map((g) => [JSON.stringify(g.rule), g.rule as Rule])).values()] });
 		}
 	}
 	// "wider" that came out identical to "any args" adds nothing.
@@ -125,15 +126,16 @@ export function defaultWhat(plan: OfferPlan, where: Where): What | undefined {
 
 /** Does the rule set (plus read-only/cd commands) cover every command of this text? */
 export function coversText(text: string, rules: Rule[], cwd: string, env: Env): boolean {
-	const parsed = parseCommand(text, cwd, env.home);
+	const parsed = parseCommand(text, cwd, env);
 	if (!parsed.ok || parsed.commands.length === 0) return false;
-	return bashSubjects(parsed, text).subjects.every((s) => gateOf(s, rules, env).covered.ok);
+	const own = callEnv(parsed, env);
+	return bashSubjects(parsed, text).subjects.every((s) => gateOf(s, rules, own).covered.ok);
 }
 
 /** Example calls for the Remember step, split by whether the new rule would cover them. */
 export function examples(call: string, rules: Rule[], cwd: string, env: Env, saved: Rule[] = []): { covers: string[]; asks: string[] } {
-	const parsed = parseCommand(call, cwd, env.home);
-	const main = parsed.commands.filter((c) => !onlySetsDir(c)).map((c) => [c.program, ...c.args].join(" ")).join(" && ") || call;
+	const parsed = parseCommand(call, cwd, env);
+	const main = parsed.commands.filter((c) => !c.alt && !onlySetsDir(c)).map((c) => [c.program, ...c.args].join(" ")).join(" && ") || call;
 	const rel = cwd === env.root ? env.root : cwd;
 	const tilde = within(rel, env.home) ? `~${rel.slice(env.home.length)}` : rel;
 	const all = [...rules, ...saved];

@@ -10,7 +10,7 @@ import { folderScope, folderTrustRefusal, type TrustedDir } from "./trusted-dirs
 import { type Env, positional, tagsOf, within } from "./effects.ts";
 import { examples, type OfferPlan, type What, WHATS, type Where, WHERES } from "./offers.ts";
 import { REMOTE_ENV } from "./remote.ts";
-import { DYN, type SimpleCommand } from "./parse.ts";
+import { commandGroups, DYN, type SimpleCommand } from "./parse.ts";
 import { conflicts, describeHuman, type Effect, matches, type Rule, ruleLabel, type Subject, whereLabel } from "./rules.ts";
 import type { SavedRule, Scope } from "./store.ts";
 
@@ -371,19 +371,22 @@ export function buildAskModel(i: AskInput): AskModel {
 		const role: Part["role"] = !covered.ok || (tainted && covered.rule) ? "needs" : covered.role ?? (covered.rule ? "rule" : "covered");
 		return { subject, role };
 	});
-	const parts: Part[] = i.tool === "bash" ? cmds.map((cmd) => {
-		const roles = judged.filter(({ subject: s }) => s.tool === "bash" && (s.outer ?? s.cmd) === cmd).map((j) => j.role);
+	// A command that may run in several dirs shows once, with the role every copy earns.
+	const groups = commandGroups(cmds);
+	const parts: Part[] = i.tool === "bash" ? groups.map((group) => {
+		const roles = judged.filter(({ subject: s }) => s.tool === "bash" && group.includes(s.outer ?? s.cmd)).map((j) => j.role);
 		const role = roles.length === 0 || roles.includes("needs") ? "needs" : roles.every((r) => r === roles[0]) ? roles[0] : "covered";
-		return { text: cmdText(cmd, env), role };
+		return { text: cmdText(group[0], env), role };
 	}) : [{ text: i.label, role: "needs" }];
 	if (i.tool === "bash" && parts.length === 0) parts.push({ text: i.label, role: "needs" });
 	const needs = parts.filter((p) => p.role === "needs").map((p) => p.text);
 	const net = cmds.some((c) => tagsOf(c, env).has("net"));
-	const phrases = [...new Set(cmds.filter((_, index) => parts[index].role !== "dir").flatMap((c) => effectPhrases(c, env)))];
-	const where = cmds.filter((_, index) => parts[index].role !== "dir").at(-1)?.cwd ?? i.cwd;
+	const actions = groups.filter((_, index) => parts[index].role !== "dir");
+	const phrases = [...new Set(actions.flat().flatMap((c) => effectPhrases(c, env)))];
+	const where = actions.at(-1)?.map((c) => c.cwd) ?? [i.cwd];
 	const effects =
 		i.tool === "bash"
-			? [`needs OK: ${needs.join(", ") || "—"}`, `in ${where === null ? "an unknown dir" : tilde(where, env)}`, net ? "uses the network" : "no network", ...phrases].join(" · ")
+			? [`needs OK: ${needs.join(", ") || "—"}`, `in ${where.every((w) => w !== null) ? where.map((w) => tilde(w, env)).join(" or ") : "an unknown dir"}`, net ? "uses the network" : "no network", ...phrases].join(" · ")
 			: `needs OK: ${i.label} · ${d.envelopeReason ?? "inside the project"}`;
 	const nearMiss = d.nearMisses?.[0];
 	const uncovered = judged.filter((j) => j.role === "needs").map((j) => j.subject);

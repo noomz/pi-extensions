@@ -490,7 +490,7 @@ export function offRisk(raw: string, parsed: ParseResult, env: Env, trusted: (ho
 			if (positional(c)[0] === "maintenance" && c.args[gitGlobals(c).length + 1] !== "run") return "schedules a command for later";
 			if (positional(c)[0] === "config" && !GIT_CONFIG_READ.test(c.args.slice(c.args.indexOf("config") + 1).join(" "))) return "writes git config";
 		}
-		accounted += remote?.words ?? 0;
+		if (!c.alt) accounted += remote?.words ?? 0;
 	}
 	// An ssh, scp or rsync inside a string (an ssh script, a heredoc) runs where the parser cannot see it.
 	if (Math.max(...texts.map((t) => t.match(REMOTE_WORD)?.length ?? 0)) > accounted) return "ssh, scp or rsync inside a string";

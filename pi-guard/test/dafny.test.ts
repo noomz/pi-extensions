@@ -34,7 +34,7 @@ import { callEnv, gateOf } from "../src/gate.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 import { DYN, parseCommand, SHELLS } from "../src/parse.ts";
 import { risky, traceableArgs } from "../src/provenance.ts";
-import { bashSubjects, REMOTE_ENV } from "../src/remote.ts";
+import { bashSubjects, REMOTE_ENV, remoteSetsDir } from "../src/remote.ts";
 import { contains, globMatch, matches, parseRule, type Rule, type Subject } from "../src/rules.ts";
 import { prepareSave, type Scope } from "../src/store.ts";
 import { candidate } from "../src/offers.ts";
@@ -64,7 +64,7 @@ afterAll(() => {
 	}
 });
 
-const bash = (cmd: string): Subject => bashSubjects(parseCommand(cmd, env.root, env.home)).subjects.at(-1) as Subject;
+const bash = (cmd: string): Subject => bashSubjects(parseCommand(cmd, env.root, env)).subjects.at(-1) as Subject;
 const rule = (text: string) => parseRule(text, env).rule as Rule;
 
 test("the compiled model loads: Glob.Match on known cases", () => {
@@ -105,7 +105,7 @@ const edge = fc.oneof(fc.constantFrom(...EDGE), fc.constantFrom(...EDGE).map((c)
 /** Paths outside the BMP: "?" reads one code point (the regression in test/rules.test.ts). */
 const WIDE = env.root + "/src/" + String.fromCodePoint(0x1f600) + ".ts";
 const files = fc.tuple(fc.constantFrom("edit", "write"), fc.constantFrom(WIDE, env.root + "/src/ab.ts")).map(([tool, path]) => [{ tool, path } as Subject]);
-const allSubjects = fc.oneof({ arbitrary: subjects, weight: 6 }, { arbitrary: edge.map((c) => bashSubjects(parseCommand(c, env.root, env.home)).subjects), weight: 2 }, { arbitrary: files, weight: 1 });
+const allSubjects = fc.oneof({ arbitrary: subjects, weight: 6 }, { arbitrary: edge.map((c) => bashSubjects(parseCommand(c, env.root, env)).subjects), weight: 2 }, { arbitrary: files, weight: 1 });
 
 /** Rules the parser and the offers produce for a call, on its host or locally. */
 const offeredFor = (cmd: fc.Arbitrary<string>) =>
@@ -366,7 +366,7 @@ git("worktree", "add", "-q", `${RT}/wt`);
 afterAll(() => {
 	for (const d of [RB, RT]) fs.rmSync(d, { recursive: true, force: true });
 });
-const ROOTED_DISK: Env = { root: RP, home: `${RB}/home`, written: new Set(), worktrees: worktreesOf(RP) };
+const ROOTED_DISK: Env = { root: RP, home: `${RB}/home`, cdpath: false, written: new Set(), worktrees: worktreesOf(RP) };
 const rootedCall: fc.Arbitrary<Call> = fc.oneof(
 	{
 		weight: 3,
@@ -408,7 +408,7 @@ const decisionAgrees =
 			subjects: subjects.map((s) => ({
 				f: features(s, own),
 				builtin: gateOf(s, [], own).covered.builtin,
-				onlySetsDir: s.tool === "bash" && onlySetsDir(s.cmd),
+				onlySetsDir: s.tool === "bash" && (s.host ? remoteSetsDir(s.cmd) : onlySetsDir(s.cmd)),
 			})),
 			unresolved,
 			hardDenied,
