@@ -9,7 +9,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import type { Component, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { type GitInfo, redact } from "../src/context.ts";
 import { analyse, type ClassifyFn, type Decision, DEFAULT_THRESHOLDS, decide, decidePaused, GATED_TOOLS, type Thresholds } from "../src/decide.ts";
-import { type Env, tagsOf, worktreesOf } from "../src/effects.ts";
+import { type Env, pathDirsOf, tagsOf, worktreesOf } from "../src/effects.ts";
 import { observationOf, TraceMonitor } from "../src/monitor.ts";
 import { defaultWhat, type OfferPlan, planOffers, type Where } from "../src/offers.ts";
 import { describe, parseRule, type Rule } from "../src/rules.ts";
@@ -281,7 +281,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 
 	function setup(ctx: ExtensionContext): { store: RuleStore; monitor: TraceMonitor; env: Env } {
 		if (!store || !monitor || !env || env.root !== ctx.cwd) {
-			env = { root: ctx.cwd, home, written: new Set(), worktrees: worktreesOf(ctx.cwd) };
+			env = { root: ctx.cwd, home, written: new Set(), worktrees: worktreesOf(ctx.cwd), pathDirs: pathDirsOf(process.env.PATH, home) };
 			store = new RuleStore({
 				env,
 				globalDir: path.join(home, ".pi", "agent", "pi-guard"),

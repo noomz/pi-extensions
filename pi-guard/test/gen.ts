@@ -4,6 +4,7 @@ import { candidate, type What } from "../src/offers.ts";
 import { parseCommand } from "../src/parse.ts";
 import { bashSubjects } from "../src/remote.ts";
 import { parseRule, type Rule, type Subject } from "../src/rules.ts";
+import type { Env } from "../src/effects.ts";
 
 export const env = { root: "/home/dev/proj", home: "/home/dev" };
 export const runs = Number(process.env.PROPS_RUNS ?? 2000);
@@ -102,4 +103,18 @@ export const subjects = fc.oneof(
 	simple.map((c) => bashSubjects(parseCommand("ssh mbp14 '" + c + "'", env.root, env.home)).subjects),
 	fc.constantFrom("src/a.ts", "srcX", "src", ".env", "a.ts").map((p) => [{ tool: "edit", path: env.root + "/" + p } as Subject]),
 	fc.constantFrom("/tmp/a.ts", env.root + "/src/x/a.ts").map((p) => [{ tool: "write", path: p } as Subject]),
+);
+
+/**
+ * The project with two live roots, a sibling worktree and one in /tmp. Static: analyse() rebuilds Env.roots from
+ * disk, so only units that skip analyse() may use it.
+ */
+export const rooted: Env = { ...env, roots: ["/home/dev/proj-wt", "/tmp/wt"] };
+export const ROOT_GLOBS = ["/home/dev/proj-wt/**", "/tmp/wt/**", "/tmp/wt/src/*"];
+const ROOT_WORDS = ["a.ts", "src", "../proj-wt/src/a.ts", "/tmp/wt/a.ts", "/home/dev/proj-wt/.git/config", "/tmp/wt/.git/hooks/x"];
+export const rootedSubjects = fc.oneof(
+	fc
+		.tuple(fc.constantFrom("", "cd ../proj-wt && ", "cd /tmp/wt && "), simple, fc.constantFrom(...ROOT_WORDS), fc.constantFrom("", " > /tmp/wt/o", " > ../proj-wt/o"))
+		.map(([pre, c, w, r]) => bashSubjects(parseCommand(`${pre}${c} ${w}${r}`, env.root, env.home)).subjects),
+	fc.tuple(fc.constantFrom("edit", "write"), fc.constantFrom("/home/dev/proj-wt/a.ts", "/tmp/wt/src/a.ts", "/tmp/wt/.git/config")).map(([tool, path]) => [{ tool, path } as Subject]),
 );

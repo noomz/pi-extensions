@@ -26,6 +26,8 @@ export interface Env {
 	worktrees?: string[];
 	/** The worktrees that are still the project's, checked again for the call being judged (see liveRoots), in each spelling. */
 	roots?: string[];
+	/** The dirs on $PATH: a root may never be or hold one, or a committed file would run as a tool. */
+	pathDirs?: string[];
 }
 
 export type Tag =
@@ -120,6 +122,19 @@ function readTrimmed(p: string): string | undefined {
 	}
 }
 
+/**
+ * The dirs of a $PATH value that sh and bash search, in written and real spelling: absolute ones, and `~` or `~/…`,
+ * which they read as home. Relative and empty entries are dropped.
+ */
+export function pathDirsOf(value: string | undefined, home: string): string[] {
+	const dirs = (value ?? "")
+		.split(":")
+		.map((d) => (d === "~" || d.startsWith("~/") ? home + d.slice(1) : d))
+		.filter((d) => d.startsWith("/"))
+		.map((d) => path.posix.normalize(d).replace(/(.)\/$/, "$1"));
+	return [...new Set(dirs.flatMap((d) => [d, physical(d) ?? d]))];
+}
+
 /** The other worktrees of the repo at root, as its git dir lists them: linked ones, and the main one when root is linked. */
 export function worktreesOf(root: string): string[] {
 	const common = commonDir(root);
@@ -140,10 +155,12 @@ export function worktreesOf(root: string): string[] {
 
 /**
  * real (a real path) may never count as the project's: at or above home, a secret, guard or system dir (scratch
- * aside), or inside a dot dir or ~/Library, where tools read files as config or run them.
+ * aside), inside a dot dir or ~/Library, where tools read files as config or run them, or a dir on $PATH or above
+ * one, even one that does not exist yet.
  */
 function offLimitsRoot(real: string, env: Env): boolean {
 	if (isSecretPath(real) || isGuardPath(real, env)) return true;
+	if ((env.pathDirs ?? []).some((d) => within(d, real))) return true;
 	if (isSystemPath(real) && !["/private/tmp", "/private/var/folders"].some((r) => within(real, r))) return true;
 	return [...new Set([env.home, physical(env.home) ?? env.home])].some((home) => {
 		if (within(home, real)) return true;
@@ -407,26 +424,62 @@ export function flagHits(f: string, opt: string): boolean {
 	return false;
 }
 
+/**
+ * Programs that read `scheme://…` and `user@host:…` as remote. To any other program such a word is a local path
+ * (`tee https://x/y` writes ./https:/x/y), so it is resolved like one.
+ */
+const readsRemoteWords = (program: string) =>
+	NET_PROGRAMS.has(program) || REMOTE_COPY.has(program) || PKG_MANAGERS.has(program) || RUNNERS_NET.has(program) || ["git", "gh", "docker", "podman"].includes(program);
+
+const hasDotDot = (p: string) => p.split("/").includes("..");
+
+/** Absolute POSIX path for a file: operand, or null for a foreign host or an unreadable path. */
+function fileUrlPath(url: string, env: Env): string | null {
+	// Git treats literal ? and # as path characters while curl strips their suffixes.
+	const parts = /^file:(?:\/\/([^/?#]*))?([^?#]*)$/i.exec(url);
+	if (!parts || (parts[1] && parts[1].toLowerCase() !== "localhost") || !parts[2].startsWith("/")) return null;
+	try {
+		const path = decodeURIComponent(parts[2]);
+		return path.includes("\0") ? null : resolveIn(null, path, env.home);
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * `scheme://host/path`, `user@host:path`, or `host:path` to a remote copier, whose path has no `..` segment. No remote
+ * endpoint needs `..` to reach anything, so a word that has one is read as a local path.
+ */
+function remoteWord(program: string, v: string): boolean {
+	if (/^[a-z]+:\/\//i.test(v)) return !hasDotDot(v.replace(/^[a-z]+:\/\/[^/]*/i, ""));
+	if (/^[\w.-]+@[\w.-]+:/.test(v) || (REMOTE_COPY.has(program) && /^[\w.-]+:/.test(v))) return !hasDotDot(v.slice(v.indexOf(":") + 1));
+	return false;
+}
+
 /** Every argument that might name a path, resolved; null entries are unresolvable. */
 export function pathArgs(c: SimpleCommand, env: Env): (string | null)[] {
 	const out: (string | null)[] = [];
-	for (const a of c.args) {
+	// Git reads a remote word only as an operand of a network subcommand, never as the value of -C, --git-dir or --work-tree.
+	const firstRemote = !readsRemoteWords(c.program) ? Infinity : c.program !== "git" ? 0 : GIT_NET.has(positional(c)[0] ?? "") ? gitGlobals(c).length : Infinity;
+	c.args.forEach((a, i) => {
 		if (a === DYN || a.includes(DYN)) {
 			out.push(null);
-			continue;
+			return;
 		}
 		let v = a;
 		if (a.startsWith("-")) {
 			const eq = a.indexOf("=");
-			if (eq < 0) continue;
+			if (eq < 0) return;
 			v = a.slice(eq + 1);
-			if (!/^[/~.]/.test(v)) continue;
 		}
-		if (/^[a-z]+:\/\//i.test(v)) continue; // URL
-		if (/^[\w.-]+@[\w.-]+:/.test(v)) continue; // user@host:path
-		if (REMOTE_COPY.has(c.program) && /^[\w.-]+:/.test(v)) continue; // host:path
+		if (i >= firstRemote && /^file:/i.test(v)) {
+			out.push(fileUrlPath(v, env));
+			return;
+		}
+		if (a.startsWith("-") && !/^[/~.]/.test(v) && !hasDotDot(v)) return;
+		if (i >= firstRemote && remoteWord(c.program, v)) return;
 		out.push(resolveIn(c.cwd, v, env.home));
-	}
+	});
 	return out;
 }
 

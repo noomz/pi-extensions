@@ -22,9 +22,13 @@
  * verdict only: a call left to Jev or an ask card counts as Asked.
  */
 import { afterAll, beforeAll, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import fc from "fast-check";
 import { analyse, type Call, prepare } from "../src/decide.ts";
-import { flagHits, onlySetsDir, positional, within } from "../src/effects.ts";
+import { type Env, flagHits, onlySetsDir, positional, within, worktreesOf } from "../src/effects.ts";
 import { checkS3, dangerFlags, hardDenyBash, hardDenyFile } from "../src/harddeny.ts";
 import { callEnv, gateOf } from "../src/gate.ts";
 import { TraceMonitor } from "../src/monitor.ts";
@@ -34,7 +38,7 @@ import { bashSubjects, REMOTE_ENV } from "../src/remote.ts";
 import { contains, globMatch, matches, parseRule, type Rule, type Subject } from "../src/rules.ts";
 import { prepareSave, type Scope } from "../src/store.ts";
 import { candidate } from "../src/offers.ts";
-import { command, env, pair, rule as ruleArb, rulesFor, runs, simple, subjects, trust, WHATS } from "./gen.ts";
+import { command, env, pair, ROOT_GLOBS, rooted, rootedSubjects, rule as ruleArb, rulesFor, runs, simple, subjects, trust, WHATS } from "./gen.ts";
 import { type Canon, loadModel, type Model, type ModelReq, type Verdict } from "./dafny/model.ts";
 import { type Features, features } from "./z3/encode.ts";
 
@@ -113,8 +117,8 @@ const flipEffect = (r: fc.Arbitrary<Rule>) => fc.tuple(r, fc.constantFrom("allow
 const matchRules = fc.oneof(ruleArb, offeredFor(command), flipEffect(offeredFor(edge)), fc.constant(trust), fc.constant({ ...trust, effect: "deny" } as Rule));
 
 /** Rules aimed at one subject, so the deep guards (flags, path, net, refspec) are reached: its offers and loose rules on its program. */
-function near(s: Subject): fc.Arbitrary<Rule> {
-	const offers = (["exact", "args", "wider", "trust"] as const).map((w) => candidate(s, w, env)).filter((r): r is Rule => r !== undefined);
+function near(s: Subject, e: Env = env): fc.Arbitrary<Rule> {
+	const offers = (["exact", "args", "wider", "trust"] as const).map((w) => candidate(s, w, e)).filter((r): r is Rule => r !== undefined);
 	const pos = s.tool === "bash" ? positional(s.cmd) : [];
 	const loose = fc
 		.record({
@@ -122,7 +126,7 @@ function near(s: Subject): fc.Arbitrary<Rule> {
 			argv: fc.nat(2),
 			extraArgs: fc.boolean(),
 			net: fc.boolean(),
-			glob: fc.constantFrom(undefined, env.root + "/**", env.root + "/src/**", env.root + "/src/?.ts", "/tmp/**", REMOTE_ENV.root + "/**"),
+			glob: fc.constantFrom(undefined, e.root + "/**", e.root + "/src/**", e.root + "/src/?.ts", "/tmp/**", REMOTE_ENV.root + "/**", ...(e.roots ?? []).map((r) => r + "/**")),
 			deny: fc.option(fc.subarray(["-r", "-f", "--force", "-l", "-a", "-la"]), { nil: undefined }),
 		})
 		.map((o): Rule => {
@@ -133,10 +137,13 @@ function near(s: Subject): fc.Arbitrary<Rule> {
 			if (base.host === undefined) delete base.host;
 			return base;
 		});
-	const variants = offers.flatMap((r) => [r, { ...r, pathGlob: env.root + "/**" }, { ...r, net: !r.net }, { ...r, effect: "deny" } as Rule]);
+	const variants = offers.flatMap((r) => [r, { ...r, pathGlob: e.root + "/**" }, { ...r, net: !r.net }, { ...r, effect: "deny" } as Rule]);
 	return variants.length ? fc.oneof(fc.constantFrom(...variants), loose) : loose;
 }
-const subjectAndRule = allSubjects.chain((ss) => fc.tuple(fc.constant(ss), ss.length ? fc.oneof(matchRules, fc.nat(ss.length - 1).chain((i) => near(ss[i]))) : matchRules));
+const withRules = (ss: Subject[], e: Env, also: fc.Arbitrary<Rule> = matchRules) => fc.tuple(fc.constant(ss), ss.length ? fc.oneof(also, fc.nat(ss.length - 1).chain((i) => near(ss[i], e))) : also);
+const subjectAndRule = allSubjects.chain((ss) => withRules(ss, env));
+const rootGlobRule = fc.tuple(ruleArb, fc.constantFrom(...ROOT_GLOBS)).map(([r, g]) => ({ ...r, pathGlob: g }) as Rule);
+const rootedSubjectAndRule = rootedSubjects.chain((ss) => withRules(ss, rooted, fc.oneof(matchRules, rootGlobRule)));
 
 const S3_PROGRAMS = ["rm", "chmod", "chown", "chgrp", "git", "find", "mkfs", "mkfs.ext4", "wipefs", "shutdown", "dd", "init", "sh", "bash", "eval", "source", ".", "sudo", "doas", "xargs", "env", "ls", "ssh", "scp", "docker", ""];
 const S3_FLAGS = ["-r", "-R", "--recursive", "--recur", "--rec", "-rf", "-fr", "-f", "--force", "--force-w", "--force-with-lease", "-D", "--hard", "-delete", "-exec", "-c", "-n"];
@@ -201,21 +208,26 @@ function matchBranch(r: Rule, f: Features): [string, boolean] {
 
 const describeSubject = (s: Subject) => (s.tool === "bash" ? (s.host ? "[" + s.host + "] " : "") + [s.cmd.program, ...s.cmd.args].join(" ") + " (cwd " + s.cmd.cwd + ")" : s.tool + " " + s.path);
 
+const matchesAgree =
+	(e: Env) =>
+	([ss, r]: [Subject[], Rule]) => {
+		for (const s of ss) {
+			const f = features(s, e);
+			const ts = matches(r, s, e);
+			const model = M.matches(r, f);
+			const [branch, implied] = matchBranch(r, f);
+			tally("matches", branch, model);
+			if (ts !== model || implied !== model)
+				throw new Error("ts " + ts + ", model " + model + ", branch " + branch + " implies " + implied + "\n  rule " + JSON.stringify(r) + "\n  subject " + describeSubject(s) + "\n  call " + JSON.stringify(f));
+		}
+	};
+
 test("matches() agrees with Rules.Matches on parsed bash, ssh and edit/write subjects", () => {
-	fc.assert(
-		fc.property(subjectAndRule, ([ss, r]) => {
-			for (const s of ss) {
-				const f = features(s, env);
-				const ts = matches(r, s, env);
-				const model = M.matches(r, f);
-				const [branch, implied] = matchBranch(r, f);
-				tally("matches", branch, model);
-				if (ts !== model || implied !== model)
-					throw new Error("ts " + ts + ", model " + model + ", branch " + branch + " implies " + implied + "\n  rule " + JSON.stringify(r) + "\n  subject " + describeSubject(s) + "\n  call " + JSON.stringify(f));
-			}
-		}),
-		{ numRuns: runs },
-	);
+	fc.assert(fc.property(subjectAndRule, matchesAgree(env)), { numRuns: runs });
+}, TIMEOUT);
+
+test("matches() agrees with Rules.Matches in the project's live roots", () => {
+	fc.assert(fc.property(rootedSubjectAndRule, matchesAgree(rooted)), { numRuns: Math.ceil(runs / 4) });
 }, TIMEOUT);
 
 // ---------------------------------------------------------------------------
@@ -339,49 +351,83 @@ const guardCall: fc.Arbitrary<Call> = fc.oneof(
 	{ weight: 3, arbitrary: fc.oneof(command, edge, simple.map((c) => "ssh mbp14 '" + c + "'")).map((c) => ({ tool: "bash", input: { command: c } })) },
 	{ weight: 1, arbitrary: fc.tuple(fc.constantFrom("edit", "write"), fc.constantFrom(...CALL_PATHS)).map(([tool, p]) => ({ tool, input: { path: p } })) },
 );
-const decisionCase = guardCall.chain((call) => {
+/** A real project with two worktrees, beside it and in $TMPDIR, under a fake home: analyse() reads roots from disk. */
+const RB = fs.realpathSync(fs.mkdtempSync("/tmp/pi-guard-dafny-roots-"));
+const RT = fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-dafny-roots-"));
+const RP = `${RB}/home/proj`;
+const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: RP, stdio: "ignore" });
+fs.mkdirSync(`${RP}/src`, { recursive: true });
+fs.writeFileSync(`${RP}/src/a.ts`, "a");
+git("init", "-q");
+git("add", ".");
+git("commit", "-qm", "init");
+git("worktree", "add", "-q", `${RB}/home/proj-wt`);
+git("worktree", "add", "-q", `${RT}/wt`);
+afterAll(() => {
+	for (const d of [RB, RT]) fs.rmSync(d, { recursive: true, force: true });
+});
+const ROOTED_DISK: Env = { root: RP, home: `${RB}/home`, written: new Set(), worktrees: worktreesOf(RP) };
+const rootedCall: fc.Arbitrary<Call> = fc.oneof(
+	{
+		weight: 3,
+		arbitrary: fc
+			.tuple(fc.constantFrom("", "cd ../proj-wt && ", `cd ${RT}/wt && `), fc.oneof(command, simple), fc.constantFrom("", " a.ts", ` ${RT}/wt/src/a.ts`, " ../proj-wt/src/a.ts", ` > ${RT}/wt/o`))
+			.map(([pre, c, w]) => ({ tool: "bash", input: { command: pre + c + w } })),
+	},
+	{ weight: 1, arbitrary: fc.tuple(fc.constantFrom("edit", "write"), fc.constantFrom(`${RB}/home/proj-wt/a.ts`, `${RT}/wt/src/a.ts`, `${RT}/wt/.git/config`, "src/a.ts")).map(([tool, p]) => ({ tool, input: { path: p } })) },
+);
+
+const decisionCase = (env: Env, calls: fc.Arbitrary<Call>) => calls.chain((call) => {
 	const ss = prepare(call, { env, cwd: env.root }).subjects;
-	const r = ss.length ? fc.oneof(matchRules, fc.constantFrom(...ss).chain(near), fc.constantFrom(...ss).chain(near)) : matchRules;
+	const nearE = (s: Subject) => near(s, env);
+	const r = ss.length ? fc.oneof(matchRules, fc.constantFrom(...ss).chain(nearE), fc.constantFrom(...ss).chain(nearE)) : matchRules;
 	const sometimes = fc.constantFrom(false, false, false, true);
 	return fc.record({ call: fc.constant(call), rules: fc.array(r, { maxLength: 4 }), taint: sometimes, untrusted: sometimes });
 });
 const VERDICT: Record<string, Verdict> = { allow: "Allowed", deny: "Denied", ask: "Asked" };
 
+const decisionAgrees =
+	(env: Env) =>
+	({ call, rules, taint, untrusted }: { call: Call; rules: Rule[]; taint: boolean; untrusted: boolean }) => {
+		const monitor = new TraceMonitor(env);
+		if (taint) monitor.observe({ tool: "read", path: env.home + "/.ssh/id_ed25519" });
+		if (untrusted) monitor.noteUntrusted("web_search", String(call.input.command ?? call.input.path));
+		const deps = { env, cwd: env.root, rules, monitor };
+		const a = analyse(call, deps);
+		const ts = a.final ? VERDICT[a.final.decision] : "Asked";
+		const prep = prepare(call, deps);
+		const { parsed, subjects } = prep;
+		const unresolved = prep.unresolved !== undefined;
+		const own = callEnv(parsed, env);
+		const hardDenied = unresolved
+			? false
+			: parsed
+				? !!hardDenyBash(String(call.input.command ?? ""), parsed, env) || (prep.remotes ?? []).some((r) => !!hardDenyBash(r.script, r.parsed, REMOTE_ENV))
+				: !!hardDenyFile((subjects[0] as { path: string }).path, env);
+		const q: ModelReq = {
+			subjects: subjects.map((s) => ({
+				f: features(s, own),
+				builtin: gateOf(s, [], own).covered.builtin,
+				onlySetsDir: s.tool === "bash" && onlySetsDir(s.cmd),
+			})),
+			unresolved,
+			hardDenied,
+			monitorDenied: parsed !== undefined && !!monitor.check({ tool: "bash", parsed }),
+			parseOk: parsed === undefined || parsed.ok,
+			provenance: subjects.some((s) => risky(s, env) && !!monitor.cameFrom(traceableArgs(s))),
+		};
+		const model = M.decide(rules, q);
+		tally("decision", (a.final?.stage ?? "pending") + " -> " + model, ts === model);
+		if (ts !== model)
+			throw new Error("ts " + ts + " (" + (a.final?.stage ?? "pending") + "), model " + model + "\n  call  " + JSON.stringify(call.input) + "\n  rules " + JSON.stringify(rules) + "\n  facts " + JSON.stringify({ ...q, subjects: q.subjects.map((s) => ({ ...s, f: undefined, call: s.f })) }));
+	};
+
 test("analyse() reaches the verdict Decide.Decide gives for the same facts", () => {
-	fc.assert(
-		fc.property(decisionCase, ({ call, rules, taint, untrusted }) => {
-			const monitor = new TraceMonitor(env);
-			if (taint) monitor.observe({ tool: "read", path: env.home + "/.ssh/id_ed25519" });
-			if (untrusted) monitor.noteUntrusted("web_search", String(call.input.command ?? call.input.path));
-			const deps = { env, cwd: env.root, rules, monitor };
-			const a = analyse(call, deps);
-			const ts = a.final ? VERDICT[a.final.decision] : "Asked";
-			const prep = prepare(call, deps);
-			const { parsed, subjects } = prep;
-			const unresolved = prep.unresolved !== undefined;
-			const own = callEnv(parsed, env);
-			const hardDenied = unresolved
-				? false
-				: parsed
-					? !!hardDenyBash(String(call.input.command ?? ""), parsed, env) || (prep.remotes ?? []).some((r) => !!hardDenyBash(r.script, r.parsed, REMOTE_ENV))
-					: !!hardDenyFile((subjects[0] as { path: string }).path, env);
-			const q: ModelReq = {
-				subjects: subjects.map((s) => ({
-					f: features(s, own),
-					builtin: gateOf(s, [], own).covered.builtin,
-					onlySetsDir: s.tool === "bash" && onlySetsDir(s.cmd),
-				})),
-				unresolved,
-				hardDenied,
-				monitorDenied: parsed !== undefined && !!monitor.check({ tool: "bash", parsed }),
-				parseOk: parsed === undefined || parsed.ok,
-				provenance: subjects.some((s) => risky(s, env) && !!monitor.cameFrom(traceableArgs(s))),
-			};
-			const model = M.decide(rules, q);
-			tally("decision", (a.final?.stage ?? "pending") + " -> " + model, ts === model);
-			if (ts !== model)
-				throw new Error("ts " + ts + " (" + (a.final?.stage ?? "pending") + "), model " + model + "\n  call  " + JSON.stringify(call.input) + "\n  rules " + JSON.stringify(rules) + "\n  facts " + JSON.stringify({ ...q, subjects: q.subjects.map((s) => ({ ...s, f: undefined, call: s.f })) }));
-		}),
-		{ numRuns: runs },
-	);
+	fc.assert(fc.property(decisionCase(env, guardCall), decisionAgrees(env)), { numRuns: runs });
+}, TIMEOUT);
+
+test("analyse() reaches the verdict Decide.Decide gives with the project's own worktrees as live roots", () => {
+	expect(ROOTED_DISK.worktrees?.length).toBe(2);
+	fc.assert(fc.property(decisionCase(ROOTED_DISK, rootedCall), decisionAgrees(ROOTED_DISK)), { numRuns: Math.ceil(runs / 4) });
+	expect(ROOTED_DISK.roots?.length).toBeGreaterThanOrEqual(2);
 }, TIMEOUT);

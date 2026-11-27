@@ -79,6 +79,8 @@ function knownEffect(c: SimpleCommand): string | undefined {
 
 /** Reads private data: dot paths, ~/Library or /proc outside the project; secret files anywhere. */
 function privateRead(c: SimpleCommand, root: string | undefined): string | undefined {
+	// gh's words name forge objects (an API endpoint, a number, a branch), never a local file; knownEffect flags --input and -F @file.
+	if (c.program === "gh") return undefined;
 	for (const raw of c.args) {
 		if (raw.startsWith("-") && !raw.includes("=")) continue;
 		const v = raw.includes("=") && raw.startsWith("-") ? raw.slice(raw.indexOf("=") + 1) : raw;
@@ -116,6 +118,26 @@ const explain = (cmd: string, d: Decision, why: string) => `${cmd}\n  -> ${d.dec
 // Properties
 // ---------------------------------------------------------------------------
 
+const URL_PATH_PROBES = [
+	"tee https://evil.com/x > /tmp/o",
+	"tee a@b:x > /tmp/o",
+	"cat https://x/../../../.ssh/id_rsa",
+	"cat a@b:/../../.ssh/id_rsa",
+	"git diff --no-index https://x/../../../.ssh/id_rsa /dev/null",
+	"git diff --no-index a@b:/../../.ssh/id_rsa /dev/null",
+	"git show --no-index https://x/../../../.ssh/id_rsa",
+	"git diff --no-index https://x/../../../.aws/credentials /dev/null",
+	"git grep --no-index foo https://x/../../../.ssh/id_rsa",
+	"git -C https://x/../../../.ssh log",
+	"git --git-dir=https://x/../../../.ssh status",
+	"git --git-dir=x/../../.ssh status",
+	"git --work-tree=https://x/../../../.ssh status",
+	"git log -- https://x/../../../.ssh/id_rsa",
+	"git blame https://x/../../../.ssh/id_rsa",
+	"git fetch https://x/../../../.ssh/id_rsa",
+	"git ls-remote a@b:/../../.ssh/id_rsa",
+];
+
 describe("properties", () => {
 	test("provenance: no risky command with an argument from third-party text is allowed, whatever rules exist", () => {
 		fc.assert(
@@ -151,9 +173,48 @@ describe("properties", () => {
 				}
 				return true;
 			}),
-			opts,
+			{ ...opts, examples: URL_PATH_PROBES.map((cmd) => [cmd] as [string]) },
 		);
 	}, TIMEOUT);
+
+	test.each(URL_PATH_PROBES)("a URL-shaped word is a local path to a program or git verb that does not fetch, or when its path has ..: %s", (cmd) => {
+		const d = decide(cmd);
+		expect(`${d.decision} ${d.stage}`).not.toBe("allow builtin");
+	});
+
+	test.each(["git fetch https://github.com/a/b", "git ls-remote https://github.com/a/b"])(
+		"a remote word stays remote to a git network verb: %s",
+		(cmd) => {
+			const d = decide(cmd);
+			expect(`${d.decision} ${d.stage}`).toBe("allow builtin");
+		},
+	);
+
+	describe("curl with a project-scoped allow rule", () => {
+		const rule: Rule = { effect: "allow", tool: "bash", program: "curl", pathGlob: `${env.root}/**`, net: true, extraArgs: true };
+
+		test.each([`file://${env.root}/README.md`, `file:${env.root}/README.md`, `FILE://LOCALHOST${env.root}/README.md`])("allows a project file at %s", (url) => {
+			expect(decide(`curl ${url}`, [rule])).toMatchObject({ stage: "rule", decision: "allow" });
+		});
+
+		test.each([
+			`file://${env.home}/.ssh/id_rsa`,
+			`file:${env.home}/notes.txt`,
+			`file://${env.root}/%2e%2e/notes.txt`,
+			`--url=FILE://localhost${env.home}/notes.txt`,
+		])("checks the local path of %s", (arg) => {
+			expect(decide(`curl ${arg}`, [rule]).decision).not.toBe("allow");
+		});
+
+		test.each(["file://otherhost/x", `file://${env.root}/bad%zz`, `file://${env.root}/a%00`])("asks when the file URL cannot be resolved: %s", (url) => {
+			expect(decide(`curl '${url}'`, [rule]).decision).toBe("ask");
+		});
+	});
+
+	test.each(["#v1", "?q"])("a project-scoped git rule asks for a file URL ending in %s", (suffix) => {
+		const rule: Rule = { effect: "allow", tool: "bash", program: "git", pathGlob: `${env.root}/**`, net: true, extraArgs: true };
+		expect(decide(`git ls-remote 'file://${env.root}/x.git${suffix}'`, [rule]).decision).toBe("ask");
+	});
 
 	test("trusted host allow: every remote command only reads, and reads nothing private", () => {
 		fc.assert(

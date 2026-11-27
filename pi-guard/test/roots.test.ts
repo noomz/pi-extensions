@@ -4,7 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { analyse, decidePaused } from "../src/decide.ts";
-import { type Env, worktreesOf } from "../src/effects.ts";
+import { buildRichState } from "../src/context.ts";
+import { type Env, liveRoots, pathDirsOf, worktreesOf } from "../src/effects.ts";
 import { observationOf, TraceMonitor } from "../src/monitor.ts";
 
 /** A home under /tmp, so only $TMPDIR is scratch: the project and its sibling worktree sit outside scratch. */
@@ -166,5 +167,43 @@ describe("git worktree add", () => {
 		const e = { root: "/home/dev/proj", home: "/home/dev" };
 		const d = decidePaused({ tool: "bash", input: { command: "git worktree add ~/x" } }, { env: e, cwd: e.root, rules: [], monitor: new TraceMonitor(e) });
 		expect(d?.decision).not.toBe("allow");
+	});
+});
+
+describe("$PATH dirs are never project roots", () => {
+	test("git worktree add asks for a target that is or holds a $PATH dir, even one not made yet", () => {
+		expect(verdict(`git worktree add ../bin`)).toBe("allow builtin");
+		expect(verdict(`git worktree add ../bin`, envOf({ pathDirs: [`${HOME}/work/bin`] }))).toBe("ask fallback");
+		expect(verdict(`git worktree add ../bin`, envOf({ pathDirs: pathDirsOf(`${B.replace(/^\/private(?=\/)/, "")}/home/work/bin`, HOME) }))).toBe("ask fallback");
+		expect(verdict(`git worktree add ../tools`, envOf({ pathDirs: [`${HOME}/work/tools/bin`] }))).toBe("ask fallback");
+		expect(verdict(`git worktree add ../tools`, envOf({ pathDirs: [`${HOME}/work/bin`] }))).toBe("allow builtin");
+	});
+
+	test("a ~ entry on $PATH is home, as sh and bash read it; dot, empty, relative and repeated entries change nothing", () => {
+		const dirs = (p: string) => verdict(`git worktree add ../bin`, envOf({ pathDirs: pathDirsOf(p, HOME) }));
+		expect(dirs("~/work/bin:/usr/bin")).toBe("ask fallback");
+		expect(dirs(`~/work/bin:${HOME}/work/bin:~/work/bin/`)).toBe("ask fallback");
+		expect(dirs(".::work/bin:bin:/usr/bin:/usr/bin")).toBe("allow builtin");
+	});
+
+	test("a worktree on $PATH is not the project", () => {
+		const e = envOf({ pathDirs: pathDirsOf(`/usr/bin:${SIB}/:relative/bin`, HOME) });
+		expect(judge("edit", { path: `${SIB}/a.txt`, edits: [] }, e).envelopeReason).toBe("file outside the project");
+		expect(judge("edit", { path: `${WT}/a.txt`, edits: [] }, e).envelope).toBe(true);
+	});
+});
+
+describe("Jev's context", () => {
+	const state = (cwd: string) => {
+		const e = envOf();
+		e.roots = liveRoots(e);
+		return buildRichState({ tool: "bash", action: "ls", cwd, env: e, userMessages: [] });
+	};
+
+	test("a cwd in the project's own worktree is in the project", () => {
+		expect([state(`${P}/x`).cwd_relative_to_project, state(`${P}/x`).project_worktree]).toEqual(["x", undefined]);
+		expect([state(SIB).cwd_relative_to_project, state(SIB).project_worktree]).toEqual([".", SIB]);
+		expect(state(OTHER_WT).cwd_relative_to_project).toBe("outside project");
+		expect(state(`${HOME}/work`).cwd_relative_to_project).toBe("outside project");
 	});
 });

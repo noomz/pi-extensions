@@ -7,10 +7,11 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import fc from "fast-check";
 import { init, killThreads } from "z3-solver";
+import type { Env } from "../src/effects.ts";
 import { DYN, parseCommand } from "../src/parse.ts";
 import { bashSubjects } from "../src/remote.ts";
 import { contains, matches, overlaps, type Rule, type Subject } from "../src/rules.ts";
-import { command, env, pair, rule, rulesFor, runs, subjects } from "./gen.ts";
+import { command, env, pair, ROOT_GLOBS, rooted, rootedSubjects, rule, rulesFor, runs, subjects } from "./gen.ts";
 import { Encoding, features, flagUniverse, lit } from "./z3/encode.ts";
 
 const TIMEOUT = 600_000;
@@ -164,23 +165,29 @@ test.each(KNOWN.map((k) => [k.name, k] as const))("known hole: %s (z3 finds it, 
 	else expect(contains(k.a, k.b)).toBe(false);
 });
 
+const offered = fc.oneof(rule, command.chain((c) => {
+	const rs = rulesFor(c, "args");
+	return rs.length ? fc.constantFrom(...rs) : rule;
+}));
+const encodingAgrees = (e: Env) => async (ss: Subject[], r: Rule) => {
+	for (const s of ss) {
+		const f = features(s, e);
+		const enc = boundsFor([r], { pos: f.pos.length, flags: f.flags.length, touched: f.touched.length });
+		const z = (await solve(enc, [enc.pin(f), enc.matches(r)])) !== null;
+		const ts = matches(r, s, e);
+		if (z !== ts) throw new Error("z3 " + z + ", ts " + ts + " for " + JSON.stringify(r) + " on " + describeSubject(s));
+	}
+};
+
 test("encoding agrees with TS matches() on parsed bash, ssh and edit subjects", async () => {
-	const rules = fc.oneof(rule, command.chain((c) => {
-		const rs = rulesFor(c, "args");
-		return rs.length ? fc.constantFrom(...rs) : rule;
-	}));
-	await fc.assert(
-		fc.asyncProperty(subjects, rules, async (ss, r) => {
-			for (const s of ss) {
-				const f = features(s, env);
-				const enc = boundsFor([r], { pos: f.pos.length, flags: f.flags.length, touched: f.touched.length });
-				const z = (await solve(enc, [enc.pin(f), enc.matches(r)])) !== null;
-				const ts = matches(r, s, env);
-				if (z !== ts) throw new Error("z3 " + z + ", ts " + ts + " for " + JSON.stringify(r) + " on " + describeSubject(s));
-			}
-		}),
-		{ numRuns: Math.ceil(runs / 2) },
-	);
+	await fc.assert(fc.asyncProperty(subjects, offered, encodingAgrees(env)), { numRuns: Math.ceil(runs / 2) });
+}, TIMEOUT);
+
+test("encoding agrees with TS matches() in the project's live roots", async () => {
+	const globs = [...ROOT_GLOBS, env.root + "/**", env.root + "/src/**"];
+	const rootGlob = fc.tuple(rule, fc.constantFrom(...globs)).map(([r, g]) => ({ ...r, pathGlob: g }) as Rule);
+	const fileRule = fc.tuple(fc.constantFrom("allow", "deny"), fc.constantFrom("edit", "write", "*"), fc.constantFrom(...globs)).map(([effect, tool, pathGlob]) => ({ effect, tool, pathGlob }) as Rule);
+	await fc.assert(fc.asyncProperty(rootedSubjects, fc.oneof(offered, rootGlob, fileRule), encodingAgrees(rooted)), { numRuns: Math.ceil(runs / 8) });
 }, TIMEOUT);
 
 test("contains(a, b) is sound: no call matches b but not a", async () => {
