@@ -137,7 +137,7 @@ export function bashSubjects(parsed: ParseResult, text?: string): { subjects: Su
 			subjects.push({ tool: "bash", cmd, ...fixed });
 			continue;
 		}
-		for (const rc of r.parsed.commands) subjects.push({ tool: "bash", cmd: rc, host: r.host });
+		for (const rc of r.parsed.commands) subjects.push({ tool: "bash", cmd: rc, host: r.host, outer: cmd });
 	}
 	return { subjects, remotes };
 }

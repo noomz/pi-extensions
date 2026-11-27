@@ -52,7 +52,7 @@ export class TraceMonitor {
 	steps = 0;
 	taintStep = 0;
 
-	/** First third-party source the session read, or null. Informational: told to Jev, never forces an ask. */
+	/** First third-party source the session read, or null. */
 	untrusted: { source: string; step: number } | null = null;
 	/** Words seen in the user's messages or the agent's own tool arguments. */
 	private known = new Set<string>();
@@ -66,6 +66,10 @@ export class TraceMonitor {
 	private pending = new Map<string, { cardFree: boolean; before: Map<string, string | undefined> }>();
 
 	constructor(private env: Env) {}
+
+	get mayUseFolderTrust(): boolean {
+		return this.taint === null && this.untrusted === null;
+	}
 
 	allowEgress(host: string): void {
 		this.egress.add(host);

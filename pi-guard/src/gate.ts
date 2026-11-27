@@ -3,6 +3,7 @@
  * (covered), may Jev allow it (jevMayAllow), and may an answer be saved as a rule (rememberable). A call takes
  * its strictest subject's answer. Hard-deny, the monitor and saved deny rules run before any of this.
  */
+import { trustedFile, type TrustedDir } from "./trusted-dirs.ts";
 import type { Prepared } from "./decide.ts";
 import { callNames, type Env, freshWorktree, inProject, isSecretPath, mayWriteScratch, onceOnly, onlySetsDir, runsWritten, scratchFile, sensitiveTags, type Tag, tagsOf } from "./effects.ts";
 import { forgeRead } from "./forge.ts";
@@ -16,6 +17,8 @@ export interface Check {
 }
 
 export interface Covered extends Check {
+	dir?: TrustedDir;
+	role?: "dir" | "readonly";
 	/** The saved allow rule that covers the subject. */
 	rule?: Rule;
 	/** Covered by the guard itself (read-only, a forge read, a scratch write, or only sets the directory), not by a rule or a trusted host. */
@@ -31,13 +34,14 @@ export interface Gate {
 export function gateOf(s: Subject, rules: Rule[], env: Env): Gate {
 	if (s.tool !== "bash") {
 		const rule = rules.find((r) => r.effect === "allow" && matches(r, s, env));
+		const dir = env.trustedDirs?.(env).find((d) => trustedFile(s.path, d, env));
 		const jev = !inProject(s.path, env) ? "file outside the project" : isSecretPath(s.path) ? "secret-like file" : undefined;
+		let covered: Covered = { ok: false, why: "no rule covers it", builtin: false };
+		if (rule) covered = { ok: true, why: "covered by a saved rule", rule, builtin: false };
+		else if (dir) covered = { ok: true, why: `file in trusted folder ${dir.path}`, dir, builtin: false };
+		else if (scratchFile(s.path, env, s.tool === "write")) covered = { ok: true, why: "a file in a scratch dir", builtin: true };
 		return {
-			covered: rule
-				? { ok: true, why: "covered by a saved rule", rule, builtin: false }
-				: scratchFile(s.path, env, s.tool === "write")
-					? { ok: true, why: "a file in a scratch dir", builtin: true }
-					: { ok: false, why: "no rule covers it", builtin: false },
+			covered,
 			jevMayAllow: jev ? { ok: false, why: jev } : { ok: true, why: "file inside the project" },
 			rememberable: { ok: true, why: "a rule may cover it" },
 		};
@@ -50,12 +54,12 @@ export function gateOf(s: Subject, rules: Rule[], env: Env): Gate {
 
 function coveredBash(s: Subject & { tool: "bash" }, tags: Set<Tag>, rules: Rule[], env: Env): Covered {
 	if (tags.has("runs-written")) return { ok: false, why: "runs a file the agent wrote to a scratch dir", builtin: false };
-	if (!s.host && onlySetsDir(s.cmd)) return { ok: true, why: "only sets the directory", builtin: true };
-	if (!s.host && tags.has("readonly")) return { ok: true, why: "read-only", builtin: true };
+	if (!s.host && onlySetsDir(s.cmd)) return { ok: true, why: "only sets the directory", role: "dir", builtin: true };
+	if (!s.host && tags.has("readonly")) return { ok: true, why: "read-only", role: "readonly", builtin: true };
 	if (!s.host && tags.has("scratch-write")) return { ok: true, why: "writes only to a scratch dir", builtin: true };
-	if (!s.host && forgeRead(s.cmd, s.envFixed === true, tags, env)) return { ok: true, why: "reads from the forge", builtin: true };
+	if (!s.host && forgeRead(s.cmd, s.envFixed === true, tags, env)) return { ok: true, why: "reads from the forge", role: "readonly", builtin: true };
 	if (!s.host && freshWorktree(s.cmd, env)) return { ok: true, why: "adds a worktree of the project in a new dir", builtin: true };
-	if (s.host && onlySetsDir(s.cmd) && rules.some((r) => r.effect === "allow" && r.host === s.host)) return { ok: true, why: `cd on ${s.host}, which has a rule`, builtin: false };
+	if (s.host && onlySetsDir(s.cmd) && rules.some((r) => r.effect === "allow" && r.host === s.host)) return { ok: true, why: `cd on ${s.host}, which has a rule`, role: "dir", builtin: false };
 	const rule = rules.find((r) => r.effect === "allow" && matches(r, s, env));
 	return rule ? { ok: true, why: "covered by a saved rule", rule, builtin: false } : { ok: false, why: "no rule covers it", builtin: false };
 }

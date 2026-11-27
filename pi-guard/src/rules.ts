@@ -42,7 +42,7 @@ export interface Rule {
 
 /** One call reduced to what rules talk about. */
 export type Subject =
-	| { tool: "bash"; cmd: SimpleCommand; host?: string; envFixed?: true }
+	| { tool: "bash"; cmd: SimpleCommand; outer?: SimpleCommand; host?: string; envFixed?: true }
 	| { tool: "edit" | "write"; path: string };
 
 // ---------------------------------------------------------------------------

@@ -4,8 +4,11 @@
  */
 import { Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { Decision, Thresholds } from "./decide.ts";
-import { type Env, onlySetsDir, positional, tagsOf, within } from "./effects.ts";
+import { callEnv, gateOf } from "./gate.ts";
+import { folderScope, folderTrustRefusal, type TrustedDir } from "./trusted-dirs.ts";
+import { type Env, positional, tagsOf, within } from "./effects.ts";
 import { examples, type OfferPlan, type What, WHATS, type Where, WHERES } from "./offers.ts";
+import { REMOTE_ENV } from "./remote.ts";
 import { DYN, type SimpleCommand } from "./parse.ts";
 import { conflicts, describeHuman, type Effect, matches, type Rule, ruleLabel, type Subject, whereLabel } from "./rules.ts";
 import type { SavedRule, Scope } from "./store.ts";
@@ -226,6 +229,7 @@ export interface PushDiff {
 }
 
 export interface AskInput {
+	folder?: TrustedDir;
 	tool: string;
 	/** Raw command or "edit <path>". */
 	label: string;
@@ -244,7 +248,7 @@ export interface AskInput {
 
 export interface Part {
 	text: string;
-	role: "dir" | "needs" | "readonly" | "rule";
+	role: "dir" | "needs" | "readonly" | "rule" | "covered";
 }
 
 export interface Option {
@@ -258,6 +262,7 @@ export interface Option {
 }
 
 export interface AskModel {
+	folder?: TrustedDir;
 	tool: string;
 	tainted: boolean;
 	title: string;
@@ -357,26 +362,28 @@ export function buildAskModel(i: AskInput): AskModel {
 	const rules = i.saved.map((s) => s.rule);
 	const tainted = d.stage === "monitor";
 	const cmds = d.parsed?.commands ?? [];
-	const covered = (s: Subject) => rules.some((r) => r.effect === "allow" && matches(r, s, env));
-	const parts: Part[] =
-		i.tool === "bash"
-			? cmds.map((c) => {
-					const s: Subject = { tool: "bash", cmd: c };
-					const role: Part["role"] = onlySetsDir(c) ? "dir" : tagsOf(c, env).has("readonly") ? "readonly" : covered(s) && !tainted ? "rule" : "needs";
-					return { text: cmdText(c, env), role };
-				})
-			: [{ text: i.label, role: "needs" }];
+	const own = callEnv(d.parsed, env);
+	const judged = d.subjects.map((subject) => {
+		const { covered } = gateOf(subject, rules, own);
+		const role: Part["role"] = !covered.ok || (tainted && covered.rule) ? "needs" : covered.role ?? (covered.rule ? "rule" : "covered");
+		return { subject, role };
+	});
+	const parts: Part[] = i.tool === "bash" ? cmds.map((cmd) => {
+		const roles = judged.filter(({ subject: s }) => s.tool === "bash" && (s.outer ?? s.cmd) === cmd).map((j) => j.role);
+		const role = roles.length === 0 || roles.includes("needs") ? "needs" : roles.every((r) => r === roles[0]) ? roles[0] : "covered";
+		return { text: cmdText(cmd, env), role };
+	}) : [{ text: i.label, role: "needs" }];
 	if (i.tool === "bash" && parts.length === 0) parts.push({ text: i.label, role: "needs" });
 	const needs = parts.filter((p) => p.role === "needs").map((p) => p.text);
 	const net = cmds.some((c) => tagsOf(c, env).has("net"));
-	const phrases = [...new Set(cmds.filter((c) => !onlySetsDir(c)).flatMap((c) => effectPhrases(c, env)))];
-	const where = cmds.filter((c) => !onlySetsDir(c)).at(-1)?.cwd ?? i.cwd;
+	const phrases = [...new Set(cmds.filter((_, index) => parts[index].role !== "dir").flatMap((c) => effectPhrases(c, env)))];
+	const where = cmds.filter((_, index) => parts[index].role !== "dir").at(-1)?.cwd ?? i.cwd;
 	const effects =
 		i.tool === "bash"
 			? [`needs OK: ${needs.join(", ") || "—"}`, `in ${where === null ? "an unknown dir" : tilde(where, env)}`, net ? "uses the network" : "no network", ...phrases].join(" · ")
 			: `needs OK: ${i.label} · ${d.envelopeReason ?? "inside the project"}`;
 	const nearMiss = d.nearMisses?.[0];
-	const uncovered = d.subjects.filter((s) => s.tool !== "bash" || (!(s.host === undefined && (onlySetsDir(s.cmd) || tagsOf(s.cmd, env).has("readonly"))) && !rules.some((r) => r.effect === "allow" && matches(r, s, env))));
+	const uncovered = judged.filter((j) => j.role === "needs").map((j) => j.subject);
 	const hosts = [...new Set(uncovered.map((s) => (s.tool === "bash" ? s.host : undefined)))];
 	const onHosts = hosts.length > 0 && hosts.every((h): h is string => h !== undefined);
 	const lead = nearMiss
@@ -384,6 +391,7 @@ export function buildAskModel(i: AskInput): AskModel {
 		: onHosts
 			? `No rule covers commands on ${hosts.length === 1 ? hosts[0] : `${hosts.slice(0, -1).join(", ")} or ${hosts.at(-1)}`}.`
 			: "No saved rule covers it.";
+	const refusal = i.tool !== "bash" && folderTrustRefusal(env);
 	const reason =
 		d.stage === "provenance"
 			? `${d.reason}. Saved rules don't apply to it; check the value before you allow it.`
@@ -410,16 +418,15 @@ export function buildAskModel(i: AskInput): AskModel {
 	});
 
 	// Details
-	const parsed = cmds.map((c) => {
-		const s: Subject = { tool: "bash", cmd: c };
-		const role = onlySetsDir(c) ? "sets dir" : tagsOf(c, env).has("readonly") ? "read-only" : covered(s) ? "rule" : "needs OK";
-		return { text: cmdText(c, env), role, effects: effectPhrases(c, env).join(" · ") };
-	});
+	const labels = { dir: "sets dir", readonly: "read-only", needs: "needs OK", rule: "rule", covered: "covered" };
+	const parsed = judged.flatMap(({ subject: s, role }) => s.tool === "bash" ? [{
+		text: (s.host ? s.host + ": " : "") + cmdText(s.cmd, env), role: labels[role], effects: effectPhrases(s.cmd, s.host ? REMOTE_ENV : env).join(" · "),
+	}] : []);
 	const checks: AskModel["details"]["checks"] = [{ mark: "✓", color: "success", text: "hard-deny  clear" }];
 	checks.push(i.taint ? { mark: "▲", color: "warning", text: `session trace  ${i.taint.what}` } : { mark: "✓", color: "success", text: "session trace  clean" });
 	const misses = d.nearMisses ?? [];
 	const scopeOf = (r: Rule) => scopeName(i.saved.find((s) => s.rule === r)?.source ?? i.saved.find((s) => s.rule === r)?.scope ?? "session");
-	const firstNeeds = d.subjects.find((s) => s.tool !== "bash" || (!onlySetsDir(s.cmd) && !tagsOf(s.cmd, env).has("readonly")));
+	const firstNeeds = uncovered[0];
 	checks.push(
 		misses.length
 			? { mark: "–", color: "muted", text: "saved rules  near miss:", sub: misses.slice(0, 3).map((r) => `${ruleLabel(r, env)} (${scopeOf(r)}) — ${nearMissWhy(r, firstNeeds)}`) }
@@ -452,12 +459,13 @@ export function buildAskModel(i: AskInput): AskModel {
 	const isPush = cmds.some((c) => tagsOf(c, env).has("push"));
 	return {
 		tool: i.tool,
+		folder: i.folder,
 		tainted,
 		title: tainted ? "wants to send data out" : i.tool === "bash" ? "wants to run" : `wants to ${i.tool}`,
 		chip: tainted ? { text: "after secret read", color: "warning" } : risk,
 		parts,
 		effects,
-		reason: tainted ? (taintNote ?? d.reason) : reason,
+		reason: tainted ? (taintNote ?? d.reason) : refusal ? `${reason} ${refusal}` : reason,
 		onceLabel: tainted && isPush ? "Push once" : "Allow once",
 		cantRemember: plan.options.length ? undefined : plan.reason,
 		options,
@@ -474,7 +482,7 @@ export function buildAskModel(i: AskInput): AskModel {
 // Ask state machine
 // ---------------------------------------------------------------------------
 
-export type AskResult = { kind: "once" } | { kind: "save"; where: Where; what: What } | { kind: "deny" } | { kind: "clear" } | { kind: "egress"; host: string };
+export type AskResult = { kind: "folder"; dir: TrustedDir } | { kind: "once" } | { kind: "save"; where: Where; what: What } | { kind: "deny" } | { kind: "clear" } | { kind: "egress"; host: string };
 export type View = "main" | "remember" | "details";
 
 const PICKER_KEYS: ReadonlySet<string> = new Set(["enter", "escape", "up", "down", "left", "right", "tab", "shift+tab"]);
@@ -505,6 +513,7 @@ function buttons(m: AskModel): Button[] {
 		];
 	const out = [{ id: "y", label: m.onceLabel }];
 	if (m.options.some((o) => o.where === "session")) out.push({ id: "s", label: "This session" });
+	if (m.folder) out.push({ id: "f", label: "Trust folder" });
 	if (m.options.length) out.push({ id: "a", label: "Always…" });
 	out.push({ id: "n", label: "Deny" }, { id: "e", label: "Details" });
 	return out;
@@ -559,7 +568,7 @@ export class AskState {
 		if (this.view === "remember") return PICKER_KEYS.has(k);
 		if (ANSWER_KEYS.has(k) || FOCUS_KEYS.has(k)) return true;
 		if (this.model.tainted) return k === "d" || k === "u" || (k === "s" && this.model.egressHost !== undefined);
-		return (k === "s" && this.sessionWhat() !== undefined) || (k === "a" && this.wheres().length > 0);
+		return (k === "f" && this.model.folder !== undefined) || (k === "s" && this.sessionWhat() !== undefined) || (k === "a" && this.wheres().length > 0);
 	}
 
 	/** key: "enter" | "escape" | "up" | "down" | "left" | "right" | "tab" | "shift+tab" | a printable char. */
@@ -588,6 +597,7 @@ export class AskState {
 		}
 		if (k === "enter") return this.handle(buttons(m)[this.focus].id);
 		if (k === "y") return { kind: "once" };
+		if (k === "f" && m.folder) return { kind: "folder", dir: m.folder };
 		if (k === "n") return { kind: "deny" };
 		if (k === "escape") {
 			if (this.view === "details") this.view = "main";
@@ -671,6 +681,7 @@ export function renderMain(m: AskModel, st: AskState, width: number, t: ThemeLik
 	}
 	if (m.cantRemember && !m.tainted) out.push(...wrap(t.fg("dim", `Can't remember this one: ${m.cantRemember}.`), width));
 	out.push("");
+	if (m.folder) out.push(...wrap(t.fg("text", folderScope(m.folder)), width));
 	packHints(out, regions, actionKeys(t, m, st), width);
 	out.push(rule(width, t, color));
 	return out;
@@ -774,6 +785,7 @@ export function renderDetails(m: AskModel, st: AskState, width: number, t: Theme
 		out.push(...pack(items, width - 2).map((l) => `  ${l}`));
 	}
 	out.push("");
+	if (m.folder) out.push(...wrap(t.fg("text", folderScope(m.folder)), width));
 	packHints(out, regions, actionKeys(t, m, st), width);
 	out.push(rule(width, t, color));
 	return out;
@@ -851,6 +863,7 @@ export function statusText(c: Counters, tainted: boolean, t: ThemeLike, off = fa
 export function allowTag(d: Decision, saved: SavedRule[], asked?: { where?: Where | "once" }): string | undefined {
 	if (asked) return asked.where === undefined || asked.where === "once" ? "you · once" : asked.where === "session" ? "you · session" : `you · always · ${asked.where}`;
 	if (d.stage === "builtin") return "read-only";
+	if (d.stage === "folder-trust") return "trusted folder";
 	if (d.stage === "off") return "guard off";
 	if (d.stage === "host-trust") return `read-only · ${d.matched?.find((r) => r.readonly)?.host ?? "host"}`;
 	if (d.stage === "jev") return `Jev ${(1 - (d.jev?.probabilities?.allow ?? 0)).toFixed(2)}`;
@@ -920,9 +933,10 @@ export function rulesRows(saved: SavedRule[], env: Env, now: Date): RulesRow[] {
 	}));
 }
 
-export type RulesAction = { kind: "edit" | "move" | "delete"; row: RulesRow } | { kind: "test" | "filter" | "open" | "close" };
+export type RulesAction = { kind: "folders" } | { kind: "edit" | "move" | "delete"; row: RulesRow } | { kind: "test" | "filter" | "open" | "close" };
 
 export class RulesState {
+	folderCount = 0;
 	tab: Tab = "all";
 	sel = 0;
 	filter = "";
@@ -953,6 +967,7 @@ export class RulesState {
 			}
 			return { kind: "close" };
 		}
+		if (k === "f" && this.folderCount) return { kind: "folders" };
 		if (k === "q") return { kind: "close" };
 		if (k === "up") this.sel = Math.max(0, this.sel - 1);
 		else if (k === "down") this.sel = Math.min(Math.max(0, vis.length - 1), this.sel + 1);
@@ -1044,7 +1059,7 @@ export function renderRules(st: RulesState, width: number, t: ThemeLike, message
 	packHints(
 		out,
 		regions,
-		[h("e", "e", "Edit"), h("m", "m", "Move scope"), h("d", "d", "Delete"), h("t", "t", "Test a command"), h("/", "/", "Filter"), h("o", "o", "Open file"), h(undefined, "←→", "scope"), h("escape", "esc", "close")],
+		[...(st.folderCount ? [h("f", "f", `Trusted folders (${st.folderCount})`)] : []), h("e", "e", "Edit"), h("m", "m", "Move scope"), h("d", "d", "Delete"), h("t", "t", "Test a command"), h("/", "/", "Filter"), h("o", "o", "Open file"), h(undefined, "←→", "scope"), h("escape", "esc", "close")],
 		width,
 	);
 	out.push(rule(width, t, "accent"));

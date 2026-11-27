@@ -180,7 +180,9 @@ describe("$PATH dirs are never project roots", () => {
 	});
 
 	test("a ~ entry on $PATH is home, as sh and bash read it; dot, empty, relative and repeated entries change nothing", () => {
-		const dirs = (p: string) => verdict(`git worktree add ../bin`, envOf({ pathDirs: pathDirsOf(p, HOME) }));
+		const dirs = (p: string, username?: string) => verdict(`git worktree add ../bin`, envOf({ pathDirs: pathDirsOf(p, HOME, username) }));
+		expect(dirs("~tester/work/bin", "tester")).toBe("ask fallback");
+		expect(dirs("~someone/work/bin", "tester")).toBe("allow builtin");
 		expect(dirs("~/work/bin:/usr/bin")).toBe("ask fallback");
 		expect(dirs(`~/work/bin:${HOME}/work/bin:~/work/bin/`)).toBe("ask fallback");
 		expect(dirs(".::work/bin:bin:/usr/bin:/usr/bin")).toBe("allow builtin");

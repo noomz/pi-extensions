@@ -7,8 +7,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { commandLookup, DYN, isWriteRedirect, resolveIn, type SimpleCommand } from "./parse.ts";
+import type { TrustedDir } from "./trusted-dirs.ts";
 
 export interface Env {
+	trustedDirs?: (env: Env) => TrustedDir[];
+	gnupgHome?: string;
+	xdgConfigHome?: string;
 	/** Project root (absolute, no trailing slash). */
 	root: string;
 	home: string;
@@ -123,16 +127,17 @@ function readTrimmed(p: string): string | undefined {
 }
 
 /**
- * The dirs of a $PATH value that sh and bash search, in written and real spelling: absolute ones, and `~` or `~/…`,
- * which they read as home. Relative and empty entries are dropped.
+ * The dirs of a $PATH value that sh and bash search, in written and real spelling: absolute ones, and entries starting with `~` or `~<own name>`,
+ * which they read as home. Keep cwd-dependent spellings so folder trust can refuse them.
  */
-export function pathDirsOf(value: string | undefined, home: string): string[] {
-	const dirs = (value ?? "")
-		.split(":")
-		.map((d) => (d === "~" || d.startsWith("~/") ? home + d.slice(1) : d))
+export function pathDirsOf(value: string | undefined, home: string, username = os.userInfo().username): string[] {
+	const entries = (value?.split(":") ?? [])
+		.map((d) => (d === `~${username}` || d.startsWith(`~${username}/`) ? "~" + d.slice(username.length + 1) : d))
+		.map((d) => (d === "~" || d.startsWith("~/") ? home + d.slice(1) : d));
+	const dirs = entries
 		.filter((d) => d.startsWith("/"))
-		.map((d) => path.posix.normalize(d).replace(/(.)\/$/, "$1"));
-	return [...new Set(dirs.flatMap((d) => [d, physical(d) ?? d]))];
+		.map((d) => d.replace(/\/+$/, "") || "/");
+	return [...new Set([...entries.filter((d) => !path.isAbsolute(d) && !d.startsWith("~")), ...dirs.flatMap((d) => [d, physical(d) ?? d])])];
 }
 
 /** The other worktrees of the repo at root, as its git dir lists them: linked ones, and the main one when root is linked. */
@@ -158,7 +163,7 @@ export function worktreesOf(root: string): string[] {
  * aside), inside a dot dir or ~/Library, where tools read files as config or run them, or a dir on $PATH or above
  * one, even one that does not exist yet.
  */
-function offLimitsRoot(real: string, env: Env): boolean {
+export function offLimitsRoot(real: string, env: Env): boolean {
 	if (isSecretPath(real) || isGuardPath(real, env)) return true;
 	if ((env.pathDirs ?? []).some((d) => within(d, real))) return true;
 	if (isSystemPath(real) && !["/private/tmp", "/private/var/folders"].some((r) => within(real, r))) return true;

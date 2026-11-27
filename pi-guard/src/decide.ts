@@ -14,6 +14,7 @@ import type { TraceMonitor } from "./monitor.ts";
 import { offRisk, writableFile } from "./off.ts";
 import { type ParseResult, parseCommand, resolveToolPath } from "./parse.ts";
 import { bashSubjects, type Remote, REMOTE_ENV } from "./remote.ts";
+import { folderTrustRefusal } from "./trusted-dirs.ts";
 import { risky, traceableArgs } from "./provenance.ts";
 import { matches, type Rule, type Subject } from "./rules.ts";
 
@@ -64,7 +65,7 @@ export interface DecideDeps {
 	signal?: AbortSignal;
 }
 
-export type Stage = "not-gated" | "hard-deny" | "monitor" | "deny-rule" | "provenance" | "builtin" | "rule" | "host-trust" | "jev" | "fallback" | "off";
+export type Stage = "not-gated" | "hard-deny" | "monitor" | "deny-rule" | "provenance" | "builtin" | "rule" | "host-trust" | "folder-trust" | "jev" | "fallback" | "off";
 
 export interface JevInfo {
 	choice?: string;
@@ -203,9 +204,11 @@ export function analyse(call: Call, deps: DecideDeps): Analysis {
 	const matched: Rule[] = [];
 	let allCovered = subjects.length > 0 && (parsed === undefined || parsed.ok);
 	let allBuiltin = allCovered;
-	const own = callEnv(parsed, env);
+	let folderReason: string | undefined;
+	const own = callEnv(parsed, deps.monitor.mayUseFolderTrust ? env : { ...env, trustedDirs: undefined });
 	for (const s of subjects) {
 		const { covered } = gateOf(s, deps.rules, own);
+		if (covered.dir) folderReason = covered.why;
 		if (covered.builtin) continue;
 		allBuiltin = false;
 		if (covered.rule) matched.push(covered.rule);
@@ -216,6 +219,7 @@ export function analyse(call: Call, deps: DecideDeps): Analysis {
 		for (const r of deps.rules) if (r.effect === "allow" && r.program === s.cmd.program && r.host === s.host && !nearMisses.includes(r)) nearMisses.push(r);
 	}
 	if (allCovered && !forceAsk) {
+		if (folderReason) return { final: { decision: "allow", stage: "folder-trust", reason: folderReason, subjects, envelope: true } };
 		const trust = matched.find((r) => r.readonly);
 		if (trust && matched.every((r) => r.readonly || r.host)) {
 			return { final: { decision: "allow", stage: "host-trust", reason: `read-only commands on trusted host ${trust.host}`, parsed, subjects, envelope: true, matched } };
@@ -231,7 +235,7 @@ export function analyse(call: Call, deps: DecideDeps): Analysis {
 		pending: {
 			decision: "ask",
 			stage: "fallback",
-			reason: "no rule covers this call",
+			reason: (!parsed && folderTrustRefusal(env)) || "no rule covers this call",
 			parsed,
 			subjects,
 			envelope: envelopeReason === undefined,
@@ -306,11 +310,13 @@ export async function decide(call: Call, deps: DecideDeps): Promise<Decision> {
 	const latencyMs = performance.now() - t0;
 	const { verdict, reason } = verdictFromJev(result, pending.envelope, deps.thresholds ?? DEFAULT_THRESHOLDS);
 	const ans = result?.answers?.decision;
+	const refusal = verdict === "ask" && !pending.parsed && folderTrustRefusal(deps.env);
+	const classifierReason = error ? `classifier threw: ${error}` : reason;
 	return {
 		...pending,
 		decision: verdict,
 		stage: result?.stopReason === "stop" ? "jev" : "fallback",
-		reason: error ? `classifier threw: ${error}` : reason,
+		reason: refusal ? `${classifierReason}. ${refusal}` : classifierReason,
 		state,
 		jev: {
 			choice: ans?.choice,

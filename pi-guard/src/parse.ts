@@ -108,9 +108,9 @@ export function resolveIn(cwd: string | null, p: string, home: string): string |
 /** The file pi's read, edit and write tools open for a path argument, as pi's resolveToCwd reads it. Null for a file URL pi rejects or a path resolveIn cannot place. */
 export function resolveToolPath(raw: string, cwd: string, home: string): string | null {
 	const p = raw.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ").replace(/^@/, "");
-	if (!p.startsWith("file://")) return resolveIn(cwd, p, home);
 	try {
-		return resolveIn(cwd, fileURLToPath(p), home);
+		const resolved = resolveIn(cwd, p.startsWith("file://") ? fileURLToPath(p) : p, home);
+		return resolved === null ? null : path.posix.resolve(resolved);
 	} catch {
 		return null;
 	}

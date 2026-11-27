@@ -111,6 +111,13 @@ describe("screen content", () => {
 	});
 });
 
+test("mixed card marks a covered forge read in both views", () => {
+	const { model } = askSample("gh issue view 17 && pnpm test");
+	expect(model.parts.map((part) => part.role)).toEqual(["readonly", "needs"]);
+	expect(model.effects).toContain("needs OK: pnpm test");
+	expect(model.details.parsed[0].role).toBe("read-only");
+});
+
 describe("ask card lead for commands on a host", () => {
 	const HOST = "admin@192.168.64.6";
 	const lsLocal = parseRule("ls *", env).rule as Rule;
