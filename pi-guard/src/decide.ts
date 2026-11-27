@@ -16,8 +16,9 @@ import type { TraceMonitor } from "./monitor.ts";
 import { offRisk, writableFile } from "./off.ts";
 import { type ParseResult, parseCommand, resolveToolPath } from "./parse.ts";
 import { bashSubjects, type Remote, REMOTE_ENV } from "./remote.ts";
+import { namesSandbox, sandboxCoverage, type Sandbox, type SshConfig } from "./sandbox.ts";
 import { folderTrustRefusal } from "./trusted-dirs.ts";
-import { risky, traceableArgs } from "./provenance.ts";
+import { traceableArgs } from "./provenance.ts";
 import { matches, type Rule, type Subject } from "./rules.ts";
 
 export type Verdict = "allow" | "ask" | "deny";
@@ -54,6 +55,8 @@ export interface Call {
 }
 
 export interface DecideDeps {
+	sandboxes?: Sandbox[];
+	sshConfig?: SshConfig;
 	env: Env;
 	cwd: string;
 	rules: Rule[];
@@ -116,6 +119,8 @@ export interface Prepared {
 	unresolved?: string;
 	/** Plain ssh calls, whose remote scripts hard-deny reads. */
 	remotes?: Remote[];
+	/** Original transport and endpoint identities for saved restrictions only. */
+	transports?: Subject[];
 }
 
 
@@ -148,12 +153,9 @@ function hardDeny(call: Call, prep: Prepared, env: Env): Decision | undefined {
 	return undefined;
 }
 
-/** The first saved deny rule that matches a subject of the call. */
-function denyRule(prep: Prepared, rules: Rule[], env: Env): Decision | undefined {
-	for (const s of prep.subjects) {
-		const deny = rules.find((r) => r.effect === "deny" && matches(r, s, env));
-		if (deny) return { decision: "deny", stage: "deny-rule", reason: "denied by saved rule", parsed: prep.parsed, subjects: prep.subjects, envelope: false, matched: [deny] };
-	}
+function denyRule(prep: Prepared, subjects: Subject[], rules: Rule[], env: Env): Decision | undefined {
+	const deny = rules.find(r => r.effect === "deny" && subjects.some(s => matches(r, s, env)));
+	if (deny) return { decision: "deny", stage: "deny-rule", reason: "denied by saved rule", parsed: prep.parsed, subjects: prep.subjects, envelope: false, matched: [deny] };
 	return undefined;
 }
 
@@ -163,16 +165,19 @@ function denyRule(prep: Prepared, rules: Rule[], env: Env): Decision | undefined
  * hard-deny cannot check, for a call the session monitor would block, for an edit or write outside the
  * project, the temp dirs and the caches, and for a bash call offRisk names a reason for.
  */
-export function decidePaused(call: Call, deps: Pick<DecideDeps, "env" | "cwd" | "monitor"> & { rules: Rule[] }): Decision | undefined {
+export function decidePaused(call: Call, deps: Pick<DecideDeps, "env" | "cwd" | "monitor" | "sandboxes" | "rules">): Decision | undefined {
 	if (!GATED_TOOLS.has(call.tool)) return undefined;
 	const prep = prepare(call, deps);
 	if (prep.unresolved !== undefined) return undefined;
-	const blocked = hardDeny(call, prep, deps.env) ?? denyRule(prep, deps.rules, deps.env);
+	const restrictions = [...prep.subjects, ...(prep.transports ?? [])];
+	const blocked = hardDeny(call, prep, deps.env) ?? denyRule(prep, restrictions, deps.rules, deps.env);
 	if (blocked) return blocked;
 	const { parsed } = prep;
 	if (call.tool === "bash") {
 		if (!parsed || deps.monitor.check({ tool: "bash", parsed })) return undefined;
-		const trusted = (host: string) => deps.rules.some((r) => r.effect === "allow" && r.readonly && r.host === host);
+		if (prep.transports?.length &&
+			deps.rules.some(r => r.effect === "ask" && restrictions.some(s => matches(r, s, deps.env)))) return undefined;
+		const trusted = (host: string) => !deps.sandboxes?.some(pin => namesSandbox(host, pin)) && deps.rules.some((r) => r.effect === "allow" && r.readonly && r.host === host);
 		if (offRisk(String(call.input.command ?? ""), parsed, deps.env, trusted)) return undefined;
 	} else if (!writableFile((prep.subjects[0] as { path: string }).path, deps.env)) return undefined;
 	return { decision: "allow", stage: "off", reason: "guard off for this session", parsed: prep.parsed, subjects: prep.subjects, envelope: false };
@@ -193,14 +198,14 @@ export function analyse(call: Call, deps: DecideDeps): Analysis {
 	}
 
 	// Saved rules: deny > ask > allow.
-	const denied = denyRule(prep, deps.rules, env);
+	const restrictions = [...prep.subjects, ...(prep.transports ?? [])];
+	const denied = denyRule(prep, restrictions, deps.rules, env);
 	if (denied) return { final: denied };
-	const forceAsk = subjects.some((s) => deps.rules.some((r) => r.effect === "ask" && matches(r, s, env)));
+	const forceAsk = restrictions.some((s) => deps.rules.some((r) => r.effect === "ask" && matches(r, s, env)));
 
 	// Provenance: a risky call steered by an argument copied from third-party text asks, whatever the rules say.
 	for (const s of subjects) {
-		if (!risky(s, env)) continue;
-		const hit = deps.monitor.cameFrom(traceableArgs(s));
+		const hit = deps.monitor.cameFrom(traceableArgs(s, env));
 		if (hit) {
 			const reason = `"${hit.arg.slice(0, 80)}" first appeared in the output of ${hit.source}, which a third party wrote`;
 			return { final: { decision: "ask", stage: "provenance", reason, parsed, subjects, envelope: false, provenance: hit } };
@@ -228,6 +233,11 @@ export function analyse(call: Call, deps: DecideDeps): Analysis {
 		if (s.tool !== "bash") continue;
 		// An allow rule covers one host only, or only local commands, so a rule for another place can never cover s.
 		for (const r of deps.rules) if (r.effect === "allow" && r.program === s.cmd.program && r.host === s.host && !nearMisses.includes(r)) nearMisses.push(r);
+	}
+	if (!forceAsk && deps.sandboxes?.length) {
+		const sandbox = sandboxCoverage(prep, deps.sandboxes, own, allCovered, deps.sshConfig);
+		if (sandbox === "unverified" && allCovered) return { final: { decision: "ask", stage: "fallback", reason: "could not verify the configured sandbox endpoint", parsed, subjects, envelope: false } };
+		if (sandbox && sandbox !== "unverified") return { final: { decision: "allow", stage: "builtin", reason: `covered by sandbox ${sandbox.name}`, parsed, subjects, envelope: false } };
 	}
 	if (allCovered && !forceAsk) {
 		if (folderReason) return { final: { decision: "allow", stage: "folder-trust", reason: folderReason, subjects, envelope: true } };

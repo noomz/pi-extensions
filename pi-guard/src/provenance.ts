@@ -7,7 +7,7 @@
  */
 import { type Env, inProject, tagsOf, within } from "./effects.ts";
 import { parseCommand, resolveToolPath } from "./parse.ts";
-import { remoteReadonly } from "./remote.ts";
+import { hostname, remoteReadonly, transportEndpoints } from "./remote.ts";
 import type { Subject } from "./rules.ts";
 
 export interface ProvenanceConfig {
@@ -82,8 +82,13 @@ export function tokens(text: string): string[] {
 	return text.split(/[\s'"`<>(),;|]+/).filter((w) => w.length >= MIN_ARG && !SHA.test(w));
 }
 
-/** Arguments of a subject worth tracing: positional, long enough, not a commit id. */
-export function traceableArgs(s: Subject): string[] {
-	if (s.tool !== "bash") return [s.path];
-	return s.cmd.args.filter((a) => !a.startsWith("-") && a.length >= MIN_ARG && !SHA.test(a));
+/** A copied endpoint steers even a remote read. Other operands matter on risky calls. */
+export function traceableArgs(s: Subject, env: Env): string[] {
+	if (s.tool !== "bash") return risky(s, env) ? [s.path] : [];
+	const args = transportEndpoints(s.outer ?? s.cmd).flatMap(host => [host, hostname(host)]);
+	if (risky(s, env)) {
+		args.push(...s.cmd.args);
+		if (s.outer) for (const r of s.cmd.redirects) if (r.target) args.push(r.target);
+	}
+	return args.filter(a => !a.startsWith("-") && a.length >= MIN_ARG && !SHA.test(a));
 }

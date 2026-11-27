@@ -35,7 +35,7 @@ import { checkS3, dangerFlags, hardDenyBash, hardDenyFile } from "../src/hardden
 import { callEnv } from "../src/gate.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 import { DYN, parseCommand, SHELLS } from "../src/parse.ts";
-import { risky, traceableArgs } from "../src/provenance.ts";
+import { traceableArgs } from "../src/provenance.ts";
 import { bashSubjects, REMOTE_ENV, remoteSetsDir } from "../src/remote.ts";
 import { contains, globMatch, matches, parseRule, type Rule, type Subject } from "../src/rules.ts";
 import { prepareSave, type Scope } from "../src/store.ts";
@@ -396,7 +396,7 @@ function builtinFact(s: Subject, env: Env): boolean {
 	const tags = tagsOf(c, env);
 	if (codeBearingWrite(c, env) || onceOnly(c, tags)) return false;
 	return onlySetsDir(c) || tags.has("readonly") || tags.has("scratch-write") ||
-		(readableInputs(c, env) && (forgeRead(c, s.envFixed === true, tags, env) || freshWorktree(c, env)));
+		(!tags.has("secret-read") && readableInputs(c, env) && (forgeRead(c, s.envFixed === true, tags, env) || freshWorktree(c, env)));
 }
 
 const decisionAgrees =
@@ -418,16 +418,19 @@ const decisionAgrees =
 				? !!hardDenyBash(String(call.input.command ?? ""), parsed, env) || (prep.remotes ?? []).some((r) => !!hardDenyBash(r.script, r.parsed, REMOTE_ENV))
 				: !!hardDenyFile((subjects[0] as { path: string }).path, env);
 		const q: ModelReq = {
-			subjects: subjects.map((s) => ({
+			subjects: [...subjects.map((s) => ({
 				f: features(s, own),
 				builtin: builtinFact(s, own),
 				onlySetsDir: s.tool === "bash" && (s.host ? remoteSetsDir(s.cmd) : onlySetsDir(s.cmd)),
 			})),
+				// Transport subjects participate in HitBy; only expanded commands require allow coverage.
+				...(prep.transports ?? []).map(s => ({ f: features(s, own), builtin: true, onlySetsDir: false })),
+			],
 			unresolved,
 			hardDenied,
 			monitorDenied: parsed !== undefined && !!monitor.check({ tool: "bash", parsed }),
 			parseOk: parsed === undefined || parsed.ok,
-			provenance: subjects.some((s) => risky(s, env) && !!monitor.cameFrom(traceableArgs(s))),
+			provenance: subjects.some((s) => !!monitor.cameFrom(traceableArgs(s, env))),
 		};
 		const model = M.decide(rules, q);
 		tally("decision", (a.final?.stage ?? "pending") + " -> " + model, ts === model);

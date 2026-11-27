@@ -63,7 +63,7 @@ export function trustedFile(p: string, dir: TrustedDir, env: Env): boolean {
 	if (trustedDir(dir.path, env)?.path !== dir.path) return false;
 	const real = physical(p);
 	if (real === null || real === dir.path || !within(real, dir.path) || forbidden(p, real, env)) return false;
-	return !fileReview(p, real) && !isCodeBearingPath(p, env, real);
+	return !fileReview(p, real, env) && !isCodeBearingPath(p, env, real);
 }
 
 interface FileReview {
@@ -71,8 +71,8 @@ interface FileReview {
 	by: "human" | "jev";
 }
 
-function fileReview(p: string, real: string): FileReview | undefined {
-	if (isSecretPath(p.toLowerCase()) || isSecretPath(real.toLowerCase())) return { why: "secret-like file", by: "human" };
+function fileReview(p: string, real: string, env: Env): FileReview | undefined {
+	if (isSecretPath(p, env, true) || isSecretPath(real, env, true)) return { why: "secret-like file", by: "human" };
 	const st = fs.lstatSync(real, { throwIfNoEntry: false });
 	if (st && (!st.isFile() || st.nlink !== 1)) return { why: "not a single regular file", by: "human" };
 	return undefined;
@@ -91,7 +91,7 @@ export function projectFileReview(p: string, env: Env): FileReview | undefined {
 	});
 	if (!contained) return { why: "file outside the project", by: "human" };
 	if (overlapsProtectedDir(p, real, env)) return { why: "protected directory", by: "human" };
-	const review = fileReview(p, real);
+	const review = fileReview(p, real, env);
 	if (review || code) return review ?? code;
 	if (env.fileTrustDisabled) return { why: "the session read secret or third-party content", by: "jev" };
 	return undefined;

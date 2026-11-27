@@ -68,7 +68,7 @@ function coveredBash(s: Subject & { tool: "bash" }, tags: Set<Tag>, rules: Rule[
 	if (!s.host && onlySetsDir(s.cmd)) return { ok: true, why: "only sets the directory", role: "dir", builtin: true };
 	if (!s.host && tags.has("readonly")) return { ok: true, why: "read-only", role: "readonly", builtin: true };
 	if (!s.host && tags.has("scratch-write")) return { ok: true, why: "writes only to a scratch dir", builtin: true };
-	if (!s.host && readableInputs(s.cmd, env)) {
+	if (!s.host && !tags.has("secret-read") && readableInputs(s.cmd, env)) {
 		if (forgeRead(s.cmd, s.envFixed === true, tags, env)) return { ok: true, why: "reads from the forge", role: "readonly", builtin: true };
 		if (freshWorktree(s.cmd, env)) return { ok: true, why: "adds a worktree of the project in a new dir", builtin: true };
 	}

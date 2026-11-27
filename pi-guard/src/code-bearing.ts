@@ -4,7 +4,7 @@ import path from "node:path";
 import { type Env, physical, within, writeTargets } from "./effects.ts";
 import { expandHome, type SimpleCommand, resolveIn } from "./parse.ts";
 
-const settingsDirectories = new Set([".git", ".pi", ".claude", ".vscode", ".husky", ".githooks"]);
+const settingsDirectories = new Set([".cursor", ".git", ".pi", ".claude", ".vscode", ".husky", ".githooks"]);
 const filenames = new Set([
 	".envrc", "package.json", "package-lock.json", "npm-shrinkwrap.json", "bun.lock", "bun.lockb", "yarn.lock", "pnpm-lock.yaml",
 	"cargo.toml", "cargo.lock", "pyproject.toml", "poetry.lock", "uv.lock", "package.swift", "package.resolved", "go.mod", "go.sum",
@@ -13,12 +13,15 @@ const filenames = new Set([
 	"build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradlew", "pom.xml", "mix.exs",
 	"deno.json", "deno.jsonc", "taskfile.yml", "tox.ini", "noxfile.py", "setup.cfg", "mise.toml", ".tool-versions",
 	".npmrc", ".yarnrc", ".yarnrc.yml",
+	"agents.md", "claude.md", "gemini.md", ".cursorrules", ".windsurfrules", ".swcrc", "nodemon.json",
 ]);
 
 /** Files that package managers, builds, tests or local tools can act on before commit. */
 function codeBearingName(file: string): boolean {
 	const parts = file.toLowerCase().split("/");
 	const basename = parts[parts.length - 1];
+	if (basename === "copilot-instructions.md" && parts.at(-2) === ".github") return true;
+	if (/^(?:ts|js)config.*\.json$|^\.(?:babelrc|eslintrc)|^babel\.config\.|^\.prettierrc\.[cm]?js$/.test(basename)) return true;
 	return filenames.has(basename) || /\.(?:gemspec|cmake|config\.[mc]?[jt]s)$/.test(basename) || parts.some((part) => settingsDirectories.has(part));
 }
 

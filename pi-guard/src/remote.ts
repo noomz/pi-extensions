@@ -3,13 +3,13 @@
  * ran there. Only forms every login shell (sh, bash, zsh, fish) reads the same
  * way are expanded; anything else stays one opaque remote-exec call.
  */
-import { ambiguousSubcommand, type Env, envKeepsReadonly, onlySetsDir, pathArgs, readonlyProgram, recursiveContent, sensitiveTags, standardProgram, tagsOf } from "./effects.ts";
+import { ambiguousSubcommand, type Env, envKeepsReadonly, onlySetsDir, pathArgs, readonlyProgram, recursiveContent, sensitiveTags, sshArgs, standardProgram, tagsOf } from "./effects.ts";
 import { DYN, type ParseResult, parseCommand, type Redirect, searchesCdpath, type SimpleCommand } from "./parse.ts";
 import { callKeepsEnv } from "./forge.ts";
 import type { Subject } from "./rules.ts";
 
 /** Stand-in for the remote home and cwd: `~/.ssh` stays a secret path, local paths never match. The host's CDPATH is not known, so it counts as set. */
-export const REMOTE_ENV: Env = { root: "/remote-home", home: "/remote-home", cdpath: true, scratch: [] };
+export const REMOTE_ENV: Env = { root: "/remote-home", home: "/remote-home", cdpath: true, scratch: [], credentialEnv: {} };
 
 /** Destination as typed: `host` or `user@host`. No ports, URLs or options. */
 const HOST = /^[A-Za-z0-9_][\w.-]*(@[A-Za-z0-9_][\w.-]*)?$/;
@@ -72,6 +72,26 @@ function sshSplit(args: string[]): { host: string; command: string[]; noStdin: b
 		host = a;
 	}
 	return host === undefined ? undefined : { host, command: [], noStdin };
+}
+
+/** Transport endpoints as typed, independent of whether the remote body can be expanded. */
+export function transportEndpoints(c: SimpleCommand): string[] {
+	const copy = c.program === "scp" || c.program === "rsync";
+	if (!copy && c.program !== "ssh" && c.program !== "sftp") return [];
+	const operands = copy ? c.args : [sshArgs(c).host];
+	const hosts = new Set<string>();
+	for (const arg of operands) {
+		if (!arg || arg.startsWith("-")) continue;
+		const uri = /^(?:rsync|scp|sftp|ssh):\/\/([^/:]+)(?:[:/]|$)/.exec(arg);
+		const endpoint = uri?.[1] ?? (copy || c.program === "sftp" ? arg.split(":")[0] : arg);
+		if (copy && !arg.includes(":")) continue;
+		if (HOST.test(endpoint)) hosts.add(endpoint);
+	}
+	return [...hosts];
+}
+
+export function hostname(endpoint: string): string {
+	return endpoint.slice(endpoint.lastIndexOf("@") + 1);
 }
 
 /** The destination and the script of a plain ssh call, or undefined. */
@@ -142,11 +162,17 @@ export function remoteReadonly(c: SimpleCommand): boolean {
  * One subject per command; a plain ssh call becomes the commands it runs on its host. With the call's text,
  * local subjects are marked envFixed when no statement can change their environment (see callKeepsEnv).
  */
-export function bashSubjects(parsed: ParseResult, text?: string): { subjects: Subject[]; remotes: Remote[] } {
+export function bashSubjects(parsed: ParseResult, text?: string): { subjects: Subject[]; remotes: Remote[]; transports: Subject[] } {
 	const fixed = text !== undefined && callKeepsEnv(text, parsed) ? { envFixed: true as const } : {};
 	const subjects: Subject[] = [];
 	const remotes: Remote[] = [];
+	const transports: Subject[] = [];
 	for (const cmd of parsed.commands) {
+		for (const endpoint of transportEndpoints(cmd)) {
+			transports.push({ tool: "bash", cmd, host: endpoint });
+			const host = hostname(endpoint);
+			if (endpoint !== host) transports.push({ tool: "bash", cmd, host });
+		}
 		const r = expandRemote(cmd);
 		if (r) remotes.push(r);
 		// Hard-deny reads every remote script, but only a real ssh with a clean environment speaks for the host.
@@ -156,5 +182,5 @@ export function bashSubjects(parsed: ParseResult, text?: string): { subjects: Su
 		}
 		for (const rc of r.parsed.commands) subjects.push({ tool: "bash", cmd: rc, host: r.host, outer: cmd });
 	}
-	return { subjects, remotes };
+	return { subjects, remotes, transports };
 }

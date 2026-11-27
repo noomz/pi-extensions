@@ -469,7 +469,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		const agentsMd = readText(path.join(ctx.cwd, "AGENTS.md")) ?? readText(path.join(ctx.cwd, "CLAUDE.md"));
 		const rules = st.all().map((r) => r.rule);
 		const d =
-			(paused ? decidePaused({ tool, input }, { env: e, cwd: ctx.cwd, rules, monitor: mon }) : undefined) ??
+			(paused ? decidePaused({ tool, input }, { env: e, cwd: ctx.cwd, rules, monitor: mon, sandboxes: st.settings.sandboxes }) : undefined) ??
 			(await decide(
 			{ tool, input },
 			{
@@ -477,6 +477,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				cwd: ctx.cwd,
 				rules,
 				monitor: mon,
+				sandboxes: st.settings.sandboxes,
 				classify: classifierFor(ctx, st),
 				thresholds: thresholds(st),
 				userMessages: recentUserMessages(ctx),
@@ -539,7 +540,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	async function testCommand(ctx: ExtensionContext, st: RuleStore, mon: TraceMonitor, e: Env, text: string): Promise<string> {
 		const m = text.trim().match(/^(edit|write)\s+(.+)$/);
 		const call = m ? { tool: m[1], input: { path: m[2] } } : { tool: "bash", input: { command: text } };
-		const a = analyse(call, { env: e, cwd: ctx.cwd, rules: st.all().map((r) => r.rule), monitor: mon });
+		const a = analyse(call, { env: e, sandboxes: st.settings.sandboxes, cwd: ctx.cwd, rules: st.all().map((r) => r.rule), monitor: mon });
 		if (a.final) return `${text}\n→ ${a.final.decision} (${a.final.stage}): ${a.final.reason}`;
 		const p = a.pending as Decision;
 		return `${text}\n→ ask: ${p.reason}; Jev ${p.envelope ? "would be asked and may allow it" : `would be asked but can't allow it (${p.envelopeReason})`}`;

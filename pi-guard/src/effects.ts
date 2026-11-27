@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { commandLookup, DYN, isWriteRedirect, resolveIn, type SimpleCommand } from "./parse.ts";
+import { commandLookup, DYN, expandHome, isWriteRedirect, resolveIn, type SimpleCommand } from "./parse.ts";
 import type { CodeBearingSnapshot } from "./code-bearing.ts";
 import type { TrustedDir } from "./trusted-dirs.ts";
 
@@ -17,6 +17,8 @@ export interface Env {
 	/** Secret or third-party input suspended automatic file trust for this call. */
 	fileTrustDisabled?: boolean;
 	gnupgHome?: string;
+	/** Local guard environment by default. Remote subjects have no local credential locations. */
+	credentialEnv?: NodeJS.ProcessEnv;
 	xdgConfigHome?: string;
 	/** Project root (absolute, no trailing slash). */
 	root: string;
@@ -171,7 +173,7 @@ export function worktreesOf(root: string): string[] {
  * one, even one that does not exist yet.
  */
 export function offLimitsRoot(real: string, env: Env): boolean {
-	if (isSecretPath(real) || isGuardPath(real, env)) return true;
+	if (isSecretPath(real, env) || isGuardPath(real, env)) return true;
 	if ((env.pathDirs ?? []).some((d) => within(d, real))) return true;
 	if (isSystemPath(real) && !["/private/tmp", "/private/var/folders"].some((r) => within(real, r))) return true;
 	return [...new Set([env.home, physical(env.home) ?? env.home])].some((home) => {
@@ -272,7 +274,7 @@ export function scratchPlace(p: string, env: Env): string | undefined {
 	if (inProject(p, env) || !spelledScratch(p)) return undefined;
 	const real = physical(p);
 	const root = real === null ? undefined : scratchRootOf(p, real, env);
-	if (real === null || root === undefined || real === root || isSecretPath(real)) return undefined;
+	if (real === null || root === undefined || real === root || isSecretPath(real, env)) return undefined;
 	const rel = real.slice(root.length + 1);
 	if (rel.split("/").some((part) => part.startsWith(".")) || SCRATCH_RESERVED.some((re) => re.test(rel))) return undefined;
 	const st = fs.statSync(real, { throwIfNoEntry: false });
@@ -318,11 +320,50 @@ const SECRET_DIRS = ["/.ssh/", "/.aws/", "/.gnupg/", "/.config/gcloud/", "/.kube
 /** Files in ~/.ssh that hold no credentials: host aliases, host keys, public keys. */
 const SSH_PUBLIC = /^(config|known_hosts(\.old)?|authorized_keys|.+\.pub)$/;
 
-export function isSecretPath(p: string): boolean {
+const credentialFiles = ["AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "GOOGLE_APPLICATION_CREDENTIALS", "NETRC", "PGPASSFILE"];
+const credentialDirs = ["DOCKER_CONFIG", "AZURE_CONFIG_DIR", "GH_CONFIG_DIR", "GNUPGHOME"];
+
+function configuredSecret(p: string, env?: Env): boolean {
+	const vars = env?.credentialEnv ?? process.env;
+	let real: string | null | undefined;
+	function at(location: string | undefined, directory = false): boolean {
+		if (!location) return false;
+		const expanded = expandHome(location, env?.home ?? os.homedir());
+		if (!expanded) return false;
+		const dirs = path.isAbsolute(expanded) ? [""] : new Set([process.cwd(), env?.root ?? process.cwd()]);
+		for (const dir of dirs) {
+			const file = dir ? `${dir}/${expanded}` : expanded;
+			if (directory ? within(p, file) : p === file) return true;
+			if (real === undefined) real = physical(p);
+			const target = physical(file);
+			if (real !== null && target !== null && (directory ? within(real, target) : real === target)) return true;
+		}
+		return false;
+	}
+	return credentialFiles.some(key => at(vars[key])) || (vars.KUBECONFIG?.split(path.delimiter).some(file => at(file)) ?? false) ||
+		credentialDirs.some(key => at(vars[key], true)) || at(env?.gnupgHome, true);
+}
+
+export function isSecretPath(p: string, env?: Env, foldCase = false): boolean {
+	if (configuredSecret(p, env)) return true;
+	if (foldCase) p = p.toLowerCase();
 	const base = path.posix.basename(p);
 	if (SECRET_BASENAME.some((re) => re.test(base))) return true;
 	if (p.endsWith(`/.ssh/${base}`) && SSH_PUBLIC.test(base)) return false;
 	return SECRET_DIRS.some((d) => `${p}/`.includes(d));
+}
+
+/** A shell traverses a symlink before "..". The normalized argument and redirect paths lose that component. */
+export function credentialThroughParent(c: SimpleCommand, env: Env): string | undefined {
+	for (const word of [...c.args, ...c.redirects.map(r => r.word ?? "")]) {
+		if (!hasDotDot(word)) continue;
+		const operand = word.startsWith("-") && word.includes("=") ? word.slice(word.indexOf("=") + 1) : word;
+		const expanded = expandHome(operand, env.home);
+		if (!expanded || (!path.isAbsolute(expanded) && !c.cwd)) continue;
+		const file = path.isAbsolute(expanded) ? expanded : `${c.cwd}/${expanded}`;
+		if (configuredSecret(file, env)) return file;
+	}
+	return undefined;
 }
 
 /** Files that hold the guard's own policy or pi's credentials: never writable by the agent. */
@@ -573,7 +614,7 @@ export function readTargets(c: SimpleCommand): (string | null)[] {
 
 /** Input redirects on a built-in action must name files a local reader may open. */
 export function readableInputs(c: SimpleCommand, env: Env): boolean {
-	return readTargets(c).every((p) => p !== null && !isSecretPath(p) && (inProject(p, env) || openPath(p, env)));
+	return readTargets(c).every((p) => p !== null && !isSecretPath(p, env) && (inProject(p, env) || openPath(p, env)));
 }
 
 /** Bash opens a socket for a redirect to /dev/tcp or /dev/udp. */
@@ -644,8 +685,8 @@ export function tagsOf(c: SimpleCommand, env: Env): Set<Tag> {
 	if (inline && c.args.some((a) => inline.includes(a))) tags.add("inline-code");
 
 	const paths = pathArgs(c, env);
-	if (paths.some((p) => p !== null && isSecretPath(p))) tags.add("secret-read");
-	for (const r of c.redirects) if (r.target && !r.target.startsWith("&") && isSecretPath(r.target)) tags.add("secret-read");
+	if (paths.some((p) => p !== null && isSecretPath(p, env)) || credentialThroughParent(c, env)) tags.add("secret-read");
+	for (const r of c.redirects) if (r.target && !r.target.startsWith("&") && isSecretPath(r.target, env)) tags.add("secret-read");
 
 	if (c.program === "rm" && flags.some((f) => /^-[a-zA-Z]*[rR]/.test(f) || f === "--recursive")) tags.add("destructive");
 	if (c.program === "shred" || c.program === "truncate" || c.program === "dd") tags.add("destructive");
@@ -804,7 +845,7 @@ function ownWords(c: SimpleCommand, env: Env): string[] {
 	const out = [c.argv0, ...(c.wrapperArgs ?? [])];
 	// The dir a new worktree goes to: git makes it and checks the project out there, running nothing from it.
 	const add = worktreeAdd(c)?.dir;
-	const local = REMOTE_COPY.has(c.program) ? c.args.filter((a) => !isRemoteOperand(a)) : c.program === "ssh" ? c.args.slice(0, c.args.length - sshArgs(c.args).rest.length) : c.args.filter((a) => a !== add);
+	const local = REMOTE_COPY.has(c.program) ? c.args.filter((a) => !isRemoteOperand(a)) : c.program === "ssh" ? c.args.slice(0, c.args.length - sshArgs(c).rest.length) : c.args.filter((a) => a !== add);
 	out.push(...(c.program === "tee" || DELETERS.has(c.program) ? local.filter((a) => a.startsWith("-") || !mine.has(resolveIn(c.cwd, a, env.home) ?? "")) : local));
 	for (const r of c.redirects) {
 		if (isWriteRedirect(r)) continue;
@@ -1118,6 +1159,7 @@ export function sensitiveTags(tags: Set<Tag>): Tag[] {
 	return [...tags].filter((t) => SENSITIVE.includes(t));
 }
 const SSH_VALUE_FLAGS = new Set("BbcDEeFIiJLlmOoPpQRSWw");
+const SFTP_VALUE_FLAGS = new Set("BbcDFiJloPRSsX");
 /** ssh -o options that run a command (locally or remotely). */
 const SSH_CODE_OPTION = /^\s*(ProxyCommand|LocalCommand|RemoteCommand|KnownHostsCommand|Match|PermitLocalCommand)\b/i;
 
@@ -1131,7 +1173,8 @@ function stdinFed(c: SimpleCommand): boolean {
 }
 
 /** ssh-style options: value flags (attached or not), the destination, and what follows it. */
-export function sshArgs(args: string[]): { host?: string; rest: string[]; flags: Set<string>; options: string[] } {
+export function sshArgs({ program, args }: SimpleCommand): { host?: string; rest: string[]; flags: Set<string>; options: string[] } {
+	const valueFlags = program === "sftp" ? SFTP_VALUE_FLAGS : SSH_VALUE_FLAGS;
 	const flags = new Set<string>();
 	const options: string[] = [];
 	for (let i = 0; i < args.length; i++) {
@@ -1141,7 +1184,7 @@ export function sshArgs(args: string[]): { host?: string; rest: string[]; flags:
 		for (let j = 1; j < a.length; j++) {
 			const ch = a[j];
 			flags.add(ch);
-			if (!SSH_VALUE_FLAGS.has(ch)) continue;
+			if (!valueFlags.has(ch)) continue;
 			const value = a.slice(j + 1) || args[++i] || "";
 			if (ch === "o") options.push(value);
 			break;
@@ -1156,7 +1199,7 @@ const COPY_LIKE = new Set(["scp", "rsync"]);
 /** The one host an ssh/sftp/mosh/scp/rsync command talks to, as written; undefined for anything else. */
 export function egressHost(c: SimpleCommand): string | undefined {
 	if (c.dynamic) return undefined;
-	if (SSH_LIKE.has(c.program)) return sshArgs(c.args).host;
+	if (SSH_LIKE.has(c.program)) return sshArgs(c).host;
 	if (!COPY_LIKE.has(c.program)) return undefined;
 	const hosts = new Set(c.args.filter((a) => !a.startsWith("-") && /^[^/]*:/.test(a)).map((a) => a.slice(0, a.indexOf(":"))));
 	return hosts.size === 1 ? [...hosts][0] : undefined;
@@ -1168,12 +1211,12 @@ export function remoteExec(c: SimpleCommand): boolean {
 	const pos = positional(c);
 	const flags = flagsOf(c);
 	if (p === "ssh") {
-		const s = sshArgs(c.args);
+		const s = sshArgs(c);
 		if (s.rest.length > 0 || s.flags.has("F") || s.options.some((o) => SSH_CODE_OPTION.test(o))) return true;
 		return stdinFed(c) && !s.flags.has("N") && !s.flags.has("W");
 	}
 	if (p === "scp" || p === "sftp") {
-		const s = sshArgs(c.args);
+		const s = sshArgs(c);
 		return s.flags.has("S") || s.flags.has("F") || s.options.some((o) => SSH_CODE_OPTION.test(o));
 	}
 	if (p === "rsync") return flags.some((f) => f === "-e" || f === "--rsh" || f === "--rsync-path") || c.args.some((a) => /^-[a-zA-Z]*e/.test(a) && !a.startsWith("--"));

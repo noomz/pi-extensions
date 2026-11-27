@@ -937,6 +937,16 @@ function literalText(w: Node): string | null {
 	return out;
 }
 
+/** The transport probe must see exactly the argv the local shell will pass, including SSH's command for Match. */
+export function hasLiteralArgv(text: string, c: SimpleCommand): boolean {
+	const stmts = shParse(text).stmts;
+	if (stmts?.length !== 1) return false;
+	const cmd = stmts[0].cmd;
+	if (cmd?.type !== "CallExpr" || cmd.assigns?.length) return false;
+	const argv = [c.argv0, ...c.args];
+	return cmd.args?.length === argv.length && cmd.args.every((word, i) => oneField(word) && literalText(word) === argv[i]);
+}
+
 /** Some operand may be `-n`: a flag holding n, or one not known statically. */
 function namerefFlags(words: (string | null)[]): boolean {
 	return words.some((w) => w === null || /^-[^-]*n/.test(w));

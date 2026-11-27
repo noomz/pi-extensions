@@ -10,6 +10,7 @@
  *      drops deny rules, so the new allow set ⊆ old allow set ∪ G.
  */
 import fs from "node:fs";
+import { isSandbox, type Sandbox } from "./sandbox.ts";
 import type { ProvenanceConfig } from "./provenance.ts";
 import path from "node:path";
 import { ambiguousSubcommand, type Env, flagsOf, pathArgs, positional, tagsOf, within, writeTargets } from "./effects.ts";
@@ -36,6 +37,7 @@ export interface SavedRule {
 
 /** Settings read from the user config file (lenient). */
 export interface GuardConfig {
+	sandboxes?: Sandbox[];
 	model?: string;
 	thresholds?: { allowMin?: number; denyMin?: number };
 	provenance?: ProvenanceConfig;
@@ -248,7 +250,11 @@ export class RuleStore {
 			return [];
 		}
 		const o = data as Record<string, unknown>;
-		for (const k of Object.keys(o)) if (!["rules", "model", "thresholds", "version", "provenance"].includes(k)) this.warnings.push(`${file}: unknown key "${k}" ignored`);
+		for (const k of Object.keys(o)) if (!["rules", "model", "thresholds", "version", "provenance", "sandboxes"].includes(k)) this.warnings.push(`${file}: unknown key "${k}" ignored`);
+		if (o.sandboxes !== undefined) {
+			if (Array.isArray(o.sandboxes) && o.sandboxes.every(isSandbox)) this.settings.sandboxes = o.sandboxes;
+			else this.warnings.push(`${file}: sandboxes should be a list of name, user, IP host and numeric port entries; ignored`);
+		}
 		if (typeof o.model === "string") this.settings.model = o.model;
 		else if (o.model !== undefined) this.warnings.push(`${file}: "model" should be a string; ignored`);
 		if (o.thresholds && typeof o.thresholds === "object") {

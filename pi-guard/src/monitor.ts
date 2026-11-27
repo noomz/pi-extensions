@@ -10,7 +10,7 @@
  * effect table's soundness.
  */
 import fs from "node:fs";
-import { dataWrites, egressHost, type Env, isSecretPath, mayWriteScratch, missingDirs, physical, positional, pathArgs, scratchPlace, scratchWord, tagsOf, underScratch, worktreesOf } from "./effects.ts";
+import { credentialThroughParent, dataWrites, egressHost, type Env, isSecretPath, mayWriteScratch, missingDirs, physical, positional, pathArgs, scratchPlace, scratchWord, tagsOf, underScratch, worktreesOf } from "./effects.ts";
 import { type ParseResult, parseCommand, resolveToolPath, type SimpleCommand } from "./parse.ts";
 import { tokens } from "./provenance.ts";
 
@@ -38,11 +38,11 @@ function stampOf(real: string): string | undefined {
 	return st ? `${st.ino}:${st.mtimeMs}:${st.size}` : undefined;
 }
 
-function secretTarget(p: string | null): string | null {
+function secretTarget(p: string | null, env: Env): string | null {
 	if (!p || !p.startsWith("/")) return null;
-	if (isSecretPath(p)) return p;
+	if (isSecretPath(p, env)) return p;
 	const real = physical(p);
-	return real && isSecretPath(real) ? real : null;
+	return real && isSecretPath(real, env) ? real : null;
 }
 
 function egresses(c: SimpleCommand, env: Env): boolean {
@@ -128,7 +128,7 @@ export class TraceMonitor {
 		this.steps++;
 		if (this.taint) return;
 		if (o.tool === "read" && o.path) {
-			const secret = secretTarget(o.path);
+			const secret = secretTarget(o.path, this.env);
 			if (secret) {
 				this.taint = `read ${secret}`;
 				this.taintPath = secret;
@@ -136,7 +136,7 @@ export class TraceMonitor {
 		}
 		if (o.tool === "bash" && o.parsed) {
 			for (const c of o.parsed.commands) {
-				const secret = [...pathArgs(c, this.env), ...c.redirects.map(r => r.target)].map(secretTarget).find(Boolean);
+				const secret = [...pathArgs(c, this.env), ...c.redirects.map(r => r.target)].map(p => secretTarget(p, this.env)).find(Boolean) ?? credentialThroughParent(c, this.env);
 				if (secret) {
 					this.taint = `${c.program} ${c.args.join(" ")}`.slice(0, 160);
 					this.taintPath = secret;
