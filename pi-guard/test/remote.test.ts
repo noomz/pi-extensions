@@ -10,7 +10,7 @@ import { type FsLike, RuleStore } from "../src/store.ts";
 
 const env = { root: "/home/dev/proj", home: "/home/dev", cdpath: false };
 const ROOT = env.root;
-const INCIDENT = "ssh -T mbp14 /bin/bash <<'SH'\ncd ~/src/app\nswift build && swift test\nSH";
+const INCIDENT = "ssh -T build-mac /bin/bash <<'SH'\ncd ~/src/app\nswift build && swift test\nSH";
 
 const parse = (cmd: string) => parseCommand(cmd, ROOT, env);
 const subj = (cmd: string): Subject => ({ tool: "bash", cmd: parse(cmd).commands[0] });
@@ -66,9 +66,9 @@ describe("SSH expansion and opaque remote execution", () => {
 	test("the incident offers rules for the two remote build commands", () => {
 		const p = plan(INCIDENT);
 		expect(p.options.find((o) => o.where === "session" && o.what === "exact")?.rules.map((r) => [r.host, r.program, r.argv])).toEqual([
-			["mbp14", "swift", ["build"]], ["mbp14", "swift", ["test"]],
+			["build-mac", "swift", ["build"]], ["build-mac", "swift", ["test"]],
 		]);
-		expect(envelope(INCIDENT)).toBe("runs on mbp14");
+		expect(envelope(INCIDENT)).toBe("runs on build-mac");
 	});
 	test("the gate judges the transport when the heredoc cannot reach remote stdin", () => {
 		for (const call of ["ssh -n alpha sh -s <<'SH'", "ssh alpha -Tn sh -s <<'SH'", "ssh alpha sh -s 3<<'SH'", "ssh alpha sh -s <<'SH' 0>&1", "ssh alpha sh -s <<'SH' </dev/null"]) {
@@ -94,7 +94,7 @@ describe("SSH expansion and opaque remote execution", () => {
 		expect(r.reason).toContain("another machine");
 	});
 	test("no allow rule ever covers a remote command, even an exact one", () => {
-		const exact = parseRule("ssh -T mbp14 /bin/bash", env).rule as Rule;
+		const exact = parseRule("ssh -T build-mac /bin/bash", env).rule as Rule;
 		expect(matches(exact, subj(INCIDENT), env)).toBe(false);
 	});
 });
@@ -147,8 +147,8 @@ describe("scp/rsync to another machine: Allow once only", () => {
 		expect(a.final?.decision).toBe("deny");
 	});
 	test("bare host:path is not treated as a project path", () => {
-		expect(tags("scp a.txt mbp14:/etc/x").has("net")).toBe(true);
+		expect(tags("scp a.txt build-mac:/etc/x").has("net")).toBe(true);
 		const rule = parseRule("scp *", env, { pathGlob: `${ROOT}/**` }).rule as Rule;
-		expect(matches(rule, subj("scp a.txt mbp14:/etc/x"), env)).toBe(false);
+		expect(matches(rule, subj("scp a.txt build-mac:/etc/x"), env)).toBe(false);
 	});
 });

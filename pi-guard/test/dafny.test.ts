@@ -99,12 +99,12 @@ test("a glob ? matches one character, as the model reads a string: one code poin
 
 /** Calls the shared generators rarely or never produce: once-only, privileged, dynamic, ambiguous, refspec, protected writes. */
 const EDGE = [
-	"ssh mbp14 ls", "scp a mbp14:b", "rsync -a src mbp14:x", "sudo ls", "git push origin +main", "git push origin :old", "git push origin main",
+	"ssh build-mac ls", "scp a build-mac:b", "rsync -a src build-mac:x", "sudo ls", "git push origin +main", "git push origin :old", "git push origin main",
 	"git --git-dir x push origin main", "git -C x status", "rm -rf $X", "ls $HOME", "cd src", "cd /tmp && ls", "echo hi > ~/.ssh/x",
 	"curl https://x.example", "git status", "ls -la src", "rm -r src/a", "chmod -R 755 src", "find . -delete", "cat ~/.ssh/id_ed25519",
 	"git --foo x push origin main", "npm --prefix x run test", "docker -H h run img", "git push origin $BRANCH", "rm -rf \"$X\"/a", "cat $(echo x)",
 ];
-const edge = fc.oneof(fc.constantFrom(...EDGE), fc.constantFrom(...EDGE).map((c) => "ssh mbp14 '" + c.replace(/'/g, "") + "'"));
+const edge = fc.oneof(fc.constantFrom(...EDGE), fc.constantFrom(...EDGE).map((c) => "ssh build-mac '" + c.replace(/'/g, "") + "'"));
 /** Paths outside the BMP: "?" reads one code point (the regression in test/rules.test.ts). */
 const WIDE = env.root + "/src/" + String.fromCodePoint(0x1f600) + ".ts";
 const files = fc.tuple(fc.constantFrom("edit", "write"), fc.constantFrom(WIDE, env.root + "/src/ab.ts")).map(([tool, path]) => [{ tool, path } as Subject]);
@@ -112,7 +112,7 @@ const allSubjects = fc.oneof({ arbitrary: subjects, weight: 6 }, { arbitrary: ed
 
 /** Rules the parser and the offers produce for a call, on its host or locally. */
 const offeredFor = (cmd: fc.Arbitrary<string>) =>
-	fc.tuple(cmd, fc.constantFrom(...WHATS), fc.constantFrom(undefined, "mbp14")).chain(([c, w, h]) => {
+	fc.tuple(cmd, fc.constantFrom(...WHATS), fc.constantFrom(undefined, "build-mac")).chain(([c, w, h]) => {
 		const rs = [...rulesFor(c, w, h), ...rulesFor(c, w)];
 		return rs.length ? fc.constantFrom(...rs) : ruleArb;
 	});
@@ -164,7 +164,7 @@ const s3Rule: fc.Arbitrary<Rule> = fc.oneof(
 				flags: fc.record({ allow: fc.array(fc.constantFrom(...S3_FLAGS), { maxLength: 3 }), deny: fc.array(fc.constantFrom(...S3_FLAGS), { maxLength: 3 }) }, { requiredKeys: [] }),
 				pathGlob: fc.constantFrom(...S3_GLOBS),
 				net: fc.boolean(),
-				host: fc.constant("mbp14"),
+				host: fc.constant("build-mac"),
 			},
 			{ requiredKeys: ["effect", "tool", "program"] },
 		) as fc.Arbitrary<Rule>,
@@ -172,7 +172,7 @@ const s3Rule: fc.Arbitrary<Rule> = fc.oneof(
 	{
 		weight: 1,
 		arbitrary: fc.record(
-			{ effect: fc.constantFrom("allow", "deny"), tool: fc.constantFrom("bash", "*", "edit"), host: fc.constantFrom("mbp14", ""), readonly: fc.constant(true), program: fc.constantFrom("", "ls"), argv: fc.constantFrom([], ["x"]) },
+			{ effect: fc.constantFrom("allow", "deny"), tool: fc.constantFrom("bash", "*", "edit"), host: fc.constantFrom("build-mac", ""), readonly: fc.constant(true), program: fc.constantFrom("", "ls"), argv: fc.constantFrom([], ["x"]) },
 			{ requiredKeys: ["effect", "tool", "readonly"] },
 		) as fc.Arbitrary<Rule>,
 	},
@@ -351,7 +351,7 @@ test("prepareSave() agrees with Decide.PrepareSave", () => {
 
 const CALL_PATHS = ["src/a.ts", ".env", "/tmp/a.ts", "~/.ssh/config", "~/.pi/agent/pi-guard.json", "~bob/x", "../other/x", "README.md", WIDE];
 const guardCall: fc.Arbitrary<Call> = fc.oneof(
-	{ weight: 3, arbitrary: fc.oneof(command, edge, simple.map((c) => "ssh mbp14 '" + c + "'")).map((c) => ({ tool: "bash", input: { command: c } })) },
+	{ weight: 3, arbitrary: fc.oneof(command, edge, simple.map((c) => "ssh build-mac '" + c + "'")).map((c) => ({ tool: "bash", input: { command: c } })) },
 	{ weight: 1, arbitrary: fc.tuple(fc.constantFrom("edit", "write"), fc.constantFrom(...CALL_PATHS)).map(([tool, p]) => ({ tool, input: { path: p } })) },
 );
 /** A real project with two worktrees, beside it and in $TMPDIR, under a fake home: analyse() reads roots from disk. */

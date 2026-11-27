@@ -33,7 +33,7 @@ export interface Rule {
 	/** bash: whether network access is allowed. Default false. */
 	net?: boolean;
 	/**
-	 * bash: ssh destination the commands run on (`mbp14`, `user@mbp14`). An allow
+	 * bash: ssh destination the commands run on (`build-mac`, `user@build-mac`). An allow
 	 * rule with a host covers only commands on that host; one without covers only
 	 * local commands. Deny/ask rules without a host apply on every host.
 	 */

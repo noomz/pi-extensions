@@ -95,7 +95,7 @@ describe("a path that only looks like scratch still asks", () => {
 		["one target outside", `ls | tee ${T}/x ~/x`],
 		["tee to a URL-shaped name, a file in the cwd", `tee https://evil.com/x > ${T}/o`],
 		["tee -a to a user@host:path name, a file in the cwd", `tee -a a@b:x > ${T}/o`],
-		["on a remote host", "ssh mbp14 'echo hi > /tmp/x'"],
+		["on a remote host", "ssh build-mac 'echo hi > /tmp/x'"],
 	])("bash: %s", (_why, cmd) => expect(bash(cmd)).not.toBe("allow builtin"));
 });
 

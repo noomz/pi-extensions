@@ -11,7 +11,7 @@ const verdict = (command: string) => {
 
 describe("read-only commands outside the project", () => {
 	test.each([
-		"ls -la /tmp/clipass-prototype-check",
+		"ls -la /tmp/widget-prototype-check",
 		"ls -1 '/System/Library/ColorSync/Profiles'",
 		"find /tmp/x -maxdepth 2 -name '*.js'",
 		"cat /etc/hosts",

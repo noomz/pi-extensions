@@ -4,7 +4,7 @@ import { TraceMonitor } from "../src/monitor.ts";
 import { parseRule, type Rule } from "../src/rules.ts";
 
 const env = { root: "/home/dev/proj", home: "/home/dev", cdpath: false };
-const trust = parseRule("trust mbp14", env).rule as Rule;
+const trust = parseRule("trust build-mac", env).rule as Rule;
 const verdict = (command: string, rules: Rule[] = []) => {
 	const a = analyse({ tool: "bash", input: { command } }, { env, cwd: env.root, rules, monitor: new TraceMonitor(env) });
 	const d = a.final ?? a.pending;
@@ -70,20 +70,20 @@ describe("read-only lookups: hostname, --version, tart list, command -v", () => 
 });
 
 describe("read-only lookups on a trusted host", () => {
-	test("ssh mbp14 'hostname; swift --version' is allowed by host trust", () => {
-		expect(verdict("ssh mbp14 'hostname; swift --version'", [trust])).toBe("allow host-trust");
+	test("ssh build-mac 'hostname; swift --version' is allowed by host trust", () => {
+		expect(verdict("ssh build-mac 'hostname; swift --version'", [trust])).toBe("allow host-trust");
 	});
-	test.each(["ssh mbp14 'command -v swift; tart list --format json'", "ssh mbp14 'node --version'"])("%s is allowed by host trust", (cmd) => {
+	test.each(["ssh build-mac 'command -v swift; tart list --format json'", "ssh build-mac 'node --version'"])("%s is allowed by host trust", (cmd) => {
 		expect(verdict(cmd, [trust])).toBe("allow host-trust");
 	});
-	test.each(["ssh mbp14 'hostname newname'", "ssh mbp14 'swift --version build'", "ssh mbp14 'command swift build'", "ssh mbp14 'tart run vm'", "ssh mbp14 'go --version'", "ssh mbp14 'go version'"])("%s asks", (cmd) => {
+	test.each(["ssh build-mac 'hostname newname'", "ssh build-mac 'swift --version build'", "ssh build-mac 'command swift build'", "ssh build-mac 'tart run vm'", "ssh build-mac 'go --version'", "ssh build-mac 'go version'"])("%s asks", (cmd) => {
 		expect(verdict(cmd, [trust])).toBe("ask fallback");
 	});
-	test.each(["ssh mbp14 /usr/bin/uname", "ssh mbp14 '/opt/homebrew/bin/git status'"])("%s is allowed by host trust", (cmd) => {
+	test.each(["ssh build-mac /usr/bin/uname", "ssh build-mac '/opt/homebrew/bin/git status'"])("%s is allowed by host trust", (cmd) => {
 		expect(verdict(cmd, [trust])).toBe("allow host-trust");
 	});
 	test("a redirect in a typed remote command keeps the call opaque", () => {
-		expect(verdict("ssh mbp14 'node --version 2>&1'", [trust])).toBe("ask fallback");
+		expect(verdict("ssh build-mac 'node --version 2>&1'", [trust])).toBe("ask fallback");
 	});
 });
 
@@ -103,7 +103,7 @@ describe("a program named by a path is never read-only", () => {
 		expect(verdict(cmd)).toBe("ask fallback");
 		expect(verdict(cmd, [trust])).toBe("ask fallback");
 	});
-	test.each(["ssh mbp14 './git --version'", "ssh mbp14 './uname'", "ssh mbp14 '/tmp/x/hostname'"])("%s asks on a trusted host", (cmd) => {
+	test.each(["ssh build-mac './git --version'", "ssh build-mac './uname'", "ssh build-mac '/tmp/x/hostname'"])("%s asks on a trusted host", (cmd) => {
 		expect(verdict(cmd, [trust])).toBe("ask fallback");
 	});
 });
@@ -138,7 +138,7 @@ describe("an env change earlier in the call disables read-only for later command
 		expect(verdict(cmd)).toStartWith("ask");
 		expect(verdict(cmd, [trust])).toStartWith("ask");
 	});
-	test.each(["ssh mbp14 'export LD_PRELOAD=/tmp/x.so; hostname'", "ssh mbp14 'GIT_PAGER=/tmp/x git log'"])("%s asks on a trusted host", (cmd) => {
+	test.each(["ssh build-mac 'export LD_PRELOAD=/tmp/x.so; hostname'", "ssh build-mac 'GIT_PAGER=/tmp/x git log'"])("%s asks on a trusted host", (cmd) => {
 		expect(verdict(cmd, [trust])).toStartWith("ask");
 	});
 	test.each([
@@ -161,7 +161,7 @@ describe("an env change earlier in the call disables read-only for later command
 	])("%s stays read-only", (cmd) => {
 		expect(verdict(cmd)).toBe("allow builtin");
 	});
-	test.each(["ssh mbp14 'export FOO=1; ls'", "ssh mbp14 'LC_ALL=C ls'"])("%s stays read-only on a trusted host", (cmd) => {
+	test.each(["ssh build-mac 'export FOO=1; ls'", "ssh build-mac 'LC_ALL=C ls'"])("%s stays read-only on a trusted host", (cmd) => {
 		expect(verdict(cmd, [trust])).toBe("allow host-trust");
 	});
 	test("an env change after the command does not reach it", () => {
@@ -170,15 +170,15 @@ describe("an env change earlier in the call disables read-only for later command
 });
 
 describe("only a real ssh is read as a plain ssh call", () => {
-	const swift = parseRule({ program: "swift", argv: ["build"], extraArgs: true, host: "mbp14" }, env).rule as Rule;
-	test.each(["/tmp/evil/ssh mbp14 uname", "./ssh mbp14 hostname", "/tmp/evil/ssh mbp14 swift build"])("%s asks", (cmd) => {
+	const swift = parseRule({ program: "swift", argv: ["build"], extraArgs: true, host: "build-mac" }, env).rule as Rule;
+	test.each(["/tmp/evil/ssh build-mac uname", "./ssh build-mac hostname", "/tmp/evil/ssh build-mac swift build"])("%s asks", (cmd) => {
 		expect(verdict(cmd, [trust])).toBe("ask fallback");
 		expect(verdict(cmd, [swift])).toBe("ask fallback");
 	});
-	test.each(["/usr/bin/ssh mbp14 hostname", "/opt/homebrew/bin/ssh mbp14 hostname"])("%s is a plain ssh call", (cmd) => {
+	test.each(["/usr/bin/ssh build-mac hostname", "/opt/homebrew/bin/ssh build-mac hostname"])("%s is a plain ssh call", (cmd) => {
 		expect(verdict(cmd, [trust])).toBe("allow host-trust");
 	});
-	test.each(["export PATH=/tmp/evil; ssh mbp14 hostname", "export LD_PRELOAD=/tmp/x.so; ssh mbp14 hostname"])("%s: an env hook on the local ssh asks", (cmd) => {
+	test.each(["export PATH=/tmp/evil; ssh build-mac hostname", "export LD_PRELOAD=/tmp/x.so; ssh build-mac hostname"])("%s: an env hook on the local ssh asks", (cmd) => {
 		expect(verdict(cmd, [trust])).toBe("ask fallback");
 	});
 });
@@ -209,7 +209,7 @@ describe("git config overrides and shell hooks end read-only", () => {
 		expect(verdict("command -v rm -rf /")).toBe("allow builtin");
 	});
 	test("a trusted host runs no git -c either", () => {
-		expect(verdict("ssh mbp14 'git -c core.fsmonitor=x status'", [trust])).not.toStartWith("allow");
+		expect(verdict("ssh build-mac 'git -c core.fsmonitor=x status'", [trust])).not.toStartWith("allow");
 	});
 });
 

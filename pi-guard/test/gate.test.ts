@@ -50,13 +50,13 @@ describe("a call takes its strictest subject's gate", () => {
 	});
 
 	test("a remote copy is approved one at a time, and a delete beside it is reported first", () => {
-		expect(run("pnpm test && scp a.txt mbp14:/tmp/").offers.reason).toBe("copies files to or from another machine; approved one at a time");
-		expect(run("scp a.txt mbp14:/tmp/ && rm -rf dist").offers.reason).toBe("commands that delete are approved one at a time");
+		expect(run("pnpm test && scp a.txt build-mac:/tmp/").offers.reason).toBe("copies files to or from another machine; approved one at a time");
+		expect(run("scp a.txt build-mac:/tmp/ && rm -rf dist").offers.reason).toBe("commands that delete are approved one at a time");
 	});
 
 	test("a plain ssh call stays outside the envelope although its remote command only reads", () => {
-		const { d } = run("ssh mbp14 ls");
-		expect([d.decision, d.envelope, d.envelopeReason]).toEqual(["ask", false, "runs on mbp14"]);
+		const { d } = run("ssh build-mac ls");
+		expect([d.decision, d.envelope, d.envelopeReason]).toEqual(["ask", false, "runs on build-mac"]);
 	});
 
 	test("a saved deny rule wins over a covered read in the same call", () => {

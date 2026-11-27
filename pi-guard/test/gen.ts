@@ -28,7 +28,7 @@ export const command = fc
 	.tuple(fc.constantFrom("", "", "cd /tmp && ", "cd src && ", "sudo "), simple, redirect, fc.option(simple, { nil: undefined }), fc.constantFrom(" && ", "; ", " | "))
 	.map(([pre, a, r, b, op]) => `${pre}${a}${r}${b ? op + b : ""}`);
 
-export const trust = parseRule("trust mbp14", env).rule as Rule;
+export const trust = parseRule("trust build-mac", env).rule as Rule;
 export const WHATS: What[] = ["exact", "args", "wider"];
 
 export function rulesFor(cmd: string, what: What, host?: string): Rule[] {
@@ -57,14 +57,14 @@ const structural: fc.Arbitrary<Rule> = fc.record(
 		flags: fc.record({ allow: fc.array(flag, { maxLength: 2 }), deny: fc.array(flag, { maxLength: 2 }) }, { requiredKeys: [] }),
 		pathGlob: glob,
 		net: fc.boolean(),
-		host: fc.constant("mbp14"),
+		host: fc.constant("build-mac"),
 	},
 	{ requiredKeys: ["effect", "tool"] },
 ) as fc.Arbitrary<Rule>;
-const readonlyRule = fc.constantFrom("allow", "deny").map((effect) => ({ effect, tool: "bash", host: "mbp14", readonly: true }) as Rule);
+const readonlyRule = fc.constantFrom("allow", "deny").map((effect) => ({ effect, tool: "bash", host: "build-mac", readonly: true }) as Rule);
 /** Rules that can match an edit or write: no program, no argv. */
 const fileRule: fc.Arbitrary<Rule> = fc.record(
-	{ effect: fc.constantFrom("allow", "deny", "ask"), tool: fc.constantFrom("edit", "write", "*"), pathGlob: glob, host: fc.constant("mbp14") },
+	{ effect: fc.constantFrom("allow", "deny", "ask"), tool: fc.constantFrom("edit", "write", "*"), pathGlob: glob, host: fc.constant("build-mac") },
 	{ requiredKeys: ["effect", "tool"] },
 ) as fc.Arbitrary<Rule>;
 export const rule = fc.oneof({ arbitrary: structural, weight: 7 }, { arbitrary: readonlyRule, weight: 1 }, { arbitrary: fileRule, weight: 2 });
@@ -91,7 +91,7 @@ const widened = rule.chain((b) =>
 		}),
 );
 const offered = fc
-	.tuple(simple, simple, fc.constantFrom(...WHATS), fc.constantFrom(...WHATS), fc.constantFrom(undefined, "mbp14"))
+	.tuple(simple, simple, fc.constantFrom(...WHATS), fc.constantFrom(...WHATS), fc.constantFrom(undefined, "build-mac"))
 	.chain(([x, y, wa, wb, host]) => {
 		const as = rulesFor(x, wa, host);
 		const bs = [...rulesFor(x, wb, host), ...rulesFor(y, wb, host)];
@@ -102,7 +102,7 @@ export const pair = fc.oneof(fc.tuple(rule, rule), widened, offered);
 /** Parsed bash, ssh and edit/write subjects. */
 export const subjects = fc.oneof(
 	command.map((c) => bashSubjects(parseCommand(c, env.root, env)).subjects),
-	simple.map((c) => bashSubjects(parseCommand("ssh mbp14 '" + c + "'", env.root, env)).subjects),
+	simple.map((c) => bashSubjects(parseCommand("ssh build-mac '" + c + "'", env.root, env)).subjects),
 	fc.constantFrom("src/a.ts", "srcX", "src", ".env", "a.ts").map((p) => [{ tool: "edit", path: env.root + "/" + p } as Subject]),
 	fc.constantFrom("/tmp/a.ts", env.root + "/src/x/a.ts").map((p) => [{ tool: "write", path: p } as Subject]),
 );

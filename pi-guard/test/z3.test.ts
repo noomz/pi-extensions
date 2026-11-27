@@ -156,12 +156,12 @@ const KNOWN: { name: string; a: Rule; b: Rule; overlap?: true }[] = [
 	{ name: "dir/** vs dir?", a: { effect: "allow", tool: "edit", pathGlob: env.root + "/src/**" }, b: { effect: "allow", tool: "edit", pathGlob: env.root + "/src?" } },
 	{ name: "tool * with argv [] vs edit", a: { effect: "allow", tool: "*", argv: [] }, b: { effect: "allow", tool: "edit" } },
 	{ name: "bash deny ignores its pathGlob", a: { effect: "allow", tool: "bash", program: "git", argv: ["push"], extraArgs: true, net: true, pathGlob: "/q/**" }, b: { effect: "deny", tool: "bash", program: "git", argv: ["push"], pathGlob: env.root + "/**" }, overlap: true },
-	{ name: "edit rules clash whatever their host", a: { effect: "allow", tool: "edit" }, b: { effect: "deny", tool: "edit", host: "mbp14" }, overlap: true },
-	{ name: "trust host vs deny on that host", a: { effect: "allow", tool: "bash", host: "mbp14", readonly: true }, b: { effect: "deny", tool: "bash", program: "git", argv: ["status"], host: "mbp14" }, overlap: true },
+	{ name: "edit rules clash whatever their host", a: { effect: "allow", tool: "edit" }, b: { effect: "deny", tool: "edit", host: "build-mac" }, overlap: true },
+	{ name: "trust host vs deny on that host", a: { effect: "allow", tool: "bash", host: "build-mac", readonly: true }, b: { effect: "deny", tool: "bash", program: "git", argv: ["status"], host: "build-mac" }, overlap: true },
 ];
 
 test("a trusted host meets no deny rule for a command that is never read-only", async () => {
-	const trust: Rule = { effect: "allow", tool: "bash", host: "mbp14", readonly: true };
+	const trust: Rule = { effect: "allow", tool: "bash", host: "build-mac", readonly: true };
 	for (const d of [
 		{ effect: "deny", tool: "bash", program: "rm" },
 		{ effect: "deny", tool: "bash", program: "git", argv: ["push"] },

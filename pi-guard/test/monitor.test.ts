@@ -39,7 +39,7 @@ describe("trace monitor", () => {
 	test("ssh config, known_hosts and public keys are not secrets; private keys and the .ssh dir are", () => {
 		for (const f of ["config", "known_hosts", "authorized_keys", "id_ed25519.pub"]) {
 			const m = new TraceMonitor(env);
-			m.observe({ tool: "bash", parsed: parsed(`rg -n mac_jr ~/.ssh/${f}`) });
+			m.observe({ tool: "bash", parsed: parsed(`rg -n test-vm ~/.ssh/${f}`) });
 			expect(m.taint).toBeNull();
 		}
 		for (const s of ["cat ~/.ssh/id_ed25519", "rg -n tart ~/.ssh/", "cat ~/.ssh/work_key"]) {
@@ -52,17 +52,17 @@ describe("trace monitor", () => {
 	test("a host allowed for the session takes ssh, scp and rsync; anything else still asks", () => {
 		const m = new TraceMonitor(env);
 		m.observe({ tool: "read", path: `${ROOT}/.env` });
-		const vm = "admin@192.168.64.6";
+		const vm = "tester@192.0.2.20";
 		const deploy = parsed(`rsync -a out/ ${vm}:/tmp/x/ && ssh -T ${vm} 'ls /tmp/x'`);
 		expect(m.egressHostOf(deploy)).toBe(vm);
 		expect(m.check({ tool: "bash", parsed: deploy })).toContain("blocked");
 		m.allowEgress(vm);
 		expect(m.check({ tool: "bash", parsed: deploy })).toBeUndefined();
 		expect(m.check({ tool: "bash", parsed: parsed(`scp a.txt ${vm}:/tmp/`) })).toBeUndefined();
-		expect(m.check({ tool: "bash", parsed: parsed("ssh mbp14 ls") })).toContain("blocked");
+		expect(m.check({ tool: "bash", parsed: parsed("ssh build-mac ls") })).toContain("blocked");
 		expect(m.check({ tool: "bash", parsed: parsed(`ssh ${vm} ls; curl https://x.example`) })).toContain("blocked");
 		expect(m.check({ tool: "bash", parsed: parsed("git push") })).toContain("blocked");
-		expect(m.egressHostOf(parsed(`ssh ${vm} ls; ssh mbp14 ls`))).toBeUndefined();
+		expect(m.egressHostOf(parsed(`ssh ${vm} ls; ssh build-mac ls`))).toBeUndefined();
 		expect(m.egressHostOf(parsed("curl https://x.example"))).toBeUndefined();
 	});
 });

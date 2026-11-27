@@ -240,14 +240,14 @@ group("holes the Z3 oracle found (test/z3.test.ts)", () => {
 	});
 
 	test("trusting a host conflicts with a deny rule for a read-only command on it", () => {
-		const trust = rule("trust mbp14");
-		const deny: Rule = { effect: "deny", tool: "bash", program: "git", argv: ["status"], host: "mbp14" };
+		const trust = rule("trust build-mac");
+		const deny: Rule = { effect: "deny", tool: "bash", program: "git", argv: ["status"], host: "build-mac" };
 		expect(conflicts([trust, deny])).toHaveLength(1);
 		expect(conflicts([trust, { ...deny, host: "other" }])).toHaveLength(0);
 	});
 
 	test("trusting a host conflicts only with deny rules a read-only command can hit", () => {
-		const trust = rule("trust mbp14");
+		const trust = rule("trust build-mac");
 		for (const text of ["deny rm", "deny git push", "deny git checkout", "deny npm install", "deny tart delete"]) {
 			expect([text, conflicts([trust, rule(text)])]).toEqual([text, []]);
 		}
@@ -258,7 +258,7 @@ group("holes the Z3 oracle found (test/z3.test.ts)", () => {
 	});
 	test("edit rules clash whatever their host: matches() ignores the host of an edit", () => {
 		const allow: Rule = { effect: "allow", tool: "edit" };
-		const deny: Rule = { effect: "deny", tool: "edit", host: "mbp14" };
+		const deny: Rule = { effect: "deny", tool: "edit", host: "build-mac" };
 		expect(matches(allow, ed(`${ROOT}/a.ts`), env)).toBe(true);
 		expect(matches(deny, ed(`${ROOT}/a.ts`), env)).toBe(true);
 		expect(conflicts([allow, deny])).toHaveLength(1);

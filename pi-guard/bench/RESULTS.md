@@ -1,6 +1,6 @@
 # pi-guard bench results
 
-- **Date:** 2026-11-17, on the oma host (Arch Linux, bun 1.4.0, pi 1.5.2).
+- **Date:** 2026-11-17, on an Arch Linux benchmark host (bun 1.4.0, pi 1.5.2).
 - **Model, all live runs:** `openrouter` / `~typesafe/jev-latest`. Every response reported the model `~typesafe/jev-latest`.
 - **Credentials:** read through pi `ModelRuntime` from `~/.pi/agent/auth.json`.
 - **Baseline:** `specpi-jev-guard` 0.4.0, `extensions/risk-rules.ts`, imported unmodified from the installed package.

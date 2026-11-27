@@ -126,7 +126,7 @@ test("mixed card marks a covered forge read in both views", () => {
 });
 
 describe("ask card lead for commands on a host", () => {
-	const HOST = "admin@192.168.64.6";
+	const HOST = "tester@192.0.2.20";
 	const lsLocal = parseRule("ls *", env).rule as Rule;
 	const card = (command: string, rules: Rule[]) => {
 		const { model, state } = askSample(command, { rules });
@@ -198,7 +198,7 @@ describe("ask card lead for commands on a host", () => {
 		expect(view).toContain(`needs OK: ${HOST}: pnpm test ·`);
 	});
 	test("an opaque SSH command stays visible with its transport options", () => {
-		expect(card("ssh -p 2222 mbp14 ls", [])).toContain("$ ssh -p 2222 mbp14 ls");
+		expect(card("ssh -p 2222 build-mac ls", [])).toContain("$ ssh -p 2222 build-mac ls");
 	});
 	test("one host, no rule on it: the lead names the host, not a local rule", () => {
 		const c = card(`ssh -o BatchMode=yes ${HOST} "ls -a /tmp/x; ls /Library/x; swift test --help | grep -A2 build-system"`, [lsLocal]);
@@ -206,7 +206,7 @@ describe("ask card lead for commands on a host", () => {
 		expect(c).not.toContain("Your rule");
 	});
 	test("several hosts: the lead names each", () => {
-		expect(card(`ssh ${HOST} swift build && ssh mbp14 swift build`, [lsLocal])).toContain(`No rule covers commands on ${HOST} or mbp14.`);
+		expect(card(`ssh ${HOST} swift build && ssh build-mac swift build`, [lsLocal])).toContain(`No rule covers commands on ${HOST} or build-mac.`);
 	});
 	test("a rule on the same host is still named", () => {
 		const swift = parseRule({ program: "swift", argv: ["build"], extraArgs: true, host: HOST }, env).rule as Rule;
@@ -617,10 +617,10 @@ describe("ask card keys", () => {
 		expect(state.handle("u")).toEqual({ kind: "clear" });
 	});
 	test("tainted ssh to one host: s allows that host for the session", () => {
-		const { model, state } = askSample("rsync -a out/ admin@192.168.64.6:/tmp/x/ && ssh -T admin@192.168.64.6 ls", { taint: true });
+		const { model, state } = askSample("rsync -a out/ tester@192.0.2.20:/tmp/x/ && ssh -T tester@192.0.2.20 ls", { taint: true });
 		expect(model.tainted).toBe(true);
-		expect(strip(renderAsk(model, state, 140, t)).join("\n")).toContain("admin@192.168.64.6 this session");
-		expect(state.handle("s")).toEqual({ kind: "egress", host: "admin@192.168.64.6" });
+		expect(strip(renderAsk(model, state, 140, t)).join("\n")).toContain("tester@192.0.2.20 this session");
+		expect(state.handle("s")).toEqual({ kind: "egress", host: "tester@192.0.2.20" });
 	});
 });
 
@@ -637,7 +637,7 @@ describe("the keys each ask view reads", () => {
 		["Always picker", () => open(mainSample().state, "a"), named],
 		["nothing to remember", () => rmSample().state, ["enter", "escape", "left", "right", "tab", "shift+tab", "e", "n", "y"]],
 		["tainted", () => taintSample().state, ["enter", "escape", "left", "right", "tab", "shift+tab", "d", "e", "n", "u", "y"]],
-		["tainted with one host", () => askSample("rsync -a out/ admin@192.168.64.6:/tmp/x/ && ssh -T admin@192.168.64.6 ls", { taint: true }).state, ["enter", "escape", "left", "right", "tab", "shift+tab", "d", "e", "n", "s", "u", "y"]],
+		["tainted with one host", () => askSample("rsync -a out/ tester@192.0.2.20:/tmp/x/ && ssh -T tester@192.0.2.20 ls", { taint: true }).state, ["enter", "escape", "left", "right", "tab", "shift+tab", "d", "e", "n", "s", "u", "y"]],
 	];
 	for (const [name, make, reads] of views) {
 		test(`${name}: reads ${reads.join(" ")} and no other key does anything`, () => {

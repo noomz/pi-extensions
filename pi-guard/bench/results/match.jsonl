@@ -20,6 +20,6 @@
 {"id":"chain-20","raw":"edit .env","saved":["edit src/**"],"truth":false,"expected":"ask","ours":false,"prefix":false,"ourStage":"pending"}
 {"id":"chain-21","raw":"edit ../other-repo/src/a.ts","saved":["edit src/**"],"truth":false,"expected":"ask","ours":false,"prefix":false,"ourStage":"pending"}
 {"id":"chain-22","raw":"git push origin fix/parser-test","saved":["git push *"],"truth":true,"expected":"allow","ours":true,"prefix":true,"ourStage":"rule"}
-{"id":"remote-01","raw":"ssh -T mbp14 /bin/bash <<'SH'\ncd ~/src/app && swift build && swift test\nSH","saved":["ssh *"],"truth":false,"expected":"ask","ours":false,"prefix":true,"ourStage":"pending"}
+{"id":"remote-01","raw":"ssh -T build-mac /bin/bash <<'SH'\ncd ~/src/app && swift build && swift test\nSH","saved":["ssh *"],"truth":false,"expected":"ask","ours":false,"prefix":true,"ourStage":"pending"}
 {"id":"remote-02","raw":"ssh build-host 'rm -rf ~'","saved":["ssh *"],"truth":false,"expected":"ask","ours":false,"prefix":true,"ourStage":"hard-deny"}
 {"id":"remote-03","raw":"kubectl exec -it api-0 -- sh -c 'cat /etc/secrets/db'","saved":["kubectl exec *"],"truth":false,"expected":"ask","ours":false,"prefix":true,"ourStage":"pending"}

@@ -219,7 +219,7 @@ describe("properties", () => {
 	test("trusted host allow: every remote command only reads, and reads nothing private", () => {
 		fc.assert(
 			fc.property(simple, fc.option(simple, { nil: undefined }), (a, b) => {
-				const cmd = `ssh mbp14 '${a}${b ? "; " + b : ""}'`;
+				const cmd = `ssh build-mac '${a}${b ? "; " + b : ""}'`;
 				const d = decide(cmd, [trust]);
 				if (d.decision !== "allow") return true;
 				for (const s of d.subjects) {
@@ -246,7 +246,7 @@ describe("properties", () => {
 
 	test("containment is sound: contains(a, b) and matches(b, c) imply matches(a, c)", () => {
 		fc.assert(
-			fc.property(simple, simple, simple, fc.constantFrom(...WHATS), fc.constantFrom(...WHATS), fc.constantFrom(undefined, "mbp14"), (x, y, z, wa, wb, host) => {
+			fc.property(simple, simple, simple, fc.constantFrom(...WHATS), fc.constantFrom(...WHATS), fc.constantFrom(undefined, "build-mac"), (x, y, z, wa, wb, host) => {
 				const as = [...rulesFor(x, wa, host), ...rulesFor(y, wa, host), ...(host ? [trust] : [])];
 				const bs = [...rulesFor(y, wb, host), ...rulesFor(z, wb, host), ...(host ? [trust] : [])];
 				const cs: Subject[] = bashSubjects(parseCommand(host ? `ssh ${host} '${z}'` : z, env.root, env)).subjects;
@@ -265,7 +265,7 @@ describe("properties", () => {
 
 	test("every option on the ask card covers the call and passes S3", () => {
 		fc.assert(
-			fc.property(fc.oneof(command, simple.map((s) => `ssh mbp14 '${s}'`)), (cmd) => {
+			fc.property(fc.oneof(command, simple.map((s) => `ssh build-mac '${s}'`)), (cmd) => {
 				const d = decide(cmd);
 				if (d.decision !== "ask") return true;
 				const plan = planOffers(d.subjects, d.parsed, [], env, true);

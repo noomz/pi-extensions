@@ -58,4 +58,4 @@ The surveys and a review found six holes. Holes 1–3 are in `contains` and were
 
 ## Run
 
-`bun test test/z3.test.ts` (2000 cases per property, about 2 minutes on oma). `bun run test:z3` runs 10000.
+`bun test test/z3.test.ts` (2000 cases per property, about 2 minutes on an Arch Linux benchmark host). `bun run test:z3` runs 10000.

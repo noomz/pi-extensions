@@ -11,7 +11,7 @@ const verdict = (command: string, rules: Rule[] = []) => {
 	return `${d?.decision} ${d?.stage}`;
 };
 const r = (o: unknown) => parseRule(o, env).rule as Rule;
-const swiftOn = [r({ program: "swift", argv: ["build"], extraArgs: true, host: "mbp14" }), r({ program: "swift", argv: ["test"], extraArgs: true, host: "mbp14" })];
+const swiftOn = [r({ program: "swift", argv: ["build"], extraArgs: true, host: "build-mac" }), r({ program: "swift", argv: ["test"], extraArgs: true, host: "build-mac" })];
 
 describe("sh/bash -c with a fixed script is read as nested commands", () => {
 	test("commands, cwd and outer redirects carry over", () => {
@@ -23,11 +23,11 @@ describe("sh/bash -c with a fixed script is read as nested commands", () => {
 		]);
 	});
 
-	test("the clipass remote build heredoc is covered by swift build/test rules on mbp14 once the cwd is certain", () => {
-		const body = (pre: string) => `ssh -T mbp14 /bin/bash <<'SH'\n${pre}nohup /bin/bash -c 'swift build && swift test' > build.log 2>&1 < /dev/null &\nSH`;
-		const withSetE = body("set -euo pipefail\ncd /tmp/clipass-t21.GQbQTU\n");
-		const withAnd = body("cd /tmp/clipass-t21.GQbQTU && ");
-		const plain = body("cd /tmp/clipass-t21.GQbQTU\n");
+	test("the widget remote build heredoc is covered by swift build/test rules on build-mac once the cwd is certain", () => {
+		const body = (pre: string) => `ssh -T build-mac /bin/bash <<'SH'\n${pre}nohup /bin/bash -c 'swift build && swift test' > build.log 2>&1 < /dev/null &\nSH`;
+		const withSetE = body("set -euo pipefail\ncd /tmp/widget-build\n");
+		const withAnd = body("cd /tmp/widget-build && ");
+		const plain = body("cd /tmp/widget-build\n");
 		expect(verdict(withSetE, swiftOn)).toBe("allow rule");
 		expect(verdict(withAnd, swiftOn)).toBe("allow rule");
 		expect(verdict(withSetE, swiftOn.slice(0, 1))).not.toStartWith("allow");
