@@ -102,10 +102,7 @@ export function callEnv(parsed: ParseResult | undefined, env: Env): Env {
 	return named === undefined ? own : { ...own, callNames: named };
 }
 
-/**
- * Why Jev may not allow the call, or undefined when it may. A bash call is judged by its local commands, so an
- * ssh call is judged by the ssh command and not by what it runs on its host.
- */
+/** Why Jev may not allow the call, or undefined when every subject is inside its envelope. */
 export function envelopeOf(prep: Prepared, outer: Env, forceAsk = false): string | undefined {
 	if (forceAsk) return "a saved ask rule matches";
 	const { parsed } = prep;
@@ -114,13 +111,10 @@ export function envelopeOf(prep: Prepared, outer: Env, forceAsk = false): string
 		if (!parsed.ok) return `not statically resolvable: ${parsed.unknown.join("; ")}`;
 		if (parsed.commands.length === 0) return "no commands";
 		if (!fitsJev(prep.command ?? "", parsed)) return TOO_LONG;
-		for (const cmd of parsed.commands) {
-			const jev = gateOf({ tool: "bash", cmd }, [], env).jevMayAllow;
-			if (!jev.ok) return jev.why;
-		}
-		return undefined;
+	} else if (prep.unresolved !== undefined || prep.subjects.length === 0) return "unresolved path";
+	for (const subject of prep.subjects) {
+		const jev = gateOf(subject, [], env).jevMayAllow;
+		if (!jev.ok) return jev.why;
 	}
-	if (prep.unresolved !== undefined || prep.subjects.length === 0) return "unresolved path";
-	const jev = gateOf(prep.subjects[0], [], env).jevMayAllow;
-	return jev.ok ? undefined : jev.why;
+	return undefined;
 }

@@ -118,6 +118,7 @@ export function folderSample() {
 }
 
 export const mainSample = () => askSample("cd ~/proj && pnpm test", { probs: { allow: 0.62, ask: 0.33, deny: 0.05 } });
+export const sshSample = () => askSample("ssh alpha sh -s <<'SH'\n./tools/check || printf fallback > report.txt\nSH");
 export const rmSample = () => askSample("rm -rf dist", { probs: { allow: 0.4, ask: 0.5, deny: 0.1 } });
 export const taintSample = () =>
 	askSample("git push origin fix/deploy", {

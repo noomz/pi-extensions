@@ -56,7 +56,7 @@ describe("a call takes its strictest subject's gate", () => {
 
 	test("a plain ssh call stays outside the envelope although its remote command only reads", () => {
 		const { d } = run("ssh mbp14 ls");
-		expect([d.decision, d.envelope, d.envelopeReason]).toEqual(["ask", false, "ssh: net, remote-exec"]);
+		expect([d.decision, d.envelope, d.envelopeReason]).toEqual(["ask", false, "runs on mbp14"]);
 	});
 
 	test("a saved deny rule wins over a covered read in the same call", () => {

@@ -15,6 +15,8 @@ export const DYN = "\u0000dyn";
 
 export interface Redirect {
 	op: string;
+	/** Explicit file descriptor to the left of the operator. */
+	fd?: string;
 	/** Resolved absolute path, `&N` for fd duplication, or null when unknown (heredoc, dynamic). */
 	target: string | null;
 	/** The target word as written, before cwd and `..` are resolved. */
@@ -58,8 +60,8 @@ export interface SimpleCommand {
 }
 
 /** Group the mutually exclusive cwd copies of each command in execution order. */
-export function commandGroups(commands: SimpleCommand[]): SimpleCommand[][] {
-	const groups: SimpleCommand[][] = [];
+export function commandGroups<T extends Pick<SimpleCommand, "alt">>(commands: T[]): T[][] {
+	const groups: T[][] = [];
 	for (const c of commands) {
 		if (c.alt && groups.length) groups[groups.length - 1].push(c);
 		else groups.push([c]);
@@ -276,7 +278,11 @@ class Walker {
 		if (!cmd) return;
 		if (!plainStmt(s)) this.plain = false;
 		const shifts = this.homeShifts;
-		const redirs: Redirect[] = (s.redirs ?? []).map((r: Node) => this.redir(r, st));
+		const redirs: Redirect[] = (s.redirs ?? []).map((r: Node) => {
+			const redirect = this.redir(r, st);
+			if (r.n) redirect.fd = r.n.value;
+			return redirect;
+		});
 		switch (cmd.type) {
 			case "CallExpr":
 				this.call(cmd, redirs, st, (s.redirs ?? []).every((r: Node) => (!r.word || textWord(r.word)) && (!r.hdoc || textWord(r.hdoc))), shifts);
@@ -525,7 +531,7 @@ class Walker {
 			c.via = [...via, ...c.via];
 			c.assigns = [...assigns, ...c.assigns];
 			if (wrapped.length) c.wrapperArgs = [...wrapped, ...(c.wrapperArgs ?? [])];
-			c.redirects = [...c.redirects, ...redirs];
+			c.redirects = [...redirs, ...c.redirects];
 			if (redirs.some((r) => r.target === null && isWriteRedirect(r))) c.dynamic = true;
 		}
 	}

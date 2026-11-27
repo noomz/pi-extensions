@@ -51,9 +51,10 @@ export interface RemoteScript {
  * (ssh parses again after the host), then the command. Undefined unless every
  * option is benign.
  */
-function sshSplit(args: string[]): { host: string; command: string[] } | undefined {
+function sshSplit(args: string[]): { host: string; command: string[]; noStdin: boolean } | undefined {
 	let host: string | undefined;
 	let optionsDone = false;
+	let noStdin = false;
 	for (let i = 0; i < args.length; i++) {
 		const a = args[i];
 		if (a.includes(DYN)) return undefined;
@@ -64,12 +65,13 @@ function sshSplit(args: string[]): { host: string; command: string[] } | undefin
 		if (!optionsDone && a.startsWith("-") && a !== "-") {
 			const value = a === "-o" ? args[++i] : a.startsWith("-o") ? a.slice(2) : undefined;
 			if (value !== undefined ? !BENIGN_OPTIONS.test(value) : ![...a.slice(1)].every((ch) => BENIGN_FLAGS.has(ch))) return undefined;
+			if (value === undefined && a.includes("n")) noStdin = true;
 			continue;
 		}
-		if (host !== undefined) return { host, command: args.slice(i) };
+		if (host !== undefined) return { host, command: args.slice(i), noStdin };
 		host = a;
 	}
-	return host === undefined ? undefined : { host, command: [] };
+	return host === undefined ? undefined : { host, command: [], noStdin };
 }
 
 /** The destination and the script of a plain ssh call, or undefined. */
@@ -84,7 +86,10 @@ export function remoteScript(c: SimpleCommand): RemoteScript | undefined {
 	if (heredocs.length === 1) {
 		// Only sh or bash reading the script from stdin; a bare heredoc goes to the login shell.
 		const [sh, flag, ...more] = s.command;
-		const body = heredocs[0].body;
+		const doc = heredocs[0];
+		const stdin = c.redirects.findLast((r) => r.fd === undefined ? r.op.startsWith("<") : /^0+$/.test(r.fd));
+		if (s.noStdin || stdin !== doc) return undefined;
+		const body = doc.body;
 		if (!POSIX_SHELL.test(sh ?? "") || (flag !== undefined && flag !== "-s") || more.length || body === undefined) return undefined;
 		return { host: s.host, script: body };
 	}

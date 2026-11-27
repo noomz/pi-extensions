@@ -58,7 +58,7 @@ describe("parse", () => {
 		const r = p("pnpm test > out.txt 2>&1");
 		expect(r.commands[0].redirects).toEqual([
 			{ op: ">", target: `${ROOT}/out.txt`, word: "out.txt" },
-			{ op: ">&", target: "&1" },
+			{ op: ">&", target: "&1", fd: "2" },
 		]);
 	});
 

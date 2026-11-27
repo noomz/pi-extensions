@@ -9,7 +9,7 @@ import { callEnv, gateOf } from "./gate.ts";
 import { folderScope, folderTrustRefusal, type TrustedDir } from "./trusted-dirs.ts";
 import { type Env, positional, tagsOf, within } from "./effects.ts";
 import { examples, type OfferPlan, type What, WHATS, type Where, WHERES } from "./offers.ts";
-import { REMOTE_ENV } from "./remote.ts";
+import { remoteScript, REMOTE_ENV } from "./remote.ts";
 import { commandGroups, DYN, type SimpleCommand } from "./parse.ts";
 import { conflicts, describeHuman, type Effect, matches, type Rule, ruleLabel, type Subject, whereLabel } from "./rules.ts";
 import type { SavedRule, Scope } from "./store.ts";
@@ -213,9 +213,17 @@ export function tilde(p: string, env: Env): string {
 	return within(p, env.home) ? `~${p.slice(env.home.length)}` : p;
 }
 
+/** Make terminal controls visible before passing command-derived text to the theme. */
+function printable(text: string): string {
+	return text.replace(/\p{Cc}/gu, (ch) => {
+		const escaped = JSON.stringify(ch).slice(1, -1);
+		return escaped === ch ? `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}` : escaped;
+	});
+}
+
 export function cmdText(c: SimpleCommand, env?: Env): string {
 	const show = (a: string) => (a === DYN || a.includes(DYN) ? "<dynamic>" : /\s/.test(a) ? JSON.stringify(a) : env && a.startsWith("/") ? tilde(a, env) : a);
-	return [c.program, ...c.args.map(show)].join(" ");
+	return printable([c.argv0, ...c.args.map(show)].join(" "));
 }
 
 // ---------------------------------------------------------------------------
@@ -270,6 +278,7 @@ export interface AskModel {
 	title: string;
 	chip: { text: string; color: Color };
 	parts: Part[];
+	ssh?: { source: string; scripts: string[] };
 	effects: string;
 	reason: string;
 	onceLabel: string;
@@ -371,22 +380,44 @@ export function buildAskModel(i: AskInput): AskModel {
 		const role: Part["role"] = !covered.ok || (tainted && covered.rule) ? "needs" : covered.role ?? (covered.rule ? "rule" : "covered");
 		return { subject, role };
 	});
-	// A command that may run in several dirs shows once, with the role every copy earns.
-	const groups = commandGroups(cmds);
-	const parts: Part[] = i.tool === "bash" ? groups.map((group) => {
-		const roles = judged.filter(({ subject: s }) => s.tool === "bash" && group.includes(s.outer ?? s.cmd)).map((j) => j.role);
-		const role = roles.length === 0 || roles.includes("needs") ? "needs" : roles.every((r) => r === roles[0]) ? roles[0] : "covered";
-		return { text: cmdText(group[0], env), role };
-	}) : [{ text: i.label, role: "needs" }];
-	if (i.tool === "bash" && parts.length === 0) parts.push({ text: i.label, role: "needs" });
+	const transports = new Set(judged.flatMap(({ subject: s }) => s.tool === "bash" && s.outer && !s.outer.alt ? [s.outer] : []));
+	const ssh = cmds.some((c) => c.program === "ssh") ? {
+		source: printable(i.label),
+		scripts: [...transports].flatMap((outer) => {
+			const remote = remoteScript(outer);
+			return remote ? [`on ${remote.host} (from login directory): ${printable(remote.script)}`] : [];
+		}),
+	} : undefined;
+	const commands = judged.flatMap(({ subject: s, role }) => {
+		// A local cwd alternative runs the same expanded script in the same remote cwd.
+		if (s.tool !== "bash" || s.outer?.alt) return [];
+		const place = s.host ? REMOTE_ENV : env;
+		const text = (s.host ? `${s.host}: ` : "") + cmdText(s.cmd, s.host || s.cmd.program === "ssh" ? undefined : env);
+		return [{ text, role, alt: s.cmd.alt, host: s.host, cwd: s.cmd.cwd, effects: effectPhrases(s.cmd, place) }];
+	});
+	const groups = commandGroups(commands);
+	const parts: Part[] = groups.map((group) => {
+		const first = group[0];
+		const role = group.some((c) => c.role === "needs") ? "needs" : group.every((c) => c.role === first.role) ? first.role : "covered";
+		return { text: first.text, role };
+	});
+	if (!parts.length) parts.push({ text: printable(i.label), role: "needs" });
 	const needs = parts.filter((p) => p.role === "needs").map((p) => p.text);
 	const net = cmds.some((c) => tagsOf(c, env).has("net"));
 	const actions = groups.filter((_, index) => parts[index].role !== "dir");
-	const phrases = [...new Set(actions.flat().flatMap((c) => effectPhrases(c, env)))];
-	const where = actions.at(-1)?.map((c) => c.cwd) ?? [i.cwd];
+	const phrases = [...new Set(actions.flat().flatMap((c) => c.effects))];
+	const locations = actions.length ? actions : groups;
+	const last = locations.at(-1);
+	const dirs = last?.map((c) => c.cwd) ?? [i.cwd];
+	const host = last?.[0].host;
+	const shared = !ssh || locations.every((g) => g[0].host === host && g.length === dirs.length && g.every((c, n) => c.cwd === dirs[n]));
+	// A policy cwd under the remote-home stand-in could also be a literal absolute path.
+	const showDir = shared && !(host && dirs.some((dir) => dir !== null && within(dir, REMOTE_ENV.home)));
+	const where = dirs.map((dir) => dir === null ? "an unknown dir" : host ? dir : tilde(dir, env)).join(" or ");
+	const location = showDir ? printable(`in ${where}${host ? ` on ${host}` : ""}`) : undefined;
 	const effects =
 		i.tool === "bash"
-			? [`needs OK: ${needs.join(", ") || "—"}`, `in ${where.every((w) => w !== null) ? where.map((w) => tilde(w, env)).join(" or ") : "an unknown dir"}`, net ? "uses the network" : "no network", ...phrases].join(" · ")
+			? [`needs OK: ${needs.join(", ") || "—"}`, location, net ? "uses the network" : "no network", ...phrases].filter(Boolean).join(" · ")
 			: `needs OK: ${i.label} · ${d.envelopeReason ?? "inside the project"}`;
 	const nearMiss = d.nearMisses?.[0];
 	const uncovered = judged.filter((j) => j.role === "needs").map((j) => j.subject);
@@ -413,21 +444,19 @@ export function buildAskModel(i: AskInput): AskModel {
 		return {
 			where: o.where,
 			what: o.what,
-			label: o.rules.map((r) => ruleLabel(r, env)).join(" + "),
-			rule: `allow ${o.rules.map((r) => describeHuman(r, env)).join(" + ")}${o.where === "session" ? " until pi exits" : ""}`,
-			covers: ex.covers,
-			asks: ex.asks,
+			label: printable(o.rules.map((r) => ruleLabel(r, env)).join(" + ")),
+			rule: printable(`allow ${o.rules.map((r) => describeHuman(r, env)).join(" + ")}${o.where === "session" ? " until pi exits" : ""}`),
+			covers: ex.covers.map(printable),
+			asks: ex.asks.map(printable),
 			check: clash.length
-				? { ok: false, text: `“${ruleLabel(clash[0].deny, env)}” still ${clash[0].deny.effect === "deny" ? "blocks" : "asks"} first` }
+				? { ok: false, text: printable(`“${ruleLabel(clash[0].deny, env)}” still ${clash[0].deny.effect === "deny" ? "blocks" : "asks"} first`) }
 				: { ok: true, text: `no wider than what you approved · no clash with ${i.saved.length} saved rules` },
 		};
 	});
 
 	// Details
 	const labels = { dir: "sets dir", readonly: "read-only", needs: "needs OK", rule: "rule", covered: "covered" };
-	const parsed = judged.flatMap(({ subject: s, role }) => s.tool === "bash" ? [{
-		text: (s.host ? s.host + ": " : "") + cmdText(s.cmd, env), role: labels[role], effects: effectPhrases(s.cmd, s.host ? REMOTE_ENV : env).join(" · "),
-	}] : []);
+	const parsed = commands.map(({ text, role, effects }) => ({ text, role: labels[role], effects: effects.join(" · ") }));
 	const checks: AskModel["details"]["checks"] = [{ mark: "✓", color: "success", text: "hard-deny  clear" }];
 	checks.push(i.taint ? { mark: "▲", color: "warning", text: `session trace  ${i.taint.what}` } : { mark: "✓", color: "success", text: "session trace  clean" });
 	const misses = d.nearMisses ?? [];
@@ -435,7 +464,7 @@ export function buildAskModel(i: AskInput): AskModel {
 	const firstNeeds = uncovered[0];
 	checks.push(
 		misses.length
-			? { mark: "–", color: "muted", text: "saved rules  near miss:", sub: misses.slice(0, 3).map((r) => `${ruleLabel(r, env)} (${scopeOf(r)}) — ${nearMissWhy(r, firstNeeds)}`) }
+			? { mark: "–", color: "muted", text: "saved rules  near miss:", sub: misses.slice(0, 3).map((r) => printable(`${ruleLabel(r, env)} (${scopeOf(r)}) — ${nearMissWhy(r, firstNeeds)}`)) }
 			: { mark: "–", color: "muted", text: `saved rules  none cover it (${i.saved.length} saved)` },
 	);
 	const risk = riskOf(d);
@@ -445,7 +474,7 @@ export function buildAskModel(i: AskInput): AskModel {
 	checks.push(
 		d.envelope && !tainted
 			? { mark: "✓", color: "success", text: `can Jev allow?  yes, at allow ≥ ${i.thresholds.allowMin}` }
-			: { mark: "!", color: "warning", text: `can Jev allow?  no — ${tainted ? "session read a secret" : (d.envelopeReason ?? "outside the envelope")}` },
+			: { mark: "!", color: "warning", text: printable(`can Jev allow?  no — ${tainted ? "session read a secret" : (d.envelopeReason ?? "outside the envelope")}`) },
 	);
 	const p = d.jev?.probabilities;
 
@@ -475,10 +504,11 @@ export function buildAskModel(i: AskInput): AskModel {
 		title: tainted ? "wants to send data out" : i.tool === "bash" ? "wants to run" : `wants to ${i.tool}`,
 		chip: tainted ? { text: "after secret read", color: "warning" } : risk,
 		parts,
+		ssh,
 		effects,
-		reason: tainted ? (taintNote ?? d.reason) : refusal ? `${reason} ${refusal}` : reason,
+		reason: printable(tainted ? (taintNote ?? d.reason) : refusal ? `${reason} ${refusal}` : reason),
 		onceLabel: tainted && isPush ? "Push once" : "Allow once",
-		cantRemember: plan.options.length ? undefined : plan.reason,
+		cantRemember: plan.options.length || !plan.reason ? undefined : printable(plan.reason),
 		options,
 		whereLabels: { project: `this project  ${tilde(env.root, env)}`, global: "everywhere", session: "until pi exits" },
 		details: { parsed, checks, saw: sawFromState(d.state, env, d.binaryPatch), probs: p ? { allow: p.allow ?? 0, ask: p.ask ?? 0, deny: p.deny ?? 0 } : undefined },
@@ -512,7 +542,8 @@ interface Button {
 }
 
 /** The ask card's buttons in focus order; Allow once comes first and has the focus when the card opens. */
-function buttons(m: AskModel): Button[] {
+function buttons(st: AskState): Button[] {
+	const m = st.model;
 	if (m.tainted)
 		return [
 			{ id: "y", label: m.onceLabel },
@@ -523,7 +554,7 @@ function buttons(m: AskModel): Button[] {
 			{ id: "e", label: "Details" },
 		];
 	const out = [{ id: "y", label: m.onceLabel }];
-	if (m.options.some((o) => o.where === "session")) out.push({ id: "s", label: "This session" });
+	if (st.sessionWhat() !== undefined) out.push({ id: "s", label: "This session" });
 	if (m.folder) out.push({ id: "f", label: "Trust folder" });
 	if (m.options.length) out.push({ id: "a", label: "Always…" });
 	out.push({ id: "n", label: "Deny" }, { id: "e", label: "Details" });
@@ -565,7 +596,7 @@ export class AskState {
 	}
 
 	/** The WHAT that s saves for this session, when the card can save one. */
-	private sessionWhat(): What | undefined {
+	sessionWhat(): What | undefined {
 		const whats = this.whats("session");
 		const what = this.defaults.session ?? whats[0];
 		return what && whats.includes(what) ? what : undefined;
@@ -603,10 +634,10 @@ export class AskState {
 			return undefined;
 		}
 		if (FOCUS_KEYS.has(k)) {
-			this.focus = moveFocus(this.focus, k, buttons(m).length);
+			this.focus = moveFocus(this.focus, k, buttons(this).length);
 			return undefined;
 		}
-		if (k === "enter") return this.handle(buttons(m)[this.focus].id);
+		if (k === "enter") return this.handle(buttons(this)[this.focus].id);
 		if (k === "y") return { kind: "once" };
 		if (k === "f" && m.folder) return { kind: "folder", dir: m.folder };
 		if (k === "n") return { kind: "deny" };
@@ -660,21 +691,29 @@ function header(t: ThemeLike, m: AskModel, right: string, width: number, title =
 }
 
 function commandLines(t: ThemeLike, m: AskModel, width: number): string[] {
+	const prompt = t.fg(m.tainted ? "warning" : "accent", m.tool === "bash" ? "$" : "›");
+	if (m.ssh) {
+		return [
+			...wrap(`${prompt} ${t.bold(t.fg("text", m.ssh.source))}`, width),
+			...m.ssh.scripts.flatMap((script) => wrap(t.fg("text", script), width, "  ")),
+		];
+	}
 	const shown = m.parts.map((p) => (p.role === "needs" ? t.bold(t.fg("text", p.text)) : t.fg("dim", p.text))).join(t.fg("dim", " && "));
-	return wrap(`${t.fg(m.tainted ? "warning" : "accent", m.tool === "bash" ? "$" : "›")} ${shown}`, width);
+	return wrap(`${prompt} ${shown}`, width);
 }
 
 /** A key row whose focused button is filled and carries the ⏎ that presses it. */
 function focusHints(t: ThemeLike, row: (Button & { cap?: string; color: Color })[], focus: number, hover: string | undefined): Hint[] {
 	return row.map((b, i) => {
 		const cap = b.cap ?? b.id;
-		return i === focus ? hint(t, hover, b.id, `⏎ ${cap}`, b.label, b.color) : hint(t, hover, b.id, cap, b.label);
+		if (i === focus) return hint(t, hover, b.id, `⏎ ${cap}`, b.label, b.color);
+		return { key: b.id, text: `  ${key(t, cap, b.label, false, hover === b.id)} ` };
 	});
 }
 
 function actionKeys(t: ThemeLike, m: AskModel, st: AskState): Hint[] {
 	const color: Color = m.tainted ? "warning" : "accent";
-	return focusHints(t, buttons(m).map((b) => ({ ...b, color })), st.focus, st.hover);
+	return focusHints(t, buttons(st).map((b) => ({ ...b, color })), st.focus, st.hover);
 }
 
 export function renderMain(m: AskModel, st: AskState, width: number, t: ThemeLike, regions: Region[] = []): string[] {
@@ -693,7 +732,7 @@ export function renderMain(m: AskModel, st: AskState, width: number, t: ThemeLik
 	if (m.cantRemember && !m.tainted) out.push(...wrap(t.fg("dim", `Can't remember this one: ${m.cantRemember}.`), width));
 	out.push("");
 	if (m.folder) out.push(...wrap(t.fg("text", folderScope(m.folder)), width));
-	packHints(out, regions, actionKeys(t, m, st), width);
+	packHints(out, regions, actionKeys(t, m, st), width, " ");
 	out.push(rule(width, t, color));
 	return out;
 }
@@ -762,12 +801,13 @@ function bar(v: number, n = 10): string {
 export function renderDetails(m: AskModel, st: AskState, width: number, t: ThemeLike, regions: Region[] = []): string[] {
 	const color: Color = m.tainted ? "warning" : "accent";
 	const out = [rule(width, t, color)];
-	const cmd = m.parts.map((p) => p.text).join(" && ");
+	const cmd = m.ssh ? "" : " " + t.fg("dim", `· ${truncateToWidth(m.parts.map((p) => p.text).join(" && "), Math.max(10, width - 40))}`);
 	const close = st.hover === "e" ? t.bold(t.fg("accent", "e to close")) : t.fg("dim", "e to close");
-	const head = spread(`${t.bold(t.fg(color, "◆ pi-guard"))}  ${t.fg("text", "details")} ${t.fg("dim", `· ${truncateToWidth(cmd, Math.max(10, width - 40))}`)}`, close, width);
+	const head = spread(`${t.bold(t.fg(color, "◆ pi-guard"))}  ${t.fg("text", "details")}${cmd}`, close, width);
 	const x0 = head.length === 1 ? width - visibleWidth(close) : 0;
 	regions.push({ row: out.length + head.length - 1, x0, x1: Math.min(width, x0 + visibleWidth(close)), key: "e" });
 	out.push(...head);
+	if (m.ssh) out.push("", ...commandLines(t, m, width));
 	const sec = (s: string) => out.push("", t.fg("dim", s));
 	if (m.details.parsed.length) {
 		sec("PARSED");
@@ -797,7 +837,7 @@ export function renderDetails(m: AskModel, st: AskState, width: number, t: Theme
 	}
 	out.push("");
 	if (m.folder) out.push(...wrap(t.fg("text", folderScope(m.folder)), width));
-	packHints(out, regions, actionKeys(t, m, st), width);
+	packHints(out, regions, actionKeys(t, m, st), width, " ");
 	out.push(rule(width, t, color));
 	return out;
 }
@@ -853,7 +893,7 @@ export function offScreen(st: OffState, width: number, t: ThemeLike): Screen {
 	out.push("");
 	out.push(...wrap(t.fg("text", "Until /guard on or a new session, calls run without asking. A call that names a download program (curl, wget, git pull, npm install) still goes through the guard. Hard rules and your deny rules still block."), width));
 	out.push("");
-	packHints(out, regions, focusHints(t, [...OFF_BUTTONS], st.focus, st.hover), width);
+	packHints(out, regions, focusHints(t, [...OFF_BUTTONS], st.focus, st.hover), width, " ");
 	out.push(rule(width, t, "warning"));
 	return { lines: out, regions };
 }

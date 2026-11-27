@@ -86,7 +86,7 @@ describe("click regions", () => {
 
 	test("a wrapped key row puts later keys on the next line", () => {
 		const { model, state } = mainSample();
-		const { regions } = askScreen(model, state, 50, t);
+		const { regions } = askScreen(model, state, 54, t);
 		const row = (k: string) => regions.find((r) => r.key === k)?.row ?? -1;
 		expect(row("n")).toBeGreaterThan(row("y"));
 		expect(regions.find((r) => r.key === "n")?.x0).toBe(0);

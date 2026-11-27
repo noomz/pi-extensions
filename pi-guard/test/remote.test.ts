@@ -16,8 +16,8 @@ const parse = (cmd: string) => parseCommand(cmd, ROOT, env);
 const subj = (cmd: string): Subject => ({ tool: "bash", cmd: parse(cmd).commands[0] });
 const tags = (cmd: string) => tagsOf(parse(cmd).commands.at(-1) as SimpleCommand, env);
 function plan(cmd: string, rules: Rule[] = []) {
-	const parsed = parse(cmd);
-	return planOffers(parsed.commands.map((c) => ({ tool: "bash" as const, cmd: c })), parsed, rules, env, true);
+	const { subjects, parsed } = prepare({ tool: "bash", input: { command: cmd } }, { env, cwd: ROOT });
+	return planOffers(subjects, parsed, rules, env, true);
 }
 const envelope = (cmd: string) => envelopeOf(prepare({ tool: "bash", input: { command: cmd } }, { env, cwd: ROOT }), env);
 
@@ -62,14 +62,26 @@ describe("remote-exec detection", () => {
 	});
 });
 
-describe("remote-exec is Allow once only and outside the envelope", () => {
-	test("incident: no options, reason names the remote machine", () => {
+describe("SSH expansion and opaque remote execution", () => {
+	test("the incident offers rules for the two remote build commands", () => {
 		const p = plan(INCIDENT);
-		expect(p.options).toEqual([]);
-		expect(p.reason).toContain("runs a command on another machine");
+		expect(p.options.find((o) => o.where === "session" && o.what === "exact")?.rules.map((r) => [r.host, r.program, r.argv])).toEqual([
+			["mbp14", "swift", ["build"]], ["mbp14", "swift", ["test"]],
+		]);
+		expect(envelope(INCIDENT)).toBe("runs on mbp14");
 	});
-	test("ssh host 'rm -rf ~' is outside the envelope because of remote-exec", () => {
-		expect(envelope("ssh host 'rm -rf ~'")).toContain("remote-exec");
+	test("the gate judges the transport when the heredoc cannot reach remote stdin", () => {
+		for (const call of ["ssh -n alpha sh -s <<'SH'", "ssh alpha -Tn sh -s <<'SH'", "ssh alpha sh -s 3<<'SH'", "ssh alpha sh -s <<'SH' 0>&1", "ssh alpha sh -s <<'SH' </dev/null"]) {
+			expect(envelope(call + "\nprintf sample\nSH")).toContain("remote-exec");
+		}
+		expect(envelope("ssh alpha sh -s 0<<'SH' 2>&1\nprintf sample\nSH")).toBe("runs on alpha");
+		expect(envelope("ssh alpha sh -s 0>&1 <<'SH'\nprintf sample\nSH")).toBe("runs on alpha");
+		expect(envelope("{ ssh alpha sh -s <<'SH'\nprintf sample\nSH\n} 0>&1")).toBe("runs on alpha");
+		expect(envelope("ssh -n alpha pwd")).toBe("runs on alpha");
+	});
+	test("ssh host 'rm -rf ~' is outside the envelope because it runs on the host", () => {
+		expect(envelope("ssh host 'rm -rf ~'")).toBe("runs on host");
+		expect(envelope("ssh -p 2222 host ls")).toContain("remote-exec");
 		expect(envelope("docker exec c sh -c ls")).toContain("remote-exec");
 		expect(envelope("kubectl exec pod -- ls")).toContain("remote-exec");
 	});

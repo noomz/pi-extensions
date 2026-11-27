@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { StdinBuffer, visibleWidth } from "@earendil-works/pi-tui";
-import { ansiTheme as t, askSample, env, mainSample, rmSample, rulesSample, taintSample, transcriptSample } from "../bench/ui-samples.ts";
+import { ansiTheme as t, askSample, env, mainSample, rmSample, rulesSample, sshSample, taintSample, transcriptSample } from "../bench/ui-samples.ts";
 import { parseRule, type Rule } from "../src/rules.ts";
-import { type AskState, KEY_GUARD_MS, KEY_SETTLE_MS, KeyGuard, OffState, offScreen, PASTE_GUARD_MS, keyName, renderAsk, renderRules, renderTranscript, statusText, withTag } from "../src/ui.ts";
+import { AskState, askScreen, KEY_GUARD_MS, KEY_SETTLE_MS, KeyGuard, OffState, offScreen, PASTE_GUARD_MS, keyName, renderAsk, renderRules, renderTranscript, statusText, withTag } from "../src/ui.ts";
 
 const strip = (lines: string[]) => lines.map((l) => l.replace(/\x1b\[[0-9;]*m/g, ""));
 
@@ -12,6 +12,9 @@ function screens() {
 	remember.state.handle("a");
 	const details = mainSample();
 	details.state.handle("e");
+	const ssh = sshSample();
+	const sshDetails = sshSample();
+	sshDetails.state.handle("e");
 	const rm = rmSample();
 	const taint = taintSample();
 	const taintDiff = taintSample();
@@ -23,6 +26,8 @@ function screens() {
 		main: (w: number) => renderAsk(main.model, main.state, w, t),
 		remember: (w: number) => renderAsk(remember.model, remember.state, w, t),
 		details: (w: number) => renderAsk(details.model, details.state, w, t),
+		ssh: (w: number) => renderAsk(ssh.model, ssh.state, w, t),
+		sshDetails: (w: number) => renderAsk(sshDetails.model, sshDetails.state, w, t),
 		rmOnce: (w: number) => renderAsk(rm.model, rm.state, w, t),
 		tainted: (w: number) => renderAsk(taint.model, taint.state, w, t),
 		taintedDiff: (w: number) => renderAsk(taintDiff.model, taintDiff.state, w, t),
@@ -55,7 +60,7 @@ describe("screen content", () => {
 		expect(m).toContain("[risk med · 0.38]");
 		expect(m).toContain("$ cd ~/proj && pnpm test");
 		expect(m).toContain("needs OK: pnpm test · in ~/proj · no network · runs package scripts");
-		expect(m).toContain(" ⏎ y  Allow once     s  This session    a  Always…    n  Deny    e  Details");
+		expect(m).toContain(" ⏎ y  Allow once     s  This session     a  Always…     n  Deny     e  Details");
 		// the cd part is dim, the part needing OK is bright and bold
 		const cmdLine = s.main(120).find((l) => l.includes("pnpm test") && l.includes("$")) as string;
 		expect(cmdLine).toContain(t.fg("dim", "cd ~/proj"));
@@ -97,7 +102,7 @@ describe("screen content", () => {
 		expect(r).toContain("This session read .env.production 2 steps ago");
 		expect(r).not.toContain("rule is paused");
 		expect(r).toContain("diff to push: 1 commit · deploy/config.ts · no secret values found in the diff");
-		expect(r).toContain(" ⏎ y  Push once     d  Show diff    n  Deny    u  Clear mark");
+		expect(r).toContain(" ⏎ y  Push once     d  Show diff     n  Deny     u  Clear mark");
 		expect(s.tainted(120)[1]).toContain(t.bold(t.fg("warning", "◆ pi-guard")));
 		expect(text(s.taintedDiff(120))).toContain("a1b2c3d fix: deploy reads PORT");
 	});
@@ -127,6 +132,74 @@ describe("ask card lead for commands on a host", () => {
 		const { model, state } = askSample(command, { rules });
 		return strip(renderAsk(model, state, 160, t)).join("\n");
 	};
+	const views = (command: string, theme = t) => {
+		const { model, state } = askSample(command);
+		const render = () => strip(renderAsk(model, state, 180, theme)).join("\n");
+		const main = render();
+		state.handle("e");
+		return [main, render()];
+	};
+	test("SSH scripts keep their list and pipe operators in both views", () => {
+		const command = "ssh alpha 'false || printf fallback | wc -c'; ssh beta pwd";
+		for (const view of views(command)) {
+			expect(view).toContain(command);
+			expect(view).toMatch(/on alpha[^\n]*: false \|\| printf fallback \| wc -c/);
+			expect(view).toMatch(/on beta[^\n]*: pwd/);
+		}
+	});
+	test("SSH scripts keep executable paths, assignments, wrappers and write targets", () => {
+		for (const command of ["ssh alpha ./tools/date", "ssh alpha sh -s <<'SH'\n  LC_ALL=C command printf sample > report.txt\nSH"]) {
+			for (const view of views(command)) expect(view).toContain(command.replaceAll("\n", "\\n"));
+		}
+	});
+	test("SSH control characters in executable names and arguments render as printable escapes", () => {
+		const theme = { ...t, fg: (color: Parameters<typeof t.fg>[0], value: string) => {
+			expect(value).not.toContain("\x07");
+			return t.fg(color, value);
+		} };
+		for (const command of [`ssh alpha "printf 'x\x07y'"`, `ssh alpha "'x\x07y'"`]) {
+			for (const view of views(command, theme)) {
+				expect(view).toContain("x\\u0007y");
+				expect(view).not.toContain("\x07");
+			}
+		}
+	});
+	test("a literal absolute path on the host keeps its spelling", () => {
+		for (const view of views("ssh alpha ls /remote-home/docs")) {
+			expect(view).toContain("/remote-home/docs");
+			expect(view).not.toContain("~/docs");
+		}
+	});
+	test("opaque SSH operands under the local home stay literal", () => {
+		for (const view of views("ssh -p 2222 alpha ls /home/dev/docs")) expect(view).not.toContain("~/docs");
+	});
+	test("disconnected heredocs show the transport and have no remote approval roles", () => {
+		for (const call of ["ssh -n alpha sh -s <<'SH'", "ssh alpha -Tn sh -s <<'SH'", "ssh alpha sh -s 3<<'SH'", "ssh alpha sh -s <<'SH' 0>&1", "ssh alpha sh -s <<'SH' </dev/null"]) {
+			for (const view of views(call + "\nprintf sample\nSH")) {
+				expect(view).toContain(call);
+				expect(view).not.toContain("alpha: printf");
+				expect(view).not.toMatch(/on alpha[^\n]*: printf sample/);
+			}
+		}
+	});
+	test("commands on different hosts or in different directories have no shared cwd", () => {
+		for (const host of ["alpha", "beta"]) {
+			const command = `ssh alpha 'cd /srv && pwd' && ssh ${host} 'cd /tmp && pwd'`;
+			const view = card(command, []);
+			expect(view).toContain(command);
+			expect(view).not.toContain(` · in /tmp on ${host}`);
+		}
+	});
+	test("expanded coverage names the one command that still needs approval", () => {
+		const rule = parseRule({ program: "swift", argv: ["build"], host: HOST }, env).rule as Rule;
+		const command = `cd /tmp/work; ssh -T ${HOST} bash -s <<'SH'\ncd ~/app && swift build && pnpm test\nSH`;
+		const view = card(command, [rule]);
+		expect(view).toContain("cd ~/app && swift build && pnpm test");
+		expect(view).toContain(`needs OK: ${HOST}: pnpm test ·`);
+	});
+	test("an opaque SSH command stays visible with its transport options", () => {
+		expect(card("ssh -p 2222 mbp14 ls", [])).toContain("$ ssh -p 2222 mbp14 ls");
+	});
 	test("one host, no rule on it: the lead names the host, not a local rule", () => {
 		const c = card(`ssh -o BatchMode=yes ${HOST} "ls -a /tmp/x; ls /Library/x; swift test --help | grep -A2 build-system"`, [lsLocal]);
 		expect(c).toContain(`No rule covers commands on ${HOST}.`);
@@ -412,19 +485,23 @@ describe("card focus from the keyboard", () => {
 		g.shown();
 		now = KEY_GUARD_MS;
 		const chunk = (data: string) => {
-			now += KEY_SETTLE_MS;
 			g.key(data, () => answers.push(state.handle(keyName(data))), state.reads(keyName(data)));
-			now += KEY_SETTLE_MS;
+		};
+		const wait = (ms: number) => {
+			now += ms;
 			for (const run of [...timers]) {
 				timers.delete(run);
 				run();
 			}
 		};
 		const press = (...keys: string[]) => {
-			for (const k of keys) chunk(k);
+			for (const k of keys) {
+				chunk(k);
+				wait(KEY_SETTLE_MS);
+			}
 			return answers.at(-1);
 		};
-		return { state, answers, press, chunk, wait: (ms: number) => void (now += ms) };
+		return { state, answers, press, chunk, wait };
 	}
 	const shown = (st: AskState) => strip(renderAsk(st.model, st, 140, t)).join("\n");
 
@@ -450,6 +527,23 @@ describe("card focus from the keyboard", () => {
 			check(state, press(ENTER));
 		});
 	});
+	test("moving focus on a narrow card keeps buttons in the same cells", () => {
+		const { model, state } = mainSample();
+		const regions = () => askScreen(model, state, 45, t).regions;
+		const before = regions();
+		for (const _ of before) {
+			state.handle("right");
+			expect(regions()).toEqual(before);
+		}
+	});
+	test("focus skips the session shortcut when the saved default is unavailable", () => {
+		const { model } = mainSample();
+		const state = new AskState(model, { session: "trust" });
+		expect(state.reads("s")).toBe(false);
+		expect(shown(state)).not.toContain("This session");
+		state.handle("right");
+		expect(shown(state)).toContain("⏎ a  Always…");
+	});
 	test("← and Shift-Tab wrap back to Details; Tab moves right like →", () => {
 		for (const k of [LEFT, BACKTAB]) {
 			const { state, press } = card(mainSample().state);
@@ -469,14 +563,15 @@ describe("card focus from the keyboard", () => {
 		expect(clear.press(ENTER)).toEqual({ kind: "clear" });
 	});
 	test("a paste or text sent with its Enter never presses the focused button", () => {
-		for (const text of ["\x1b[200~ok\r\x1b[201~", "ok\r"]) {
+		for (const chunks of [["\x1b[200~ok\r\x1b[201~"], ["o", "k", ENTER]]) {
 			const { state, answers, press, chunk, wait } = card(mainSample().state);
 			press(RIGHT, RIGHT, RIGHT);
 			expect(shown(state)).toContain("⏎ n  Deny");
 			const before = answers.length;
-			chunk(text);
+			for (const data of chunks) chunk(data);
 			wait(300);
 			chunk(ENTER);
+			wait(KEY_SETTLE_MS);
 			expect(answers.length).toBe(before);
 		}
 	});

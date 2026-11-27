@@ -3,7 +3,7 @@
  * Width defaults to the terminal width (or 100).
  */
 import { OffState, offScreen, renderAsk, renderRules, renderTranscript } from "../src/ui.ts";
-import { ansiTheme as t, folderSample, mainSample, rmSample, rulesSample, taintSample, transcriptSample } from "./ui-samples.ts";
+import { ansiTheme as t, folderSample, mainSample, rmSample, rulesSample, sshSample, taintSample, transcriptSample } from "./ui-samples.ts";
 
 const width = Number(process.argv[2]) || process.stdout.columns || 100;
 const title = (s: string) => console.log(`\n${t.bold(t.fg("dim", `── ${s} (${width} cols) `.padEnd(width, "─")))}`);
@@ -17,6 +17,12 @@ title("Main: → → → moves the focus to Deny");
 const focused = mainSample();
 for (let i = 0; i < 3; i++) focused.state.handle("right");
 print(renderAsk(focused.model, focused.state, width, t));
+
+title("SSH heredoc");
+const ssh = sshSample();
+print(renderAsk(ssh.model, ssh.state, width, t));
+ssh.state.handle("e");
+print(renderAsk(ssh.model, ssh.state, width, t));
 
 title("Remember: Always… step");
 main.state.handle("a");
