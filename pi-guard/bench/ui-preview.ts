@@ -3,7 +3,7 @@
  * Width defaults to the terminal width (or 100).
  */
 import { OffState, offScreen, renderAsk, renderRules, renderTranscript } from "../src/ui.ts";
-import { ansiTheme as t, mainSample, rmSample, rulesSample, taintSample, transcriptSample } from "./ui-samples.ts";
+import { ansiTheme as t, folderSample, mainSample, rmSample, rulesSample, taintSample, transcriptSample } from "./ui-samples.ts";
 
 const width = Number(process.argv[2]) || process.stdout.columns || 100;
 const title = (s: string) => console.log(`\n${t.bold(t.fg("dim", `── ${s} (${width} cols) `.padEnd(width, "─")))}`);
@@ -30,6 +30,10 @@ print(renderAsk(det.model, det.state, width, t));
 title("Ask card: nothing can be remembered (rm -rf dist)");
 const rm = rmSample();
 print(renderAsk(rm.model, rm.state, width, t));
+
+title("Trust a folder on an edit card");
+const folder = folderSample();
+print(renderAsk(folder.model, folder.state, width, t));
 
 title("Tainted: wants to send data out");
 const taint = taintSample();

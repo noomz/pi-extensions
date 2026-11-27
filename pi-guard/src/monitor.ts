@@ -9,8 +9,9 @@
  * safety property, so a blocking monitor enforces it exactly, up to the
  * effect table's soundness.
  */
-import { egressHost, type Env, isSecretPath, pathArgs, tagsOf } from "./effects.ts";
-import type { ParseResult, SimpleCommand } from "./parse.ts";
+import fs from "node:fs";
+import { dataWrites, egressHost, type Env, isSecretPath, mayWriteScratch, missingDirs, physical, positional, pathArgs, scratchPlace, scratchWord, tagsOf, underScratch, worktreesOf } from "./effects.ts";
+import { type ParseResult, parseCommand, resolveToolPath, type SimpleCommand } from "./parse.ts";
 import { tokens } from "./provenance.ts";
 
 /** Caps on the provenance word sets, so a long session stays cheap. */
@@ -23,6 +24,25 @@ export interface Observation {
 	parsed?: ParseResult;
 	/** For read/edit/write. */
 	path?: string;
+}
+
+/** What a gated call touches, from its tool input. */
+export function observationOf(tool: string, input: Record<string, unknown>, cwd: string, home: string): Observation {
+	if (tool === "bash") return { tool, parsed: parseCommand(String(input.command ?? ""), cwd, home) };
+	return { tool, path: typeof input.path === "string" ? (resolveToolPath(input.path, cwd, home) ?? undefined) : undefined };
+}
+
+/** What a file is now (inode, mtime, size), or undefined when it does not exist. */
+function stampOf(real: string): string | undefined {
+	const st = fs.lstatSync(real, { throwIfNoEntry: false });
+	return st ? `${st.ino}:${st.mtimeMs}:${st.size}` : undefined;
+}
+
+function secretTarget(p: string | null): string | null {
+	if (!p || !p.startsWith("/")) return null;
+	if (isSecretPath(p)) return p;
+	const real = physical(p);
+	return real && isSecretPath(real) ? real : null;
 }
 
 function egresses(c: SimpleCommand, env: Env): boolean {
@@ -39,7 +59,7 @@ export class TraceMonitor {
 	steps = 0;
 	taintStep = 0;
 
-	/** First third-party source the session read, or null. Informational: told to Jev, never forces an ask. */
+	/** First third-party source the session read, or null. */
 	untrusted: { source: string; step: number } | null = null;
 	/** Words seen in the user's messages or the agent's own tool arguments. */
 	private known = new Set<string>();
@@ -49,7 +69,18 @@ export class TraceMonitor {
 	/** Hosts the user let this tainted session send data to. */
 	private egress = new Set<string>();
 
+	/** By toolCallId until its result arrives: the scratch places an allowed call may write, as they were before it ran. */
+	private pending = new Map<string, { cardFree: boolean; before: Map<string, string | undefined> }>();
+
 	constructor(private env: Env) {}
+
+	get mayUseFolderTrust(): boolean {
+		return this.taint === null && this.untrusted === null;
+	}
+
+	fileTrustEnv(env: Env): Env {
+		return this.mayUseFolderTrust ? env : { ...env, fileTrustDisabled: true, trustedDirs: undefined };
+	}
 
 	allowEgress(host: string): void {
 		this.egress.add(host);
@@ -96,20 +127,65 @@ export class TraceMonitor {
 	observe(o: Observation): void {
 		this.steps++;
 		if (this.taint) return;
-		if (o.tool === "read" && o.path && isSecretPath(o.path)) {
-			this.taint = `read ${o.path}`;
-			this.taintPath = o.path;
+		if (o.tool === "read" && o.path) {
+			const secret = secretTarget(o.path);
+			if (secret) {
+				this.taint = `read ${secret}`;
+				this.taintPath = secret;
+			}
 		}
 		if (o.tool === "bash" && o.parsed) {
 			for (const c of o.parsed.commands) {
-				if (tagsOf(c, this.env).has("secret-read")) {
+				const secret = [...pathArgs(c, this.env), ...c.redirects.map(r => r.target)].map(secretTarget).find(Boolean);
+				if (secret) {
 					this.taint = `${c.program} ${c.args.join(" ")}`.slice(0, 160);
-					this.taintPath = pathArgs(c, this.env).find((p) => p !== null && isSecretPath(p)) ?? null;
+					this.taintPath = secret;
 					break;
 				}
 			}
 		}
 		if (this.taint) this.taintStep = this.steps;
+	}
+
+	/** The scratch places a call writes, as real paths: the dirs a write tool makes, then the files. */
+	private scratchTargets(o: Observation): string[] {
+		const real = o.tool === "write" && o.path ? scratchPlace(o.path, this.env) : undefined;
+		const dirs = real === undefined ? [] : missingDirs(real).filter((d) => scratchPlace(d, this.env) !== undefined);
+		const files = o.tool === "bash" ? (o.parsed?.commands ?? []).flatMap((c) => dataWrites(c, this.env)) : (o.tool === "write" || o.tool === "edit") && o.path ? [o.path] : [];
+		return [...dirs, ...files.map((p) => scratchPlace(p, this.env)).filter((p): p is string => p !== undefined)];
+	}
+
+	/** An allowed call may have written under scratch, by any writer or stage: from then on scratch is tainted (see runsWritten). */
+	private noteTaint(o: Observation): void {
+		const cmds = o.parsed?.ok ? o.parsed.commands : undefined;
+		const file = (o.tool === "write" || o.tool === "edit") && !!o.path && (scratchWord(o.path, this.env) || underScratch(o.path, this.env));
+		if (o.tool === "bash" ? !cmds || cmds.some((c) => mayWriteScratch(c, this.env)) : file) this.env.scratchTainted = true;
+	}
+
+	/** A gated call was allowed (cardFree: no card and no saved rule let it through): note what its scratch targets are now. */
+	noteAllowed(id: string, o: Observation, cardFree: boolean): void {
+		this.noteTaint(o);
+		const targets = this.scratchTargets(o);
+		if (targets.length > 0) this.pending.set(id, { cardFree, before: new Map(targets.map((t) => [t, stampOf(t)])) });
+	}
+
+	/**
+	 * A gated call finished, failed or not (a write lands before a later command fails). Remember each scratch place it
+	 * made, or changed with no card, so the session may write there with no card and running it asks. A call with no
+	 * allow note (a resumed session) counts every target that exists.
+	 */
+	noteWrote(id: string, o: Observation): void {
+		this.noteTaint(o);
+		if (o.parsed?.commands.some((c) => c.program === "git" && positional(c)[0] === "worktree")) this.env.worktrees = worktreesOf(this.env.root);
+		const p = this.pending.get(id);
+		this.pending.delete(id);
+		for (const t of p ? p.before.keys() : this.scratchTargets(o)) {
+			const now = stampOf(t);
+			const before = p?.before.get(t);
+			if (now === undefined || (p && before !== undefined && !(p.cardFree && now !== before))) continue;
+			this.env.written?.add(t);
+			this.env.scratchTainted = true;
+		}
 	}
 
 	/** Calls since the taint (1 = the call right after it). */

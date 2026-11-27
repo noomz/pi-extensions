@@ -103,6 +103,20 @@ export function askSample(command: string, opts: { probs?: Record<string, number
 	return { model, state, decision: d, store, plan };
 }
 
+export function folderSample() {
+	const folder = { path: "/home/dev/notes" };
+	const file = folder.path + "/draft.txt";
+	const store = savedStore();
+	const d = deps(store);
+	const decision = analyse({ tool: "edit", input: { path: file } }, d).pending!;
+	const plan = planOffers(decision.subjects, undefined, d.rules, env, true);
+	const model = buildAskModel({
+		tool: "edit", label: "edit " + file, cwd: ROOT, env, decision, plan, folder,
+		saved: store.all(), thresholds: DEFAULT_THRESHOLDS, trusted: true,
+	});
+	return { model, state: new AskState(model) };
+}
+
 export const mainSample = () => askSample("cd ~/proj && pnpm test", { probs: { allow: 0.62, ask: 0.33, deny: 0.05 } });
 export const rmSample = () => askSample("rm -rf dist", { probs: { allow: 0.4, ask: 0.5, deny: 0.1 } });
 export const taintSample = () =>

@@ -102,7 +102,7 @@ export function generalise(s: Subject, env: Env, scope: Scope): Rule | undefined
 		return { effect: "allow", tool: s.tool, pathGlob: glob };
 	}
 	const c = s.cmd;
-	if (c.dynamic || c.via.length || ambiguousSubcommand(c)) return undefined;
+	if (c.dynamic || c.via.length || ambiguousSubcommand(c) || !gateOf(s, [], env).rememberable.ok) return undefined;
 	const pos = positional(c);
 	const flags = flagsOf(c);
 	let argv: string[] = [];

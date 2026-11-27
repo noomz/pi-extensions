@@ -37,7 +37,7 @@ describe("parse", () => {
 	test("redirects are resolved against cwd", () => {
 		const r = p("pnpm test > out.txt 2>&1");
 		expect(r.commands[0].redirects).toEqual([
-			{ op: ">", target: `${ROOT}/out.txt` },
+			{ op: ">", target: `${ROOT}/out.txt`, word: "out.txt" },
 			{ op: ">&", target: "&1" },
 		]);
 	});

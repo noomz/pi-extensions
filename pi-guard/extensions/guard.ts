@@ -7,14 +7,14 @@ import os from "node:os";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Component, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
-import { type GitInfo, redact } from "../src/context.ts";
 import { analyse, type ClassifyFn, type Decision, DEFAULT_THRESHOLDS, decide, decidePaused, GATED_TOOLS, type Thresholds } from "../src/decide.ts";
-import { type Env, tagsOf } from "../src/effects.ts";
-import { TraceMonitor } from "../src/monitor.ts";
+import { type Env, inProject, pathDirsOf, physical, worktreesOf } from "../src/effects.ts";
+import { hasBinaryPatch, pushSummary, readGitDiff, readGitInfo, reviewTarget } from "../src/git-review.ts";
+import { observationOf, TraceMonitor } from "../src/monitor.ts";
 import { defaultWhat, type OfferPlan, planOffers, type Where } from "../src/offers.ts";
-import { describe, parseRule, type Rule } from "../src/rules.ts";
+import { describe, matches, parseRule, type Rule } from "../src/rules.ts";
 import { LOG_TYPE, logEntries, logEntry, statsText, type UserChoice, userChoice } from "../src/log.ts";
-import { parseCommand, resolveToolPath } from "../src/parse.ts";
+import { parseCommand, resolveIn, resolveToolPath } from "../src/parse.ts";
 import { originOwnerOf, untrustedSource } from "../src/provenance.ts";
 
 /** Session entries that change the monitor's state (clears, vouches); replayed on session_start. */
@@ -23,6 +23,7 @@ type StateEntry = { clear: "secret" } | { vouch: string } | { egress: string };
 
 /** A tool result pi-guard blocked: the call never ran. */
 const blockedText = (t: string) => t.startsWith("pi-guard:") || t.startsWith("■ blocked by pi-guard");
+import { folderScope, folderTrustRefusal, trustedDir, trustedFile, TrustedDirs, type TrustedDir } from "../src/trusted-dirs.ts";
 import { RuleStore, type Scope } from "../src/store.ts";
 import {
 	type AskResult,
@@ -36,7 +37,6 @@ import {
 	keyName,
 	OffState,
 	offScreen,
-	type PushDiff,
 	type RulesAction,
 	RulesState,
 	ruleText,
@@ -75,42 +75,6 @@ function recentUserMessages(ctx: ExtensionContext, n = 3): string[] {
 function readText(p: string): string | undefined {
 	try {
 		return fs.readFileSync(p, "utf8");
-	} catch {
-		return undefined;
-	}
-}
-
-async function gitInfo(pi: ExtensionAPI, cwd: string): Promise<GitInfo | undefined> {
-	try {
-		const b = await pi.exec("git", ["-C", cwd, "branch", "--show-current"], { timeout: 1500 });
-		if (b.code !== 0) return undefined;
-		const s = await pi.exec("git", ["-C", cwd, "status", "--porcelain"], { timeout: 1500 });
-		const lines = s.stdout.split("\n").filter(Boolean);
-		const mod = lines.filter((l) => !l.startsWith("??")).length;
-		const untracked = lines.length - mod;
-		const files = lines.slice(0, 8).map((l) => l.slice(3)).join(", ");
-		return { branch: b.stdout.trim(), dirty: lines.length ? `${mod} modified, ${untracked} untracked: ${files}` : "clean" };
-	} catch {
-		return undefined;
-	}
-}
-
-/** What `git push` would send: commits and files ahead of upstream, bounded. */
-async function pushDiff(pi: ExtensionAPI, cwd: string): Promise<PushDiff | undefined> {
-	try {
-		const log = await pi.exec("git", ["-C", cwd, "log", "--oneline", "-n", "20", "@{u}.."], { timeout: 1500 });
-		if (log.code !== 0) return undefined;
-		const stat = await pi.exec("git", ["-C", cwd, "diff", "--stat", "@{u}"], { timeout: 1500 });
-		const names = await pi.exec("git", ["-C", cwd, "diff", "--name-only", "@{u}"], { timeout: 1500 });
-		const body = await pi.exec("git", ["-C", cwd, "diff", "@{u}"], { timeout: 2000 });
-		const text = body.stdout.slice(0, 200_000);
-		const commits = log.stdout.split("\n").filter(Boolean);
-		return {
-			commits: commits.length,
-			files: names.stdout.split("\n").filter(Boolean),
-			secretFound: redact(text) !== text,
-			lines: [...commits, ...stat.stdout.split("\n").filter(Boolean)].slice(0, 30),
-		};
 	} catch {
 		return undefined;
 	}
@@ -217,6 +181,8 @@ export default function (pi: ExtensionAPI) {
 export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	const home = opts.home ?? os.homedir();
 	const keyClock: KeyClock = { now: opts.now ?? (() => performance.now()), defer: opts.defer };
+	const folders = new TrustedDirs(path.join(home, ".pi", "agent", "pi-guard", "trusted-dirs"));
+	let lastPath: string | undefined;
 	const CONFIG_FILE = path.join(home, ".pi", "agent", "pi-guard.json");
 	let store: RuleStore | undefined;
 	let monitor: TraceMonitor | undefined;
@@ -273,6 +239,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					mon.observe({ tool: "bash", parsed: parseCommand(call.input.command, ctx.cwd, e.home) });
 				} else mon.observe({ tool: call.name });
 				mon.noteKnown(JSON.stringify(call.input));
+				if (GATED_TOOLS.has(call.name)) mon.noteWrote(m.toolCallId, observationOf(call.name, call.input, ctx.cwd, e.home));
 				observeResult(st, mon, e, ctx.cwd, call.name, call.input, text);
 			}
 		}
@@ -280,7 +247,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 
 	function setup(ctx: ExtensionContext): { store: RuleStore; monitor: TraceMonitor; env: Env } {
 		if (!store || !monitor || !env || env.root !== ctx.cwd) {
-			env = { root: ctx.cwd, home };
+			env = { root: ctx.cwd, home, written: new Set(), worktrees: worktreesOf(ctx.cwd), pathDirs: pathDirsOf(process.env.PATH, home), trustedDirs: (e) => folders.list(e) };
+			lastPath = process.env.PATH;
 			store = new RuleStore({
 				env,
 				globalDir: path.join(home, ".pi", "agent", "pi-guard"),
@@ -292,6 +260,12 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			monitor = new TraceMonitor(env);
 			if (ctx.hasUI) for (const w of store.warnings) ctx.ui.notify(`pi-guard: ${w}`, "warning");
 		}
+		if (lastPath !== process.env.PATH) {
+			env.pathDirs = pathDirsOf(process.env.PATH, home);
+			lastPath = process.env.PATH;
+		}
+		env.gnupgHome = process.env.GNUPGHOME;
+		env.xdgConfigHome = process.env.XDG_CONFIG_HOME;
 		return { store, monitor, env };
 	}
 
@@ -314,7 +288,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	}
 
 	/** Outside the TUI (RPC): a plain select with the same choices. */
-	async function selectFallback(ctx: ExtensionContext, label: string, d: Decision, plan: OfferPlan): Promise<AskResult> {
+	async function selectFallback(ctx: ExtensionContext, label: string, d: Decision, plan: OfferPlan, folder?: TrustedDir): Promise<AskResult> {
 		const options = ["Allow once"];
 		const byLabel = new Map<string, AskResult>();
 		for (const where of ["session", "project", "global"] as Where[]) {
@@ -324,6 +298,11 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			const text = `${where === "session" ? "This session" : `Always (${where})`}: ${o.rules.map((r) => describe(r)).join(" + ")}`;
 			options.push(text);
 			byLabel.set(text, { kind: "save", where, what });
+		}
+		if (folder) {
+			const text = `Trust folder — ${folderScope(folder)}`;
+			options.push(text);
+			byLabel.set(text, { kind: "folder", dir: folder });
 		}
 		options.push("Deny");
 		const choice = await ctx.ui.select(`pi-guard: ${label}\n\n${d.reason}`, options);
@@ -343,25 +322,32 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	): Promise<{ allowed: boolean; tag?: string; user: UserChoice; askMs: number }> {
 		const rules = st.all().map((r) => r.rule);
 		const tainted = d.stage === "monitor";
+		const offerEnv = mon.fileTrustEnv(e);
 		const plan: OfferPlan = tainted
 			? { uncovered: [], options: [] }
 			: d.stage === "provenance"
 				? { uncovered: [], options: [], reason: "it uses text a third party wrote, so it is approved one call at a time" }
-				: planOffers(d.subjects, d.parsed, rules, e, ctx.isProjectTrusted());
-		const isPush = (d.parsed?.commands ?? []).some((c) => tagsOf(c, e).has("push"));
+				: planOffers(d.subjects, d.parsed, rules, offerEnv, ctx.isProjectTrusted());
+		const [subject] = d.subjects;
+		const file = subject && subject.tool !== "bash" && !tainted && !d.provenance && d.envelopeReason !== "a saved ask rule matches" ? subject.path : undefined;
+		const parent = mon.mayUseFolderTrust && file && !inProject(file, e) ? trustedDir(path.dirname(file), e) : undefined;
+		const folder = parent && file && trustedFile(file, parent, e) ? parent : undefined;
+		const target = mon.taint && (tainted || !d.state) ? reviewTarget(d.subjects, d.parsed, e, label) : undefined;
+		const commitPatch = target?.kind === "commit" && !d.state ? await readGitDiff(target) : undefined;
 		const model = buildAskModel({
+			folder,
 			tool,
 			label,
 			cwd: ctx.cwd,
-			env: e,
-			decision: d,
+			env: offerEnv,
+			decision: commitPatch && hasBinaryPatch(commitPatch) ? { ...d, binaryPatch: true } : d,
 			plan,
 			saved: st.all(),
 			thresholds: thresholds(st),
 			trusted: ctx.isProjectTrusted(),
 			taint: mon.taint ? { what: mon.taint, file: mon.taintPath, stepsAgo: mon.stepsSinceTaint() } : undefined,
 			egressHost: tainted ? mon.egressHostOf(d.parsed) : undefined,
-			pushDiff: tainted && isPush ? await pushDiff(pi, ctx.cwd) : undefined,
+			pushDiff: tainted ? await pushSummary(target) : undefined,
 		});
 		const defaults = { project: defaultWhat(plan, "project"), global: defaultWhat(plan, "global"), session: defaultWhat(plan, "session") };
 		counters.asking++;
@@ -372,12 +358,22 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			if (ctx.mode === "tui") {
 				const state = new AskState(model, defaults);
 				r = await show<AskResult>(ctx, (w, t) => askScreen(model, state, w, t), (k) => state.handle(k), state, { ...keyClock, reads: (k) => state.reads(k) });
-			} else r = await selectFallback(ctx, label, d, plan);
+			} else r = await selectFallback(ctx, label, d, plan, folder);
 		} finally {
 			counters.asking--;
 		}
 		const out = { user: userChoice(r), askMs: performance.now() - shown };
 		if (!r || r.kind === "deny") return { ...out, allowed: false };
+		if (r.kind === "folder") {
+			const current = setup(ctx);
+			const ruled = current.store.all().some(({ rule }) => rule.effect !== "allow" && matches(rule, subject, current.env));
+			if (current.monitor !== mon || !mon.mayUseFolderTrust || ruled || !file ||
+				!trustedFile(file, r.dir, current.env) || !folders.grant(r.dir, current.env)) {
+				ctx.ui.notify(folderTrustRefusal(current.env) ?? "pi-guard: folder trust could not be saved for this file. The call was blocked.", "warning");
+				return { ...out, allowed: false };
+			}
+			return { ...out, allowed: true, tag: "you · trusted folder" };
+		}
 		if (r.kind === "egress") {
 			mon.allowEgress(r.host);
 			pi.appendEntry<StateEntry>(STATE_TYPE, { egress: r.host });
@@ -419,6 +415,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	pi.on("tool_result", async (event, ctx) => {
 		if (!ran.delete(event.toolCallId)) return undefined;
 		const { store: st, monitor: mon, env: e } = setup(ctx);
+		if (GATED_TOOLS.has(event.toolName)) mon.noteWrote(event.toolCallId, observationOf(event.toolName, event.input, ctx.cwd, e.home));
 		observeResult(st, mon, e, ctx.cwd, event.toolName, event.input, textOf(event.content), () => recentUserMessages(ctx, 50));
 		return undefined;
 	});
@@ -445,6 +442,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			result = await gate(event.toolName, event.toolCallId, input, label, log, ctx, st, mon, e);
 			if (!result) {
 				ran.add(event.toolCallId);
+				mon.noteAllowed(event.toolCallId, observationOf(event.toolName, input, ctx.cwd, e.home), log.d?.stage === "builtin" || log.d?.stage === "folder-trust");
 				mon.noteKnown(JSON.stringify(input));
 			}
 			return result;
@@ -483,8 +481,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				thresholds: thresholds(st),
 				userMessages: recentUserMessages(ctx),
 				agentsMd,
-				git: await gitInfo(pi, ctx.cwd),
+				readGitInfo,
 				readFile: readText,
+				readGitDiff,
 				signal: ctx.signal ?? undefined,
 			},
 		));
@@ -546,20 +545,38 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		return `${text}\n→ ask: ${p.reason}; Jev ${p.envelope ? "would be asked and may allow it" : `would be asked but can't allow it (${p.envelopeReason})`}`;
 	}
 
+	function folderOptions(e: Env, mon: TraceMonitor) {
+		const sessionReason = mon.taint ? "This session read a secret." : mon.untrusted ? "This session read third-party content." : undefined;
+		return folders.inventory(e).map(({ dir, reason }) => {
+			const inactive = reason ?? sessionReason;
+			const label = inactive ? `Inactive — ${inactive} ${dir.path}` : dir.path;
+			return { dir, label, description: inactive ? label : folderScope(dir) };
+		});
+	}
+
 	async function manager(ctx: ExtensionContext): Promise<void> {
 		const { store: st, monitor: mon, env: e } = setup(ctx);
 		const state = new RulesState([], [], CONFIG_FILE);
 		let message: string | undefined;
 		for (;;) {
+			const options = folderOptions(e, mon);
+			state.folderCount = options.length;
 			state.rows = rulesRows(st.all(), e, new Date());
-			state.notes = st.warnings;
+			const refusal = folderTrustRefusal(e);
+			state.notes = refusal ? [...st.warnings, refusal] : st.warnings;
 			state.sel = Math.min(state.sel, Math.max(0, state.visible().length - 1));
 			const msg = message;
 			state.hover = undefined;
 			const act = await show<RulesAction>(ctx, (w, t) => rulesScreen(state, w, t, msg), (k) => state.handle(k), state);
 			message = undefined;
 			if (!act || act.kind === "close") return;
-			if (act.kind === "open") message = `config: ${CONFIG_FILE}\nglobal rules: ${st.globalFile}\nproject rules: ${path.join(ctx.cwd, ".pi", "pi-guard.json")}`;
+			if (act.kind === "folders") {
+				const selected = await ctx.ui.select("Revoke folder trust", options.map((option) => option.label));
+				const dir = options.find((option) => option.label === selected)?.dir;
+				if (dir && await ctx.ui.confirm("Revoke folder trust?", folderScope(dir))) {
+					message = revokeFolder(dir);
+				}
+			} else if (act.kind === "open") message = `config: ${CONFIG_FILE}\nglobal rules: ${st.globalFile}\nproject rules: ${path.join(ctx.cwd, ".pi", "pi-guard.json")}`;
 			else if (act.kind === "filter") state.filter = (await ctx.ui.input("Filter rules", state.filter || "text in the rule")) ?? state.filter;
 			else if (act.kind === "test") {
 				const cmd = await ctx.ui.input("Test a command (no Jev): what would pi-guard do?", "pnpm test");
@@ -594,10 +611,38 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		}
 	}
 
+	function revokeFolder(dir: TrustedDir | undefined): string {
+		try {
+			if (dir && folders.revoke(dir)) return `Revoked folder trust for ${dir.path}`;
+		} catch (err) {
+			return `Could not revoke folder trust: ${String(err)}`;
+		}
+		const paths = folders.stored().map((d) => d.path);
+		return `Nothing matched. Current folder grants: ${paths.length ? paths.join("\n") : "none"}`;
+	}
+
 	const command = {
-		description: "pi-guard rules: open the manager, or `reload` / `list` / `stats`, or `off` / `on` to pause it for this session",
+		description: "pi-guard rules: open the manager, or `trust <path>` / `untrust <path>` / `reload` / `list` / `stats`, or `off` / `on` to pause it for this session",
 		handler: async (args: string, ctx: ExtensionContext) => {
-			const { store: st, monitor: mon } = setup(ctx);
+			const { store: st, monitor: mon, env: e } = setup(ctx);
+			const folderCommand = /^(trust|untrust)(?:\s+(.+))?$/u.exec(args.trim());
+			if (folderCommand) {
+				const p = folderCommand[2] && resolveIn(ctx.cwd, folderCommand[2], home);
+				if (!p) {
+					ctx.ui.notify(`Usage: /guard ${folderCommand[1]} <path>`, "warning");
+				} else if (folderCommand[1] === "untrust") {
+					const spelling = path.resolve(p);
+					const canonical = physical(spelling);
+					const records = folders.stored();
+					const dir = records.find((d) => d.path === canonical) ?? records.find((d) => d.path === spelling);
+					ctx.ui.notify(revokeFolder(dir), "info");
+				} else {
+					const dir = trustedDir(p, e);
+					if (dir && folders.grant(dir, e)) ctx.ui.notify(folderScope(dir), "info");
+					else ctx.ui.notify(folderTrustRefusal(e) ?? `Folder trust refused: ${p} must be an eligible existing directory and the global store must be writable.`, "warning");
+				}
+				return;
+			}
 			if (args.trim() === "on") {
 				paused = false;
 				refreshStatus(ctx);
@@ -634,6 +679,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			}
 			if (ctx.mode === "tui" && args.trim() !== "list") return manager(ctx);
 			const lines = st.all().map((r) => `[${r.source ?? r.scope}] ${describe(r.rule)}`);
+			lines.push(...folderOptions(e, mon).map((option) => option.description));
+			const refusal = folderTrustRefusal(e);
+			if (refusal) lines.push(refusal);
 			if (mon.taint) lines.push(`session tainted: ${mon.taint}`);
 			if (mon.untrusted) lines.push(`session read third-party content: ${mon.untrusted.source}`);
 			lines.push(...st.warnings.map((w) => `warning: ${w}`));

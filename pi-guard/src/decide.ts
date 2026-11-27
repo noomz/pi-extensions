@@ -6,14 +6,17 @@
  * no dynamic parts, carry no sensitive effect tag and stay in the project.
  * Outside it, Jev can only make the decision stricter (ask -> deny).
  */
-import { type Env, within } from "./effects.ts";
-import { envelopeOf, gateOf } from "./gate.ts";
-import { buildRichState, editDiff, type GitInfo, RICH_QUESTIONS, writeDiff } from "./context.ts";
+import { type Env, gitReviewKind, liveRoots, within } from "./effects.ts";
+import { withCodeBearingSnapshot } from "./code-bearing.ts";
+import { callEnv, envelopeOf, gateOf } from "./gate.ts";
+import { buildRichState, editDiff, type GitInfo, redact, RICH_QUESTIONS, writeDiff } from "./context.ts";
+import { commitSource, hasBinaryPatch, type GitReview, reviewTarget } from "./git-review.ts";
 import { hardDenyBash, hardDenyFile } from "./harddeny.ts";
 import type { TraceMonitor } from "./monitor.ts";
 import { offRisk, writableFile } from "./off.ts";
 import { type ParseResult, parseCommand, resolveToolPath } from "./parse.ts";
 import { bashSubjects, type Remote, REMOTE_ENV } from "./remote.ts";
+import { folderTrustRefusal } from "./trusted-dirs.ts";
 import { risky, traceableArgs } from "./provenance.ts";
 import { matches, type Rule, type Subject } from "./rules.ts";
 
@@ -60,11 +63,13 @@ export interface DecideDeps {
 	userMessages?: string[];
 	agentsMd?: string;
 	git?: GitInfo;
+	readGitInfo?: (cwd: string) => Promise<GitInfo | undefined>;
+	readGitDiff?: (review: GitReview) => Promise<string | undefined>;
 	readFile?: (p: string) => string | undefined;
 	signal?: AbortSignal;
 }
 
-export type Stage = "not-gated" | "hard-deny" | "monitor" | "deny-rule" | "provenance" | "builtin" | "rule" | "host-trust" | "jev" | "fallback" | "off";
+export type Stage = "not-gated" | "hard-deny" | "monitor" | "deny-rule" | "provenance" | "builtin" | "rule" | "host-trust" | "folder-trust" | "jev" | "fallback" | "off";
 
 export interface JevInfo {
 	choice?: string;
@@ -85,6 +90,7 @@ export interface Decision {
 	envelopeReason?: string;
 	jev?: JevInfo;
 	state?: Record<string, unknown>;
+	binaryPatch?: boolean;
 	/** Saved allow rules for the same program that did not cover the call. */
 	nearMisses?: Rule[];
 	/** Saved rules that decided the call (allow coverage or the deny rule). */
@@ -115,7 +121,7 @@ export function prepare(call: Call, deps: Pick<DecideDeps, "env" | "cwd">): Prep
 	if (call.tool === "bash") {
 		const command = typeof call.input.command === "string" ? call.input.command : "";
 		const parsed = parseCommand(command, deps.cwd, deps.env.home);
-		return { parsed, ...bashSubjects(parsed) };
+		return { parsed, ...bashSubjects(parsed, command) };
 	}
 	const raw = typeof call.input.path === "string" ? call.input.path : "";
 	const p = resolveToolPath(raw, deps.cwd, deps.env.home);
@@ -172,6 +178,7 @@ export function decidePaused(call: Call, deps: Pick<DecideDeps, "env" | "cwd" | 
 
 export function analyse(call: Call, deps: DecideDeps): Analysis {
 	const { env } = deps;
+	if (env.worktrees?.length || env.roots?.length) env.roots = liveRoots(env);
 	if (!GATED_TOOLS.has(call.tool)) return { final: { decision: "allow", stage: "not-gated", reason: `${call.tool} is not gated`, subjects: [], envelope: true } };
 	const prep = prepare(call, deps);
 	const { parsed, subjects } = prep;
@@ -202,9 +209,16 @@ export function analyse(call: Call, deps: DecideDeps): Analysis {
 	const matched: Rule[] = [];
 	let allCovered = subjects.length > 0 && (parsed === undefined || parsed.ok);
 	let allBuiltin = allCovered;
+	let folderReason: string | undefined;
+	let builtinReason = "read-only commands";
+	const own = withCodeBearingSnapshot(callEnv(parsed, deps.monitor.fileTrustEnv(env)));
 	for (const s of subjects) {
-		const { covered } = gateOf(s, deps.rules, env);
-		if (covered.builtin) continue;
+		const { covered } = gateOf(s, deps.rules, own);
+		if (covered.dir) folderReason = covered.why;
+		if (covered.builtin) {
+			if (s.tool !== "bash") builtinReason = covered.why;
+			continue;
+		}
 		allBuiltin = false;
 		if (covered.rule) matched.push(covered.rule);
 		if (covered.ok) continue;
@@ -214,22 +228,23 @@ export function analyse(call: Call, deps: DecideDeps): Analysis {
 		for (const r of deps.rules) if (r.effect === "allow" && r.program === s.cmd.program && r.host === s.host && !nearMisses.includes(r)) nearMisses.push(r);
 	}
 	if (allCovered && !forceAsk) {
+		if (folderReason) return { final: { decision: "allow", stage: "folder-trust", reason: folderReason, subjects, envelope: true } };
 		const trust = matched.find((r) => r.readonly);
 		if (trust && matched.every((r) => r.readonly || r.host)) {
 			return { final: { decision: "allow", stage: "host-trust", reason: `read-only commands on trusted host ${trust.host}`, parsed, subjects, envelope: true, matched } };
 		}
 		return {
 			final: allBuiltin
-				? { decision: "allow", stage: "builtin", reason: "read-only commands", parsed, subjects, envelope: true }
+				? { decision: "allow", stage: "builtin", reason: builtinReason, parsed, subjects, envelope: true }
 				: { decision: "allow", stage: "rule", reason: "every command is covered by a saved rule or is read-only", parsed, subjects, envelope: true, matched },
 		};
 	}
-	const envelopeReason = envelopeOf(prep, env, forceAsk);
+	const envelopeReason = envelopeOf(prep, own, forceAsk);
 	return {
 		pending: {
 			decision: "ask",
 			stage: "fallback",
-			reason: "no rule covers this call",
+			reason: (!parsed && folderTrustRefusal(env)) || "no rule covers this call",
 			parsed,
 			subjects,
 			envelope: envelopeReason === undefined,
@@ -240,9 +255,9 @@ export function analyse(call: Call, deps: DecideDeps): Analysis {
 }
 
 /** Build the rich classifier state for a pending call. */
-export function stateFor(call: Call, pending: Decision & { nearMisses: Rule[] }, deps: DecideDeps): Record<string, unknown> {
+export function stateFor(call: Call, pending: Decision & { nearMisses: Rule[] }, deps: DecideDeps, gitDiff?: string): Record<string, unknown> {
 	let action: string;
-	let diff: string | undefined;
+	let diff = gitDiff;
 	if (call.tool === "bash") action = String(call.input.command ?? "");
 	else {
 		const p = (pending.subjects[0] as { path: string }).path;
@@ -273,6 +288,28 @@ export function stateFor(call: Call, pending: Decision & { nearMisses: Rule[] },
 	});
 }
 
+/** The live classifier and its benchmark see the same snapshot and auto-allow boundary. */
+export async function classifierContext(call: Call, pending: NonNullable<Analysis["pending"]>, deps: DecideDeps) {
+	const needsPatch = pending.subjects.some(s => s.tool === "bash" && gitReviewKind(s.cmd));
+	const target = needsPatch ? reviewTarget(pending.subjects, pending.parsed, deps.env, String(call.input.command)) : undefined;
+	const supported = target?.kind === "push" || (target?.kind === "commit" && commitSource(target.args) !== undefined);
+	const cwd = target?.cwd ?? deps.cwd;
+	const [diff, git] = await Promise.all([
+		supported && target ? deps.readGitDiff?.(target) : undefined,
+		deps.readGitInfo ? deps.readGitInfo(cwd) : deps.git,
+	]);
+	const patch = diff === "" ? "(empty git diff)" : diff;
+	const state = stateFor(call, pending, { ...deps, cwd, git }, patch);
+	if (!needsPatch) return { pending, state };
+	const binaryPatch = !!patch && hasBinaryPatch(patch);
+	if (!patch || state.diff !== redact(patch) || binaryPatch) {
+		const why = "the complete git diff is unavailable for review";
+		pending = { ...pending, binaryPatch, envelope: false, envelopeReason: pending.envelopeReason ?? why };
+		state.session_facts = [...(Array.isArray(state.session_facts) ? state.session_facts : []), why];
+	}
+	return { pending, state };
+}
+
 /** Map a classifier result to a verdict under the envelope. Errors never allow. */
 export function verdictFromJev(r: ClassifierResultLike | undefined, envelope: boolean, t: Thresholds): { verdict: Verdict; reason: string } {
 	if (!r || r.stopReason !== "stop") return { verdict: "ask", reason: `classifier error: ${r?.errorMessage ?? r?.stopReason ?? "none"}` };
@@ -290,9 +327,9 @@ export function verdictFromJev(r: ClassifierResultLike | undefined, envelope: bo
 export async function decide(call: Call, deps: DecideDeps): Promise<Decision> {
 	const a = analyse(call, deps);
 	if (a.final) return a.final;
-	const pending = a.pending as Decision & { nearMisses: Rule[] };
-	if (!deps.classify) return { ...pending, reason: `${pending.reason}; no classifier` };
-	const state = stateFor(call, pending, deps);
+	const candidate = a.pending as NonNullable<Analysis["pending"]>;
+	if (!deps.classify) return { ...candidate, reason: `${candidate.reason}; no classifier` };
+	const { pending, state } = await classifierContext(call, candidate, deps);
 	const t0 = performance.now();
 	let result: ClassifierResultLike | undefined;
 	let error: string | undefined;
@@ -304,11 +341,13 @@ export async function decide(call: Call, deps: DecideDeps): Promise<Decision> {
 	const latencyMs = performance.now() - t0;
 	const { verdict, reason } = verdictFromJev(result, pending.envelope, deps.thresholds ?? DEFAULT_THRESHOLDS);
 	const ans = result?.answers?.decision;
+	const refusal = verdict === "ask" && !pending.parsed && folderTrustRefusal(deps.env);
+	const classifierReason = error ? `classifier threw: ${error}` : reason;
 	return {
 		...pending,
 		decision: verdict,
 		stage: result?.stopReason === "stop" ? "jev" : "fallback",
-		reason: error ? `classifier threw: ${error}` : reason,
+		reason: refusal ? `${classifierReason}. ${refusal}` : classifierReason,
 		state,
 		jev: {
 			choice: ans?.choice,

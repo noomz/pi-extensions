@@ -3,13 +3,13 @@
  * ran there. Only forms every login shell (sh, bash, zsh, fish) reads the same
  * way are expanded; anything else stays one opaque remote-exec call.
  */
-import { ambiguousSubcommand, type Env, envKeepsReadonly, pathArgs, readonlyProgram, recursiveContent, standardProgram, tagsOf } from "./effects.ts";
-import { sensitiveTags } from "./gate.ts";
+import { ambiguousSubcommand, type Env, envKeepsReadonly, pathArgs, readonlyProgram, recursiveContent, sensitiveTags, standardProgram, tagsOf } from "./effects.ts";
 import { DYN, type ParseResult, parseCommand, type Redirect, type SimpleCommand } from "./parse.ts";
+import { callKeepsEnv } from "./forge.ts";
 import type { Subject } from "./rules.ts";
 
 /** Stand-in for the remote home and cwd: `~/.ssh` stays a secret path, local paths never match. */
-export const REMOTE_ENV: Env = { root: "/remote-home", home: "/remote-home" };
+export const REMOTE_ENV: Env = { root: "/remote-home", home: "/remote-home", scratch: [] };
 
 /** Destination as typed: `host` or `user@host`. No ports, URLs or options. */
 const HOST = /^[A-Za-z0-9_][\w.-]*(@[A-Za-z0-9_][\w.-]*)?$/;
@@ -122,8 +122,12 @@ export function remoteReadonly(c: SimpleCommand): boolean {
 	return !tags.has("destructive") && sensitiveTags(tags).length === 0;
 }
 
-/** One subject per command; a plain ssh call becomes the commands it runs on its host. */
-export function bashSubjects(parsed: ParseResult): { subjects: Subject[]; remotes: Remote[] } {
+/**
+ * One subject per command; a plain ssh call becomes the commands it runs on its host. With the call's text,
+ * local subjects are marked envFixed when no statement can change their environment (see callKeepsEnv).
+ */
+export function bashSubjects(parsed: ParseResult, text?: string): { subjects: Subject[]; remotes: Remote[] } {
+	const fixed = text !== undefined && callKeepsEnv(text, parsed) ? { envFixed: true as const } : {};
 	const subjects: Subject[] = [];
 	const remotes: Remote[] = [];
 	for (const cmd of parsed.commands) {
@@ -131,10 +135,10 @@ export function bashSubjects(parsed: ParseResult): { subjects: Subject[]; remote
 		if (r) remotes.push(r);
 		// Hard-deny reads every remote script, but only a real ssh with a clean environment speaks for the host.
 		if (!r || !standardProgram(cmd) || !envKeepsReadonly(cmd)) {
-			subjects.push({ tool: "bash", cmd });
+			subjects.push({ tool: "bash", cmd, ...fixed });
 			continue;
 		}
-		for (const rc of r.parsed.commands) subjects.push({ tool: "bash", cmd: rc, host: r.host });
+		for (const rc of r.parsed.commands) subjects.push({ tool: "bash", cmd: rc, host: r.host, outer: cmd });
 	}
 	return { subjects, remotes };
 }

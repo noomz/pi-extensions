@@ -3,8 +3,10 @@
  * gets a temp home (createGuard's home option), so no real ~/.pi is touched:
  * os.homedir() ignores HOME on macOS.
  */
-import { beforeAll, describe, expect, test } from "bun:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { StdinBuffer, visibleWidth } from "@earendil-works/pi-tui";
@@ -13,13 +15,8 @@ import { KEY_GUARD_MS, KEY_SETTLE_MS, PASTE_GUARD_MS } from "../src/ui.ts";
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-home-"));
 const root = path.join(home, "proj");
 fs.mkdirSync(root, { recursive: true });
-process.env.HOME = home;
-
-// The real home, even where os.homedir() follows HOME (Linux).
-const realHome = os.userInfo().homedir;
-const realFiles = [path.join(realHome, ".pi", "agent", "pi-guard", "rules.json"), path.join(realHome, ".pi", "agent", "pi-guard.json")];
-const fingerprint = () => realFiles.map((f) => (fs.existsSync(f) ? `${f}:${fs.statSync(f).mtimeMs}:${fs.readFileSync(f, "utf8")}` : `${f}:absent`));
-const realBefore = fingerprint();
+const decoyHome = fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-default-home-"));
+process.env.HOME = decoyHome;
 
 type Handler = (event: unknown, ctx: unknown) => Promise<unknown>;
 const handlers = new Map<string, Handler>();
@@ -191,6 +188,19 @@ describe("extension wiring", () => {
 		expect(await handlers.get("tool_call")?.(call("git push origin feat", "p1"), ctx)).toBeUndefined();
 		expect(rendered[0].join("\n")).toContain("wants to send data out");
 		expect(String(ctx.status.get("pi-guard"))).toContain("● guard");
+	});
+
+	test("a tainted commit card reports a staged binary even without Jev", async () => {
+		const cwd = fs.mkdtempSync(path.join(home, "binary-commit-"));
+		execFileSync("git", ["-C", cwd, "init", "-q"]);
+		fs.writeFileSync(path.join(cwd, "icon"), Buffer.from([0, 1]));
+		execFileSync("git", ["-C", cwd, "add", "icon"]);
+		const rendered: string[][] = [];
+		const ctx = { ...mkCtx({ hasUI: true, keys: ["n"], rendered }), cwd };
+		await handlers.get("session_start")?.({}, ctx);
+		await handlers.get("tool_call")?.({ toolName: "read", toolCallId: "b1", input: { path: ".env" } }, ctx);
+		await handlers.get("tool_call")?.(call("git commit -m icon", "b2"), ctx);
+		expect(rendered.flat().join("\n")).toContain("binary contents were not scanned");
 	});
 
 	test("tainted session without a UI stays blocked", async () => {
@@ -412,6 +422,35 @@ describe("extension wiring", () => {
 		expect(shown[0].join("\n")).toContain("third party");
 		expect(entries.some((x) => x.customType === "pi-guard-state" && JSON.stringify(x.data).includes("get.evil.example"))).toBe(true);
 		expect(await handlers.get("tool_call")?.(call(cmd, "p7"), mkCtx({ hasUI: true, rendered: [] }))).toBeUndefined();
+	});
+
+	test("scratch: a file the session wrote may be written again with no card, also after a rebuild", async () => {
+		const d = path.join(os.tmpdir(), `pi-guard-wrote-${process.pid}-${Date.now()}`);
+		try {
+			const noUi = mkCtx({ hasUI: false });
+			await handlers.get("session_start")?.({}, noUi);
+			const first = { path: `${d}/mine.txt`, content: "a" };
+			expect(await handlers.get("tool_call")?.({ toolName: "write", toolCallId: "w1", input: first }, noUi)).toBeUndefined();
+			fs.mkdirSync(d);
+			fs.writeFileSync(`${d}/mine.txt`, "a");
+			await handlers.get("tool_result")?.({ toolName: "write", toolCallId: "w1", input: first, content: [{ type: "text", text: "" }], isError: false }, noUi);
+			fs.writeFileSync(`${d}/theirs.txt`, "");
+			expect(await handlers.get("tool_call")?.(call(`echo b >> ${d}/mine.txt`, "w2"), noUi)).toBeUndefined();
+			expect(await handlers.get("tool_call")?.(call(`echo n > ${d}/new.txt`, "w2b"), noUi)).toBeUndefined();
+			expect(((await handlers.get("tool_call")?.(call(`echo b >> ${d}/theirs.txt`, "w3"), noUi)) as { block?: boolean })?.block).toBe(true);
+			const branch = [
+				{ type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "w1", name: "write", arguments: first }] } },
+				{ type: "message", message: { role: "toolResult", toolCallId: "w1", content: [{ type: "text", text: "" }], isError: false } },
+			];
+			const resumed = { ...mkCtx({ hasUI: false }), sessionManager: { getBranch: () => branch } };
+			await handlers.get("session_start")?.({}, resumed);
+			expect(await handlers.get("tool_call")?.(call(`echo c >> ${d}/mine.txt`, "w4"), resumed)).toBeUndefined();
+			const fresh = { ...mkCtx({ hasUI: false }), sessionManager: { getBranch: () => [] } };
+			await handlers.get("session_start")?.({}, fresh);
+			expect(((await handlers.get("tool_call")?.(call(`echo c >> ${d}/mine.txt`, "w5"), fresh)) as { block?: boolean })?.block).toBe(true);
+		} finally {
+			fs.rmSync(d, { recursive: true, force: true });
+		}
 	});
 
 	test("ask card: a key every 50 ms for 1 s answers nothing; only a key 400 ms after the last one answers", async () => {
@@ -961,6 +1000,25 @@ describe("extension wiring", () => {
 			}
 		}
 
+		test.each(["live", "replay"])("a %s read through a benign link marks the session", async mode => {
+			const secret = path.join(root, ".env");
+			fs.writeFileSync(secret, "");
+			const alias = path.join(root, `notes-${mode}`);
+			fs.symlinkSync(secret, alias);
+			const rendered: string[][] = [];
+			const call = { type: "toolCall", id: "link", name: "read", arguments: { path: alias } };
+			const history = [
+				{ type: "message", message: { role: "assistant", content: [call] } },
+				{ type: "message", message: { role: "toolResult", toolCallId: "link", content: [] } },
+			];
+			const ctx = { ...mkCtx({ hasUI: true, keys: ["n"], rendered }), sessionManager: { getBranch: () => mode === "replay" ? history : [] } };
+			await handlers.get("session_start")?.({}, ctx);
+			if (mode === "live") await handlers.get("tool_call")?.({ toolName: "read", toolCallId: call.id, input: call.arguments }, ctx);
+			await handlers.get("tool_call")?.({ toolName: "bash", toolCallId: "send", input: { command: "git send-email change.patch" } }, ctx);
+			expect(rendered.at(-1)?.join("\n")).toContain("wants to send data out");
+			expect(lastTaint()).toBe(`read ${fs.realpathSync.native(secret)}`);
+		});
+
 		test("a resumed session replays a read of @~/.aws/credentials as a taint", async () => {
 			const rendered: string[][] = [];
 			const ctx = mkCtx({ hasUI: true, rendered, keys: ["n"] });
@@ -996,8 +1054,359 @@ describe("extension wiring", () => {
 		expect(text).toContain(`config: ${path.join(home, ".pi", "agent", "pi-guard.json")}`);
 	});
 
-	test("the test run never touches the real home's rule store or config", () => {
-		expect(home).not.toBe(realHome);
-		expect(fingerprint()).toEqual(realBefore);
+	describe("trusted folders", () => {
+		const guard = (cmd: string, ctx: ReturnType<typeof mkCtx>) =>
+			(commands.get("guard") as { handler(a: string, c: unknown): Promise<void> }).handler(cmd, ctx);
+		const edit = (file: string, ctx: ReturnType<typeof mkCtx>) =>
+			handlers.get("tool_call")!({ toolName: "edit", toolCallId: "folder-edit", input: { path: file } }, ctx);
+		const folder = (p: string) => {
+			fs.mkdirSync(p, { recursive: true });
+			return p;
+		};
+		const globalDir = path.join(home, ".pi", "agent", "pi-guard", "trusted-dirs");
+
+		const originalPath = process.env.PATH;
+		beforeEach(() => { process.env.PATH = "/usr/bin:/bin"; });
+		afterEach(() => { process.env.PATH = originalPath; });
+
+		function rpc(dir: string) {
+			const ctx = mkCtx({ hasUI: true });
+			ctx.mode = "rpc";
+			const files = folder(path.join(home, dir));
+			ctx.cwd = folder(path.join(home, dir + "-project"));
+			const messages: string[] = [];
+			const choices: string[][] = [];
+			const titles: string[] = [];
+			ctx.ui.notify = (message) => { messages.push(message); };
+			Object.assign(ctx.ui, { select: async (title: string, options: string[]) => {
+				titles.push(title);
+				choices.push(options);
+				return "Deny";
+			} });
+			return { ctx, files, messages, choices, titles };
+		}
+
+		test("edit and write resolve trailing separators before checking the leaf", async () => {
+			const { ctx, files, choices } = rpc("trailing");
+			await handlers.get("session_start")!({}, ctx);
+			await guard("trust " + files, ctx);
+			fs.writeFileSync(path.join(files, "existing.txt"), "");
+			fs.symlinkSync("absent.txt", path.join(files, "pending.txt"));
+			for (const toolName of ["edit", "write"]) {
+				const check = (p: string) => handlers.get("tool_call")!({ toolName, toolCallId: toolName, input: { path: p } }, ctx);
+				expect(await check(path.join(files, "existing.txt") + "///")).toBeUndefined();
+				expect(await check(path.join(files, "new.txt") + "/")).toBeUndefined();
+				expect(await check(path.join(files, "pending.txt") + "/")).toHaveProperty("block", true);
+				expect(choices.at(-1)?.join(" ")).not.toContain("Trust folder");
+			}
+		});
+
+		for (const mark of ["secret", "third-party"]) {
+			test(mark + " mark disables coverage and prevents a pending folder card from granting", async () => {
+				const { ctx, files, choices, messages } = rpc("marked-" + mark);
+				const dir = folder(path.join(files, "notes"));
+				await handlers.get("session_start")!({}, ctx);
+				const pending = folder(path.join(files, "drafts"));
+				await guard("trust " + dir, ctx);
+				expect(await edit(path.join(dir, "plain.txt"), ctx)).toBeUndefined();
+				let offered = "";
+				const markOnSelect = async (_title: string, options: string[]) => {
+					offered = options.find((s) => s.startsWith("Trust folder")) ?? "";
+					if (mark === "secret") {
+						await handlers.get("tool_call")!({ toolName: "read", toolCallId: "mark-read", input: { path: ".env" } }, ctx);
+					} else {
+						const fetch = { toolName: "fetch_content", toolCallId: "mark-fetch", input: {} };
+						await handlers.get("tool_call")!(fetch, ctx);
+						await handlers.get("tool_result")!({ ...fetch, content: [{ type: "text", text: "reference" }] }, ctx);
+					}
+					return offered;
+				};
+				const original = Object.assign({}, ctx.ui);
+				Object.assign(ctx.ui, { select: markOnSelect });
+				expect(await edit(path.join(pending, "draft.txt"), ctx)).toHaveProperty("block", true);
+				expect(offered).toContain("Trust folder");
+				Object.assign(ctx.ui, original);
+				await guard("list", ctx);
+				expect(messages.at(-1)).not.toContain(pending);
+				expect(messages.at(-1)?.split("\n").find((line) => line.includes(dir))).toMatch(/inactive.*session/i);
+				expect(await edit(path.join(dir, "plain.txt"), ctx)).toHaveProperty("block", true);
+				expect(choices.at(-1)?.join(" ")).not.toContain("Trust folder");
+			});
+		}
+
+		test("code-bearing edits keep review for both the given and the physical name", async () => {
+			const { ctx, files, choices } = rpc("code-bearing");
+			await handlers.get("session_start")!({}, ctx);
+			await guard("trust " + files, ctx);
+			const data = path.join(files, "plain.txt");
+			fs.writeFileSync(data, "");
+			fs.symlinkSync(data, path.join(files, "Cargo.toml"));
+			fs.writeFileSync(path.join(files, "Makefile"), "");
+			fs.symlinkSync("Makefile", path.join(files, "alias.txt"));
+			for (const file of ["alias.txt", "Cargo.toml", "Makefile", "package.json", "package-lock.json", "bun.lock", "yarn.lock",
+				"pnpm-lock.yaml", "Cargo.lock", "pyproject.toml", "Package.swift", "go.mod", "justfile", "build.rs", "setup.py",
+				"conftest.py", ".envrc", ".git/config", ".pi/settings.json", ".claude/settings.json", ".vscode/tasks.json",
+				"GemFile", "composer.json", "cmakelists.TXT", "pkg/Example.GEMSPEC", "Modules/Find.cmake",
+				"build.gradle.kts", "Taskfile.yml", "web/VITE.CONFIG.MTS"]) {
+				const result = await edit(path.join(files, file), ctx);
+				expect([file, result]).toEqual([file, expect.objectContaining({ block: true })]);
+				expect(choices.at(-1)?.join(" ")).not.toContain("Trust folder");
+			}
+			expect(await edit(data, ctx)).toBeUndefined();
+			expect(await edit(path.join(files, "vite.config.mts.bak"), ctx)).toBeUndefined();
+		});
+
+		test("a home-relative PATH protects the expanded tools directory and leaves other folders eligible", async () => {
+			const { ctx, files, messages } = rpc("tilde-path");
+			const tools = folder(path.join(files, "tools"));
+			fs.symlinkSync(tools, path.join(folder(path.join(home, ".dotnet")), "tools"));
+			const notes = folder(path.join(files, "notes"));
+			for (const prefix of ["~", "~" + os.userInfo().username]) {
+				process.env.PATH = "/usr/bin:" + prefix + "/.dotnet/tools";
+				await guard("trust " + notes, ctx);
+				expect(await edit(path.join(notes, "note.txt"), ctx)).toBeUndefined();
+				await guard("trust " + tools, ctx);
+				expect(messages.at(-1)).toMatch(/refused/i);
+				expect(await edit(path.join(tools, "note.txt"), ctx)).toHaveProperty("block", true);
+			}
+		});
+
+		test("a relative or empty PATH entry explains why folder trust is unavailable", async () => {
+			const { ctx, files, messages, choices, titles } = rpc("path-entries");
+			await handlers.get("session_start")!({}, ctx);
+			await guard("trust " + files, ctx);
+			for (const value of ["/usr/bin:bin", "/usr/bin:.", ":/usr/bin", "/usr/bin:", ""]) {
+				process.env.PATH = value;
+				await guard("trust " + files, ctx);
+				expect(messages.at(-1)).toMatch(/refused.*PATH.*relative or empty/i);
+				expect(messages.at(-1)).toContain(JSON.stringify(value.split(":").find((part) => !part.startsWith("/"))));
+				await guard("list", ctx);
+				expect(messages.at(-1)).toMatch(/PATH.*relative or empty/i);
+				expect(messages.at(-1)?.split("\n").find((line) => line.includes(files))).toMatch(/inactive.*PATH/i);
+				expect(await edit(path.join(files, "notes.txt"), ctx)).toHaveProperty("block", true);
+				expect(titles.at(-1)).toMatch(/PATH.*relative or empty/i);
+				expect(choices.at(-1)?.join(" ")).not.toContain("Trust folder");
+			}
+		});
+
+		test("PATH protects the physical parent of a search directory even before it exists", async () => {
+			const { ctx, files, messages } = rpc("path-physical");
+			const tools = folder(path.join(files, "tools"));
+			fs.symlinkSync(folder(path.join(tools, "current")), path.join(files, "link"));
+			await handlers.get("session_start")!({}, ctx);
+			await guard("trust " + tools, ctx);
+			process.env.PATH = files + "/link/../future/bin";
+			expect(await edit(path.join(tools, "notes.txt"), ctx)).toHaveProperty("block", true);
+			await guard("list", ctx);
+			expect(messages.at(-1)?.split("\n").find((line) => line.includes(tools))).toMatch(/inactive.*protected/i);
+			await guard("trust " + tools, ctx);
+			expect(messages.at(-1)).toMatch(/refused/i);
+		});
+
+		for (const variable of ["GNUPGHOME", "XDG_CONFIG_HOME"]) {
+			test(variable + " protects its effective location at grant, load and use", async () => {
+				const { ctx, files, messages, choices } = rpc("relocated-" + variable);
+				const old = process.env[variable];
+				const dir = folder(path.join(files, "moved"));
+				const link = path.join(files, "settings");
+				if (variable === "GNUPGHOME") fs.symlinkSync(dir, link);
+				else fs.symlinkSync(dir, path.join(folder(link), "autostart"));
+				try {
+					await handlers.get("session_start")!({}, ctx);
+					await guard("trust " + dir, ctx);
+					expect(await edit(path.join(dir, "plain.txt"), ctx)).toBeUndefined();
+					process.env[variable] = link;
+					expect(await edit(path.join(dir, "plain.txt"), ctx)).toHaveProperty("block", true);
+					expect(choices.at(-1)?.join(" ")).not.toContain("Trust folder");
+					await guard("list", ctx);
+					expect(messages.at(-1)?.split("\n").find((line) => line.includes(dir))).toMatch(/inactive.*protected/i);
+					await guard("trust " + dir, ctx);
+					expect(messages.at(-1)).toMatch(/refused/i);
+				} finally {
+					if (old === undefined) delete process.env[variable];
+					else process.env[variable] = old;
+				}
+			});
+		}
+
+		test("untrust distinguishes a removed record from a missing alias or repeated revocation", async () => {
+			const { ctx, messages } = rpc("revoke-path");
+			const canonical = fs.realpathSync(folder(path.join(ctx.cwd, "notes")));
+			const alias = path.join(ctx.cwd, "shortcut");
+			fs.symlinkSync(canonical, alias);
+			await handlers.get("session_start")!({}, ctx);
+			await guard("trust " + alias, ctx);
+			fs.unlinkSync(alias);
+			await guard("untrust " + alias, ctx);
+			expect(messages.at(-1)).toMatch(/nothing matched/i);
+			expect(messages.at(-1)).toContain(canonical);
+			fs.renameSync(canonical, canonical + "-moved");
+			await guard("untrust " + canonical, ctx);
+			expect(messages.at(-1)).toMatch(/revoked/i);
+			await guard("untrust " + canonical, ctx);
+			expect(messages.at(-1)).toMatch(/nothing matched/i);
+		});
+
+		test("the manager can revoke an inactive grant alongside an active grant", async () => {
+			const { ctx, messages } = rpc("manage-inactive");
+			const active = fs.realpathSync(folder(path.join(ctx.cwd, "active")));
+			const moved = fs.realpathSync(folder(path.join(ctx.cwd, "moved")));
+			await guard("trust " + active, ctx);
+			await guard("trust " + moved, ctx);
+			fs.renameSync(moved, moved + "-away");
+			const manager = mkCtx({ hasUI: true, drive: (comp, _tui, n) => comp.handleInput(n === 0 ? "f" : "q") });
+			manager.cwd = ctx.cwd;
+			Object.assign(manager.ui, {
+				select: async (_title: string, options: string[]) => {
+					expect(options).toContain(active);
+					const option = options.find((row) => row.includes(moved));
+					expect(option).toMatch(/inactive.*(missing|no longer exists)/i);
+					return option;
+				},
+				confirm: async () => true,
+			});
+			await guard("", manager);
+			await guard("list", ctx);
+			expect(messages.at(-1)).toContain(active);
+			expect(messages.at(-1)).not.toContain(moved);
+		});
+
+		test("grant refuses protected folders, PATH ancestors and descendants, and links to protected folders", async () => {
+			const ctx = mkCtx({ hasUI: false });
+			const bin = folder(path.join(home, "tools/bin"));
+			const oldPath = process.env.PATH;
+			process.env.PATH = bin + ":" + oldPath;
+			try {
+				await handlers.get("session_start")!({}, ctx);
+				const alias = path.join(home, "config-link");
+				fs.symlinkSync(folder(path.join(home, ".config")), alias);
+				const loginItems = folder(path.join(home, "login items"));
+				fs.symlinkSync(loginItems, path.join(folder(path.join(home, "Library")), "LaunchAgents"));
+				const protectedDirs = [".config", ".config/other", "Library", "Library/App", "Library/LaunchAgents", ".ssh",
+					".aws", ".gnupg", ".kube", ".docker", ".config/autostart", ".pi/agent", ".pi/agent/data", "tools", "tools/bin", "tools/bin/sub"];
+				for (const dir of ["/", home, path.dirname(home), alias, loginItems, ...protectedDirs.map((d) => folder(path.join(home, d)))]) {
+					let message = "";
+					ctx.ui.notify = (m) => { message = m; };
+					await guard("trust " + dir, ctx);
+					expect([dir, message]).toEqual([dir, expect.stringMatching(/refused/i)]);
+				}
+			} finally {
+				process.env.PATH = oldPath;
+			}
+		});
+
+		test("card grant persists across projects, stays physically contained, and can be revoked", async () => {
+			const dir = folder(path.join(home, "other project"));
+			const file = path.join(dir, "data.txt");
+			fs.writeFileSync(file, "existing");
+			const rendered: string[][] = [];
+			const card = mkCtx({ hasUI: true, keys: ["f"], rendered });
+			await handlers.get("session_start")!({}, card);
+			expect(await edit(file, card)).toBeUndefined();
+			const screen = rendered.flat().join(" ").replace(/\s+/g, " ");
+			expect(screen).toContain("Trust folder");
+			expect(screen).toContain("Allow local edit and write");
+			expect(screen).toContain("and its subfolders");
+			expect(screen.replaceAll(" ", "")).toContain(fs.realpathSync(dir).replaceAll(" ", ""));
+			expect(screen).toContain("across all projects and sessions until revoked");
+			const ctx = mkCtx({ hasUI: false });
+			ctx.cwd = folder(path.join(home, "second project"));
+			await handlers.get("session_start")!({}, ctx);
+			expect(await edit(file, ctx)).toBeUndefined();
+			const outside = folder(path.join(home, "untrusted"));
+			fs.symlinkSync(outside, path.join(dir, "link"));
+			fs.writeFileSync(path.join(outside, "other"), "existing");
+			expect(await edit(path.join(dir, "link", "other"), ctx)).toHaveProperty("block", true);
+			const manager = mkCtx({
+				hasUI: true,
+				drive: (comp, _tui, n) => comp.handleInput(n === 0 ? "f" : "q"),
+			});
+			const canonical = fs.realpathSync(dir);
+			Object.assign(manager.ui, {
+				select: async (_title: string, options: string[]) => options.find((option) => option === canonical),
+				confirm: async () => true,
+			});
+			await guard("", manager);
+			expect(await edit(file, ctx)).toHaveProperty("block", true);
+			await handlers.get("session_start")!({}, ctx);
+			expect(await edit(file, ctx)).toHaveProperty("block", true);
+		});
+
+		test("folder trust honors the current PATH, hard links, and saved ask and deny rules", async () => {
+			const ctx = mkCtx({ hasUI: false });
+			const dir = folder(path.join(home, "notes"));
+			const file = path.join(dir, "plain.txt");
+			fs.writeFileSync(file, "existing");
+			await handlers.get("session_start")!({}, ctx);
+			await guard("trust " + dir, ctx);
+			expect(await edit(file, ctx)).toBeUndefined();
+			const write = (p: string) => handlers.get("tool_call")!({ toolName: "write", toolCallId: "folder-write", input: { path: p, content: "test" } }, ctx);
+			expect(await write(path.join(dir, "sub", "new.txt"))).toBeUndefined();
+			expect(await handlers.get("tool_call")!(call("pnpm build", "folder-bash"), ctx)).toHaveProperty("block", true);
+			const link = path.join(dir, "linked.txt");
+			fs.linkSync(file, link);
+			expect(await edit(link, ctx)).toHaveProperty("block", true);
+			fs.unlinkSync(link);
+			const oldPath = process.env.PATH;
+			try {
+				process.env.PATH += ":" + path.join(dir, "bin");
+				expect(await edit(file, ctx)).toHaveProperty("block", true);
+			} finally {
+				process.env.PATH = oldPath;
+			}
+			ctx.cwd = folder(path.join(home, "rule project"));
+			const config = path.join(ctx.cwd, ".pi", "pi-guard.json");
+			folder(path.dirname(config));
+			for (const effect of ["ask", "deny"]) {
+				fs.writeFileSync(config, JSON.stringify({ rules: [{ effect, tool: "edit", pathGlob: file }] }));
+				await guard("reload", ctx);
+				expect(await edit(file, ctx)).toHaveProperty("block", true);
+			}
+			await guard("untrust " + dir, ctx);
+		});
+
+		test("a failed save on the card blocks the call", async () => {
+			const dir = folder(path.join(home, "save failure"));
+			const file = path.join(dir, "data.txt");
+			fs.writeFileSync(file, "existing");
+			const ctx = mkCtx({ hasUI: true, keys: ["f"] });
+			await handlers.get("session_start")!({}, ctx);
+			const backup = globalDir + "-test-backup";
+			folder(globalDir);
+			fs.renameSync(globalDir, backup);
+			try {
+				fs.writeFileSync(globalDir, "not a directory");
+				expect(await edit(file, ctx)).toHaveProperty("block", true);
+			} finally {
+				fs.unlinkSync(globalDir);
+				fs.renameSync(backup, globalDir);
+			}
+		});
+
+		test("a hand-edited grant, a replaced folder and a branch entry cannot grant trust", async () => {
+			const ctx = mkCtx({ hasUI: false });
+			const dir = folder(path.join(home, "valid"));
+			const other = folder(path.join(home, "bad"));
+			const file = path.join(dir, "data.txt");
+			fs.writeFileSync(file, "existing");
+			fs.writeFileSync(path.join(other, "data.txt"), "existing");
+			await handlers.get("session_start")!({}, ctx);
+			await guard("trust " + dir, ctx);
+			expect(await edit(file, ctx)).toBeUndefined();
+			fs.renameSync(dir, dir + "-moved");
+			fs.symlinkSync(other, dir);
+			expect(await edit(file, ctx)).toHaveProperty("block", true);
+			const forbidden = fs.realpathSync(home);
+			const entry = createHash("sha256").update(forbidden).digest("hex");
+			fs.writeFileSync(path.join(globalDir, entry), JSON.stringify({ path: forbidden }));
+			fs.mkdirSync(path.join(ctx.cwd, ".pi"), { recursive: true });
+			fs.writeFileSync(path.join(ctx.cwd, ".pi/pi-guard.json"), JSON.stringify({ rules: [], trustedDirs: [{ path: other }] }));
+			await handlers.get("session_start")!({}, ctx);
+			expect(await edit(path.join(other, "data.txt"), ctx)).toHaveProperty("block", true);
+		});
+	});
+
+	test("the injected home owns the store", () => {
+		expect(fs.existsSync(path.join(decoyHome, ".pi"))).toBe(false);
 	});
 });

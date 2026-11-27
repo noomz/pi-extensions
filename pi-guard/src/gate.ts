@@ -3,8 +3,12 @@
  * (covered), may Jev allow it (jevMayAllow), and may an answer be saved as a rule (rememberable). A call takes
  * its strictest subject's answer. Hard-deny, the monitor and saved deny rules run before any of this.
  */
+import { codeBearingWrite } from "./code-bearing.ts";
+import { projectFileReview, trustedFile, type TrustedDir } from "./trusted-dirs.ts";
 import type { Prepared } from "./decide.ts";
-import { type Env, isSecretPath, onlySetsDir, REMOTE_COPY, type Tag, tagsOf, within } from "./effects.ts";
+import { callNames, type Env, freshWorktree, inProject, mayWriteScratch, onceOnly, onlySetsDir, runsWritten, scratchFile, sensitiveTags, type Tag, tagsOf } from "./effects.ts";
+import { forgeRead } from "./forge.ts";
+import type { ParseResult } from "./parse.ts";
 import { REMOTE_ENV } from "./remote.ts";
 import { matches, type Rule, type Subject } from "./rules.ts";
 
@@ -14,9 +18,11 @@ export interface Check {
 }
 
 export interface Covered extends Check {
+	dir?: TrustedDir;
+	role?: "dir" | "readonly";
 	/** The saved allow rule that covers the subject. */
 	rule?: Rule;
-	/** Covered by the guard itself (read-only, or only sets the directory), not by a rule or a trusted host. */
+	/** Covered by the guard's built-in policy. */
 	builtin: boolean;
 }
 
@@ -26,64 +32,79 @@ export interface Gate {
 	rememberable: Check;
 }
 
-/** Tags that keep a call outside the classifier envelope: Jev may never auto-allow them. */
-const SENSITIVE: Tag[] = ["net", "push", "publish", "privileged", "write-outside", "secret-read", "inline-code", "remote-exec"];
-
-export function sensitiveTags(tags: Set<Tag>): Tag[] {
-	return [...tags].filter((t) => SENSITIVE.includes(t));
-}
-
 export function gateOf(s: Subject, rules: Rule[], env: Env): Gate {
 	if (s.tool !== "bash") {
-		const rule = rules.find((r) => r.effect === "allow" && matches(r, s, env));
-		const jev = !within(s.path, env.root) ? "file outside the project" : isSecretPath(s.path) ? "secret-like file" : undefined;
+		const review = projectFileReview(s.path, env);
+		const project = inProject(s.path, env);
+		const jev = !project ? "file outside the project" : review?.by === "human" ? review.why : undefined;
+		let covered: Covered = { ok: false, why: "no rule covers it", builtin: false };
+		if (review) covered.why = review.why;
+		else {
+			const rule = rules.find((r) => r.effect === "allow" && matches(r, s, env));
+			const dir = env.trustedDirs?.(env).find((d) => trustedFile(s.path, d, env));
+			if (rule) covered = { ok: true, why: "covered by a saved rule", rule, builtin: false };
+			else if (dir) covered = { ok: true, why: `file in trusted folder ${dir.path}`, dir, builtin: false };
+			else if (project) covered = { ok: true, why: "ordinary project file", builtin: true };
+			else if (scratchFile(s.path, env, s.tool === "write")) covered = { ok: true, why: "a file in a scratch dir", builtin: true };
+		}
 		return {
-			covered: rule ? { ok: true, why: "covered by a saved rule", rule, builtin: false } : { ok: false, why: "no rule covers it", builtin: false },
+			covered,
 			jevMayAllow: jev ? { ok: false, why: jev } : { ok: true, why: "file inside the project" },
-			rememberable: { ok: true, why: "a rule may cover it" },
+			rememberable: review ? { ok: false, why: review.why } : { ok: true, why: "a rule may cover it" },
 		};
 	}
 	const c = s.cmd;
+	if (codeBearingWrite(c, s.host !== undefined ? REMOTE_ENV : env)) {
+		const check = { ok: false, why: "shell write to a code-bearing file needs individual review" };
+		return { covered: { ...check, builtin: false }, jevMayAllow: check, rememberable: check };
+	}
 	const tags = tagsOf(c, s.host !== undefined ? REMOTE_ENV : env);
-	return { covered: coveredBash(s, tags, rules, env), jevMayAllow: jevBash(s, tags), rememberable: rememberableBash(s, tags) };
+	const once = onceOnly(c, tags);
+	return { covered: once ? { ok: false, why: once, builtin: false } : coveredBash(s, tags, rules, env), jevMayAllow: jevBash(s, tags, env), rememberable: once ? { ok: false, why: once } : { ok: true, why: "a rule may cover it" } };
 }
 
 function coveredBash(s: Subject & { tool: "bash" }, tags: Set<Tag>, rules: Rule[], env: Env): Covered {
-	if (!s.host && onlySetsDir(s.cmd)) return { ok: true, why: "only sets the directory", builtin: true };
-	if (!s.host && tags.has("readonly")) return { ok: true, why: "read-only", builtin: true };
-	if (s.host && onlySetsDir(s.cmd) && rules.some((r) => r.effect === "allow" && r.host === s.host)) return { ok: true, why: `cd on ${s.host}, which has a rule`, builtin: false };
+	if (!s.host && onlySetsDir(s.cmd)) return { ok: true, why: "only sets the directory", role: "dir", builtin: true };
+	if (!s.host && tags.has("readonly")) return { ok: true, why: "read-only", role: "readonly", builtin: true };
+	if (!s.host && tags.has("scratch-write")) return { ok: true, why: "writes only to a scratch dir", builtin: true };
+	if (!s.host && forgeRead(s.cmd, s.envFixed === true, tags, env)) return { ok: true, why: "reads from the forge", role: "readonly", builtin: true };
+	if (!s.host && freshWorktree(s.cmd, env)) return { ok: true, why: "adds a worktree of the project in a new dir", builtin: true };
+	if (s.host && onlySetsDir(s.cmd) && rules.some((r) => r.effect === "allow" && r.host === s.host)) return { ok: true, why: `cd on ${s.host}, which has a rule`, role: "dir", builtin: false };
 	const rule = rules.find((r) => r.effect === "allow" && matches(r, s, env));
 	return rule ? { ok: true, why: "covered by a saved rule", rule, builtin: false } : { ok: false, why: "no rule covers it", builtin: false };
 }
 
-/** A command on another host is judged by the local command that carries it (ssh: remote-exec), never by itself. */
-function jevBash(s: Subject & { tool: "bash" }, tags: Set<Tag>): Check {
+function jevBash(s: Subject & { tool: "bash" }, tags: Set<Tag>, env: Env): Check {
 	const c = s.cmd;
-	if (s.host) return { ok: false, why: `runs on ${s.host}` };
 	if (c.dynamic) return { ok: false, why: `${c.program} has dynamic arguments` };
 	if (c.cwd === null) return { ok: false, why: `${c.program} runs in an unknown directory` };
+	if (tags.has("runs-written")) return { ok: false, why: `${c.program} is ${runsWritten(c, env)}` };
 	const sens = sensitiveTags(tags);
 	if (sens.length) return { ok: false, why: `${c.program}: ${sens.join(", ")}` };
 	return { ok: true, why: "resolved, in a known directory, no sensitive effect" };
 }
 
 /**
- * Remote commands are arbitrary code elsewhere; remote copies read or write paths on another machine that no
- * local path glob can confine. Neither may be covered by a saved rule (Allow once only).
+ * env as a call's own commands see it: the commands that may write under scratch, and a word that may name a scratch
+ * path. A dynamic command always shows the card, and the whole call with it, so it taints nothing.
  */
-function rememberableBash(s: Subject & { tool: "bash" }, tags: Set<Tag>): Check {
-	if (tags.has("remote-exec")) return { ok: false, why: "runs a command on another machine" };
-	if (REMOTE_COPY.has(s.cmd.program) && tags.has("net")) return { ok: false, why: "copies files to or from another machine" };
-	return { ok: true, why: "a rule may cover it" };
+export function callEnv(parsed: ParseResult | undefined, env: Env): Env {
+	if (!parsed) return env;
+	const writers = parsed.commands.filter((c) => !c.dynamic && mayWriteScratch(c, env));
+	const own = writers.length ? { ...env, callWriters: writers } : env;
+	if (!env.scratchTainted && !writers.length) return own;
+	const named = callNames(parsed.commands, own);
+	return named === undefined ? own : { ...own, callNames: named };
 }
 
 /**
  * Why Jev may not allow the call, or undefined when it may. A bash call is judged by its local commands, so an
  * ssh call is judged by the ssh command and not by what it runs on its host.
  */
-export function envelopeOf(prep: Prepared, env: Env, forceAsk = false): string | undefined {
+export function envelopeOf(prep: Prepared, outer: Env, forceAsk = false): string | undefined {
 	if (forceAsk) return "a saved ask rule matches";
 	const { parsed } = prep;
+	const env = callEnv(parsed, outer);
 	if (parsed) {
 		if (!parsed.ok) return `not statically resolvable: ${parsed.unknown.join("; ")}`;
 		if (parsed.commands.length === 0) return "no commands";

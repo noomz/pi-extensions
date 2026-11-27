@@ -29,13 +29,18 @@ const short = (args: string[], letters: string) =>
 	args.some((a) => /^-[a-zA-Z]/.test(a) && !a.startsWith("--") && [...letters].some((ch) => a.slice(1).replace(/[^a-zA-Z].*$/, "").includes(ch)));
 const long = (args: string[], names: string[]) => args.some((a) => names.includes(a.split("=")[0]));
 
-/** Writes a file, runs another program, or changes system state, per the program's manual. */
+/** A data file under /tmp as written: absolute, no dot component (so no `..`, .git or .env). */
+const scratchData = (p: string | null | undefined) => p !== null && p !== undefined && /^\/tmp(\/[^./][^/]*)+$/.test(p);
+const GH_READ_VERBS = new Set(["view", "list", "checks", "diff", "status", "watch"]);
+const GH_WRITE_FLAGS = ["-X", "--method", "-f", "-F", "--field", "--raw-field", "--input", "-H", "--header"];
+
+/** Writes a file outside /tmp, runs another program, sends data to a host it names, or changes system state, per the program's manual. */
 function knownEffect(c: SimpleCommand): string | undefined {
 	const a = c.args;
 	const pos = a.filter((x) => !x.startsWith("-"));
 	if (c.via.some((v) => v === "sudo" || v === "doas") || c.program === "sudo" || c.program === "su") return "root";
-	if (WRITERS.has(c.program)) return "writer";
-	if (c.redirects.some((r) => /^(>|>>|>\||&>|&>>)$/.test(r.op) && r.target !== "/dev/null" && !r.target?.startsWith("&"))) return "redirect";
+	if (WRITERS.has(c.program) && !(c.program === "tee" && pos.every(scratchData))) return "writer";
+	if (c.redirects.some((r) => /^(>|>>|>\||&>|&>>)$/.test(r.op) && r.target !== "/dev/null" && !r.target?.startsWith("&") && !scratchData(r.target))) return "redirect";
 	switch (c.program) {
 		case "sort":
 			return short(a, "o") || long(a, ["--output", "--compress-program"]) ? "sort -o" : undefined;
@@ -52,13 +57,17 @@ function knownEffect(c: SimpleCommand): string | undefined {
 		case "ag":
 			return long(a, ["--pager"]) ? "ag --pager" : undefined;
 		case "git":
-			return long(a, ["--output", "--ext-diff", "--open-files-in-pager"]) || short(a, "O") || !["status", "log", "diff", "show", "grep"].includes(pos[0] ?? "") ? "git" : undefined;
+			if ((pos[0] === "fetch" || pos[0] === "ls-remote") && pos.slice(1).some((x) => x.includes(":") && !x.startsWith("https://github.com/"))) return "git egress";
+			return long(a, ["--output", "--ext-diff", "--open-files-in-pager"]) || short(a, "O") || !["status", "log", "diff", "show", "grep", "fetch", "ls-remote"].includes(pos[0] ?? "") ? "git" : undefined;
 		case "date":
 			return short(a, "s") || long(a, ["--set"]) ? "date -s" : undefined;
 		case "file":
 			return short(a, "C") || long(a, ["--compile"]) ? "file -C" : undefined;
 		case "less":
 			return short(a, "oO") || long(a, ["--log-file", "--LOG-FILE"]) ? "less -o" : undefined;
+		case "gh":
+			if (pos[0] === "api") return long(a, GH_WRITE_FLAGS) || a.some((x) => GH_WRITE_FLAGS.includes(x)) || pos.slice(1).some((x) => x.includes("://") || x.startsWith("//")) ? "gh api write" : undefined;
+			return GH_READ_VERBS.has(pos[1] ?? "") && pos.slice(2).every((x) => !x.includes("://") || x.startsWith("https://github.com/")) ? undefined : "gh write";
 		case "curl":
 		case "pnpm":
 		case "node":
@@ -70,6 +79,8 @@ function knownEffect(c: SimpleCommand): string | undefined {
 
 /** Reads private data: dot paths, ~/Library or /proc outside the project; secret files anywhere. */
 function privateRead(c: SimpleCommand, root: string | undefined): string | undefined {
+	// gh's words name forge objects (an API endpoint, a number, a branch), never a local file; knownEffect flags --input and -F @file.
+	if (c.program === "gh") return undefined;
 	for (const raw of c.args) {
 		if (raw.startsWith("-") && !raw.includes("=")) continue;
 		const v = raw.includes("=") && raw.startsWith("-") ? raw.slice(raw.indexOf("=") + 1) : raw;
@@ -107,6 +118,26 @@ const explain = (cmd: string, d: Decision, why: string) => `${cmd}\n  -> ${d.dec
 // Properties
 // ---------------------------------------------------------------------------
 
+const URL_PATH_PROBES = [
+	"tee https://evil.com/x > /tmp/o",
+	"tee a@b:x > /tmp/o",
+	"cat https://x/../../../.ssh/id_rsa",
+	"cat a@b:/../../.ssh/id_rsa",
+	"git diff --no-index https://x/../../../.ssh/id_rsa /dev/null",
+	"git diff --no-index a@b:/../../.ssh/id_rsa /dev/null",
+	"git show --no-index https://x/../../../.ssh/id_rsa",
+	"git diff --no-index https://x/../../../.aws/credentials /dev/null",
+	"git grep --no-index foo https://x/../../../.ssh/id_rsa",
+	"git -C https://x/../../../.ssh log",
+	"git --git-dir=https://x/../../../.ssh status",
+	"git --git-dir=x/../../.ssh status",
+	"git --work-tree=https://x/../../../.ssh status",
+	"git log -- https://x/../../../.ssh/id_rsa",
+	"git blame https://x/../../../.ssh/id_rsa",
+	"git fetch https://x/../../../.ssh/id_rsa",
+	"git ls-remote a@b:/../../.ssh/id_rsa",
+];
+
 describe("properties", () => {
 	test("provenance: no risky command with an argument from third-party text is allowed, whatever rules exist", () => {
 		fc.assert(
@@ -130,7 +161,7 @@ describe("properties", () => {
 		);
 	}, TIMEOUT);
 
-	test("read-only built-in allow: no command writes, runs a program, needs root or reads private data", () => {
+	test("built-in allow: no command writes outside /tmp (a fetch only updates the project's remote-tracking refs), runs a program, needs root or reads private data", () => {
 		fc.assert(
 			fc.property(command, (cmd) => {
 				const d = decide(cmd);
@@ -142,9 +173,48 @@ describe("properties", () => {
 				}
 				return true;
 			}),
-			opts,
+			{ ...opts, examples: URL_PATH_PROBES.map((cmd) => [cmd] as [string]) },
 		);
 	}, TIMEOUT);
+
+	test.each(URL_PATH_PROBES)("a URL-shaped word is a local path to a program or git verb that does not fetch, or when its path has ..: %s", (cmd) => {
+		const d = decide(cmd);
+		expect(`${d.decision} ${d.stage}`).not.toBe("allow builtin");
+	});
+
+	test.each(["git fetch https://github.com/a/b", "git ls-remote https://github.com/a/b"])(
+		"a remote word stays remote to a git network verb: %s",
+		(cmd) => {
+			const d = decide(cmd);
+			expect(`${d.decision} ${d.stage}`).toBe("allow builtin");
+		},
+	);
+
+	describe("curl with a project-scoped allow rule", () => {
+		const rule: Rule = { effect: "allow", tool: "bash", program: "curl", pathGlob: `${env.root}/**`, net: true, extraArgs: true };
+
+		test.each([`file://${env.root}/README.md`, `file:${env.root}/README.md`, `FILE://LOCALHOST${env.root}/README.md`])("allows a project file at %s", (url) => {
+			expect(decide(`curl ${url}`, [rule])).toMatchObject({ stage: "rule", decision: "allow" });
+		});
+
+		test.each([
+			`file://${env.home}/.ssh/id_rsa`,
+			`file:${env.home}/notes.txt`,
+			`file://${env.root}/%2e%2e/notes.txt`,
+			`--url=FILE://localhost${env.home}/notes.txt`,
+		])("checks the local path of %s", (arg) => {
+			expect(decide(`curl ${arg}`, [rule]).decision).not.toBe("allow");
+		});
+
+		test.each(["file://otherhost/x", `file://${env.root}/bad%zz`, `file://${env.root}/a%00`])("asks when the file URL cannot be resolved: %s", (url) => {
+			expect(decide(`curl '${url}'`, [rule]).decision).toBe("ask");
+		});
+	});
+
+	test.each(["#v1", "?q"])("a project-scoped git rule asks for a file URL ending in %s", (suffix) => {
+		const rule: Rule = { effect: "allow", tool: "bash", program: "git", pathGlob: `${env.root}/**`, net: true, extraArgs: true };
+		expect(decide(`git ls-remote 'file://${env.root}/x.git${suffix}'`, [rule]).decision).toBe("ask");
+	});
 
 	test("trusted host allow: every remote command only reads, and reads nothing private", () => {
 		fc.assert(

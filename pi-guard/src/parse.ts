@@ -16,6 +16,8 @@ export interface Redirect {
 	op: string;
 	/** Resolved absolute path, `&N` for fd duplication, or null when unknown (heredoc, dynamic). */
 	target: string | null;
+	/** The target word as written, before cwd and `..` are resolved. */
+	word?: string;
 	/** Heredoc text, only when the delimiter is quoted (no expansion) and the body is literal. */
 	body?: string;
 }
@@ -38,6 +40,8 @@ export interface SimpleCommand {
 	assigns: string[];
 	/** Values an earlier statement in the call set (`X=1`, `export X=1`), which may reach this command's environment. */
 	envSet: string[];
+	/** Words the stripped wrappers consumed (`env -C dir`, `xargs -a file`), with DYN for unresolved ones. */
+	wrapperArgs?: string[];
 	/** Stdin comes from a pipe. */
 	piped?: boolean;
 }
@@ -104,9 +108,9 @@ export function resolveIn(cwd: string | null, p: string, home: string): string |
 /** The file pi's read, edit and write tools open for a path argument, as pi's resolveToCwd reads it. Null for a file URL pi rejects or a path resolveIn cannot place. */
 export function resolveToolPath(raw: string, cwd: string, home: string): string | null {
 	const p = raw.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ").replace(/^@/, "");
-	if (!p.startsWith("file://")) return resolveIn(cwd, p, home);
 	try {
-		return resolveIn(cwd, fileURLToPath(p), home);
+		const resolved = resolveIn(cwd, p.startsWith("file://") ? fileURLToPath(p) : p, home);
+		return resolved === null ? null : path.posix.resolve(resolved);
 	} catch {
 		return null;
 	}
@@ -251,6 +255,7 @@ class Walker {
 		dynamicIn: boolean,
 		assigns: string[],
 		subst: string[],
+		wrapped: string[] = [],
 	): void {
 		if (words.length === 0) return;
 		const first = words[0];
@@ -291,7 +296,7 @@ class Walker {
 			}
 			const inner = rest.slice(i);
 			if (inner.length > 0) {
-				this.simple(inner, redirs, st, [...via, program], dynamicIn || program === "xargs", assigns, subst);
+				this.simple(inner, redirs, st, [...via, program], dynamicIn || program === "xargs", assigns, subst, [...wrapped, ...rest.slice(0, i).map((w) => w ?? DYN)]);
 				return;
 			}
 			// Bare wrapper (e.g. `env`, `xargs` -> echo): record it as is.
@@ -315,6 +320,7 @@ class Walker {
 				for (const c of this.commands.slice(start)) {
 					c.via = [...via, ...c.via];
 					c.assigns = [...assigns, ...c.assigns];
+					if (wrapped.length) c.wrapperArgs = [...wrapped, ...(c.wrapperArgs ?? [])];
 					c.redirects = [...c.redirects, ...redirs];
 					if (redirs.some((r) => r.target === null && isWriteRedirect(r))) c.dynamic = true;
 				}
@@ -341,6 +347,7 @@ class Walker {
 			via,
 			assigns,
 			envSet: [...this.envSet],
+			...(wrapped.length ? { wrapperArgs: wrapped } : {}),
 		};
 		this.commands.push(cmd);
 
@@ -449,7 +456,7 @@ class Walker {
 		if (op === "<<<") return { op, target: null };
 		if (v === null) return { op, target: null };
 		if ((op === ">&" || op === "<&") && /^([0-9]+|-)$/.test(v)) return { op, target: `&${v}` };
-		return { op, target: resolveIn(st.cwd, v, this.home) };
+		return { op, target: resolveIn(st.cwd, v, this.home), word: v };
 	}
 
 	/** Walk substitutions nested anywhere under node. */

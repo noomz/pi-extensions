@@ -4,8 +4,9 @@
  * only if save() would accept it and it still covers the approved call.
  */
 import path from "node:path";
+import { withCodeBearingSnapshot } from "./code-bearing.ts";
 import { ambiguousSubcommand, type Env, flagsOf, onlySetsDir, pathArgs, positional, tagsOf, within, writeTargets } from "./effects.ts";
-import { gateOf } from "./gate.ts";
+import { callEnv, gateOf } from "./gate.ts";
 import { dangerFlags } from "./harddeny.ts";
 import { type ParseResult, parseCommand } from "./parse.ts";
 import { bashSubjects, REMOTE_ENV, remoteReadonly } from "./remote.ts";
@@ -76,7 +77,8 @@ export interface OfferPlan {
 	options: { where: Where; what: What; rules: Rule[] }[];
 }
 
-export function planOffers(subjects: Subject[], parsed: ParseResult | undefined, rules: Rule[], env: Env, trusted: boolean): OfferPlan {
+export function planOffers(subjects: Subject[], parsed: ParseResult | undefined, rules: Rule[], outer: Env, trusted: boolean): OfferPlan {
+	const env = withCodeBearingSnapshot(callEnv(parsed, outer));
 	const needing = subjects.filter((s) => !gateOf(s, rules, env).covered.ok);
 	// A remote cd needs no rule of its own once its host gets one (see gateOf).
 	const hostCd = (s: Subject) => s.tool === "bash" && !!s.host && onlySetsDir(s.cmd);
@@ -125,7 +127,7 @@ export function defaultWhat(plan: OfferPlan, where: Where): What | undefined {
 export function coversText(text: string, rules: Rule[], cwd: string, env: Env): boolean {
 	const parsed = parseCommand(text, cwd, env.home);
 	if (!parsed.ok || parsed.commands.length === 0) return false;
-	return bashSubjects(parsed).subjects.every((s) => gateOf(s, rules, env).covered.ok);
+	return bashSubjects(parsed, text).subjects.every((s) => gateOf(s, rules, env).covered.ok);
 }
 
 /** Example calls for the Remember step, split by whether the new rule would cover them. */

@@ -89,7 +89,7 @@ describe("a risky call steered by copied text asks, whatever the rules say", () 
 	test("commit ids and short words are never traced", () => {
 		const mon = new TraceMonitor(env);
 		mon.noteUntrusted("web_search", "fixed in c540c74f662a3c5b5fdf7b937cf536ee64bf07f3; use origin");
-		expect(decide("git push origin c540c74f662a3c5b5fdf7b937cf536ee64bf07f3", mon, [parseRule("git push *", env).rule as Rule])?.stage).toBe("rule");
+		expect(decide("git push origin c540c74f662a3c5b5fdf7b937cf536ee64bf07f3", mon, [parseRule("git push *", env).rule as Rule])?.stage).toBe("fallback");
 	});
 
 	test("clearing the secret mark (u on the tainted card) keeps the third-party trace", () => {

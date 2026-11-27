@@ -1,8 +1,8 @@
 /**
  * Replay every gated call from real pi sessions through the current code, in session order.
  *
- * Per session the state is rebuilt from what actually ran: the trace monitor (taint, provenance) from
- * earlier calls and results, saved rules as of the call (rules.json and the config file now, minus rules
+ * Per session the state is rebuilt from what actually ran: the trace monitor (taint, provenance, scratch files
+ * the session wrote) from earlier calls and results, saved rules as of the call (rules.json and the config file now, minus rules
  * saved after the call), and session rules re-derived from "session" answers with the default rule width.
  * A pending call is decided by the logged Jev probabilities under the current envelope, or asks when no
  * Jev ran. A row that cannot be rebuilt is `unknown`, never allow.
@@ -17,9 +17,9 @@ import os from "node:os";
 import path from "node:path";
 import { redact } from "../src/context.ts";
 import { analyse, type Call, type Decision, decidePaused, DEFAULT_THRESHOLDS, GATED_TOOLS, type Thresholds, verdictFromJev } from "../src/decide.ts";
-import type { Env } from "../src/effects.ts";
+import { type Env, gitReviewKind, pathDirsOf, worktreesOf } from "../src/effects.ts";
 import type { LogEntry } from "../src/log.ts";
-import { TraceMonitor } from "../src/monitor.ts";
+import { observationOf, TraceMonitor } from "../src/monitor.ts";
 import { defaultWhat, planOffers } from "../src/offers.ts";
 import { parseCommand, resolveToolPath } from "../src/parse.ts";
 import { originOwnerOf, untrustedSource } from "../src/provenance.ts";
@@ -224,7 +224,7 @@ function replaySession(file: string): void {
 		for (const e of logs) if (!until || (e.timestamp ?? "") <= until) rows.push(unknownRow(session, e, CAUSES.noCwd));
 		return;
 	}
-	const env: Env = { root: cwd, home };
+	const env: Env = { root: cwd, home, written: new Set(), worktrees: worktreesOf(cwd), pathDirs: pathDirsOf(process.env.PATH, home) };
 	const projectFile = path.join(cwd, ".pi", "pi-guard.json");
 	const trusted = fs.existsSync(projectFile);
 	const store = new RuleStore({ env, globalDir: path.join(agentDir, "pi-guard"), projectFile, trusted: () => trusted, configFile: path.join(agentDir, "pi-guard.json"), fs: readOnlyFs });
@@ -276,12 +276,14 @@ function replaySession(file: string): void {
 			const ts = new Date(Date.parse(e.timestamp ?? "") - log.ms).toISOString();
 			const found = findCall(e, log);
 			if (found?.id) consumed.add(found.id);
+			let cardFree = false;
 			if (!found || log.error) rows.push(unknownRow(session, e, log.error ? CAUSES.threw : CAUSES.noInput));
 			else {
 				const call: Call = { tool: log.tool, input: found.input };
 				const saved = store.all().filter((r) => !r.savedAt || r.savedAt <= ts);
 				const rules = [...sessionRules, ...saved.map((r) => r.rule)];
 				const r = replayOne(call, log, { env, cwd, rules, mon, thresholds });
+				cardFree = r.stage === "builtin";
 				const row: Row = { ...base(session, e, log), replayed: r.out, replayedStage: r.stage, ...(r.stage === "jev" ? { jev: "reused" as const } : {}), reason: r.reason };
 				if (log.guard !== "allow" && r.out === "allow") {
 					// A host rule can allow a `cd` without listing itself in `matched`, so test a rule set by removing it.
@@ -294,7 +296,7 @@ function replaySession(file: string): void {
 				}
 				rows.push(row);
 				if (log.user === "session" && log.outcome === "allow" && r.decision) {
-					const plan = planOffers(r.decision.subjects, r.decision.parsed, rules, env, trusted);
+					const plan = planOffers(r.decision.subjects, r.decision.parsed, rules, mon.fileTrustEnv(env), trusted);
 					const what = defaultWhat(plan, "session");
 					const o = plan.options.find((x) => x.where === "session" && x.what === what);
 					if (o) sessionRules.push(...o.rules);
@@ -307,7 +309,10 @@ function replaySession(file: string): void {
 				const parsed = log.tool === "bash" ? parseCommand(String(found.input.command ?? ""), cwd, home) : undefined;
 				mon.observe(parsed ? { tool: "bash", parsed } : { tool: log.tool });
 				mon.noteKnown(JSON.stringify(found.input));
-				if (found.id) ran.add(found.id);
+				if (found.id) {
+					ran.add(found.id);
+					mon.noteAllowed(found.id, observationOf(log.tool, found.input, cwd, home), cardFree);
+				}
 			}
 			if (!!mon.taint !== !!log.taint) taintMismatch++;
 			continue;
@@ -330,6 +335,7 @@ function replaySession(file: string): void {
 			const call = calls.get(m.toolCallId);
 			const text = textOf(m.content);
 			if (!call || !ran.has(m.toolCallId) || (m.isError && blockedText(text))) continue;
+			if (GATED_TOOLS.has(call.name)) mon.noteWrote(m.toolCallId, observationOf(call.name, call.input, cwd, home));
 			const src = untrustedSource(call.name, call.input, cwd, env, provCfg);
 			if (src) mon.noteUntrusted(src, text);
 		}
@@ -347,6 +353,9 @@ function replayOne(
 	const a = analyse(call, deps);
 	if (a.final) return { out: a.final.decision, stage: a.final.stage, reason: a.final.reason, decision: a.final };
 	const pending = a.pending as Decision;
+	if (pending.subjects.some(s => s.tool === "bash" && gitReviewKind(s.cmd))) {
+		return { out: "ask", stage: "fallback", reason: "the historical git diff is unavailable for review", decision: pending };
+	}
 	const p = log.jev?.probabilities;
 	if (!p) return { out: "ask", stage: "fallback", reason: `no logged Jev; ${pending.envelope ? "inside envelope" : `outside envelope: ${pending.envelopeReason}`}`, decision: pending };
 	const v = verdictFromJev({ stopReason: "stop", answers: { decision: { type: "choice", probabilities: p } } }, pending.envelope, d.thresholds);
@@ -426,6 +435,7 @@ const text = [
 	"",
 	"limits:",
 	`  monitor taint differs from the logged taint on ${taintMismatch} calls; ${rows.filter((r) => r.taint).length} logged calls were tainted, so with 0 the taint rebuild is unchecked`,
+	"  whether a scratch file exists is read from the file system now, not as it was at the call; a first write to a file that exists now asks",
 	"  provenance from codemode inner results is not rebuilt (they leave no toolResult entry), so replay sees less third-party text than the live run did",
 	"  sessions are picked by file name date; subagent runs filed under an older parent session are left out",
 	`  ${forks} entries have more than one child (forked sessions); state is rebuilt in file order across branches`,

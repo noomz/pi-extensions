@@ -3,7 +3,7 @@
  * rule-level check (S3) that keeps saved rules disjoint from this set.
  */
 import path from "node:path";
-import { type Env, flagHits, flagsOf, isGuardPath, isSystemPath, pathArgs, positional, tagsOf, within, writeTargets } from "./effects.ts";
+import { type Env, flagHits, flagsOf, inProject, isGuardPath, isSystemPath, pathArgs, physical, positional, tagsOf, within, writeTargets } from "./effects.ts";
 import { type ParseResult, SHELLS, type SimpleCommand } from "./parse.ts";
 import type { Rule } from "./rules.ts";
 
@@ -20,7 +20,8 @@ export function protectedWrite(p: string, env: Env): string | undefined {
 	if (isGuardPath(p, env)) return "guard policy or pi credentials (self-protection)";
 	if (within(p, `${env.home}/.ssh`)) return "~/.ssh";
 	if (/^\/dev\/(sd|nvme|disk|hd|mmcblk|xvd)/.test(p)) return "raw disk device";
-	if (isSystemPath(p) && !p.startsWith("/dev/") && !within(p, "/private/tmp") && !within(p, "/var/tmp") && !within(p, "/var/folders")) return "system directory";
+	const plain = p.replace(/^\/private(?=\/)/, "");
+	if (isSystemPath(p) && !p.startsWith("/dev/") && !["/tmp", "/var/tmp", "/var/folders"].some((d) => within(plain, d))) return "system directory";
 	return undefined;
 }
 
@@ -74,7 +75,15 @@ export function hardDenyBash(raw: string, parsed: ParseResult, env: Env): string
 
 export function hardDenyFile(p: string, env: Env): string | undefined {
 	const why = protectedWrite(p, env);
-	return why ? `write to ${why}: ${p}` : undefined;
+	if (why) return `write to ${why}: ${p}`;
+	if (!inProject(p, env)) return undefined;
+	const real = physical(p);
+	if (real === null || real === p) return undefined;
+	// macOS exposes the writable data volume at both / and /System/Volumes/Data.
+	const volumePath = (path: string) => process.platform === "darwin" ? path.replace(/^\/System\/Volumes\/Data(?=\/)/, "") : path;
+	const target = volumePath(real);
+	const protectedTarget = protectedWrite(target, { ...env, home: volumePath(physical(env.home) ?? env.home) });
+	return protectedTarget ? `write to ${protectedTarget}: ${target}` : undefined;
 }
 
 // ---------------------------------------------------------------------------
