@@ -7,8 +7,9 @@
  * A pending call is decided by the logged Jev probabilities under the current envelope, or asks when no
  * Jev ran. A row that cannot be rebuilt is `unknown`, never allow.
  *
- * Usage: bun bench/replay-asks.ts [since=2026-11-19] [--baseline bench/results/replay-baseline.txt]
- * With --baseline, replays the baseline's window of calls and prints the change in asks removed.
+ * Usage: bun bench/replay-asks.ts [--from 2026-11-19] [--to 2026-12-01] [--baseline bench/results/replay-baseline.txt]
+ * --from and --to are dates, inclusive. With --baseline, replays the baseline's window of calls and prints the change in asks removed.
+ * Each call that replays to ask is also checked with boxable() (src/box/boxable.ts) on the reconstructed decision: the share the OS sandbox could take over.
  * Writes bench/results/replay.jsonl (one row per call, redacted summary only) and bench/results/replay.txt.
  * Exits 1 when a call the log denied or the user refused now replays to a deterministic allow.
  */
@@ -16,7 +17,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { redact, TOO_LONG } from "../src/context.ts";
-import { analyse, type Call, type Decision, decidePaused, DEFAULT_THRESHOLDS, GATED_TOOLS, stateFor, type Thresholds, verdictFromJev } from "../src/decide.ts";
+import { boxable, followsBox } from "../src/box/boxable.ts";
+import { analyse, type Call, type Decision, decidePaused, DEFAULT_THRESHOLDS, GATED_TOOLS, type Prepared, prepare, stateFor, type Thresholds, verdictFromJev } from "../src/decide.ts";
 import { type Env, gitReviewKind, pathDirsOf, worktreesOf } from "../src/effects.ts";
 import type { LogEntry } from "../src/log.ts";
 import { observationOf, TraceMonitor } from "../src/monitor.ts";
@@ -63,6 +65,12 @@ interface Row {
 	cause?: Cause;
 	/** The allow depends on a config-file rule, which has no save time. */
 	viaConfig?: true;
+	/** Set on rows that replay to ask: would the box take this call (boxable on the reconstructed decision)? */
+	boxed?: boolean;
+	/** Why a replayed ask is not boxable. */
+	boxWhy?: string;
+	/** A replayed allow that "box what follows" would box, after the session's first boxable ask. */
+	follows?: true;
 }
 
 /** Fixed labels: replay.txt groups by these and never prints reason text. */
@@ -78,6 +86,23 @@ const CAUSES = {
 type Cause = (typeof CAUSES)[keyof typeof CAUSES];
 
 const args = process.argv.slice(2);
+const takeFlag = (name: string): string | undefined => {
+	const at = args.indexOf(name);
+	return at >= 0 ? args.splice(at, 2)[1] : undefined;
+};
+const DATE = /^\d{4}-\d{2}-\d{2}$/;
+const fromArg = takeFlag("--from");
+const toArg = takeFlag("--to");
+for (const [flag, v] of [["--from", fromArg], ["--to", toArg]] as const) {
+	if (v !== undefined && !DATE.test(v)) {
+		console.error(`${flag} takes a date like 2026-12-01`);
+		process.exit(2);
+	}
+}
+if (args.some((a) => !a.startsWith("--") && DATE.test(a))) {
+	console.error("the positional date is gone: use --from and --to");
+	process.exit(2);
+}
 const baselineAt = args.indexOf("--baseline");
 const baselineFile = baselineAt >= 0 ? args.splice(baselineAt, 2)[1] : undefined;
 const baselineText = baselineFile ? readText(baselineFile) : undefined;
@@ -90,9 +115,9 @@ if (baselineText && !window) {
 	console.error(`baseline ${baselineFile} has no replay window line`);
 	process.exit(2);
 }
-const since = window?.[1] ?? args[0] ?? "2026-11-19";
-/** Last call time of the baseline: later calls are left out so both runs replay the same calls. */
-const until = window?.[2];
+const since = window?.[1] ?? fromArg ?? "2026-11-19";
+/** Last call time (the baseline's, or the end of --to): later calls are left out so runs replay the same calls. */
+const until = window?.[2] ?? (toArg ? `${toArg}T23:59:59.999Z` : undefined);
 const home = os.homedir();
 const agentDir = path.join(home, ".pi", "agent");
 const sessionsDir = path.join(agentDir, "sessions");
@@ -244,6 +269,8 @@ function replaySession(file: string): void {
 	const ran = new Set<string>();
 	/** State entries are written during the ask, before that call's log entry; apply them after deciding it. */
 	let deferred: StateEntry[] = [];
+	/** A call of this session was boxable: later allowed calls are judged by followsBox. */
+	let sessionBoxed = false;
 
 	const applyState = (s: StateEntry) => {
 		if ("clear" in s) mon.reset();
@@ -288,6 +315,7 @@ function replaySession(file: string): void {
 				const r = replayOne(call, log, { env, cwd, rules, mon, thresholds, agentsMd, userMessages: userMessages.slice(-3) });
 				cardFree = r.stage === "builtin";
 				const row: Row = { ...base(session, e, log), replayed: r.out, replayedStage: r.stage, ...(r.stage === "jev" ? { jev: "reused" as const } : {}), reason: r.reason };
+				if (row.replayed === "allow" && sessionBoxed && r.decision && followsBox(r.decision, r.prep, env)) row.follows = true;
 				if (log.guard !== "allow" && r.out === "allow") {
 					// A host rule can allow a `cd` without listing itself in `matched`, so test a rule set by removing it.
 					const needs = (drop: Rule[]) => drop.length > 0 && replayOne(call, log, { env, cwd, rules: rules.filter((x) => !drop.includes(x)), mon, thresholds, agentsMd, userMessages: userMessages.slice(-3) }).out !== "allow";
@@ -296,6 +324,12 @@ function replaySession(file: string): void {
 					const cause = needs(sessionRules) ? CAUSES.sessionRule : needs(widened) ? CAUSES.widened : undefined;
 					if (cause) Object.assign(row, { replayed: "unknown", cause, reason: `${cause}: ${r.reason}` });
 					else if (needs(saved.filter((s) => s.source === "config").map((s) => s.rule))) row.viaConfig = true;
+				}
+				if (row.replayed === "ask" && r.decision) {
+					const v = boxable(r.decision, r.prep, { env, cwd, enabled: true, needsOutside: () => false });
+					row.boxed = v.ok;
+					if (!v.ok) row.boxWhy = v.why;
+					else sessionBoxed = true;
 				}
 				rows.push(row);
 				if (log.user === "session" && log.outcome === "allow" && r.decision) {
@@ -353,22 +387,27 @@ function replayOne(
 	call: Call,
 	log: LogEntry,
 	d: { env: Env; cwd: string; rules: Rule[]; mon: TraceMonitor; thresholds: Thresholds; agentsMd?: string; userMessages: string[] },
-): { out: Outcome; stage: string; reason: string; decision?: Decision } {
+): { out: Outcome; stage: string; reason: string; decision?: Decision; prep: Prepared } {
 	const deps = { env: d.env, cwd: d.cwd, rules: d.rules, monitor: d.mon, agentsMd: d.agentsMd, userMessages: d.userMessages };
+	const prep = prepare(call, deps);
 	const paused = log.stage === "off" ? decidePaused(call, deps) : undefined;
-	if (paused) return { out: paused.decision, stage: paused.stage, reason: paused.reason, decision: paused };
+	if (paused) return { out: paused.decision, stage: paused.stage, reason: paused.reason, decision: paused, prep };
 	const a = analyse(call, deps);
-	if (a.final) return { out: a.final.decision, stage: a.final.stage, reason: a.final.reason, decision: a.final };
+	if (a.final) return { out: a.final.decision, stage: a.final.stage, reason: a.final.reason, decision: a.final, prep };
 	const pending = { ...(a.pending as Decision & { nearMisses: Rule[] }) };
 	if (pending.subjects.some(s => s.tool === "bash" && gitReviewKind(s.cmd))) {
-		return { out: "ask", stage: "fallback", reason: "the historical git diff is unavailable for review", decision: pending };
+		return { out: "ask", stage: "fallback", reason: "the historical git diff is unavailable for review", decision: pending, prep };
 	}
 	// decide() drops the envelope when Jev's state had to be cut; the file text at the call is gone, so diffs replay without it.
 	if (pending.envelope && !stateFor(call, pending, deps).whole) Object.assign(pending, { envelope: false, envelopeReason: TOO_LONG });
 	const p = log.jev?.probabilities;
-	if (!p) return { out: "ask", stage: "fallback", reason: `no logged Jev; ${pending.envelope ? "inside envelope" : `outside envelope: ${pending.envelopeReason}`}`, decision: pending };
+	if (!p) return { out: "ask", stage: "fallback", reason: `no logged Jev; ${pending.envelope ? "inside envelope" : `outside envelope: ${pending.envelopeReason}`}`, decision: pending, prep };
 	const v = verdictFromJev({ stopReason: "stop", answers: { decision: { type: "choice", probabilities: p } } }, pending.envelope, d.thresholds);
-	return { out: v.verdict, stage: "jev", reason: `logged ${v.reason}${pending.envelope ? "" : `; outside envelope: ${pending.envelopeReason}`}`, decision: pending };
+	return { out: v.verdict, stage: "jev", reason: `logged ${v.reason}${pending.envelope ? "" : `; outside envelope: ${pending.envelopeReason}`}`,
+		// The decision as the pipeline would hand it on: the logged probabilities decided it at the jev stage.
+		decision: { ...pending, decision: v.verdict, stage: "jev", jev: { latencyMs: 0, probabilities: p } },
+		prep,
+	};
 }
 
 function base(session: string, e: Entry, log: LogEntry) {
@@ -411,6 +450,14 @@ const refusedNowAllowed = rows.filter((r) => r.replayed === "allow" && refused(r
 const newFalseAllows = refusedNowAllowed.filter((r) => r.replayedStage !== "jev");
 const possibleFalseAllows = rows.filter((r) => r.replayed === "unknown" && refused(r));
 
+const asked = rows.filter((r) => r.replayed === "ask");
+const boxedRows = asked.filter((r) => r.boxed);
+const followRows = rows.filter((r) => r.follows);
+const refusals: Record<string, number> = {};
+for (const r of asked) if (!r.boxed) refusals[r.boxWhy ?? "unclassified"] = (refusals[r.boxWhy ?? "unclassified"] ?? 0) + 1;
+const refusalText = JSON.stringify(Object.fromEntries(Object.entries(refusals).sort((a, b) => b[1] - a[1])));
+const pct = asked.length ? ((100 * boxedRows.length) / asked.length).toFixed(1) : "0.0";
+
 const differs = (r: Row) => r.logged !== r.replayed && !(r.logged === "allow:off" && r.replayed === "allow");
 const differing = rows.filter(differs);
 for (const r of differing) r.cause ??= r.replayedStage === "jev" ? CAUSES.jev : CAUSES.code;
@@ -420,7 +467,7 @@ const countBy = (of: Row[], key: (r: Row) => string) => {
 	for (const r of of) m.set(key(r), (m.get(key(r)) ?? 0) + 1);
 	return [...m.entries()].sort((a, b) => b[1] - a[1]).map(([k, n]) => `  ${cell(n, 4)}  ${k}`);
 };
-const to = until ?? rows.reduce((m, r) => (r.ts > m ? r.ts : m), since);
+const to = toArg ?? until ?? rows.reduce((m, r) => (r.ts > m ? r.ts : m), since);
 
 /** replay.txt is tracked: it holds counts and fixed labels only, never command, path or reason text. Examples live in replay.jsonl. */
 const text = [
@@ -435,6 +482,8 @@ const text = [
 	`refused calls allowed by the reused Jev verdict: ${refusedNowAllowed.length - newFalseAllows.length}`,
 	`possible false allows (unknown): ${possibleFalseAllows.length} calls the log denied or the user refused could not be replayed`,
 	`Jev verdicts reused from the log: ${rows.filter((r) => r.jev).length} (Jev never re-runs in replay)`,
+	"",
+	`asks: ${asked.length}, boxable: ${boxedRows.length} (${pct}%), by refusal: ${refusalText}, follow-boxed allows: ${followRows.length}`,
 	"",
 	`fidelity: ${differing.length} of ${rows.length} replayed decisions differ from the log, by cause:`,
 	...countBy(differing, (r) => r.cause as string),
@@ -456,6 +505,7 @@ const text = [
 	"  config-file rules have no save time and apply to every call",
 	"  Jev thresholds, trusted hosts and provenance settings are read as they are now, not as they were at the call",
 	"  a project rules file counts as trusted when it exists now",
+	"  boxable is judged on the reconstructed decision with boxing on and no wall hits; follow-boxed counts replayed allows after a session's first boxable ask",
 	"  rows logged allow:off were made with the guard turned off and replay through the paused path first",
 ].join("\n");
 

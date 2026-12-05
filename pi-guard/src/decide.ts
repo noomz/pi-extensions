@@ -100,6 +100,8 @@ export interface Decision {
 	matched?: Rule[];
 	/** A risky argument that first appeared in third-party text (stage provenance). */
 	provenance?: { arg: string; source: string };
+	/** A user ask rule matched, so no automatic path (sandbox, box) may replace the card. */
+	forcedAsk?: boolean;
 }
 
 export const GATED_TOOLS = new Set(["bash", "edit", "write"]);
@@ -262,6 +264,7 @@ export function analyse(call: Call, deps: DecideDeps): Analysis {
 			envelope: envelopeReason === undefined,
 			envelopeReason,
 			nearMisses,
+			...(forceAsk ? { forcedAsk: true } : {}),
 		},
 	};
 }
