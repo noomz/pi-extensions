@@ -15,7 +15,8 @@ refused calls allowed by the reused Jev verdict: 0
 possible false allows (unknown): 0 calls the log denied or the user refused could not be replayed
 Jev verdicts reused from the log: 385 (Jev never re-runs in replay)
 
-asks: 408, boxable: 184 (45.1%), by refusal: {"remote":94,"not-bash":68,"net":62}, follow-boxed allows: 260
+asks: 408, boxable: 184 (45.1%), by refusal: {"remote":94,"not-bash":68,"net":62}, follow-boxed allows: 260, carded after box: 31
+cards: today 408 (replayed asks) -> with box 408 - 184 + 31 = 255
 
 fidelity: 203 of 1017 replayed decisions differ from the log, by cause:
    188  code or rules changed since the call

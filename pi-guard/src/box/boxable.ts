@@ -39,6 +39,14 @@ export function followsBox(d: Decision, prep: Prepared, env: Env): boolean {
 	return tags.some((t) => !t.has("readonly"));
 }
 
+/** Spec §14: after a boxed run, an allowed call that leaves the machine and is not read-only gets a card instead of the auto-allow. */
+export function cardedAfterBox(d: Decision, prep: Prepared, env: Env): boolean {
+	if (prep.command === undefined || d.decision !== "allow") return false;
+	const tags = commandsOf(prep).map((c) => tagsOf(c, env));
+	const leaves = remoteCall(d, prep, env) || tags.some((t) => t.has("net") || t.has("remote-exec") || t.has("push") || t.has("publish"));
+	return leaves && (tags.length === 0 || tags.some((t) => !t.has("readonly")));
+}
+
 /** A Jev verdict that really came from a classifier answer: the cache rule. A "stop" with no probabilities still gets stage "jev". */
 export function jevPassed(d: Decision): boolean {
 	return d.stage === "jev" && !!d.jev?.probabilities && d.decision !== "deny";

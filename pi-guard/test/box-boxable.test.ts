@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
-import { boxable, followsBox, jevPassed } from "../src/box/boxable.ts";
+import { boxable, cardedAfterBox, followsBox, jevPassed } from "../src/box/boxable.ts";
 import type { BoxCtx } from "../src/box/types.ts";
 import { analyse, type Call, type Decision, prepare } from "../src/decide.ts";
 import type { Env } from "../src/effects.ts";
@@ -123,6 +123,23 @@ describe("followsBox", () => {
 	test("git push does not", () => expect(follows("git push", ["git push"]).ok).toBe(false));
 	test("an ask does not", () => expect(follows(PY).ok).toBe(false));
 	test("a net command does not", () => expect(follows("npm install", ["npm install"]).ok).toBe(false));
+});
+
+describe("cardedAfterBox", () => {
+	const carded = (c: string, rs: string[] = []) => {
+		const { d, prep } = run(bash(c), rules(...rs));
+		return { d, ok: cardedAfterBox(d, prep, env) };
+	};
+	test("an allowed net or publish call is carded", () => {
+		for (const [c, r] of [["npm install", "npm install"], ["curl https://x", "curl *"], ["npm publish", "npm publish"]]) {
+			const x = carded(c, [r]);
+			expect(x.d.decision).toBe("allow");
+			expect(x.ok).toBe(true);
+		}
+	});
+	test("a local allowed call is not", () => expect(carded("bun test", ["bun test"]).ok).toBe(false));
+	test("a read-only call is not", () => expect(carded("git status").ok).toBe(false));
+	test("an ask is not", () => expect(carded("npm install").ok).toBe(false));
 });
 
 describe("never boxed", () => {

@@ -17,7 +17,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { redact, TOO_LONG } from "../src/context.ts";
-import { boxable, followsBox } from "../src/box/boxable.ts";
+import { boxable, cardedAfterBox, followsBox } from "../src/box/boxable.ts";
 import { analyse, type Call, type Decision, decidePaused, DEFAULT_THRESHOLDS, GATED_TOOLS, type Prepared, prepare, stateFor, type Thresholds, verdictFromJev } from "../src/decide.ts";
 import { type Env, gitReviewKind, pathDirsOf, worktreesOf } from "../src/effects.ts";
 import type { LogEntry } from "../src/log.ts";
@@ -71,6 +71,8 @@ interface Row {
 	boxWhy?: string;
 	/** A replayed allow that "box what follows" would box, after the session's first boxable ask. */
 	follows?: true;
+	/** A replayed allow that would get a card after the box (net, remote-exec, push or publish, not read-only). */
+	carded?: true;
 }
 
 /** Fixed labels: replay.txt groups by these and never prints reason text. */
@@ -326,6 +328,7 @@ function replaySession(file: string): void {
 				}
 				// Judged after the block above, which may turn the row into "unknown".
 				if (row.replayed === "allow" && sessionBoxed && r.decision && followsBox(r.decision, r.prep, env)) row.follows = true;
+				if (row.replayed === "allow" && sessionBoxed && r.decision && cardedAfterBox(r.decision, r.prep, env)) row.carded = true;
 				if (row.replayed === "ask" && r.decision) {
 					const v = boxable(r.decision, r.prep, { env, cwd, enabled: true, needsOutside: () => false });
 					row.boxed = v.ok;
@@ -454,6 +457,7 @@ const possibleFalseAllows = rows.filter((r) => r.replayed === "unknown" && refus
 const asked = rows.filter((r) => r.replayed === "ask");
 const boxedRows = asked.filter((r) => r.boxed);
 const followRows = rows.filter((r) => r.follows && r.replayed === "allow");
+const cardedRows = rows.filter((r) => r.carded && r.replayed === "allow");
 const refusals: Record<string, number> = {};
 for (const r of asked) if (!r.boxed) refusals[r.boxWhy ?? "unclassified"] = (refusals[r.boxWhy ?? "unclassified"] ?? 0) + 1;
 const refusalText = JSON.stringify(Object.fromEntries(Object.entries(refusals).sort((a, b) => b[1] - a[1])));
@@ -484,7 +488,8 @@ const text = [
 	`possible false allows (unknown): ${possibleFalseAllows.length} calls the log denied or the user refused could not be replayed`,
 	`Jev verdicts reused from the log: ${rows.filter((r) => r.jev).length} (Jev never re-runs in replay)`,
 	"",
-	`asks: ${asked.length}, boxable: ${boxedRows.length} (${pct}%), by refusal: ${refusalText}, follow-boxed allows: ${followRows.length}`,
+	`asks: ${asked.length}, boxable: ${boxedRows.length} (${pct}%), by refusal: ${refusalText}, follow-boxed allows: ${followRows.length}, carded after box: ${cardedRows.length}`,
+	`cards: today ${asked.length} (replayed asks) -> with box ${asked.length} - ${boxedRows.length} + ${cardedRows.length} = ${asked.length - boxedRows.length + cardedRows.length}`,
 	"",
 	`fidelity: ${differing.length} of ${rows.length} replayed decisions differ from the log, by cause:`,
 	...countBy(differing, (r) => r.cause as string),
