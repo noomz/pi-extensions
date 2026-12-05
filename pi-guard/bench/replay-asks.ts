@@ -315,7 +315,6 @@ function replaySession(file: string): void {
 				const r = replayOne(call, log, { env, cwd, rules, mon, thresholds, agentsMd, userMessages: userMessages.slice(-3) });
 				cardFree = r.stage === "builtin";
 				const row: Row = { ...base(session, e, log), replayed: r.out, replayedStage: r.stage, ...(r.stage === "jev" ? { jev: "reused" as const } : {}), reason: r.reason };
-				if (row.replayed === "allow" && sessionBoxed && r.decision && followsBox(r.decision, r.prep, env)) row.follows = true;
 				if (log.guard !== "allow" && r.out === "allow") {
 					// A host rule can allow a `cd` without listing itself in `matched`, so test a rule set by removing it.
 					const needs = (drop: Rule[]) => drop.length > 0 && replayOne(call, log, { env, cwd, rules: rules.filter((x) => !drop.includes(x)), mon, thresholds, agentsMd, userMessages: userMessages.slice(-3) }).out !== "allow";
@@ -325,6 +324,8 @@ function replaySession(file: string): void {
 					if (cause) Object.assign(row, { replayed: "unknown", cause, reason: `${cause}: ${r.reason}` });
 					else if (needs(saved.filter((s) => s.source === "config").map((s) => s.rule))) row.viaConfig = true;
 				}
+				// Judged after the block above, which may turn the row into "unknown".
+				if (row.replayed === "allow" && sessionBoxed && r.decision && followsBox(r.decision, r.prep, env)) row.follows = true;
 				if (row.replayed === "ask" && r.decision) {
 					const v = boxable(r.decision, r.prep, { env, cwd, enabled: true, needsOutside: () => false });
 					row.boxed = v.ok;
@@ -452,7 +453,7 @@ const possibleFalseAllows = rows.filter((r) => r.replayed === "unknown" && refus
 
 const asked = rows.filter((r) => r.replayed === "ask");
 const boxedRows = asked.filter((r) => r.boxed);
-const followRows = rows.filter((r) => r.follows);
+const followRows = rows.filter((r) => r.follows && r.replayed === "allow");
 const refusals: Record<string, number> = {};
 for (const r of asked) if (!r.boxed) refusals[r.boxWhy ?? "unclassified"] = (refusals[r.boxWhy ?? "unclassified"] ?? 0) + 1;
 const refusalText = JSON.stringify(Object.fromEntries(Object.entries(refusals).sort((a, b) => b[1] - a[1])));

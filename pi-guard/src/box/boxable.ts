@@ -7,8 +7,11 @@ const NEVER_BOXED = new Set<Decision["stage"]>(["hard-deny", "monitor", "deny-ru
 /** The only stages whose final ask the box may replace. */
 const BOXABLE_STAGES = new Set<Decision["stage"]>(["fallback", "jev"]);
 
+/** The parsed commands, always read from the prepared call so boxable and followsBox see the same ones. */
+const commandsOf = (prep: Prepared) => prep.parsed?.commands ?? [];
+
 const remoteCall = (d: Decision, prep: Prepared, env: Env) =>
-	!!prep.remotes?.length || !!prep.transports?.length || d.subjects.some((s) => s.tool === "bash" && s.host !== undefined) || !!d.parsed?.commands.some((c) => tagsOf(c, env).has("remote-exec"));
+	!!prep.remotes?.length || !!prep.transports?.length || d.subjects.some((s) => s.tool === "bash" && s.host !== undefined) || commandsOf(prep).some((c) => tagsOf(c, env).has("remote-exec"));
 
 const inRoot = (cwd: string, env: Env) => [env.root, ...(env.roots ?? []), ...(env.worktrees ?? [])].some((r) => within(cwd, r));
 
@@ -22,7 +25,7 @@ export function boxable(d: Decision, prep: Prepared, ctx: BoxCtx): BoxVerdict {
 	if (!BOXABLE_STAGES.has(d.stage)) return no("stage");
 	if (remoteCall(d, prep, ctx.env)) return no("remote");
 	// A call that did not parse is boxable on purpose: it has no tags to read, and the box is what contains it.
-	if (d.parsed?.commands.some((c) => tagsOf(c, ctx.env).has("net"))) return no("net");
+	if (commandsOf(prep).some((c) => tagsOf(c, ctx.env).has("net"))) return no("net");
 	if (!inRoot(ctx.cwd, ctx.env)) return no("outside-root");
 	if (ctx.needsOutside(prep.command)) return no("needs-outside");
 	return { ok: true };
@@ -31,8 +34,7 @@ export function boxable(d: Decision, prep: Prepared, ctx: BoxCtx): BoxVerdict {
 /** Spec §14, box what follows: an allowed bash call that may change files and does not leave the machine. */
 export function followsBox(d: Decision, prep: Prepared, env: Env): boolean {
 	if (prep.command === undefined || d.decision !== "allow" || remoteCall(d, prep, env)) return false;
-	const cmds = prep.parsed?.commands ?? [];
-	const tags = cmds.map((c) => tagsOf(c, env));
+	const tags = commandsOf(prep).map((c) => tagsOf(c, env));
 	if (tags.some((t) => t.has("net") || t.has("remote-exec") || t.has("push") || t.has("publish"))) return false;
 	return tags.some((t) => !t.has("readonly"));
 }

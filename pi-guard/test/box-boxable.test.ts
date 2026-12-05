@@ -127,16 +127,36 @@ describe("followsBox", () => {
 
 describe("never boxed", () => {
 	const BAD = ["hard-deny", "monitor", "deny-rule", "provenance"] as const;
-	test("hard-deny, monitor, deny-rule, provenance and forced asks never box", () => {
+	const seen: Record<string, number> = { "hard-deny": 0, "deny-rule": 0, forcedAsk: 0, boxed: 0 };
+
+	test("hard-deny, deny-rule, forced asks and the other bad stages never box", () => {
 		fc.assert(
-			fc.property(command, fc.constantFrom(...BAD), (c, stage) => {
-				const { d, prep } = run(bash(c));
-				const real = boxable(d, prep, ctx());
-				if (BAD.includes(d.stage as (typeof BAD)[number]) || d.forcedAsk) expect(real.ok).toBe(false);
-				expect(boxable({ ...d, stage }, prep, ctx()).ok).toBe(false);
-				expect(boxable({ ...d, stage: "fallback", decision: "ask", forcedAsk: true }, prep, ctx()).ok).toBe(false);
+			fc.property(command, (c) => {
+				const base = run(bash(c));
+				const programs = [...new Set(base.prep.subjects.flatMap((s) => (s.tool === "bash" ? [s.cmd.program] : [])))];
+				const withRules = [[], ...programs.flatMap((p) => [[`ask ${p} *`], [`deny ${p} *`]])];
+				for (const rs of withRules) {
+					const { d, prep } = run(bash(c), rules(...rs));
+					const v = boxable(d, prep, ctx());
+					if (d.stage === "hard-deny") seen["hard-deny"]++;
+					if (d.stage === "deny-rule") seen["deny-rule"]++;
+					if (d.forcedAsk) seen.forcedAsk++;
+					if (BAD.includes(d.stage as (typeof BAD)[number]) || d.forcedAsk) expect(v.ok).toBe(false);
+					if (v.ok) {
+						seen.boxed++;
+						expect(d.decision).toBe("ask");
+						expect(["fallback", "jev"]).toContain(d.stage);
+					}
+					// Hand-set stages: the set itself holds whatever the pipeline produced.
+					for (const stage of BAD) expect(boxable({ ...d, stage }, prep, ctx()).ok).toBe(false);
+					expect(boxable({ ...d, stage: "fallback", decision: "ask", forcedAsk: true }, prep, ctx()).ok).toBe(false);
+				}
 			}),
 			{ numRuns: 200 },
 		);
+	});
+
+	test("the property exercised each bad case and some boxed ones", () => {
+		for (const k of Object.keys(seen)) expect(seen[k]).toBeGreaterThan(0);
 	});
 });
