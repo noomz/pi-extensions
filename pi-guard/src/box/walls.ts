@@ -1,0 +1,91 @@
+/**
+ * Spec §13, §14: which sandbox walls may become a wall card and a box-write grant. A wall qualifies only when it is a
+ * write or create of a code-bearing file or git control path inside a root, the policy really denies it, it is no
+ * secret or guard path, and the kernel recorded the attempt. Grants are exact paths.
+ */
+import path from "node:path";
+import { codeBearingName, gitControlPaths, gitPaths } from "../code-bearing.ts";
+import { type Env, isGuardPath, isSecretPath, physical, within } from "../effects.ts";
+import type { WallRecord } from "./state.ts";
+import type { BoxPolicy, Wall } from "./types.ts";
+
+export interface WallTarget {
+	kind: string;
+	path: string;
+	op: "write" | "create";
+}
+
+const atOrUnder = (p: string, dir: string) => p === dir || within(p, dir);
+
+/** The kind a wall answer is counted under: ".git/hooks", ".git/config", or the lowercase basename. */
+export function pathKind(p: string, root: string): string {
+	const g = gitPaths(root);
+	if (g) {
+		const [gitDir, commonDir, hooks] = g;
+		if ([hooks, physical(hooks)].some((h) => h && atOrUnder(p, h))) return ".git/hooks";
+		if ([gitDir, commonDir].flatMap((d) => [d, physical(d)]).some((d) => d && atOrUnder(p, d))) return ".git/config";
+	}
+	return path.basename(p).toLowerCase();
+}
+
+/** Every check of verifyWall except the kernel evidence. */
+export function wallTarget(w: Wall, policy: BoxPolicy, env: Env): { kind: string; path: string } | undefined {
+	if (w.kind !== "path" || (w.op !== "write" && w.op !== "create") || !path.isAbsolute(w.path)) return undefined;
+	const p = physical(w.path);
+	if (!p) return undefined;
+	const root = policy.roots.find((r) => p !== r && within(p, r));
+	if (!root) return undefined;
+	if ([w.path, p].some((x) => isSecretPath(x, env) || isGuardPath(x, env))) return undefined;
+	const control = gitControlPaths(root, env).some((g) => atOrUnder(p, g));
+	if (!control && !codeBearingName(path.relative(root, p))) return undefined;
+	if (policy.allowExact.includes(p)) return undefined;
+	const denied = policy.readOnly.some((r) => atOrUnder(p, r)) || policy.denyCreate.includes(path.basename(p).toLowerCase());
+	return denied ? { kind: pathKind(p, root), path: p } : undefined;
+}
+
+/** A grantable target, only when every check holds and the kernel recorded the attempt. */
+export function verifyWall(w: Wall, policy: BoxPolicy, env: Env): { kind: string; path: string } | undefined {
+	return w.kind === "path" && w.evidence ? wallTarget(w, policy, env) : undefined;
+}
+
+/** The record's targets when every wall verifies; undefined when any does not (network, other, text only, ...). */
+export function verifiedTargets(rec: WallRecord, env: Env): WallTarget[] | undefined {
+	if (!rec.walls.length) return undefined;
+	// A text wall on a path the kernel already recorded adds nothing.
+	const recorded = new Set(rec.walls.flatMap((w) => (w.kind === "path" && w.evidence ? [w.path] : [])));
+	const out = new Map<string, WallTarget>();
+	for (const w of rec.walls) {
+		if (w.kind === "path" && !w.evidence && recorded.has(w.path)) continue;
+		const t = verifyWall(w, rec.policy, env);
+		if (!t || w.kind !== "path" || w.op === "read") return undefined;
+		out.set(t.path, { ...t, op: w.op });
+	}
+	return out.size ? [...out.values()] : undefined;
+}
+
+/** The kinds a wall answer is counted under: "network", and the kind of each wall that would be grantable given evidence. */
+export function wallKinds(rec: WallRecord, env: Env): string[] {
+	const out = new Set<string>();
+	for (const w of rec.walls) {
+		if (w.kind === "network") out.add("network");
+		const t = wallTarget(w, rec.policy, env);
+		if (t) out.add(t.kind);
+	}
+	return [...out];
+}
+
+/** The kinds an answer on today's card counts under: "network", and only walls with kernel evidence. Output text never teaches. */
+export function answerKinds(rec: WallRecord, env: Env): string[] {
+	const out = new Set<string>();
+	for (const w of rec.walls) {
+		if (w.kind === "network") out.add("network");
+		const t = verifyWall(w, rec.policy, env);
+		if (t) out.add(t.kind);
+	}
+	return [...out];
+}
+
+/** Spec §13: after 3 allows and no denies for a kind in a project, the card's focus starts on Always. */
+export function wallFocus(h: { allows: number; denies: number }): "once" | "always" {
+	return h.allows >= 3 && h.denies === 0 ? "always" : "once";
+}

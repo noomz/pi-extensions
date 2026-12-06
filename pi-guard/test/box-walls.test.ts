@@ -1,0 +1,430 @@
+/**
+ * Task 7: wall cards, box-write grants and learning (spec §6, §13, §14). Unit tests for walls.ts and the macOS
+ * evidence parser, a darwin real run, and the extension flow with a fake backend whose overlay mode gives Linux-style
+ * evidence (applyOverlay's held list) and whose in-place mode gives only output text.
+ */
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { createSeatbeltBackend, runBash, sandboxDenials } from "../src/box/seatbelt.ts";
+import type { BoxBackend, BoxPolicy, Wall } from "../src/box/types.ts";
+import { pathKind, verifyWall, wallFocus } from "../src/box/walls.ts";
+import { CheckpointStore } from "../src/checkpoint/store.ts";
+import { KEY_SETTLE_MS } from "../src/ui.ts";
+
+const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-walls-home-")));
+const root = path.join(home, "proj");
+fs.mkdirSync(path.join(root, "src"), { recursive: true });
+fs.writeFileSync(path.join(root, "a.txt"), "a\n");
+const boxDir = path.join(home, ".pi", "agent", "pi-guard", "box");
+const configFile = path.join(home, ".pi", "agent", "pi-guard.json");
+const rulesFile = path.join(home, ".pi", "agent", "pi-guard", "rules.json");
+const homedir = spyOn(os, "homedir").mockReturnValue(home);
+afterAll(() => {
+	homedir.mockRestore();
+	fs.rmSync(home, { recursive: true, force: true });
+});
+
+const env = { root, home, cdpath: false };
+const basePolicy = (o: Partial<BoxPolicy> = {}): BoxPolicy => ({
+	home,
+	roots: [root],
+	writable: [root],
+	readOnly: [path.join(root, "package.json")],
+	denyCreate: ["makefile", "package.json"],
+	allowExact: [],
+	hidden: [],
+	hiddenPatterns: [],
+	ipcHidden: [],
+	stripEnv: [],
+	network: "none",
+	...o,
+});
+const MAKEFILE = path.join(root, "Makefile");
+
+describe("verifyWall", () => {
+	const ev = (w: Wall): Wall => (w.kind === "path" ? { ...w, evidence: "overlay" } : w);
+	test("a created Makefile with kernel evidence is grantable as makefile", () => {
+		expect(verifyWall(ev({ kind: "path", path: MAKEFILE, op: "create" }), basePolicy(), env)).toEqual({ kind: "makefile", path: MAKEFILE });
+	});
+	test("a write to a read-only package.json with evidence is grantable", () => {
+		expect(verifyWall(ev({ kind: "path", path: path.join(root, "package.json"), op: "write" }), basePolicy(), env)).toEqual({ kind: "package.json", path: path.join(root, "package.json") });
+	});
+	test("the same wall from output text alone grants nothing", () => {
+		expect(verifyWall({ kind: "path", path: MAKEFILE, op: "create" }, basePolicy(), env)).toBeUndefined();
+	});
+	test("reads, network, other, outside the root, secrets, guard paths and plain files never verify", () => {
+		const cases: Wall[] = [
+			{ kind: "path", path: MAKEFILE, op: "read" },
+			{ kind: "network" },
+			{ kind: "other", text: "x" },
+			{ kind: "path", path: path.join(home, ".zshrc"), op: "write" },
+			{ kind: "path", path: path.join(root, ".env"), op: "write" },
+			{ kind: "path", path: path.join(root, "src/a.ts"), op: "write" },
+			{ kind: "path", path: path.join(root, ".pi/pi-guard.json"), op: "write" },
+		];
+		const policy = basePolicy({ readOnly: [path.join(root, "package.json"), path.join(root, "src/a.ts"), path.join(root, ".env"), path.join(root, ".pi")], denyCreate: ["makefile", ".zshrc", ".env", "pi-guard.json"] });
+		for (const w of cases) expect([w, verifyWall(ev(w), policy, env)]).toEqual([w, undefined]);
+	});
+	test("a code-bearing path the policy does not deny is not a wall", () => {
+		expect(verifyWall(ev({ kind: "path", path: MAKEFILE, op: "create" }), basePolicy({ denyCreate: [] }), env)).toBeUndefined();
+	});
+	test("a git control path under a read-only hooks dir verifies as .git/hooks", () => {
+		const repo = fs.mkdtempSync(path.join(home, "repo-"));
+		fs.mkdirSync(path.join(repo, ".git/hooks"), { recursive: true });
+		spawnSync("git", ["init", "-q", repo]);
+		const hooks = path.join(repo, ".git/hooks");
+		const pol = basePolicy({ roots: [repo], writable: [repo], readOnly: [hooks, path.join(repo, ".git/config")] });
+		const e = { root: repo, home, cdpath: false };
+		expect(verifyWall(ev({ kind: "path", path: path.join(hooks, "pre-commit"), op: "create" }), pol, e)).toEqual({ kind: ".git/hooks", path: path.join(hooks, "pre-commit") });
+		expect(verifyWall(ev({ kind: "path", path: path.join(repo, ".git/config"), op: "write" }), pol, e)).toEqual({ kind: ".git/config", path: path.join(repo, ".git/config") });
+		expect(pathKind(path.join(repo, "GNUmakefile"), repo)).toBe("gnumakefile");
+	});
+});
+
+describe("wallFocus", () => {
+	test("always only after 3 allows and no denies", () => {
+		expect(wallFocus({ allows: 0, denies: 0 })).toBe("once");
+		expect(wallFocus({ allows: 2, denies: 0 })).toBe("once");
+		expect(wallFocus({ allows: 3, denies: 0 })).toBe("always");
+		expect(wallFocus({ allows: 5, denies: 1 })).toBe("once");
+	});
+});
+
+/** A record captured from `log stream --style ndjson --predicate 'sender == "Sandbox"'` on macOS 27.2.1, plus a second process. */
+const SAMPLE = [
+	'{"messageType":"Error","eventType":"logEvent","processImagePath":"\\/kernel","senderImagePath":"\\/System\\/Library\\/Extensions\\/Sandbox.kext\\/Contents\\/MacOS\\/Sandbox","timestamp":"2026-12-06 15:57:05.423333+0700","eventMessage":"Sandbox: touch(51354) deny(1) file-write-create \\/private\\/tmp\\/claude-501\\/sbx\\/ro\\/st55","processID":0}',
+	'{"messageType":"Error","eventType":"logEvent","eventMessage":"Sandbox: bash(51353) deny(1) file-write-data \\/Users\\/x\\/proj\\/My Makefile","processID":0}',
+	'{"messageType":"Error","eventType":"logEvent","eventMessage":"Sandbox: logd_helper(53515) deny(1) file-read-data \\/Applications\\/X.app","processID":0}',
+	"not json",
+	'{"count":3,"finished":1}',
+].join("\n");
+
+describe("sandboxDenials (macOS sandbox log)", () => {
+	test("parses process, pid, operation and path from recorded ndjson", () => {
+		expect(sandboxDenials(SAMPLE)).toEqual([
+			{ process: "touch", pid: 51354, op: "file-write-create", path: "/private/tmp/claude-501/sbx/ro/st55" },
+			{ process: "bash", pid: 51353, op: "file-write-data", path: "/Users/x/proj/My Makefile" },
+			{ process: "logd_helper", pid: 53515, op: "file-read-data", path: "/Applications/X.app" },
+		]);
+	});
+	test("evidence keeps only write denials by the wrapper's pid on a candidate path", async () => {
+		const b = createSeatbeltBackend({ profileDir: path.join(home, "sb-unit"), queryLog: async () => SAMPLE });
+		const pidFile = path.join(home, "sb-unit.pid");
+		fs.writeFileSync(pidFile, "51353\n");
+		expect(await b.evidence?.({ command: "", cleanup() {}, mode: "in-place", pidFile }, ["/Users/x/proj/My Makefile", "/private/tmp/claude-501/sbx/ro/st55"])).toEqual(["/Users/x/proj/My Makefile"]);
+		fs.writeFileSync(pidFile, "51354\n");
+		expect(await b.evidence?.({ command: "", cleanup() {}, mode: "in-place", pidFile }, ["/private/tmp/claude-501/sbx/ro/st55"])).toEqual(["/private/tmp/claude-501/sbx/ro/st55"]);
+	});
+	test("an unavailable or slow log query, or no pid file, gives no evidence", async () => {
+		const pidFile = path.join(home, "sb-unit2.pid");
+		fs.writeFileSync(pidFile, "51353\n");
+		const w = { command: "", cleanup() {}, mode: "in-place" as const, pidFile };
+		const none = createSeatbeltBackend({ profileDir: path.join(home, "sb-unit"), queryLog: async () => undefined });
+		expect(await none.evidence?.(w, ["/Users/x/proj/My Makefile"])).toEqual([]);
+		const ok = createSeatbeltBackend({ profileDir: path.join(home, "sb-unit"), queryLog: async () => SAMPLE });
+		expect(await ok.evidence?.({ ...w, pidFile: path.join(home, "missing.pid") }, ["/Users/x/proj/My Makefile"])).toEqual([]);
+	});
+});
+
+describe.if(process.platform === "darwin" && fs.existsSync("/usr/bin/sandbox-exec"))("darwin real run", () => {
+	test("the wrapper records its pid outside the box, and on this macOS the sandbox log keeps no denial record, so a real denied write fails closed", async () => {
+		const proj = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-walls-real-")));
+		const b = createSeatbeltBackend({ profileDir: path.join(home, "sb-real") });
+		const pol = basePolicy({ roots: [proj], writable: [proj], readOnly: [], denyCreate: ["makefile"] });
+		const w = b.wrap("echo inside=$$; echo all: > Makefile", proj, pol, { shell: "/bin/bash", runId: "real1" });
+		try {
+			const r = await runBash(w.command, proj, 10_000);
+			expect(r.out).toContain("Operation not permitted");
+			expect(fs.existsSync(path.join(proj, "Makefile"))).toBe(false);
+			const inside = Number(/inside=(\d+)/.exec(r.out)?.[1]);
+			expect(Number(fs.readFileSync(w.pidFile as string, "utf8"))).toBe(inside);
+			const started = Date.now();
+			const found = await b.evidence?.(w, [path.join(proj, "Makefile")]);
+			expect(Date.now() - started).toBeLessThan(4000);
+			// Probed on macOS 27.2.1: the denial reaches `log stream` but `log show` never returns it, so no evidence.
+			expect(found).toEqual([]);
+			const wall: Wall = { kind: "path", path: path.join(proj, "Makefile"), op: "create" };
+			expect(verifyWall(found?.length ? { ...wall, evidence: "sandbox-log" } : wall, pol, { root: proj, home, cdpath: false })).toBeUndefined();
+		} finally {
+			w.cleanup();
+			fs.rmSync(proj, { recursive: true, force: true });
+		}
+	}, 20_000);
+});
+
+// ---------------------------------------------------------------------------
+// The extension flow
+// ---------------------------------------------------------------------------
+
+let overlay = false;
+const uppers: string[] = [];
+const policies: BoxPolicy[] = [];
+const fake: BoxBackend = {
+	name: "fake",
+	available: () => true,
+	wrap(command, _cwd, policy, o) {
+		policies.push(policy);
+		fs.mkdirSync(boxDir, { recursive: true });
+		const file = path.join(boxDir, `${o.runId}.sb`);
+		fs.writeFileSync(file, "");
+		const quoted = `FAKEBOX '${command.replace(/'/g, "'\\''")}'`;
+		if (!overlay) return { command: quoted, cleanup: () => fs.rmSync(file, { force: true }), mode: "in-place" };
+		const runs = policy.roots.map((r) => ({ root: r, upper: fs.mkdtempSync(path.join(os.tmpdir(), "fake-upper-")), work: fs.mkdtempSync(path.join(os.tmpdir(), "fake-work-")) }));
+		uppers.push(...runs.map((r) => r.upper));
+		return { command: quoted, cleanup: () => fs.rmSync(file, { force: true }), mode: "overlay", overlay: runs };
+	},
+	walls(output) {
+		const out: Wall[] = [];
+		for (const m of output.matchAll(/^.*?: (\S+): Operation not permitted$/gm)) out.push({ kind: "path", path: m[1], op: "write" });
+		if (output.includes("Could not resolve host")) out.push({ kind: "network" });
+		return out;
+	},
+	selfTest: async () => ({ ok: true, detail: "fake walls hold" }),
+};
+const store = new CheckpointStore(path.join(home, ".pi", "agent", "pi-guard", "checkpoints"), { home });
+
+type Handler = (event: unknown, ctx: unknown) => Promise<unknown>;
+const handlers = new Map<string, Handler>();
+const entries: { type: "custom"; customType: string; data: unknown }[] = [];
+let clock = 0;
+const held = new Set<() => void>();
+const defer = (fn: () => void) => {
+	const run = () => {
+		held.delete(run);
+		fn();
+	};
+	held.add(run);
+	return () => void held.delete(run);
+};
+const pi = {
+	on: (name: string, h: Handler) => void handlers.set(name, h),
+	registerCommand: () => {},
+	registerToolRenderer: () => {},
+	exec: async () => ({ code: 1, stdout: "", stderr: "" }),
+	appendEntry: (customType: string, data: unknown) => void entries.push({ type: "custom", customType, data }),
+};
+const theme = { fg: (_c: string, s: string) => s, bold: (s: string) => s, bg: (_c: string, s: string) => s, inverse: (s: string) => s };
+
+interface Comp {
+	render(w: number): string[];
+	handleInput(d: string): void;
+}
+function mkCtx(o: { keys?: string[]; classify?: (...a: unknown[]) => Promise<unknown> } = {}) {
+	const rendered: string[][] = [];
+	const notes: { m: string; level?: string }[] = [];
+	return {
+		rendered,
+		notes,
+		cwd: root,
+		hasUI: true,
+		mode: "tui",
+		isProjectTrusted: () => true,
+		sessionManager: { getBranch: () => entries },
+		modelRegistry: { findOfType: () => (o.classify ? {} : undefined), classify: o.classify },
+		signal: undefined,
+		ui: {
+			theme,
+			notify: (m: string, level?: string) => void notes.push({ m, level }),
+			setStatus: () => {},
+			input: async () => undefined,
+			select: async () => undefined,
+			confirm: async () => false,
+			custom: (factory: (tui: unknown, theme: unknown, kb: unknown, done: (r: unknown) => void) => Comp) =>
+				new Promise((resolve) => {
+					const comp = factory({ requestRender: () => {} }, theme, {}, resolve);
+					rendered.push(comp.render(80));
+					clock += 1000;
+					for (const k of o.keys ?? ["n"]) {
+						comp.handleInput(k);
+						clock += KEY_SETTLE_MS;
+						for (const run of [...held]) run();
+					}
+				}),
+		},
+	};
+}
+
+const PY = "python3 - <<'PY'\nopen('a.txt','w').write('b')\nPY";
+type Input = { command: string };
+const call = (command: string, id: string) => ({ toolName: "bash", toolCallId: id, input: { command } as Input });
+const result = (c: { toolCallId: string; input: Input }, text = "") => ({
+	toolName: "bash",
+	toolCallId: c.toolCallId,
+	input: c.input,
+	content: [{ type: "text", text }],
+	structuredContent: { output: text, exit_code: 0 },
+	isError: false,
+});
+type Blocked = { block?: boolean; reason?: string } | undefined;
+const toolCall = (c: ReturnType<typeof call>, ctx = mkCtx()) => handlers.get("tool_call")?.(c, ctx) as Promise<Blocked>;
+const toolResult = (r: ReturnType<typeof result>, ctx = mkCtx()) => handlers.get("tool_result")?.(r, ctx) as Promise<{ content?: { text: string }[] } | undefined>;
+
+async function start(box?: unknown) {
+	entries.length = 0;
+	fs.mkdirSync(path.dirname(rulesFile), { recursive: true });
+	fs.writeFileSync(configFile, JSON.stringify({ sandbox: "on", rules: ["bun test"] }));
+	fs.writeFileSync(rulesFile, JSON.stringify(box ? { version: 1, rules: [], box } : { version: 1, rules: [] }));
+	await handlers.get("session_start")?.({}, mkCtx());
+}
+const saved = () => JSON.parse(fs.readFileSync(rulesFile, "utf8")) as { rules: unknown[]; box?: { grants: { root: string; path: string }[]; answers: { root: string; kind: string; allows: number; denies: number }[] } };
+const text = (lines: string[] | undefined) => (lines ?? []).join("\n");
+/** The card wraps at 80 columns: compare without whitespace. */
+const flat = (s: string) => s.replace(/\s+/g, "");
+
+/** A boxed run (overlay) that creates a Makefile: applyOverlay holds it, the kernel-evidence wall. */
+async function hitMakefileWall(cmd: string, id: string) {
+	overlay = true;
+	try {
+		const c = call(cmd, id);
+		expect(await toolCall(c)).toBeUndefined();
+		expect(c.input.command).toStartWith("FAKEBOX ");
+		fs.writeFileSync(path.join(uppers.at(-1) as string, "Makefile"), "all:\n");
+		const r = await toolResult(result(c));
+		expect(r?.content?.at(-1)?.text).toContain(`pi-guard sandbox blocked: create ${MAKEFILE}`);
+		expect(fs.existsSync(MAKEFILE)).toBe(false);
+	} finally {
+		overlay = false;
+	}
+}
+
+beforeAll(async () => {
+	const mod = await import("../extensions/guard.ts");
+	mod.createGuard(pi as never, { home, now: () => clock, defer, box: fake, checkpoints: store });
+});
+
+describe("wall cards", () => {
+	test("a path wall followed by a re-run shows the wall card with the checkpoint line", async () => {
+		await start();
+		const cmd = `${PY}\n# w1`;
+		await hitMakefileWall(cmd, "w1a");
+		const rec = entries.map((e) => e.data as { type?: string; toolCallId?: string; box?: { checkpoints: string[] } }).find((d) => d.toolCallId === "w1a" && d.box);
+		const ctx = mkCtx({ keys: ["n"] });
+		await toolCall(call(cmd, "w1b"), ctx);
+		expect(ctx.rendered.length).toBe(1);
+		const card = text(ctx.rendered[0]);
+		expect(flat(card)).toContain(flat(`The sandboxed run tried to create ${MAKEFILE}`));
+		const id = rec?.box?.checkpoints[0] ?? "";
+		expect(id.length).toBeGreaterThan(8);
+		expect(flat(card)).toContain(flat(`checkpoint ${id.slice(0, 8)} was taken before the sandboxed attempt; /guard rollback undoes it`));
+		expect(card).toContain("Allow in the box once");
+		expect(card).toContain("Always in this project");
+		expect(card).toContain("Deny");
+	});
+
+	test("Once re-boxes with the path in allowExact, and nothing is saved", async () => {
+		await start();
+		const cmd = `${PY}\n# once`;
+		await hitMakefileWall(cmd, "o1");
+		const ctx = mkCtx({ keys: ["y"] });
+		const again = call(cmd, "o2");
+		const n = policies.length;
+		expect(await toolCall(again, ctx)).toBeUndefined();
+		expect(again.input.command).toStartWith("FAKEBOX ");
+		expect(policies.length).toBe(n + 1);
+		expect(policies.at(-1)?.allowExact).toEqual([MAKEFILE]);
+		expect(saved().box?.grants ?? []).toEqual([]);
+		expect(saved().box?.answers).toEqual([{ root, kind: "makefile", allows: 1, denies: 0 }]);
+		const log = entries.map((e) => e.data as Record<string, unknown>).find((d) => d.toolCallId === "o2" && d.v === 1);
+		expect(log?.user).toBe("box-once");
+		await toolResult(result(again));
+		// The next boxed run of another command has no grant.
+		await toolCall(call(`${PY}\n# other`, "o3"));
+		expect(policies.at(-1)?.allowExact).toEqual([]);
+	});
+
+	test("Always saves the grant, and the next boxed run has it", async () => {
+		await start();
+		const cmd = `${PY}\n# always`;
+		await hitMakefileWall(cmd, "a1");
+		const again = call(cmd, "a2");
+		expect(await toolCall(again, mkCtx({ keys: ["a"] }))).toBeUndefined();
+		expect(again.input.command).toStartWith("FAKEBOX ");
+		expect(policies.at(-1)?.allowExact).toEqual([MAKEFILE]);
+		expect(saved().box?.grants).toEqual([{ root, path: MAKEFILE }]);
+		await toolResult(result(again));
+		await toolCall(call(`${PY}\n# later`, "a3"));
+		expect(policies.at(-1)?.allowExact).toEqual([MAKEFILE]);
+		// A new session reads the grant from the global rules file.
+		await handlers.get("session_start")?.({}, mkCtx());
+		await toolCall(call(`${PY}\n# next session`, "a4"));
+		expect(policies.at(-1)?.allowExact).toEqual([MAKEFILE]);
+	});
+
+	test("Deny blocks", async () => {
+		await start();
+		const cmd = `${PY}\n# deny`;
+		await hitMakefileWall(cmd, "d1");
+		const again = call(cmd, "d2");
+		const n = policies.length;
+		const r = await toolCall(again, mkCtx({ keys: ["n"] }));
+		expect(r?.block).toBe(true);
+		expect(again.input.command).toBe(cmd);
+		expect(policies.length).toBe(n);
+		expect(saved().box?.answers).toEqual([{ root, kind: "makefile", allows: 0, denies: 1 }]);
+	});
+
+	test("three once-allows for makefile put the focus on Always; one deny keeps Allow once", async () => {
+		await start({ grants: [], answers: [{ root, kind: "makefile", allows: 3, denies: 0 }] });
+		await hitMakefileWall(`${PY}\n# f1`, "f1");
+		const ctx = mkCtx({ keys: ["n"] });
+		await toolCall(call(`${PY}\n# f1`, "f1b"), ctx);
+		expect(text(ctx.rendered[0])).toContain("⏎ a  Always in this project");
+		await start({ grants: [], answers: [{ root, kind: "makefile", allows: 3, denies: 1 }] });
+		await hitMakefileWall(`${PY}\n# f2`, "f2");
+		const ctx2 = mkCtx({ keys: ["n"] });
+		await toolCall(call(`${PY}\n# f2`, "f2b"), ctx2);
+		expect(text(ctx2.rendered[0])).toContain("⏎ y  Allow in the box once");
+	});
+
+	test("Jev's state names the wall history for the call's kinds", async () => {
+		await start({ grants: [], answers: [{ root, kind: "makefile", allows: 2, denies: 1 }] });
+		await hitMakefileWall(`${PY}\n# jev`, "j1");
+		let facts: unknown;
+		const classify = async (_m: unknown, req: { state: { session_facts?: unknown } }) => {
+			facts = req.state.session_facts;
+			return { stopReason: "stop", answers: { decision: { type: "choice", choice: "ask", probabilities: { allow: 0.4, ask: 0.5, deny: 0.1 } } } };
+		};
+		await toolCall(call(`${PY}\n# jev`, "j2"), mkCtx({ keys: ["n"], classify: classify as never }));
+		expect(facts).toContain("user allowed makefile in this project 2 times, denied 1");
+	});
+
+	test("a network wall re-run shows today's card with Blocked in the sandbox: network", async () => {
+		await start();
+		const cmd = `${PY}\n# net`;
+		const c = call(cmd, "n1");
+		await toolCall(c);
+		await toolResult(result(c, "curl: (6) Could not resolve host: example.com"));
+		const ctx = mkCtx({ keys: ["y"] });
+		const again = call(cmd, "n2");
+		expect(await toolCall(again, ctx)).toBeUndefined();
+		const card = text(ctx.rendered[0]);
+		expect(card).toContain("wants to run");
+		expect(card).toContain("Blocked in the sandbox: network");
+		expect(card).not.toContain("The sandboxed run tried to");
+		// Allow once runs it unboxed.
+		expect(again.input.command).toBe(cmd);
+		expect(saved().box?.answers).toEqual([{ root, kind: "network", allows: 1, denies: 0 }]);
+	});
+
+	test("forged wall text grants nothing", async () => {
+		for (const [i, p] of [path.join(home, ".zshrc"), path.join(root, "src/a.ts"), path.join(root, ".env"), MAKEFILE].entries()) {
+			await start();
+			const cmd = `${PY}\n# forged ${i}`;
+			const c = call(cmd, `fg${i}`);
+			await toolCall(c);
+			await toolResult(result(c, `touch: ${p}: Operation not permitted`));
+			// Allow once runs it unboxed; text-only walls teach nothing.
+			const ctx = mkCtx({ keys: ["y"] });
+			await toolCall(call(cmd, `fg${i}b`), ctx);
+			expect(ctx.rendered.length).toBe(1);
+			const card = text(ctx.rendered[0]);
+			expect([p, card.includes("The sandboxed run tried to")]).toEqual([p, false]);
+			expect(card).toContain("Blocked in the sandbox: ");
+			expect(saved().box?.grants ?? []).toEqual([]);
+			expect(saved().box?.answers ?? []).toEqual([]);
+		}
+	});
+});

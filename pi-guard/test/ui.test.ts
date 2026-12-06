@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { StdinBuffer, visibleWidth } from "@earendil-works/pi-tui";
 import { ansiTheme as t, askSample, env, mainSample, rmSample, rulesSample, sshSample, taintSample, transcriptSample } from "../bench/ui-samples.ts";
 import { parseRule, type Rule } from "../src/rules.ts";
-import { AskState, askScreen, KEY_GUARD_MS, KEY_SETTLE_MS, KeyGuard, OffState, offScreen, PASTE_GUARD_MS, keyName, renderAsk, renderRules, renderTranscript, statusText, withTag } from "../src/ui.ts";
+import { AskState, askScreen, buildWallModel, KEY_GUARD_MS, KEY_SETTLE_MS, KeyGuard, OffState, offScreen, PASTE_GUARD_MS, keyName, renderAsk, renderRules, renderTranscript, statusText, WallState, wallScreen, withTag } from "../src/ui.ts";
 
 const strip = (lines: string[]) => lines.map((l) => l.replace(/\x1b\[[0-9;]*m/g, ""));
 
@@ -727,5 +727,31 @@ describe("a command that may run in two dirs", () => {
 		const m = strip(renderAsk(s.model, s.state, 120, t)).join("\n");
 		expect(m).toContain("needs OK: rm y · in ~/proj or /tmp/x ·");
 		expect(m.match(/rm y/g)?.length).toBe(2);
+	});
+});
+
+describe("wall card", () => {
+	const model = buildWallModel({
+		command: "python3 gen.py",
+		targets: [{ kind: "makefile", path: "/home/dev/proj/Makefile", op: "create" }],
+		checkpointId: "3f9c2a7be81d4c00",
+		history: [{ kind: "makefile", allows: 1, denies: 0 }],
+		env,
+	});
+	test("renders at 80 columns", () => {
+		const lines = wallScreen(model, new WallState(model.focus), 80, t).lines;
+		for (const l of lines) expect(visibleWidth(l)).toBeLessThanOrEqual(80);
+		expect(strip(lines)).toMatchSnapshot();
+	});
+	test("keys: y once, a always, n and esc deny; focus follows wallFocus", () => {
+		expect(new WallState("once").handle("y")).toBe("once");
+		expect(new WallState("once").handle("a")).toBe("always");
+		expect(new WallState("once").handle("n")).toBe("deny");
+		expect(new WallState("once").handle("escape")).toBe("deny");
+		expect(new WallState("once").handle("enter")).toBe("once");
+		expect(new WallState("always").handle("enter")).toBe("always");
+		const s = new WallState("once");
+		expect(s.handle("right")).toBeUndefined();
+		expect(s.handle("enter")).toBe("always");
 	});
 });

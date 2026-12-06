@@ -40,7 +40,11 @@ export interface BoxPolicy {
 }
 
 /** A wall a boxed run may have hit, read from its output. Candidates only: a grant needs verification first (spec §14). */
-export type Wall = { kind: "network" } | { kind: "path"; path: string; op: "write" | "create" | "read" } | { kind: "other"; text: string };
+export type Wall =
+	| { kind: "network" }
+	/** evidence: the kernel's own record of the attempt (applyOverlay's held list, or the macOS sandbox log). Output text never sets it. */
+	| { kind: "path"; path: string; op: "write" | "create" | "read"; evidence?: "overlay" | "sandbox-log" }
+	| { kind: "other"; text: string };
 
 export interface Wrapped {
 	/** The shell string to run in place of the original command. */
@@ -49,6 +53,8 @@ export interface Wrapped {
 	cleanup(): void;
 	mode: "in-place" | "overlay";
 	overlay?: { root: string; upper: string; work: string }[];
+	/** Where the wrapper wrote its pid, outside the box, before it exec'd the sandbox (macOS: the sandbox log names that pid). */
+	pidFile?: string;
 }
 
 export interface WrapOptions {
@@ -67,6 +73,8 @@ export interface BoxBackend {
 	/** Candidates only; Task 7 verifies before any grant. Relative paths are as printed, relative to the run's cwd. */
 	walls(output: string, policy: BoxPolicy): Wall[];
 	selfTest(policy: BoxPolicy, probeDir: string): Promise<{ ok: boolean; detail: string }>;
+	/** The paths among candidates the kernel's own record shows the run was denied writing. Fails closed: empty when unsure. */
+	evidence?(w: Wrapped, candidates: string[]): Promise<string[]>;
 }
 
 export type BoxVerdict = { ok: true } | { ok: false; why: BoxRefusal };

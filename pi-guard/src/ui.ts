@@ -13,6 +13,7 @@ import { remoteScript, REMOTE_ENV } from "./remote.ts";
 import { commandGroups, DYN, type SimpleCommand } from "./parse.ts";
 import { conflicts, describeHuman, type Effect, matches, type Rule, ruleLabel, type Subject, whereLabel } from "./rules.ts";
 import type { SavedRule, Scope } from "./store.ts";
+import { wallFocus, type WallTarget } from "./box/walls.ts";
 
 export type Color = "accent" | "warning" | "error" | "success" | "dim" | "muted" | "text";
 export interface ThemeLike {
@@ -254,6 +255,8 @@ export interface AskInput {
 	/** On a tainted card: the one host this call sends data to, offered for the rest of the session. */
 	egressHost?: string;
 	pushDiff?: PushDiff;
+	/** Spec §6: why the sandbox could not run it, on a re-run after a wall. */
+	wallNote?: string[];
 }
 
 export interface Part {
@@ -295,6 +298,7 @@ export interface AskModel {
 	egressHost?: string;
 	diffSummary?: string;
 	diffLines: string[];
+	wallNote?: string[];
 }
 
 const PKG = new Set(["npm", "pnpm", "yarn", "bun"]);
@@ -516,6 +520,7 @@ export function buildAskModel(i: AskInput): AskModel {
 		egressHost: tainted ? i.egressHost : undefined,
 		diffSummary,
 		diffLines: i.pushDiff?.lines ?? [],
+		...(i.wallNote?.length ? { wallNote: i.wallNote.map(printable) } : {}),
 	};
 }
 
@@ -725,6 +730,7 @@ export function renderMain(m: AskModel, st: AskState, width: number, t: ThemeLik
 	if (!m.tainted) out.push(...wrap(t.fg("muted", m.effects), width, "  "));
 	out.push("");
 	out.push(...wrap(t.fg("text", m.reason), width));
+	for (const l of m.wallNote ?? []) out.push(...wrap(t.fg("warning", l), width));
 	if (m.diffSummary) out.push(...wrap(t.fg("muted", m.diffSummary), width));
 	if (m.tainted && st.showDiff) {
 		out.push(...(m.diffLines.length ? m.diffLines.slice(0, 20) : ["(no diff available)"]).map((l) => truncateToWidth(t.fg("dim", `  ${l}`), width)));
@@ -896,6 +902,92 @@ export function offScreen(st: OffState, width: number, t: ThemeLike): Screen {
 	packHints(out, regions, focusHints(t, [...OFF_BUTTONS], st.focus, st.hover), width, " ");
 	out.push(rule(width, t, "warning"));
 	return { lines: out, regions };
+}
+
+// ---------------------------------------------------------------------------
+// Wall card (spec §13): a boxed run hit a wall on a code-bearing or git control path
+// ---------------------------------------------------------------------------
+
+export type WallChoice = "once" | "always" | "deny";
+
+export interface WallInput {
+	command: string;
+	targets: WallTarget[];
+	checkpointId?: string;
+	/** The user's earlier answers in this project, per kind. */
+	history: { kind: string; allows: number; denies: number }[];
+	env: Env;
+}
+
+export interface WallModel {
+	title: string;
+	command: string;
+	others: string[];
+	checkpointLine?: string;
+	historyLines: string[];
+	focus: "once" | "always";
+}
+
+export function buildWallModel(i: WallInput): WallModel {
+	const [first, ...rest] = i.targets;
+	const seen = (kind: string) => i.history.find((h) => h.kind === kind) ?? { allows: 0, denies: 0 };
+	return {
+		title: printable(`The sandboxed run tried to ${first.op} ${first.path}`),
+		command: printable(i.command),
+		others: rest.map((r) => printable(`also ${r.op} ${r.path}`)),
+		checkpointLine: i.checkpointId ? `checkpoint ${i.checkpointId.slice(0, 8)} was taken before the sandboxed attempt; /guard rollback undoes it` : undefined,
+		historyLines: i.history.filter((h) => h.allows || h.denies).map((h) => printable(`You allowed ${h.kind} in this project ${h.allows} times, denied ${h.denies}.`)),
+		focus: i.targets.every((r) => wallFocus(seen(r.kind)) === "always") ? "always" : "once",
+	};
+}
+
+const WALL_BUTTONS = [
+	{ id: "y", label: "Allow in the box once", color: "accent" },
+	{ id: "a", label: "Always in this project", color: "accent" },
+	{ id: "n", cap: "n/esc", label: "Deny", color: "accent" },
+] as const;
+
+/** The wall card: Enter presses the focused button; focus starts where wallFocus put it. */
+export class WallState {
+	hover?: string;
+	focus: number;
+	constructor(focus: "once" | "always" = "once") {
+		this.focus = focus === "always" ? 1 : 0;
+	}
+	reads(k: string): boolean {
+		return k === "y" || k === "a" || k === "n" || k === "escape" || k === "enter" || FOCUS_KEYS.has(k);
+	}
+	handle(k: string): WallChoice | undefined {
+		if (FOCUS_KEYS.has(k)) {
+			this.focus = moveFocus(this.focus, k, WALL_BUTTONS.length);
+			return undefined;
+		}
+		if (k === "enter") return this.handle(WALL_BUTTONS[this.focus].id);
+		if (k === "y") return "once";
+		if (k === "a") return "always";
+		if (k === "n" || k === "escape") return "deny";
+		return undefined;
+	}
+	click(id: string): WallChoice | undefined {
+		return this.handle(id);
+	}
+}
+
+export function wallScreen(m: WallModel, st: WallState, width: number, t: ThemeLike): Screen {
+	const regions: Region[] = [];
+	const out = [rule(width, t, "warning")];
+	out.push(...wrap(`${t.bold(t.fg("warning", "◆ pi-guard"))}  ${t.fg("text", m.title)}`, width));
+	out.push("");
+	out.push(...wrap(`${t.fg("accent", "$")} ${t.bold(t.fg("text", m.command))}`, width));
+	for (const o of m.others) out.push(...wrap(t.fg("text", o), width, "  "));
+	out.push("");
+	out.push(...wrap(t.fg("text", "Allow in the box reruns the same command in the sandbox with only that path writable. Always saves it for this project."), width));
+	if (m.checkpointLine) out.push(...wrap(t.fg("muted", m.checkpointLine), width));
+	for (const h of m.historyLines) out.push(...wrap(t.fg("dim", h), width));
+	out.push("");
+	packHints(out, regions, focusHints(t, [...WALL_BUTTONS], st.focus, st.hover), width, " ");
+	out.push(rule(width, t, "warning"));
+	return { lines: out.map((l) => truncateToWidth(l, width)), regions };
 }
 
 export interface Counters {

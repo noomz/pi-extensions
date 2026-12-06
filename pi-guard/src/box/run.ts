@@ -15,6 +15,7 @@ import { applyOverlay } from "./overlay.ts";
 import { buildPolicy, forgetSecretScan, resetSecretScans } from "./policy.ts";
 import { type BoxedRun, type BoxState, goFile, STOPPED_EXIT, WAIT_S, waitedMarker, waitPrelude, writeGo } from "./state.ts";
 import type { BoxBackend, Wall } from "./types.ts";
+import { wallTarget } from "./walls.ts";
 
 export interface BoxDeps {
 	backend: BoxBackend | undefined;
@@ -40,6 +41,13 @@ export function planBox(d: Decision, prep: Prepared, state: BoxState, env: Env, 
 	if (cardedAfterBox(d, prep, env)) return { kind: "card", why: "it may run project code that an earlier sandboxed run changed" };
 	if (followsBox(d, prep, env)) return { kind: "box", follows: true };
 	return undefined;
+}
+
+/** Spec §13: a call that hit a wall may run in the box again (wall card) when it would be boxed but for the wall. */
+export function reboxable(d: Decision, prep: Prepared, state: BoxState, env: Env, cwd: string): boolean {
+	if (prep.command === undefined) return false;
+	if (d.decision === "ask") return boxable(d, prep, { env, cwd, enabled: state.enabled, needsOutside: () => false }).ok;
+	return d.decision === "allow" && state.enabled && state.tainted && !cardedAfterBox(d, prep, env) && followsBox(d, prep, env);
 }
 
 type Fail = { ok: false; why: string };
@@ -77,13 +85,13 @@ const runIdOf = (toolCallId: string) => `${toolCallId.replace(/[^\w.-]/g, "_").s
  */
 export async function startBox(
 	deps: BoxDeps,
-	a: { d: Decision; command: string; cwd: string; env: Env; toolCallId: string; follows: boolean },
+	a: { d: Decision; command: string; cwd: string; env: Env; toolCallId: string; follows: boolean; allowExact?: string[] },
 ): Promise<{ ok: true; run: BoxedRun } | Fail> {
 	const { backend, state } = deps;
 	if (!backend) return fail("no sandbox on this system");
 	if (!state.enabled) return fail("the sandbox is off for this session");
 	if (!(await state.ready)) return fail("the sandbox self-test failed");
-	const policy = buildPolicy(a.env, { caches: jevPassed(a.d), allowExact: [], processEnv: process.env });
+	const policy = buildPolicy(a.env, { caches: jevPassed(a.d), allowExact: [...new Set(a.allowExact ?? [])], processEnv: process.env });
 	const before = new Set([...state.inflight].filter((id) => id !== a.toolCallId));
 	let snap: Snap | undefined;
 	if (before.size === 0) {
@@ -105,6 +113,7 @@ export async function startBox(
 		root: policy.roots[0] ?? a.env.root,
 		checkpoints: snap?.ok ? snap.checkpoints : [],
 		policy,
+		env: a.env,
 		wrappedRun,
 		follows: a.follows,
 		runId,
@@ -183,7 +192,8 @@ export async function finishBox(
 						if (!id) throw new Error("no baseline checkpoint");
 						return applyOverlay(ov, run.policy, await deps.store.filesAt(ov.root, id));
 					});
-					held.push(...r.held);
+					// applyOverlay found these in the upper dir: the kernel's own record of the writes.
+					held.push(...r.held.map((w): Wall => (w.kind === "path" ? { ...w, evidence: "overlay" } : w)));
 					conflicts.push(...r.conflicts);
 					for (const p of r.applied) forgetSecretScan(p);
 				} catch (e) {
@@ -192,6 +202,10 @@ export async function finishBox(
 			}
 		} else resetSecretScans();
 		const seen = (backend?.walls(output, run.policy) ?? []).map((w) => (w.kind === "path" && !path.isAbsolute(w.path) ? { ...w, path: path.resolve(run.cwd, w.path) } : w));
+		// Spec §14: a wall read from output text may become a wall card only when the sandbox log recorded it (macOS).
+		const candidates = run.wrappedRun.mode === "in-place" && backend?.evidence ? seen.flatMap((w) => (w.kind === "path" && wallTarget(w, run.policy, run.env) ? [w.path] : [])) : [];
+		const recorded = new Set(candidates.length && backend?.evidence ? await backend.evidence(run.wrappedRun, candidates).catch(() => []) : []);
+		for (const [i, w] of seen.entries()) if (w.kind === "path" && recorded.has(w.path)) seen[i] = { ...w, evidence: "sandbox-log" };
 		const conflictWalls: Wall[] = conflicts.map((c) => ({ kind: "other", text: `changed outside the sandbox during the run, not applied: ${c}` }));
 		walls.push(...seen, ...held, ...conflictWalls);
 		const notLanded = [...held, ...conflictWalls].filter((w) => w.kind === "other");
@@ -200,7 +214,7 @@ export async function finishBox(
 		if (walls.length) {
 			content = [...(Array.isArray(event.content) ? event.content : []), { type: "text", text: blockedLine(walls) }];
 			// The checkpoint before the run: a new one, or the root's newest when nothing changed since.
-			state.needsOutside.set(run.original, { walls, checkpointId: run.checkpoints[0]?.id ?? run.baseline.get(run.root), root: run.root });
+			state.needsOutside.set(run.original, { walls, checkpointId: run.checkpoints[0]?.id ?? run.baseline.get(run.root), root: run.root, policy: run.policy });
 		}
 		return { content, entry: { type: "box-result", toolCallId, walls, held, conflicts, tampered } };
 	} finally {

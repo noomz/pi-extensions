@@ -426,3 +426,21 @@ exports[`screens render within the width rules @ 120 1`] = `
   "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
 ]
 `;
+
+exports[`wall card renders at 80 columns 1`] = `
+[
+  "────────────────────────────────────────────────────────────────────────────────",
+  "◆ pi-guard  The sandboxed run tried to create /home/dev/proj/Makefile",
+  "",
+  "$ python3 gen.py",
+  "",
+  "Allow in the box reruns the same command in the sandbox with only that path",
+  "writable. Always saves it for this project.",
+  "checkpoint 3f9c2a7b was taken before the sandboxed attempt; /guard rollback",
+  "undoes it",
+  "You allowed makefile in this project 1 times, denied 0.",
+  "",
+  " ⏎ y  Allow in the box once     a  Always in this project     n/esc  Deny ",
+  "────────────────────────────────────────────────────────────────────────────────",
+]
+`;

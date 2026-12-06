@@ -3,6 +3,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { physical } from "../effects.ts";
 import type { BoxBackend, BoxPolicy, Wall, WrapOptions, Wrapped } from "./types.ts";
 
 const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
@@ -196,6 +197,55 @@ export function seatbeltWalls(output: string, policy: BoxPolicy): Wall[] {
 }
 
 const SELFTEST_MS = 10_000;
+/** How long the sandbox log query may take before the evidence fails closed. Probed: about 1.4 s for 5 minutes. */
+export const LOG_MS = 3_000;
+
+export interface Denial {
+	process: string;
+	pid: number;
+	op: string;
+	path: string;
+}
+
+/** Denials in `log show --style ndjson` output from the Sandbox sender: "Sandbox: name(pid) deny(n) op path". Other lines are skipped. */
+export function sandboxDenials(ndjson: string): Denial[] {
+	const out: Denial[] = [];
+	for (const line of ndjson.split("\n")) {
+		let rec: unknown;
+		try {
+			rec = JSON.parse(line);
+		} catch {
+			continue;
+		}
+		const msg = (rec as { eventMessage?: unknown } | null)?.eventMessage;
+		if (typeof msg !== "string") continue;
+		const m = /^Sandbox: (.+)\((\d+)\) deny\(\d+\) (\S+) (\/.*)$/s.exec(msg);
+		if (m) out.push({ process: m[1], pid: Number(m[2]), op: m[3], path: m[4] });
+	}
+	return out;
+}
+
+/** The last 5 minutes of the sandbox's denial records, or undefined when the query fails or takes longer than ms. */
+export function querySandboxLog(ms = LOG_MS): Promise<string | undefined> {
+	return new Promise((resolve) => {
+		let done = false;
+		let out = "";
+		const finish = (v: string | undefined) => {
+			if (done) return;
+			done = true;
+			clearTimeout(timer);
+			resolve(v);
+		};
+		const child = spawn("/usr/bin/log", ["show", "--style", "ndjson", "--last", "5m", "--predicate", 'sender == "Sandbox"'], { stdio: ["ignore", "pipe", "ignore"] });
+		const timer = setTimeout(() => {
+			child.kill("SIGKILL");
+			finish(undefined);
+		}, ms);
+		child.stdout.on("data", (d) => (out += d));
+		child.on("error", () => finish(undefined));
+		child.on("close", (code) => finish(code === 0 ? out : undefined));
+	});
+}
 
 /** Runs command under bash; a run past ms is killed and reported as timedOut. */
 export function runBash(command: string, cwd: string, ms: number): Promise<{ code: number | null; out: string; timedOut: boolean }> {
@@ -243,7 +293,7 @@ function outsideTarget(probeDir: string, policy: BoxPolicy): string | undefined 
 	return found.find((d) => !homes.includes(d)) ?? found[0];
 }
 
-export function createSeatbeltBackend(opts: { profileDir?: string } = {}): BoxBackend {
+export function createSeatbeltBackend(opts: { profileDir?: string; queryLog?: () => Promise<string | undefined> } = {}): BoxBackend {
 	const profileDir = () => opts.profileDir ?? path.join(os.homedir(), ".pi/agent/pi-guard/box");
 	const available = () => process.platform === "darwin" && fs.existsSync(SANDBOX_EXEC);
 
@@ -256,7 +306,17 @@ export function createSeatbeltBackend(opts: { profileDir?: string } = {}): BoxBa
 		fs.chmodSync(file, 0o600);
 		const script = o.prefix ? `${o.prefix}\n${command}` : command;
 		const argv = ["/usr/bin/env", ...policy.stripEnv.flatMap((n) => ["-u", n]), SANDBOX_EXEC, "-f", file, o.shell, "-c", script];
-		return { command: argv.map(q).join(" "), cleanup: () => fs.rmSync(file, { force: true }), mode: "in-place" };
+		// The pid is written before the sandbox applies; exec keeps it, so the sandbox log names it. The box cannot write here.
+		const pidFile = path.join(dir, `${o.runId}.pid`);
+		return {
+			command: `echo $$ > ${q(pidFile)}; exec ${argv.map(q).join(" ")}`,
+			cleanup: () => {
+				fs.rmSync(file, { force: true });
+				fs.rmSync(pidFile, { force: true });
+			},
+			mode: "in-place",
+			pidFile,
+		};
 	}
 
 	/** Spec §8: the box must (a) write in the project, and fail to (b) write outside, (c) read a hidden path, (d) connect. */
@@ -305,7 +365,23 @@ export function createSeatbeltBackend(opts: { profileDir?: string } = {}): BoxBa
 		}
 	}
 
-	return { name: "seatbelt", available, wrap, walls: seatbeltWalls, selfTest };
+	/** Spec §14: the sandbox's own denial record for the wrapper's pid. A child process's denial names its own pid, so it fails closed. */
+	async function evidence(w: Wrapped, candidates: string[]): Promise<string[]> {
+		if (!w.pidFile || !candidates.length) return [];
+		let pid: number;
+		try {
+			pid = Number(fs.readFileSync(w.pidFile, "utf8").trim());
+		} catch {
+			return [];
+		}
+		if (!Number.isInteger(pid) || pid <= 0) return [];
+		const log = await (opts.queryLog ?? querySandboxLog)();
+		if (log === undefined) return [];
+		const denied = sandboxDenials(log).filter((d) => d.pid === pid && d.op.startsWith("file-write"));
+		return candidates.filter((p) => denied.some((d) => d.path === p || d.path === physical(p)));
+	}
+
+	return { name: "seatbelt", available, wrap, walls: seatbeltWalls, selfTest, evidence };
 }
 
 export const seatbeltBackend: BoxBackend = createSeatbeltBackend();

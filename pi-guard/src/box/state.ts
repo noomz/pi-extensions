@@ -5,6 +5,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { Checkpoint } from "../checkpoint/store.ts";
+import type { Env } from "../effects.ts";
 import type { BoxPolicy, Wall, Wrapped } from "./types.ts";
 
 export interface BoxedRun {
@@ -17,6 +18,8 @@ export interface BoxedRun {
 	/** Checkpoints taken before the run; empty when no root changed since its last one. */
 	checkpoints: Checkpoint[];
 	policy: BoxPolicy;
+	/** The guard's env at the call, for verifying walls at the result. */
+	env: Env;
 	wrappedRun: Wrapped;
 	/** Boxed only because an earlier boxed run may have changed the code it runs (box what follows). */
 	follows: boolean;
@@ -32,6 +35,8 @@ export interface WallRecord {
 	walls: Wall[];
 	checkpointId?: string;
 	root: string;
+	/** The run's policy: a wall verifies only if this policy denied it. */
+	policy: BoxPolicy;
 }
 
 const DAY_MS = 86_400_000;

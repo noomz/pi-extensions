@@ -133,3 +133,54 @@ describe("save soundness S1-S4", () => {
 		expect(store.warnings[0]).toContain("not valid JSON");
 	});
 });
+
+describe("box grants and wall answers", () => {
+	test("grants are exact absolute paths, kept per root", () => {
+		const { store, fs } = mkStore();
+		store.grantBoxWrite(ROOT, `${ROOT}/Makefile`);
+		store.grantBoxWrite(ROOT, `${ROOT}/Makefile`);
+		store.grantBoxWrite(ROOT, "Makefile");
+		store.grantBoxWrite(ROOT, `${ROOT}/*.json`);
+		store.grantBoxWrite("/other", "/other/Makefile");
+		expect(store.boxGrants(ROOT)).toEqual([`${ROOT}/Makefile`]);
+		expect(store.boxGrants("/other")).toEqual(["/other/Makefile"]);
+		expect(JSON.parse(fs.files["/g/rules.json"]).box.grants).toEqual([{ root: ROOT, path: `${ROOT}/Makefile` }, { root: "/other", path: "/other/Makefile" }]);
+	});
+	test("answers count allows and denies per root and kind", () => {
+		const { store } = mkStore();
+		store.recordWallAnswer(ROOT, "makefile", true);
+		store.recordWallAnswer(ROOT, "makefile", true);
+		store.recordWallAnswer(ROOT, "makefile", false);
+		store.recordWallAnswer("/other", "makefile", true);
+		expect(store.wallHistory(ROOT, "makefile")).toEqual({ allows: 2, denies: 1 });
+		expect(store.wallHistory(ROOT, ".git/hooks")).toEqual({ allows: 0, denies: 0 });
+	});
+	test("rule save keeps box key", () => {
+		const { store, fs } = mkStore();
+		store.grantBoxWrite(ROOT, `${ROOT}/Makefile`);
+		store.recordWallAnswer(ROOT, "makefile", true);
+		const s = subj("pnpm test");
+		const g = generalise(s, env, "global") as Rule;
+		expect(store.save("global", g, g, s, "pnpm test").ok).toBe(true);
+		store.recordHits([store.global[0].rule]);
+		const again = new RuleStore({ env, globalDir: "/g", projectFile: `${ROOT}/.pi/pi-guard.json`, trusted: () => true, fs });
+		again.load();
+		expect(again.global.length).toBe(1);
+		expect(again.boxGrants(ROOT)).toEqual([`${ROOT}/Makefile`]);
+		expect(again.wallHistory(ROOT, "makefile")).toEqual({ allows: 1, denies: 0 });
+		const file = JSON.parse(fs.files["/g/rules.json"]);
+		expect(file.version).toBe(1);
+		expect(file.box).toEqual({ grants: [{ root: ROOT, path: `${ROOT}/Makefile` }], answers: [{ root: ROOT, kind: "makefile", allows: 1, denies: 0 }] });
+	});
+	test("load reads the box key leniently", () => {
+		const { store } = mkStore({
+			"/g/rules.json": JSON.stringify({ rules: [], box: { grants: [{ root: ROOT, path: "rel" }, { root: ROOT, path: `${ROOT}/go.mod` }, 7], answers: [{ root: ROOT, kind: "go.mod", allows: 2, denies: "x" }, { root: ROOT, kind: "makefile", allows: 1, denies: 0 }] } }),
+		});
+		expect(store.boxGrants(ROOT)).toEqual([`${ROOT}/go.mod`]);
+		expect(store.wallHistory(ROOT, "makefile")).toEqual({ allows: 1, denies: 0 });
+		expect(store.wallHistory(ROOT, "go.mod")).toEqual({ allows: 0, denies: 0 });
+		const bare = mkStore({ "/g/rules.json": JSON.stringify(["pnpm test"]) }).store;
+		expect(bare.global.length).toBe(1);
+		expect(bare.boxGrants(ROOT)).toEqual([]);
+	});
+});

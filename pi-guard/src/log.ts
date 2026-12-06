@@ -10,7 +10,7 @@ import type { AskResult } from "./ui.ts";
 export const LOG_TYPE = "pi-guard";
 
 /** What the user picked on the ask card; absent when no card was shown. */
-export type UserChoice = "folder" | "once" | "session" | "project" | "global" | "deny" | "clear" | "egress";
+export type UserChoice = "folder" | "once" | "session" | "project" | "global" | "deny" | "clear" | "egress" | "box-once" | "box-always";
 
 export interface LogEntry {
 	v: 1;

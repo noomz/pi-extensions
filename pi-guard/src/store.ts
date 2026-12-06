@@ -154,6 +154,30 @@ export function prepareSave(scope: Scope, candidate: Rule, c0: Subject, env: Env
 interface FileShape {
 	version?: number;
 	rules?: unknown[];
+	box?: unknown;
+}
+
+/** Spec §13: box-write grants (exact absolute paths) and wall answers, kept in the global rules file under "box". */
+export interface BoxData {
+	grants: { root: string; path: string }[];
+	answers: { root: string; kind: string; allows: number; denies: number }[];
+}
+
+const count = (n: unknown): n is number => Number.isInteger(n) && (n as number) >= 0;
+/** An exact absolute path: normalized, no glob characters. */
+const exactPath = (p: unknown): p is string => typeof p === "string" && path.isAbsolute(p) && path.normalize(p) === p && !/[*?[\]{}]/.test(p);
+
+/** The "box" key of a global rules file, read leniently: bad entries are dropped. */
+function readBox(data: unknown): BoxData {
+	const box = data && typeof data === "object" && !Array.isArray(data) ? (data as FileShape).box : undefined;
+	const o = box && typeof box === "object" ? (box as Record<string, unknown>) : {};
+	const list = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is Record<string, unknown> => !!x && typeof x === "object") : []);
+	return {
+		grants: list(o.grants).filter((g) => exactPath(g.root) && exactPath(g.path)).map((g) => ({ root: g.root as string, path: g.path as string })),
+		answers: list(o.answers)
+			.filter((a) => exactPath(a.root) && typeof a.kind === "string" && count(a.allows) && count(a.denies))
+			.map((a) => ({ root: a.root as string, kind: a.kind as string, allows: a.allows as number, denies: a.denies as number })),
+	};
 }
 
 export class RuleStore {
@@ -163,6 +187,7 @@ export class RuleStore {
 	config: SavedRule[] = [];
 	settings: GuardConfig = {};
 	warnings: string[] = [];
+	box: BoxData = { grants: [], answers: [] };
 	private fs: FsLike;
 
 	constructor(private opts: StoreOptions) {
@@ -177,6 +202,7 @@ export class RuleStore {
 	load(): void {
 		this.warnings = [];
 		this.global = this.readFile(this.globalFile, "global");
+		this.box = this.readBoxFile();
 		this.config = this.readConfig();
 		this.project = this.opts.trusted() ? this.readFile(this.opts.projectFile, "project") : [];
 		if (!this.opts.trusted() && this.fs.readFile(this.opts.projectFile) !== undefined) {
@@ -230,6 +256,15 @@ export class RuleStore {
 			});
 		});
 		return out;
+	}
+
+	private readBoxFile(): BoxData {
+		const text = this.fs.readFile(this.globalFile);
+		try {
+			return readBox(text === undefined ? undefined : JSON.parse(text));
+		} catch {
+			return readBox(undefined);
+		}
 	}
 
 	/** Config file: `{"rules": [...], "model": "...", "thresholds": {...}}`. Never throws. */
@@ -310,11 +345,39 @@ export class RuleStore {
 
 	private persist(scope: Scope): void {
 		if (scope === "project") this.fs.writeFile(this.opts.projectFile, `${JSON.stringify({ version: 1, rules: this.project }, null, 2)}\n`);
-		if (scope === "global") this.fs.writeFile(this.globalFile, `${JSON.stringify({ version: 1, rules: this.global }, null, 2)}\n`);
+		if (scope === "global") this.fs.writeFile(this.globalFile, `${JSON.stringify({ version: 1, rules: this.global, box: this.box }, null, 2)}\n`);
 	}
 
 	private listOf(scope: Scope): SavedRule[] | undefined {
 		return scope === "session" ? this.session : scope === "project" ? this.project : scope === "global" ? this.global : undefined;
+	}
+
+	/** Exact paths a boxed run in root may write although the policy denies them. */
+	boxGrants(root: string): string[] {
+		return this.box.grants.filter((g) => g.root === root).map((g) => g.path);
+	}
+
+	/** Spec §13 "Always in this project": p becomes writable in the box for root. Only exact absolute paths are kept. */
+	grantBoxWrite(root: string, p: string): void {
+		if (!exactPath(root) || !exactPath(p) || this.box.grants.some((g) => g.root === root && g.path === p)) return;
+		this.box.grants.push({ root, path: p });
+		this.persist("global");
+	}
+
+	recordWallAnswer(root: string, kind: string, allowed: boolean): void {
+		let a = this.box.answers.find((x) => x.root === root && x.kind === kind);
+		if (!a) {
+			a = { root, kind, allows: 0, denies: 0 };
+			this.box.answers.push(a);
+		}
+		if (allowed) a.allows++;
+		else a.denies++;
+		this.persist("global");
+	}
+
+	wallHistory(root: string, kind: string): { allows: number; denies: number } {
+		const a = this.box.answers.find((x) => x.root === root && x.kind === kind);
+		return { allows: a?.allows ?? 0, denies: a?.denies ?? 0 };
 	}
 
 	/** Count a use of each rule (by identity) and persist the files that changed. */

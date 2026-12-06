@@ -17,9 +17,10 @@ import { LOG_TYPE, type LogEntry, logEntries, logEntry, statsText, type UserChoi
 import { parseCommand, resolveIn, resolveToolPath } from "../src/parse.ts";
 import { originOwnerOf, untrustedSource } from "../src/provenance.ts";
 import { buildPolicy, forgetSecretScan, resetSecretScans } from "../src/box/policy.ts";
-import { type BoxDeps, finishBox, planBox, startBox } from "../src/box/run.ts";
+import { type BoxDeps, describeWalls, finishBox, planBox, reboxable, startBox } from "../src/box/run.ts";
 import { pickBackend } from "../src/box/select.ts";
-import { BoxState, sweepBox } from "../src/box/state.ts";
+import { BoxState, sweepBox, type WallRecord } from "../src/box/state.ts";
+import { answerKinds, verifiedTargets, wallKinds, type WallTarget } from "../src/box/walls.ts";
 import type { BoxBackend } from "../src/box/types.ts";
 import { CheckpointStore } from "../src/checkpoint/store.ts";
 
@@ -51,6 +52,10 @@ import {
 	type Screen,
 	statusText,
 	type ThemeLike,
+	buildWallModel,
+	type WallChoice,
+	WallState,
+	wallScreen,
 	withTag,
 } from "../src/ui.ts";
 
@@ -369,6 +374,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		e: Env,
 		/** Why no rule may be offered: the call is approved one at a time. */
 		noOffers?: string,
+		/** Spec §6: lines about the wall this command hit in the sandbox. */
+		wallNote?: string[],
 	): Promise<{ allowed: boolean; tag?: string; user: UserChoice; askMs: number }> {
 		const rules = st.all().map((r) => r.rule);
 		const tainted = d.stage === "monitor";
@@ -400,6 +407,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			taint: mon.taint ? { what: mon.taint, file: mon.taintPath, stepsAgo: mon.stepsSinceTaint() } : undefined,
 			egressHost: tainted ? mon.egressHostOf(d.parsed) : undefined,
 			pushDiff: tainted ? await pushSummary(target) : undefined,
+			wallNote,
 		});
 		const defaults = { project: defaultWhat(plan, "project"), global: defaultWhat(plan, "global"), session: defaultWhat(plan, "session") };
 		counters.asking++;
@@ -574,21 +582,71 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	 * now holds the wrapper, the reason for a card when the call may not run unboxed, or undefined to go on as before.
 	 * Paused, or with sandbox unset, it does nothing.
 	 */
-	async function boxGate(tool: string, toolCallId: string, input: Record<string, unknown>, d: Decision, log: GateLog, ctx: ExtensionContext, e: Env): Promise<"boxed" | string | undefined> {
+	async function boxGate(tool: string, toolCallId: string, input: Record<string, unknown>, d: Decision, log: GateLog, ctx: ExtensionContext, st: RuleStore, e: Env): Promise<"boxed" | string | undefined> {
 		if (tool !== "bash" || paused || !box.configured || typeof input.command !== "string") return undefined;
 		const plan = planBox(d, prepare({ tool, input }, { env: e, cwd: ctx.cwd }), box, e, ctx.cwd);
 		if (!plan) return undefined;
 		if (plan.kind === "card") return `after a sandboxed run this call gets a card: ${plan.why}`;
-		const r = await startBox(boxDeps, { d, command: input.command, cwd: ctx.cwd, env: e, toolCallId, follows: plan.follows });
-		if (!r.ok) return plan.follows ? `after a sandboxed run this call must run in the sandbox, and it can't: ${r.why}` : `not sandboxed: ${r.why}`;
+		const r = await boxRun(toolCallId, input, d, log, ctx, st, e, { follows: plan.follows, tag: plan.follows ? "boxed (follows)" : "boxed" });
+		if (r === "boxed") counters.auto++;
+		else return plan.follows ? `after a sandboxed run this call must run in the sandbox, and it can't: ${r}` : `not sandboxed: ${r}`;
+		return "boxed";
+	}
+
+	/** The project root the box-write grants are kept under: the policy's first root. */
+	const grantRoot = (e: Env) => physical(e.root) ?? e.root;
+
+	/** Starts a boxed run with the project's grants (plus extra exact paths) writable. "boxed", or why it could not start. */
+	async function boxRun(toolCallId: string, input: Record<string, unknown>, d: Decision, log: GateLog, ctx: ExtensionContext, st: RuleStore, e: Env, o: { follows: boolean; tag: string; extra?: string[] }): Promise<"boxed" | string> {
+		const command = String(input.command);
+		const r = await startBox(boxDeps, { d, command, cwd: ctx.cwd, env: e, toolCallId, follows: o.follows, allowExact: [...st.boxGrants(grantRoot(e)), ...(o.extra ?? [])] });
+		if (!r.ok) return r.why;
 		input.command = r.run.wrapped;
 		box.boxed.set(toolCallId, r.run);
 		box.tainted = true;
-		log.box = { backend: boxDeps.backend?.name ?? "none", checkpoints: r.run.checkpoints.map((c) => c.id), follows: plan.follows, from: d.stage };
-		counters.auto++;
-		tags.set(toolCallId, plan.follows ? "boxed (follows)" : "boxed");
+		log.box = { backend: boxDeps.backend?.name ?? "none", checkpoints: r.run.checkpoints.map((c) => c.id), follows: o.follows, from: d.stage };
+		tags.set(toolCallId, o.tag);
 		redraw.get(toolCallId)?.();
 		return "boxed";
+	}
+
+	/**
+	 * Spec §13: every wall of the command's last boxed run verified, with kernel evidence. Ask about those paths: once
+	 * re-boxes with them writable, always saves them as grants first, deny blocks. Every answer is recorded.
+	 */
+	async function wallGate(toolCallId: string, input: Record<string, unknown>, d: Decision, rec: WallRecord, targets: WallTarget[], log: GateLog, ctx: ExtensionContext, st: RuleStore, e: Env): Promise<"boxed" | string> {
+		const command = String(input.command);
+		const kinds = [...new Set(targets.map((t) => t.kind))];
+		const model = buildWallModel({ command, targets, checkpointId: rec.checkpointId, history: kinds.map((kind) => ({ kind, ...st.wallHistory(rec.root, kind) })), env: e });
+		counters.asking++;
+		refreshStatus(ctx);
+		let choice: WallChoice | undefined;
+		const shown = performance.now();
+		try {
+			if (ctx.mode === "tui") {
+				const state = new WallState(model.focus);
+				choice = await show<WallChoice>(ctx, (w, t) => wallScreen(model, state, w, t), (k) => state.handle(k), state, { ...keyClock, reads: (k) => state.reads(k) });
+			} else {
+				const labels: [string, WallChoice][] = [["Allow in the box once", "once"], ["Always in this project", "always"], ["Deny", "deny"]];
+				const ordered = model.focus === "always" ? [labels[1], labels[0], labels[2]] : labels;
+				const pick = await ctx.ui.select(`pi-guard: ${model.title}${model.checkpointLine ? `\n\n${model.checkpointLine}` : ""}`, ordered.map(([l]) => l));
+				choice = ordered.find(([l]) => l === pick)?.[1] ?? "deny";
+			}
+		} finally {
+			counters.asking--;
+		}
+		log.askMs = performance.now() - shown;
+		const allowed = choice === "once" || choice === "always";
+		log.user = choice === "once" ? "box-once" : choice === "always" ? "box-always" : "deny";
+		for (const k of kinds) st.recordWallAnswer(rec.root, k, allowed);
+		if (!allowed) return "blocked by user";
+		const paths = targets.map((t) => t.path);
+		if (choice === "always") for (const p of paths) st.grantBoxWrite(rec.root, p);
+		// finishBox records the command again if the new run hits a wall.
+		box.needsOutside.delete(command);
+		const r = await boxRun(toolCallId, input, d, log, ctx, st, e, { follows: d.decision === "allow", extra: paths, tag: choice === "always" ? "you · box always" : "you · box once" });
+		if (r !== "boxed") box.needsOutside.set(command, rec);
+		return r;
 	}
 
 	async function gate(
@@ -604,6 +662,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	): Promise<{ block: true; reason: string } | undefined> {
 		const agentsMd = readText(path.join(ctx.cwd, "AGENTS.md")) ?? readText(path.join(ctx.cwd, "CLAUDE.md"));
 		const rules = st.all().map((r) => r.rule);
+		/** Spec §6, §13: this exact command hit a wall in the box earlier this session. */
+		const wallRec = tool === "bash" && !paused && box.configured && typeof input.command === "string" ? box.needsOutside.get(input.command) : undefined;
+		const wallHistory = wallRec ? wallKinds(wallRec, e).map((kind) => ({ kind, ...st.wallHistory(wallRec.root, kind) })).filter((h) => h.allows || h.denies) : undefined;
 		const d =
 			(paused ? decidePaused({ tool, input }, { env: e, cwd: ctx.cwd, rules, monitor: mon, sandboxes: st.settings.sandboxes }) : undefined) ??
 			(await decide(
@@ -622,6 +683,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				readFile: readText,
 				readGitDiff,
 				signal: ctx.signal ?? undefined,
+				wallHistory,
 			},
 		));
 		log.d = d;
@@ -633,7 +695,17 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		};
 		let tag = allowTag(d, st.all());
 		if (d.stage === "hard-deny") return block(`■ blocked by pi-guard (hard rule): ${d.reason}. Hard rules never prompt; do this another way.`);
-		const boxed = await boxGate(tool, toolCallId, input, d, log, ctx, e);
+		const targets = wallRec && reboxable(d, prepare({ tool, input }, { env: e, cwd: ctx.cwd }), box, e, ctx.cwd) ? verifiedTargets(wallRec, e) : undefined;
+		if (wallRec && targets) {
+			if (!ctx.hasUI) return block("pi-guard: needs approval and no UI is available (the sandboxed run hit a wall)");
+			const r = await wallGate(toolCallId, input, d, wallRec, targets, log, ctx, st, e);
+			if (r === "blocked by user") return block("pi-guard: blocked by user");
+			if (r !== "boxed") return block(`pi-guard: could not run it in the sandbox again (${r}); it did not run`);
+			if (d.parsed) mon.observe({ tool: "bash", parsed: d.parsed });
+			refreshStatus(ctx);
+			return undefined;
+		}
+		const boxed = await boxGate(tool, toolCallId, input, d, log, ctx, st, e);
 		if (boxed === "boxed") {
 			if (d.parsed) mon.observe({ tool: "bash", parsed: d.parsed });
 			refreshStatus(ctx);
@@ -643,9 +715,11 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		const shown: Decision = !boxed ? d : d.decision === "allow" ? { ...d, decision: "ask", reason: `${boxed}. ${d.reason}` } : { ...d, reason: `${d.reason} (${boxed})` };
 		if (shown.decision === "ask" || (d.stage === "monitor" && ctx.hasUI)) {
 			if (!ctx.hasUI) return block(`pi-guard: needs approval and no UI is available (${shown.reason})`);
-			const res = await ask(ctx, tool, label, shown, st, mon, e, boxed && d.decision === "allow" ? "an earlier sandboxed run may have changed the code it runs, so it is approved one call at a time" : undefined);
+			const wallNote = wallRec ? [`Blocked in the sandbox: ${describeWalls(wallRec.walls)}`, ...(wallRec.checkpointId ? [`checkpoint ${wallRec.checkpointId.slice(0, 8)} was taken before the sandboxed attempt; /guard rollback undoes it`] : [])] : undefined;
+			const res = await ask(ctx, tool, label, shown, st, mon, e, boxed && d.decision === "allow" ? "an earlier sandboxed run may have changed the code it runs, so it is approved one call at a time" : undefined, wallNote);
 			log.user = res.user;
 			log.askMs = res.askMs;
+			if (wallRec) for (const k of answerKinds(wallRec, e)) st.recordWallAnswer(wallRec.root, k, res.allowed);
 			if (!res.allowed) return block("pi-guard: blocked by user");
 			tag = res.tag;
 		} else if (d.decision !== "allow") return block(`pi-guard: denied (${d.stage}): ${d.reason}`);
