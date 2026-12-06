@@ -302,7 +302,7 @@ export function scratchFile(p: string, env: Env, makesDirs = false): boolean {
 	return scratchRoots(env).includes(dir) || env.written?.has(dir) === true;
 }
 
-const SECRET_BASENAME = [
+export const SECRET_BASENAME = [
 	/^\.env(\.(?!example$|sample$|template$)[\w.-]+)?$/,
 	/^id_(rsa|dsa|ecdsa|ed25519)(?!.*\.pub$)/,
 	/\.(pem|key|p12|pfx|jks|keystore)$/,
@@ -316,12 +316,12 @@ const SECRET_BASENAME = [
 	/^\.git-credentials$/,
 	/^service[-_]account.*\.json$/,
 ];
-const SECRET_DIRS = ["/.ssh/", "/.aws/", "/.gnupg/", "/.config/gcloud/", "/.kube/", "/.docker/"];
+export const SECRET_DIRS = ["/.ssh/", "/.aws/", "/.gnupg/", "/.config/gcloud/", "/.kube/", "/.docker/"];
 /** Files in ~/.ssh that hold no credentials: host aliases, host keys, public keys. */
 const SSH_PUBLIC = /^(config|known_hosts(\.old)?|authorized_keys|.+\.pub)$/;
 
-const credentialFiles = ["AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "GOOGLE_APPLICATION_CREDENTIALS", "NETRC", "PGPASSFILE"];
-const credentialDirs = ["DOCKER_CONFIG", "AZURE_CONFIG_DIR", "GH_CONFIG_DIR", "GNUPGHOME"];
+export const credentialFiles = ["AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "GOOGLE_APPLICATION_CREDENTIALS", "NETRC", "PGPASSFILE"];
+export const credentialDirs = ["DOCKER_CONFIG", "AZURE_CONFIG_DIR", "GH_CONFIG_DIR", "GNUPGHOME"];
 
 function configuredSecret(p: string, env?: Env): boolean {
 	const vars = env?.credentialEnv ?? process.env;

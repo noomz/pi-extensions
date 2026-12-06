@@ -4,8 +4,8 @@ import path from "node:path";
 import { type Env, physical, within, writeTargets } from "./effects.ts";
 import { expandHome, type SimpleCommand, resolveIn } from "./parse.ts";
 
-const settingsDirectories = new Set([".cursor", ".git", ".pi", ".claude", ".vscode", ".husky", ".githooks"]);
-const filenames = new Set([
+export const settingsDirectories = new Set([".cursor", ".git", ".pi", ".claude", ".vscode", ".husky", ".githooks"]);
+export const codeBearingFilenames = new Set([
 	".envrc", "package.json", "package-lock.json", "npm-shrinkwrap.json", "bun.lock", "bun.lockb", "yarn.lock", "pnpm-lock.yaml",
 	"cargo.toml", "cargo.lock", "pyproject.toml", "poetry.lock", "uv.lock", "package.swift", "package.resolved", "go.mod", "go.sum",
 	"makefile", "gnumakefile", "justfile", "build.rs", "setup.py", "conftest.py",
@@ -17,12 +17,12 @@ const filenames = new Set([
 ]);
 
 /** Files that package managers, builds, tests or local tools can act on before commit. */
-function codeBearingName(file: string): boolean {
+export function codeBearingName(file: string): boolean {
 	const parts = file.toLowerCase().split("/");
 	const basename = parts[parts.length - 1];
 	if (basename === "copilot-instructions.md" && parts.at(-2) === ".github") return true;
 	if (/^(?:ts|js)config.*\.json$|^\.(?:babelrc|eslintrc)|^babel\.config\.|^\.prettierrc\.[cm]?js$/.test(basename)) return true;
-	return filenames.has(basename) || /\.(?:gemspec|cmake|config\.[mc]?[jt]s)$/.test(basename) || parts.some((part) => settingsDirectories.has(part));
+	return codeBearingFilenames.has(basename) || /\.(?:gemspec|cmake|config\.[mc]?[jt]s)$/.test(basename) || parts.some((part) => settingsDirectories.has(part));
 }
 
 export interface CodeBearingSnapshot {
@@ -36,16 +36,37 @@ export function withCodeBearingSnapshot(env: Env): Env {
 }
 
 /** Git resolves relative hooks paths, included config and separate gitdirs for each worktree. */
+/** The git dir, common dir and hooks dir of the repo holding root; undefined when root is in no repo, null when git fails. */
+function gitPaths(root: string): [gitDir: string, commonDir: string, hooksDir: string] | null | undefined {
+	let dir = root;
+	while (dir !== path.dirname(dir) && !fs.existsSync(path.join(dir, ".git"))) dir = path.dirname(dir);
+	if (!fs.existsSync(path.join(dir, ".git"))) return undefined;
+	const lookup = spawnSync("git", ["-c", "core.fsmonitor=false", "-C", root, "rev-parse", "--path-format=absolute", "--absolute-git-dir", "--git-common-dir", "--git-path", "hooks"], { encoding: "utf8", timeout: 1500 });
+	const paths = lookup.stdout?.replace(/\n$/, "").split("\n");
+	if (lookup.status !== 0 || paths?.length !== 3 || !paths.every(p => path.isAbsolute(p))) return null;
+	return paths as [string, string, string];
+}
+
+/** The existing files and dirs through which git runs code for root: its hooks dir, config, config.worktree and every included config. */
+export function gitControlPaths(root: string, _env: Env): string[] {
+	const found = gitPaths(root);
+	if (!found) return [];
+	const [gitDir, commonDir, hooksDir] = found;
+	const out = new Set([hooksDir, path.join(commonDir, "config"), path.join(gitDir, "config.worktree")]);
+	const listed = spawnSync("git", ["-c", "core.fsmonitor=false", "--git-dir", gitDir, "config", "--local", "--show-origin", "--includes", "--list", "-z"], { encoding: "utf8", timeout: 1500 });
+	for (const entry of listed.status === 0 ? listed.stdout.split("\0") : []) {
+		if (entry.startsWith("file:")) out.add(path.resolve(gitDir, entry.slice(5)));
+	}
+	return [...out].flatMap(p => (fs.existsSync(p) ? [...new Set([p, physical(p) ?? p])] : []));
+}
+
 function gitReviewDirs(env: Env): string[] | null {
 	const dirs = new Set<string>();
 	const roots = new Set([env.root, ...(env.roots ?? [])].filter(root => fs.existsSync(root)).map(root => physical(root) ?? root));
 	for (const root of roots) {
-		let dir = root;
-		while (dir !== path.dirname(dir) && !fs.existsSync(path.join(dir, ".git"))) dir = path.dirname(dir);
-		if (!fs.existsSync(path.join(dir, ".git"))) continue;
-		const lookup = spawnSync("git", ["-c", "core.fsmonitor=false", "-C", root, "rev-parse", "--path-format=absolute", "--absolute-git-dir", "--git-common-dir", "--git-path", "hooks"], { encoding: "utf8", timeout: 1500 });
-		const paths = lookup.stdout?.replace(/\n$/, "").split("\n");
-		if (lookup.status !== 0 || paths?.length !== 3 || !paths.every(p => path.isAbsolute(p))) return null;
+		const paths = gitPaths(root);
+		if (paths === undefined) continue;
+		if (paths === null) return null;
 		for (const p of paths) {
 			dirs.add(p);
 			dirs.add(physical(p) ?? p);

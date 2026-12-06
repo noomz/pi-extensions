@@ -1,0 +1,124 @@
+import fs from "node:fs";
+import path from "node:path";
+import { codeBearingFilenames, codeBearingName, gitControlPaths, settingsDirectories } from "../code-bearing.ts";
+import { credentialDirs, credentialFiles, type Env, liveRoots, physical, scratchRoots, SECRET_BASENAME, SECRET_DIRS } from "../effects.ts";
+import { expandHome } from "../parse.ts";
+import type { BoxPolicy } from "./types.ts";
+
+/** Relative to home. */
+export const BUILD_CACHE_DIRS = [".cache", "Library/Caches", "Library/Developer/Xcode/DerivedData", "Library/Caches/ccache", ".ccache", "Library/Caches/Mozilla.sccache"];
+/** Relative to home: tools the agent runs, so a boxed command must not replace them. */
+export const EXEC_DIRS = [".cargo/bin", ".bun/bin", ".local/bin", "go/bin", ".rustup/toolchains", ".npm/_npx"];
+/** Relative to home. */
+export const HIDDEN_DIRS = [
+	".ssh", ".pi", ".aws", ".gnupg", ".config/gh", ".config/gcloud", ".docker", ".kube", "Library/Keychains",
+	"Library/Application Support/Google/Chrome", "Library/Application Support/Firefox", "Library/Safari", ".mozilla",
+	".config/google-chrome", ".config/chromium",
+];
+const HIDDEN_FILES = [".netrc", ".git-credentials"];
+const CREDENTIAL_ENV = [...credentialFiles, ...credentialDirs, "KUBECONFIG", "SSH_AUTH_SOCK"];
+const SECRET_ENV = /TOKEN|SECRET|PASSW|API_?KEY|CREDENTIAL|AUTH|SESSION/i;
+const SKIP_DIRS = new Set(["node_modules"]);
+
+const real = (p: string) => physical(p) ?? p;
+const uniq = (xs: string[]) => [...new Set(xs)];
+
+/** Secret files by dir, scanned once and kept until a write touches a secret basename (see forgetSecretScan). */
+const scans = new Map<string, string[]>();
+
+/** Existing files under dir whose basename matches SECRET_BASENAME. Links are not followed; node_modules and .git/objects are skipped. */
+function scanSecrets(dir: string): string[] {
+	const cached = scans.get(dir);
+	if (cached) return cached;
+	const found: string[] = [];
+	const walk = (d: string) => {
+		let entries: fs.Dirent[];
+		try {
+			entries = fs.readdirSync(d, { withFileTypes: true });
+		} catch {
+			return;
+		}
+		for (const e of entries) {
+			const p = path.join(d, e.name);
+			if (e.isDirectory()) {
+				if (!SKIP_DIRS.has(e.name) && !(e.name === "objects" && path.basename(d) === ".git")) walk(p);
+			} else if (SECRET_BASENAME.some((re) => re.test(e.name))) found.push(p);
+		}
+	};
+	walk(dir);
+	scans.set(dir, found);
+	return found;
+}
+
+/** A write touched file: forget the scans when its basename names a secret, so the next policy sees it. */
+export function forgetSecretScan(file: string): void {
+	if (SECRET_BASENAME.some((re) => re.test(path.basename(file)))) scans.clear();
+}
+
+/** Code-bearing files and settings dirs under root, as paths. A settings dir is listed whole; .git only as a worktree's pointer file. */
+function codeBearingIn(root: string): string[] {
+	const found: string[] = [];
+	const walk = (dir: string, rel: string) => {
+		let entries: fs.Dirent[];
+		try {
+			entries = fs.readdirSync(dir, { withFileTypes: true });
+		} catch {
+			return;
+		}
+		for (const e of entries) {
+			const p = path.join(dir, e.name);
+			const r = rel ? `${rel}/${e.name}` : e.name;
+			if (e.name === ".git") {
+				if (!e.isDirectory()) found.push(p);
+			} else if (e.isDirectory()) {
+				if (codeBearingName(r)) found.push(p);
+				else if (!SKIP_DIRS.has(e.name)) walk(p, r);
+			} else if (codeBearingName(r)) found.push(p);
+		}
+	};
+	walk(root, "");
+	return found;
+}
+
+/** Spec §8, §12, §14: what a boxed command may touch, from the guard's view of the session. */
+export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: string[]; processEnv?: NodeJS.ProcessEnv }): BoxPolicy {
+	const penv = opts.processEnv ?? process.env;
+	const home = real(env.home);
+	const roots = uniq([real(env.root), ...liveRoots(env).map(real)]);
+	const underHome = (rels: string[]) => rels.map((r) => real(path.join(home, r)));
+	const scratch = scratchRoots(env);
+	const caches = opts.caches ? underHome(BUILD_CACHE_DIRS) : [];
+	const exec = uniq([...underHome(EXEC_DIRS), ...(env.pathDirs ?? []).filter((d) => path.isAbsolute(d)).map(real)]).filter((d) => fs.existsSync(d));
+
+	const readOnly = uniq([...roots.flatMap((r) => [...gitControlPaths(r, env).map(real), ...codeBearingIn(r)]), ...exec]);
+
+	const configured = [...credentialFiles, ...credentialDirs, "KUBECONFIG"].flatMap((k) =>
+		(penv[k]?.split(k === "KUBECONFIG" ? path.delimiter : "\n") ?? []).map((v) => expandHome(v, env.home)).filter((v): v is string => !!v).map((v) => real(path.resolve(env.root, v))));
+	const gnupg = env.gnupgHome ? [real(path.resolve(env.root, expandHome(env.gnupgHome, env.home) ?? env.gnupgHome))] : [];
+	const secretParents = SECRET_DIRS.map((d) => path.join(home, d.replace(/^\/|\/$/g, "")));
+	const hidden = uniq([
+		...underHome([...HIDDEN_DIRS, ...HIDDEN_FILES]),
+		...configured,
+		...gnupg,
+		...roots.flatMap(scanSecrets),
+		...[...secretParents, path.join(home, ".config")].flatMap(scanSecrets),
+	]);
+
+	const ipcHidden = uniq(
+		["/run", "/var/run", penv.XDG_RUNTIME_DIR, penv.SSH_AUTH_SOCK && path.dirname(penv.SSH_AUTH_SOCK)]
+			.filter((d): d is string => !!d).flatMap((d) => [d, real(d)]),
+	);
+
+	return {
+		roots,
+		writable: uniq([...roots, ...scratch, ...caches]),
+		readOnly,
+		denyCreate: uniq([...codeBearingFilenames, ...[...settingsDirectories].map((d) => d.toLowerCase())]),
+		allowExact: opts.allowExact ?? [],
+		hidden,
+		hiddenPatterns: SECRET_BASENAME,
+		ipcHidden,
+		stripEnv: Object.keys(penv).filter((k) => SECRET_ENV.test(k) || CREDENTIAL_ENV.includes(k)),
+		network: "none",
+	};
+}
