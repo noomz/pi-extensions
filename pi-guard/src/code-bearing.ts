@@ -37,7 +37,7 @@ export function withCodeBearingSnapshot(env: Env): Env {
 
 /** Git resolves relative hooks paths, included config and separate gitdirs for each worktree. */
 /** The git dir, common dir and hooks dir of the repo holding root; undefined when root is in no repo, null when git fails. */
-function gitPaths(root: string): [gitDir: string, commonDir: string, hooksDir: string] | null | undefined {
+export function gitPaths(root: string): [gitDir: string, commonDir: string, hooksDir: string] | null | undefined {
 	let dir = root;
 	while (dir !== path.dirname(dir) && !fs.existsSync(path.join(dir, ".git"))) dir = path.dirname(dir);
 	if (!fs.existsSync(path.join(dir, ".git"))) return undefined;

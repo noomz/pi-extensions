@@ -149,6 +149,34 @@ describe("apply containment", () => {
 		expect(fs.existsSync(f.real("esc"))).toBe(false);
 		expect(r.applied).toEqual([f.real("ok")]);
 	});
+	test("links checked one by one cannot team up: a -> b/../.zshrc with b -> . is held", async () => {
+		const f = fixture();
+		fs.symlinkSync("b/../.zshrc", f.up("a"));
+		fs.symlinkSync(".", f.up("b"));
+		const r = await applyOverlay({ root: f.root, upper: f.upper }, f.policy, f.startedAt);
+		expect(r.held).toContainEqual({ kind: "path", path: f.real("a"), op: "write" });
+		expect(fs.existsSync(f.real("a")) && fs.realpathSync(f.real("a")).startsWith(`${f.root}/`) === false).toBe(false);
+		for (const p of r.applied) expect(fs.realpathSync(p) === f.root || fs.realpathSync(p).startsWith(`${f.root}/`)).toBe(true);
+	});
+	test("a chain of three sibling links that escapes together is held", async () => {
+		const f = fixture();
+		fs.symlinkSync("y/../.zshrc", f.up("x"));
+		fs.symlinkSync("z", f.up("y"));
+		fs.symlinkSync(".", f.up("z"));
+		const r = await applyOverlay({ root: f.root, upper: f.upper }, f.policy, f.startedAt);
+		expect(r.held).toContainEqual({ kind: "path", path: f.real("x"), op: "write" });
+		expect(fs.existsSync(f.real("x"))).toBe(false);
+		for (const p of r.applied) expect(fs.realpathSync(p) === f.root || fs.realpathSync(p).startsWith(`${f.root}/`)).toBe(true);
+	});
+	test("a new link that would make an existing real link escape is held", async () => {
+		const f = fixture();
+		fs.symlinkSync("b2/../.zshrc", f.real("e"));
+		fs.symlinkSync(".", f.up("b2"));
+		const r = await applyOverlay({ root: f.root, upper: f.upper }, f.policy, f.startedAt);
+		expect(r.held).toContainEqual({ kind: "path", path: f.real("b2"), op: "write" });
+		expect(fs.existsSync(f.real("b2"))).toBe(false);
+		expect(fs.existsSync(f.real("e"))).toBe(false);
+	});
 	test("a file or dir deleted on the real side during the run is a conflict, not written back", async () => {
 		const f = fixture();
 		write(f.up("old.txt"), "boxed");

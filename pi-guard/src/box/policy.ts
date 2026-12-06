@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { codeBearingFilenames, codeBearingName, gitControlPaths, settingsDirectories } from "../code-bearing.ts";
+import { codeBearingFilenames, codeBearingName, gitControlPaths, gitPaths, settingsDirectories } from "../code-bearing.ts";
 import { credentialDirs, credentialFiles, type Env, liveRoots, physical, scratchRoots, SECRET_BASENAME, SECRET_DIRS } from "../effects.ts";
 import { expandHome } from "../parse.ts";
 import type { BoxPolicy } from "./types.ts";
@@ -119,6 +119,10 @@ export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: stri
 		roots,
 		writable: uniq([...roots, ...scratch, ...caches]),
 		readOnly,
+		readOnlyDirs: uniq([...exec, ...relativePath, ...roots.flatMap((r) => {
+			const hooks = gitPaths(r)?.[2];
+			return hooks ? [hooks, real(hooks)] : [];
+		})]),
 		denyCreate: uniq([...codeBearingFilenames, ...[...settingsDirectories].map((d) => d.toLowerCase())]),
 		allowExact: opts.allowExact ?? [],
 		hidden,

@@ -22,6 +22,8 @@ export interface BoxPolicy {
 	writable: string[];
 	/** Paths that must not change; some may not exist yet, so backends must deny creating them: git control paths, code-bearing files and settings dirs in the roots, exec dirs. */
 	readOnly: string[];
+	/** The readOnly entries that are dirs (exec dirs, $PATH dirs, hooks dirs). A backend may create a missing one empty to protect it; never a file-type entry. */
+	readOnlyDirs?: string[];
 	/** Lowercase basenames that may not be created inside roots. */
 	denyCreate: string[];
 	/** Exact paths granted writable, overriding readOnly and denyCreate for that path only. */

@@ -276,6 +276,25 @@ async function run(f: Fx, command: string, p?: BoxPolicy, o: { extraEnv?: Record
 	return { code, out, err, all: out + err, applied, held, conflicts };
 }
 
+describe("bwrap pre-creates only dir-type read-only paths", () => {
+	test("a missing include target under a writable cache dir is not created; a missing exec dir is", () => {
+		const g = fixture((root, home) => {
+			fs.mkdirSync(path.join(home, ".cache"), { recursive: true });
+			git(root, "config", "include.path", path.join(home, ".cache/inc.cfg"));
+		});
+		const q = buildPolicy(g.env, { caches: true, processEnv: {} });
+		const inc = path.join(g.home, ".cache/inc.cfg");
+		const pc = path.join(g.home, ".cache/pre-commit");
+		expect(q.readOnly).toContain(inc);
+		expect(q.readOnlyDirs).toContain(pc);
+		expect(q.readOnlyDirs).not.toContain(inc);
+		const w = g.backend.wrap("true", g.root, q, { shell: "/bin/bash", runId: "pre" });
+		w.cleanup();
+		expect(fs.existsSync(inc)).toBe(false);
+		expect(fs.statSync(pc).isDirectory()).toBe(true);
+	});
+});
+
 describe.if(linux)("bwrap real runs", () => {
 	const f = fixture();
 	const p = f.policy({ processEnv: { GITHUB_TOKEN: "s3cret" } });

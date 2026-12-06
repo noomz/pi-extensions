@@ -39,14 +39,15 @@ function writableBinds(policy: BoxPolicy): string[] {
 }
 
 /**
- * A missing read-only path under a writable bind (e.g. ~/.cache/pre-commit with caches on) could be created in the box,
+ * A missing read-only dir (policy.readOnlyDirs: exec, $PATH and hooks dirs; never a file-type entry such as an include
+ * target) under a writable bind (e.g. ~/.cache/pre-commit with caches on) could be created in the box,
  * and bwrap cannot mount on a missing path. So it is made on the host as an empty 0700 dir, which bwrapArgs then binds
  * read-only. Skipped when the nearest existing parent is not a real dir inside that bind (no mkdir through a link).
  */
 export function precreateReadOnly(policy: BoxPolicy): string[] {
 	const binds = writableBinds(policy);
 	const made: string[] = [];
-	for (const r of uniq(policy.readOnly)) {
+	for (const r of uniq(policy.readOnlyDirs ?? [])) {
 		if (lstat(r) || policy.roots.some((root) => atOrUnder(r, root))) continue;
 		const w = binds.find((b) => under(r, b));
 		if (!w) continue;

@@ -94,6 +94,8 @@ const overlayAttr = (x: GetXattr, file: string, key: "opaque" | "whiteout") => x
 
 class Apply {
 	readonly res: ApplyResult = { applied: [], held: [], conflicts: [] };
+	/** Links from the upper, applied in a last pass (see links()). */
+	readonly pending = new Map<string, string>();
 	constructor(readonly root: string, readonly policy: BoxPolicy, readonly startedAt: Map<string, string>, readonly x: GetXattr) {}
 
 	hold(p: string, op: "write" | "create") {
@@ -161,12 +163,14 @@ class Apply {
 	}
 
 	/**
-	 * A link at dst with this target stays inside the root at every step. The target is walked one component at a time
-	 * against the real disk, following each real link as it is met (so "link/.." goes to the link target's parent), with
-	 * a hop limit. An absolute target must spell out the root first.
+	 * Resolves target as a link at dst would, one component at a time against the real disk, with the links in `pending`
+	 * standing in for whatever is on disk at their paths. Each link met is followed (so "link/.." goes to the link target's
+	 * parent), with a hop limit. ok is false when any step leaves the root; an absolute target must spell out the root.
+	 * used lists every link path followed.
 	 */
-	linkInside(dst: string, target: string): boolean {
+	resolve(dst: string, target: string, pending: Map<string, string>): { ok: boolean; used: string[] } {
 		const root = this.root;
+		const used: string[] = [];
 		const queue: string[] = [];
 		let cur = path.dirname(dst);
 		const enter = (t: string): boolean => {
@@ -178,7 +182,11 @@ class Apply {
 			queue.unshift(...t.split("/"));
 			return true;
 		};
-		if (!enter(target)) return false;
+		const linkAt = (p: string): string | undefined => {
+			if (pending.has(p)) return pending.get(p);
+			return lstat(p)?.isSymbolicLink() ? fs.readlinkSync(p) : undefined;
+		};
+		if (!enter(target)) return { ok: false, used };
 		let hops = 0;
 		try {
 			while (queue.length) {
@@ -187,17 +195,112 @@ class Apply {
 				if (c === "..") cur = path.dirname(cur);
 				else {
 					const next = path.join(cur, c);
-					if (lstat(next)?.isSymbolicLink()) {
-						if (++hops > 40 || !enter(fs.readlinkSync(next))) return false;
+					const t = linkAt(next);
+					if (t !== undefined) {
+						used.push(next);
+						if (++hops > 40 || !enter(t)) return { ok: false, used };
 						continue;
 					}
 					cur = next;
 				}
-				if (!atOrUnder(cur, root)) return false;
+				if (!atOrUnder(cur, root)) return { ok: false, used };
 			}
 		} catch {
+			return { ok: false, used };
+		}
+		return { ok: true, used };
+	}
+
+	/** Real links already in the root, found without following links. Only scanned when a new link is about to land. */
+	realLinks(): string[] {
+		const out: string[] = [];
+		const walk = (d: string) => {
+			let entries: fs.Dirent[];
+			try {
+				entries = fs.readdirSync(d, { withFileTypes: true });
+			} catch {
+				return;
+			}
+			for (const e of entries) {
+				const p = path.join(d, e.name);
+				if (e.isSymbolicLink()) out.push(p);
+				else if (e.isDirectory()) walk(p);
+			}
+		};
+		walk(this.root);
+		return out;
+	}
+
+	/**
+	 * Drops links from `set` until every link left, and every real link that resolved inside the root before, stays inside
+	 * with all of `set` in place. A real link that would escape drops the new links it went through. Removing a link can
+	 * change how others resolve, so this repeats to a fixed point. `drop` is told each dropped path.
+	 */
+	settle(set: Map<string, string>, existing: string[], drop: (p: string) => void) {
+		for (let changed = true; changed; ) {
+			changed = false;
+			for (const [dst, t] of set) {
+				if (this.resolve(dst, t, set).ok) continue;
+				set.delete(dst);
+				drop(dst);
+				changed = true;
+			}
+			for (const e of existing) {
+				const r = this.resolve(e, set.get(e) ?? fs.readlinkSync(e), set);
+				if (r.ok) continue;
+				for (const u of r.used.filter((u) => set.has(u))) {
+					set.delete(u);
+					drop(u);
+					changed = true;
+				}
+			}
+		}
+	}
+
+	/**
+	 * Last pass: links land only after every other change, as a set that is checked together (links checked one by one
+	 * could team up: a -> b/../x with b -> .). The applied links are then checked again on the final disk.
+	 */
+	links() {
+		if (!this.pending.size) return;
+		const set = new Map(this.pending);
+		const existing = this.realLinks().filter((e) => !set.has(e) && this.resolve(e, fs.readlinkSync(e), new Map()).ok);
+		this.settle(set, existing, (p) => this.hold(p, "write"));
+		const landed = new Map<string, string>();
+		for (const [dst, target] of set) {
+			try {
+				if (this.landLink(dst, target)) landed.set(dst, target);
+			} catch (e) {
+				this.res.held.push({ kind: "other", text: `could not apply ${dst}: ${(e as Error).message}` });
+			}
+		}
+		// The disk now holds exactly the landed links; a link the pass above did not land can only make paths more literal.
+		this.settle(new Map(landed), existing, (p) => {
+			fs.unlinkSync(p);
+			this.res.applied = this.res.applied.filter((a) => a !== p);
+			this.hold(p, "write");
+		});
+	}
+
+	landLink(dst: string, target: string): boolean {
+		if (!this.parentOk(dst)) {
+			this.hold(dst, "write");
 			return false;
 		}
+		const real = lstat(dst);
+		if (real ? !this.clear(dst, real) : this.goneConflict(dst)) return false;
+		const parent = path.dirname(dst);
+		const pmode = fs.lstatSync(parent).mode;
+		// A dir the walk made may already carry its final read-only mode.
+		if ((pmode & 0o300) !== 0o300) fs.chmodSync(parent, (pmode & 0o777) | 0o300);
+		try {
+			const tmp = path.join(parent, `.pi-guard-apply-${randomBytes(6).toString("hex")}`);
+			fs.symlinkSync(target, tmp);
+			fs.renameSync(tmp, dst);
+		} finally {
+			if ((pmode & 0o300) !== 0o300) fs.chmodSync(parent, pmode & 0o777);
+		}
+		this.res.applied.push(dst);
 		return true;
 	}
 
@@ -298,18 +401,18 @@ class Apply {
 		}
 		if (this.readOnly(dst)) return this.hold(dst, "write");
 		if (!real && this.deniedName(dst)) return this.hold(dst, "create");
-		if (link && !this.linkInside(dst, target as string)) return this.hold(dst, "write");
+		if (link) {
+			this.pending.set(dst, target as string);
+			return;
+		}
 		if (real ? !this.clear(dst, real) : this.goneConflict(dst)) return;
 		const tmp = path.join(path.dirname(dst), `.pi-guard-apply-${randomBytes(6).toString("hex")}`);
-		if (link) fs.symlinkSync(target as string, tmp);
-		else {
-			const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600);
-			try {
-				fs.writeSync(fd, data as Buffer);
-				fs.fchmodSync(fd, perm(u));
-			} finally {
-				fs.closeSync(fd);
-			}
+		const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600);
+		try {
+			fs.writeSync(fd, data as Buffer);
+			fs.fchmodSync(fd, perm(u));
+		} finally {
+			fs.closeSync(fd);
 		}
 		fs.renameSync(tmp, dst);
 		this.res.applied.push(dst);
@@ -335,5 +438,6 @@ export async function applyOverlay(o: { root: string; upper: string }, policy: B
 	const a = new Apply(o.root, policy, startedAt, await xattrReader());
 	if (!lstat(o.upper)?.isDirectory() || !lstat(o.root)?.isDirectory()) return a.res;
 	a.dir(o.upper, o.root);
+	a.links();
 	return a.res;
 }
