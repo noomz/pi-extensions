@@ -92,7 +92,8 @@ async function xattrReader(): Promise<GetXattr> {
 /** Overlay xattrs come in the user. namespace when mounted in a user namespace (bwrap), trusted. otherwise. */
 const overlayAttr = (x: GetXattr, file: string, key: "opaque" | "whiteout") => x(file, `user.overlay.${key}`) ?? x(file, `trusted.overlay.${key}`);
 
-class Apply {
+/** Exported for tests that drive one pass directly. */
+export class OverlayApply {
 	readonly res: ApplyResult = { applied: [], held: [], conflicts: [] };
 	/** Links from the upper, applied in a last pass (see links()). */
 	readonly pending = new Map<string, string>();
@@ -264,9 +265,15 @@ class Apply {
 	 * and holds the landed links it goes through; the user's own links are never changed. Repeats to a fixed point.
 	 */
 	verifyDisk(landed: Set<string>, baseline: Map<string, string>) {
+		// A link that cannot be removed stays on disk: the walk goes on, and an other wall says so, so the caller can fail closed.
 		const unland = (p: string) => {
-			fs.unlinkSync(p);
 			landed.delete(p);
+			try {
+				this.removeLink(p);
+			} catch (e) {
+				this.res.held.push({ kind: "other", text: `could not remove escaping link ${p}: ${(e as Error).message}` });
+				return;
+			}
 			this.res.applied = this.res.applied.filter((a) => a !== p);
 			this.hold(p, "write");
 		};
@@ -321,19 +328,18 @@ class Apply {
 		}
 		const real = lstat(dst);
 		if (real ? !this.clear(dst, real) : this.goneConflict(dst)) return false;
-		const parent = path.dirname(dst);
-		const pmode = fs.lstatSync(parent).mode;
-		// A dir the walk made may already carry its final read-only mode.
-		if ((pmode & 0o300) !== 0o300) fs.chmodSync(parent, (pmode & 0o777) | 0o300);
-		try {
-			const tmp = path.join(parent, `.pi-guard-apply-${randomBytes(6).toString("hex")}`);
+		withWritableParent(dst, () => {
+			const tmp = path.join(path.dirname(dst), `.pi-guard-apply-${randomBytes(6).toString("hex")}`);
 			fs.symlinkSync(target, tmp);
 			fs.renameSync(tmp, dst);
-		} finally {
-			if ((pmode & 0o300) !== 0o300) fs.chmodSync(parent, pmode & 0o777);
-		}
+		});
 		this.res.applied.push(dst);
 		return true;
+	}
+
+	/** Removes a link this apply landed. */
+	removeLink(p: string): void {
+		withWritableParent(p, () => fs.unlinkSync(p));
 	}
 
 	/** dst is missing on the real side: it, or a file under it, existed when the run started and was deleted since. */
@@ -451,6 +457,19 @@ class Apply {
 	}
 }
 
+/** Runs fn with u+wx on p's parent, then restores its mode: a dir the walk made may already carry a read-only mode. */
+function withWritableParent(p: string, fn: () => void): void {
+	const parent = path.dirname(p);
+	const mode = fs.lstatSync(parent).mode & 0o777;
+	const open = (mode & 0o300) !== 0o300;
+	if (open) fs.chmodSync(parent, mode | 0o300);
+	try {
+		fn();
+	} finally {
+		if (open) fs.chmodSync(parent, mode);
+	}
+}
+
 function readNoFollow(p: string): Buffer {
 	const fd = fs.openSync(p, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
 	try {
@@ -467,7 +486,7 @@ function readNoFollow(p: string): Buffer {
  * matches startedAt (rel → git blob id at run start, "" for absent) is left alone and listed in conflicts.
  */
 export async function applyOverlay(o: { root: string; upper: string }, policy: BoxPolicy, startedAt: Map<string, string>): Promise<ApplyResult> {
-	const a = new Apply(o.root, policy, startedAt, await xattrReader());
+	const a = new OverlayApply(o.root, policy, startedAt, await xattrReader());
 	if (!lstat(o.upper)?.isDirectory() || !lstat(o.root)?.isDirectory()) return a.res;
 	a.dir(o.upper, o.root);
 	a.links();

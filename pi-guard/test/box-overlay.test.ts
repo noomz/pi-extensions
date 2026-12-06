@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { applyOverlay, snapshotHashes } from "../src/box/overlay.ts";
+import { applyOverlay, OverlayApply, snapshotHashes } from "../src/box/overlay.ts";
 import { buildPolicy } from "../src/box/policy.ts";
 import type { Env } from "../src/effects.ts";
 
@@ -198,6 +198,38 @@ describe("apply containment", () => {
 		const r = await applyOverlay({ root: f.root, upper: f.upper }, f.policy, f.startedAt);
 		expect([r.held, r.applied.sort()]).toEqual([[], [f.real("n"), f.real("new.txt")]]);
 		expect([fs.readlinkSync(f.real("keep")), fs.readlinkSync(f.real("mine")), fs.readlinkSync(f.real("n"))]).toEqual(["src/a.ts", "/etc/passwd", "src"]);
+	});
+	test("verify removes a landed escaping link from a dir left read-only, and restores the dir's mode", () => {
+		const f = fixture();
+		const d = f.real("ro");
+		fs.mkdirSync(d);
+		const esc = path.join(d, "esc");
+		fs.symlinkSync("/etc/passwd", esc);
+		fs.chmodSync(d, 0o555);
+		const a = new OverlayApply(f.root, f.policy, f.startedAt, () => undefined);
+		a.res.applied.push(esc);
+		try {
+			expect(() => a.verifyDisk(new Set([esc]), new Map())).not.toThrow();
+			expect(fs.existsSync(esc) || !!fs.lstatSync(esc, { throwIfNoEntry: false })).toBe(false);
+			expect(fs.statSync(d).mode & 0o777).toBe(0o555);
+			expect(a.res.held).toEqual([{ kind: "path", path: esc, op: "write" }]);
+			expect(a.res.applied).toEqual([]);
+		} finally {
+			fs.chmodSync(d, 0o755);
+		}
+	});
+	test("a failure to remove an escaping link is a loud other wall, not a throw", () => {
+		const f = fixture();
+		const esc = f.real("esc");
+		fs.symlinkSync("/etc/passwd", esc);
+		class Failing extends OverlayApply {
+			override removeLink(): void {
+				throw new Error("EPERM: simulated");
+			}
+		}
+		const a = new Failing(f.root, f.policy, f.startedAt, () => undefined);
+		expect(() => a.verifyDisk(new Set([esc]), new Map())).not.toThrow();
+		expect(a.res.held).toContainEqual({ kind: "other", text: expect.stringContaining(`could not remove escaping link ${esc}`) });
 	});
 	test("a file or dir deleted on the real side during the run is a conflict, not written back", async () => {
 		const f = fixture();
