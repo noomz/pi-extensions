@@ -6,7 +6,7 @@ import fc from "fast-check";
 import { boxable, cardedAfterBox, followsBox, jevPassed } from "../src/box/boxable.ts";
 import type { BoxCtx } from "../src/box/types.ts";
 import { analyse, type Call, type Decision, prepare } from "../src/decide.ts";
-import type { Env } from "../src/effects.ts";
+import { type Env, tagsOf } from "../src/effects.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 import { parseRule, type Rule } from "../src/rules.ts";
 import { command } from "./gen.ts";
@@ -58,6 +58,11 @@ describe("boxable", () => {
 		expect(d.parsed?.ok).toBe(false);
 		expect(boxable(d, prep, ctx())).toEqual({ ok: true });
 	});
+	test.each(["ssh -G mbp14", "ssh -G mbp14 | grep hostname", "ssh -V", "ssh -Q cipher", "ssh -G mbp14; ssh -V"])("local ssh queries are not remote: %s", (c) => {
+		const v = why(c);
+		expect(v.ok ? "ok" : v.why).not.toBe("remote");
+	});
+	test("a local ssh query next to a real ssh call is still remote", () => expect(why("ssh -G mbp14; ssh mbp14 ls")).toEqual({ ok: false, why: "remote" }));
 	test("remote subjects and prepared remotes are remote", () => {
 		const { d, prep } = run(bash(PY));
 		expect(boxable({ ...d, subjects: [{ tool: "bash", cmd: d.parsed!.commands[0], host: "h" }] }, prep, ctx())).toEqual({ ok: false, why: "remote" });
@@ -172,6 +177,14 @@ describe("cardedAfterBox", () => {
 	test("an opaque remote-exec call (docker exec) is carded", () => expect(carded("docker exec c sh -c 'make'", ["docker exec *"], true).ok).toBe(true));
 	test("a package manager or git pull that reaches the net is carded", () => {
 		for (const [c, r] of [["npm install", "npm install"], ["cargo fetch", "cargo fetch *"], ["git pull", "git pull"]]) expect(carded(c, [r], true).ok).toBe(true);
+	});
+	test("docker and podman build, which reach the net, are carded", () => {
+		for (const c of ["docker build .", "podman build ."]) {
+			const { d, prep } = run(bash(c));
+			const net = prep.parsed!.commands.some((x) => tagsOf(x, env).has("net"));
+			expect([c, net]).toEqual([c, true]);
+			expect([c, cardedAfterBox({ ...d, decision: "allow" }, prep, env)]).toEqual([c, true]);
+		}
 	});
 	test("a net call that runs no project code is not carded", () => {
 		const x = carded("curl -s https://example.com", ["curl *"]);

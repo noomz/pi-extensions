@@ -12,8 +12,11 @@ const BOXABLE_STAGES = new Set<Decision["stage"]>(["fallback", "jev"]);
 /** The parsed commands, always read from the prepared call so boxable and followsBox see the same ones. */
 const commandsOf = (prep: Prepared) => prep.parsed?.commands ?? [];
 
+/** ssh -G, -V and -Q only print local configuration or capabilities and never connect, so their host is no remote. */
+const localSshQuery = (c: SimpleCommand) => c.program === "ssh" && c.args.some((a) => /^-[GVQ]+$/.test(a));
+
 const remoteCall = (d: Decision, prep: Prepared, env: Env) =>
-	!!prep.remotes?.length || !!prep.transports?.length || d.subjects.some((s) => s.tool === "bash" && s.host !== undefined) || commandsOf(prep).some((c) => tagsOf(c, env).has("remote-exec"));
+	!!prep.remotes?.length || !!prep.transports?.some((s) => s.tool !== "bash" || !localSshQuery(s.cmd)) || d.subjects.some((s) => s.tool === "bash" && s.host !== undefined) || commandsOf(prep).some((c) => tagsOf(c, env).has("remote-exec"));
 
 const inRoot = (cwd: string, env: Env) => [env.root, ...(env.roots ?? []), ...(env.worktrees ?? [])].some((r) => within(cwd, r));
 
@@ -42,7 +45,7 @@ export function followsBox(d: Decision, prep: Prepared, env: Env): boolean {
 }
 
 /** Programs that run code the project defines (hooks, scripts, build files, lockfile installs) when they reach the net or publish. */
-const PROJECT_CODE = new Set(["git", "npm", "pnpm", "yarn", "bun", "npx", "bunx", "pnpx", "node", "deno", "pip", "pip3", "pipx", "uv", "uvx", "poetry", "cargo", "go", "swift", "make", "gradle", "mvn", "bundle", "gem", "composer", "dotnet", "mise"]);
+const PROJECT_CODE = new Set(["git", "npm", "pnpm", "yarn", "bun", "npx", "bunx", "pnpx", "node", "deno", "pip", "pip3", "pipx", "uv", "uvx", "poetry", "cargo", "go", "swift", "make", "gradle", "mvn", "bundle", "gem", "composer", "dotnet", "mise", "docker", "podman"]);
 
 /** scp or rsync whose destination is another host and whose sources include a local path: the project's files leave this machine. */
 function uploads(c: SimpleCommand): boolean {
