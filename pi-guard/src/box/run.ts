@@ -13,7 +13,7 @@ import { type Checkpoint, type CheckpointStore, hashRoot } from "../checkpoint/s
 import { boxable, cardedAfterBox, followsBox, jevPassed } from "./boxable.ts";
 import { applyOverlay } from "./overlay.ts";
 import { buildPolicy, forgetSecretScan, resetSecretScans } from "./policy.ts";
-import { type BoxedRun, type BoxState, goFile, WAITED, waitPrelude, writeGo } from "./state.ts";
+import { type BoxedRun, type BoxState, goFile, STOPPED_EXIT, WAIT_S, waitedMarker, waitPrelude, writeGo } from "./state.ts";
 import type { BoxBackend, Wall } from "./types.ts";
 
 export interface BoxDeps {
@@ -101,7 +101,7 @@ export async function startBox(
 	const wrappedRun = { ...w, cleanup: () => (w.cleanup(), fs.rmSync(go, { force: true }), fs.rmSync(`${go}.tmp`, { force: true })) };
 	const run: BoxedRun = {
 		original: a.command,
-		wrapped: before.size ? waitPrelude(go) + w.command : w.command,
+		wrapped: before.size ? waitPrelude(go, WAIT_S, waitedMarker(runId)) + w.command : w.command,
 		root: policy.roots[0] ?? a.env.root,
 		checkpoints: snap?.ok ? snap.checkpoints : [],
 		policy,
@@ -139,6 +139,14 @@ export function describeWalls(walls: Wall[]): string {
 	return [...new Set(walls.map((w) => (w.kind === "network" ? "network access" : w.kind === "path" ? `${w.op} ${w.path}` : w.text)))].join("; ");
 }
 
+/** The bash tool's exit code: structuredContent.exit_code, else its "Command exited with code N" status line. */
+function exitCodeOf(event: { structuredContent?: unknown }, output: string): number | undefined {
+	const code = (event.structuredContent as { exit_code?: unknown } | undefined)?.exit_code;
+	if (typeof code === "number") return code;
+	const m = /Command exited with code (\d+)\s*$/.exec(output);
+	return m ? Number(m[1]) : output ? 0 : undefined;
+}
+
 function textOf(content: unknown): string {
 	if (!Array.isArray(content)) return typeof content === "string" ? content : "";
 	return content.map((b) => (b && typeof b === "object" && (b as { type?: string }).type === "text" ? String((b as { text?: string }).text ?? "") : "")).join("\n");
@@ -153,7 +161,7 @@ export async function finishBox(
 	deps: BoxDeps,
 	toolCallId: string,
 	run: BoxedRun,
-	event: { input: Record<string, unknown>; content: unknown },
+	event: { input: Record<string, unknown>; content: unknown; structuredContent?: unknown },
 	warn: (m: string) => void,
 ): Promise<{ content?: unknown[]; entry: BoxResultEntry }> {
 	const { state, backend } = deps;
@@ -166,7 +174,7 @@ export async function finishBox(
 	const walls: Wall[] = [];
 	try {
 		if (run.aborted) walls.push({ kind: "other", text: run.aborted.replace(/^pi-guard sandbox: /, "") });
-		else if (output.includes(WAITED)) walls.push({ kind: "other", text: "waited for earlier calls" });
+		else if (output.includes(waitedMarker(run.runId)) && exitCodeOf(event, output) === STOPPED_EXIT) walls.push({ kind: "other", text: "waited for earlier calls" });
 		else if (run.wrappedRun.mode === "overlay") {
 			for (const ov of run.wrappedRun.overlay ?? []) {
 				try {
@@ -191,7 +199,8 @@ export async function finishBox(
 		let content: unknown[] | undefined;
 		if (walls.length) {
 			content = [...(Array.isArray(event.content) ? event.content : []), { type: "text", text: blockedLine(walls) }];
-			state.needsOutside.set(run.original, { walls, checkpointId: run.checkpoints[0]?.id, root: run.root });
+			// The checkpoint before the run: a new one, or the root's newest when nothing changed since.
+			state.needsOutside.set(run.original, { walls, checkpointId: run.checkpoints[0]?.id ?? run.baseline.get(run.root), root: run.root });
 		}
 		return { content, entry: { type: "box-result", toolCallId, walls, held, conflicts, tampered } };
 	} finally {

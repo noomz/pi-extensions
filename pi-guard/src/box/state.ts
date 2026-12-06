@@ -39,6 +39,10 @@ const DAY_MS = 86_400_000;
 export const WAIT_S = 60;
 /** Printed by a wrapper that gave up waiting; tool_result turns it into a wall. */
 export const WAITED = "pi-guard sandbox: waited for earlier calls";
+/** Exit code of a wrapper that stopped before the command ran (gave up waiting, or the release failed). */
+export const STOPPED_EXIT = 125;
+/** The one run's give-up line: the boxed command can't know its runId, so it can't fake it. */
+export const waitedMarker = (runId: string) => `${WAITED} (run ${runId})`;
 
 const sq = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
 
@@ -81,6 +85,8 @@ export class BoxState {
 	/** id finished (its result arrived, or pi ended it unrun): release the runs that waited only on it. */
 	async finished(id: string): Promise<void> {
 		this.inflight.delete(id);
+		// A run that ended while still waiting (aborted) must not be released later.
+		this.waiting.delete(id);
 		const due: (() => Promise<void>)[] = [];
 		for (const [rid, w] of this.waiting) {
 			w.before.delete(id);
@@ -113,10 +119,10 @@ export function writeGo(file: string, text: string): void {
  * Bash that waits, outside the box and with no network, for the go-file: up to seconds, polling every 0.1 s. "go" falls
  * through to the wrapper that follows; any other text is printed and the command stops; no file in time stops it too.
  */
-export function waitPrelude(go: string, seconds = WAIT_S): string {
+export function waitPrelude(go: string, seconds = WAIT_S, marker = WAITED): string {
 	const g = sq(go);
 	const n = Math.max(1, Math.round(seconds * 10));
-	return `__pi_guard_i=0; while [ ! -e ${g} ]; do __pi_guard_i=$((__pi_guard_i+1)); if [ "$__pi_guard_i" -gt ${n} ]; then echo ${sq(WAITED)} >&2; exit 125; fi; sleep 0.1; done; if [ "$(cat ${g})" != go ]; then cat ${g} >&2; echo >&2; exit 125; fi\n`;
+	return `__pi_guard_i=0; while [ ! -e ${g} ]; do __pi_guard_i=$((__pi_guard_i+1)); if [ "$__pi_guard_i" -gt ${n} ]; then echo ${sq(marker)} >&2; exit ${STOPPED_EXIT}; fi; sleep 0.1; done; if [ "$(cat ${g})" != go ]; then cat ${g} >&2; echo >&2; exit ${STOPPED_EXIT}; fi\n`;
 }
 
 /** Removes box dir entries (profiles, go-files, run dirs) older than maxAgeMs: what aborted runs left behind. */

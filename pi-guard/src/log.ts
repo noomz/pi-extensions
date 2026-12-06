@@ -38,7 +38,7 @@ export interface LogEntry {
 	/** The guard threw; the call's fate is up to pi. */
 	error?: string;
 	/** The call ran in the OS sandbox (stage "box"): the backend, the checkpoints taken before it, and whether it was boxed only because an earlier boxed run may have changed the code it runs. */
-	box?: { backend: string; checkpoints: string[]; follows: boolean };
+	box?: { backend: string; checkpoints: string[]; follows: boolean; from: Stage };
 }
 
 /** Logged at tool_result for a boxed call, under the same toolCallId as its LogEntry. Has no `v`, so stats skip it. */

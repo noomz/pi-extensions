@@ -35,10 +35,11 @@ const fake: BoxBackend = {
 		fs.mkdirSync(boxDir, { recursive: true });
 		const file = path.join(boxDir, `${o.runId}.sb`);
 		fs.writeFileSync(file, "");
-		if (!overlay) return { command: `FAKEBOX ${command}`, cleanup: () => fs.rmSync(file, { force: true }), mode: "in-place" };
+		const quoted = `FAKEBOX '${command.replace(/'/g, "'\\''")}'`;
+		if (!overlay) return { command: quoted, cleanup: () => fs.rmSync(file, { force: true }), mode: "in-place" };
 		const runs = policy.roots.map((r) => ({ root: r, upper: fs.mkdtempSync(path.join(os.tmpdir(), "fake-upper-")), work: fs.mkdtempSync(path.join(os.tmpdir(), "fake-work-")) }));
 		uppers.push(...runs.map((r) => r.upper));
-		return { command: `FAKEBOX ${command}`, cleanup: () => fs.rmSync(file, { force: true }), mode: "overlay", overlay: runs };
+		return { command: quoted, cleanup: () => fs.rmSync(file, { force: true }), mode: "overlay", overlay: runs };
 	},
 	walls(output) {
 		const out: Wall[] = [];
@@ -120,12 +121,13 @@ function mkCtx(o: { keys?: string[]; classify?: Classify } = {}) {
 const PY = "python3 - <<'PY'\nopen('a.txt','w').write('b')\nPY";
 type Input = { command: string };
 const call = (command: string, id: string) => ({ toolName: "bash", toolCallId: id, input: { command } as Input });
-const result = (c: { toolCallId: string; input: Input }, text = "", input = c.input) => ({
+const result = (c: { toolCallId: string; input: Input }, text = "", input = c.input, exit = 0) => ({
 	toolName: "bash",
 	toolCallId: c.toolCallId,
 	input,
-	content: [{ type: "text", text }],
-	isError: false,
+	content: [{ type: "text", text: exit ? `${text}\n\nCommand exited with code ${exit}` : text }],
+	structuredContent: { output: text, exit_code: exit },
+	isError: exit !== 0,
 });
 type Blocked = { block?: boolean; reason?: string } | undefined;
 const toolCall = (c: ReturnType<typeof call>, ctx = mkCtx()) => handlers.get("tool_call")?.(c, ctx) as Promise<Blocked>;
@@ -225,30 +227,38 @@ describe("boxing", () => {
 	});
 
 	test("monitor observes original command after boxed run", async () => {
-		const cmd = `cat .env; ${PY}`;
-		fs.writeFileSync(path.join(root, ".env"), "K=v\n");
-		const listing = async () => {
+		// Once the session has written to scratch, a scratch file gets no card only if the session wrote it. The monitor
+		// learns that the boxed command wrote a.txt only from the original command's parse (noteAllowed at tool_call,
+		// noteWrote at tool_result): the quoted wrapper shows no write.
+		const dir = `/tmp/pi-guard-boxw-${process.pid}-${Date.now()}`;
+		const cmd = `mkdir -p ${dir} && echo hi > ${dir}/a.txt; ${PY}`;
+		try {
+			await start();
+			const writeNext = async (id: string, name = "a.txt") => {
+				const ctx = mkCtx();
+				await handlers.get("tool_call")?.({ toolName: "write", toolCallId: id, input: { path: `${dir}/${name}`, content: "x" } }, ctx);
+				return ctx.rendered.length;
+			};
+			const taint = call(`echo x > ${dir}-other`, "m1");
+			expect(await toolCall(taint)).toBeUndefined();
+			await toolResult(result(taint));
+			const b = call(cmd, "m2");
 			const ctx = mkCtx();
-			await commands.get("guard")?.handler("list", ctx);
-			return ctx.notes.map((n) => n.m).join("\n");
-		};
-		// Unboxed: same rules with sandbox off, allowed once.
-		await start({ rules: ["bun test", "npm publish"] });
-		const a = call(cmd, "m1");
-		expect(await toolCall(a, mkCtx({ keys: ["y"] }))).toBeUndefined();
-		await toolResult(result(a));
-		const unboxed = await listing();
-		// Boxed.
-		await start();
-		const b = call(cmd, "m2");
-		const ctx = mkCtx();
-		expect(await toolCall(b, ctx)).toBeUndefined();
-		expect(ctx.rendered.length).toBe(0);
-		expect(b.input.command).toStartWith("FAKEBOX ");
-		await toolResult(result(b));
-		expect(b.input.command).toBe(cmd);
-		expect(await listing()).toBe(unboxed);
-		fs.rmSync(path.join(root, ".env"));
+			expect(await toolCall(b, ctx)).toBeUndefined();
+			expect(ctx.rendered.length).toBe(0);
+			expect(b.input.command).toStartWith("FAKEBOX ");
+			fs.mkdirSync(dir);
+			fs.writeFileSync(`${dir}/a.txt`, "hi\n");
+			await toolResult(result(b));
+			expect(b.input.command).toBe(cmd);
+			expect(await writeNext("m3")).toBe(0);
+			// Control: a file in the same dir that the session did not write still gets a card.
+			fs.writeFileSync(`${dir}/c.txt`, "x");
+			expect(await writeNext("m4", "c.txt")).toBe(1);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+			fs.rmSync(`${dir}-other`, { force: true });
+		}
 	});
 
 	test("a wall appends the blocked line, and the same command next time gets a card", async () => {
@@ -564,11 +574,81 @@ describe("boxing", () => {
 		try {
 			await toolCall(call(PY, "sec2"));
 			expect(policies.at(-1)?.hidden).not.toContain(secret);
-			await toolResult({ toolName: "write", toolCallId: "sec3", input: { path: ".env.local" } as never, content: [], isError: false });
+			await toolResult({ toolName: "write", toolCallId: "sec3", input: { path: ".env.local" } as never, content: [], structuredContent: { output: "", exit_code: 0 }, isError: false });
 			await toolCall(call(PY, "sec4"));
 			expect(policies.at(-1)?.hidden).toContain(secret);
 		} finally {
 			fs.rmSync(secret, { force: true });
 		}
+	});
+	test("an aborted waiting run is dropped: a later end of the earlier call takes no checkpoint and writes no go-file", async () => {
+		await start();
+		for (const f of fs.readdirSync(boxDir)) fs.rmSync(path.join(boxDir, f), { recursive: true, force: true });
+		fs.writeFileSync(path.join(root, "a.txt"), "aborted batch\n");
+		const bt = call("bun test", "ab1");
+		const py = call(PY, "ab2");
+		await toolCall(bt);
+		await toolCall(py);
+		const before = await count();
+		await handlers.get("tool_execution_end")?.({ toolCallId: "ab2", toolName: "bash", result: {}, isError: true }, mkCtx());
+		await toolResult(result(bt));
+		expect(fs.readdirSync(boxDir).filter((f) => f.endsWith(".go"))).toEqual([]);
+		expect(await count()).toBe(before);
+	});
+
+	test("a boxed command that prints the wait marker itself still gets its overlay applied", async () => {
+		await start();
+		overlay = true;
+		try {
+			const cmd = `${PY}\n# prints the marker`;
+			const c = call(cmd, "wm1");
+			await toolCall(c);
+			fs.writeFileSync(path.join(uppers.at(-1) as string, "marker.txt"), "landed\n");
+			await toolResult(result(c, "pi-guard sandbox: waited for earlier calls", c.input, 125));
+			expect(fs.readFileSync(path.join(root, "marker.txt"), "utf8")).toBe("landed\n");
+			expect(logOf("wm1").find((d) => d.type === "box-result")?.walls).toEqual([]);
+		} finally {
+			overlay = false;
+			fs.rmSync(path.join(root, "marker.txt"), { force: true });
+		}
+	});
+
+	test("a wrapper that gave up waiting (its own marker and exit 125) is a wall", async () => {
+		await start();
+		for (const f of fs.readdirSync(boxDir)) fs.rmSync(path.join(boxDir, f), { recursive: true, force: true });
+		const bt = call("bun test", "wt1");
+		const py = call(PY, "wt2");
+		await toolCall(bt);
+		await toolCall(py);
+		const marker = /echo '(pi-guard sandbox: waited for earlier calls[^']*)'/.exec(py.input.command)?.[1];
+		expect(marker).toContain("run ");
+		const r = await toolResult(result(py, marker, py.input, 125));
+		expect(r?.content?.at(-1)?.text).toStartWith("pi-guard sandbox blocked: waited for earlier calls");
+	});
+
+	test("box.from records the stage the box replaced", async () => {
+		await start();
+		await toolCall(call(PY, "fr1"));
+		expect(logOf("fr1")[0].box).toMatchObject({ from: "fallback" });
+		const classify = async () => ({ stopReason: "stop", answers: { decision: { type: "choice", choice: "ask", probabilities: { allow: 0.4, ask: 0.5, deny: 0.1 } } } });
+		await toolCall(call(PY, "fr2"), mkCtx({ classify }));
+		expect(logOf("fr2")[0].box).toMatchObject({ from: "jev" });
+		expect(logOf("fr2")[0].jev).toBeDefined();
+	});
+
+	test("a wall record names the baseline checkpoint when the run took no new one", async () => {
+		await start();
+		const first = call(PY, "cp1");
+		await toolCall(first);
+		await toolResult(result(first));
+		const cmd = `${PY}\ntouch ~/.zshrc`;
+		const c = call(cmd, "cp2");
+		await toolCall(c);
+		expect(logOf("cp2")[0].box).toMatchObject({ checkpoints: [] });
+		await toolResult(result(c, "touch: /Users/x/.zshrc: Operation not permitted"));
+		const tip = (await store.list(root))[0].id;
+		const ctx = mkCtx();
+		await commands.get("guard")?.handler("box", ctx);
+		expect(ctx.notes.map((n) => n.m).join("\n")).toContain(`checkpoint ${tip.slice(0, 12)}`);
 	});
 });

@@ -7,13 +7,13 @@ import os from "node:os";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Component, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
-import { analyse, type ClassifyFn, type Decision, DEFAULT_THRESHOLDS, decide, decidePaused, GATED_TOOLS, type Thresholds } from "../src/decide.ts";
+import { analyse, type ClassifyFn, type Decision, DEFAULT_THRESHOLDS, decide, decidePaused, GATED_TOOLS, prepare, type Thresholds } from "../src/decide.ts";
 import { type Env, inProject, pathDirsOf, physical, worktreesOf } from "../src/effects.ts";
 import { hasBinaryPatch, pushSummary, readGitDiff, readGitInfo, reviewTarget } from "../src/git-review.ts";
 import { observationOf, TraceMonitor } from "../src/monitor.ts";
 import { defaultWhat, type OfferPlan, planOffers, type Where } from "../src/offers.ts";
 import { describe, matches, parseRule, type Rule } from "../src/rules.ts";
-import { LOG_TYPE, logEntries, logEntry, statsText, type UserChoice, userChoice } from "../src/log.ts";
+import { LOG_TYPE, type LogEntry, logEntries, logEntry, statsText, type UserChoice, userChoice } from "../src/log.ts";
 import { parseCommand, resolveIn, resolveToolPath } from "../src/parse.ts";
 import { originOwnerOf, untrustedSource } from "../src/provenance.ts";
 import { buildPolicy, forgetSecretScan, resetSecretScans } from "../src/box/policy.ts";
@@ -22,7 +22,6 @@ import { pickBackend } from "../src/box/select.ts";
 import { BoxState, sweepBox } from "../src/box/state.ts";
 import type { BoxBackend } from "../src/box/types.ts";
 import { CheckpointStore } from "../src/checkpoint/store.ts";
-import { prepare } from "../src/decide.ts";
 
 /** Session entries that change the monitor's state (clears, vouches); replayed on session_start. */
 const STATE_TYPE = "pi-guard-state";
@@ -93,7 +92,7 @@ interface GateLog {
 	user?: UserChoice;
 	askMs?: number;
 	error?: string;
-	box?: { backend: string; checkpoints: string[]; follows: boolean };
+	box?: LogEntry["box"];
 }
 
 /** The key guard's time source. Tests pass fake ones. */
@@ -502,7 +501,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		let out: { content: never } | undefined;
 		if (run) {
 			// Restores input.command to the original before the monitor reads it below.
-			const res = await finishBox(boxDeps, event.toolCallId, run, { input, content: event.content }, (m) => ctx.hasUI && ctx.ui.notify(m, "warning"));
+			const res = await finishBox(boxDeps, event.toolCallId, run, { input, content: event.content, structuredContent: (event as { structuredContent?: unknown }).structuredContent }, (m) => ctx.hasUI && ctx.ui.notify(m, "warning"));
 			pi.appendEntry(LOG_TYPE, res.entry);
 			if (res.content) out = { content: res.content as never };
 		} else if ((event.toolName === "edit" || event.toolName === "write") && typeof input.path === "string") {
@@ -585,7 +584,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		input.command = r.run.wrapped;
 		box.boxed.set(toolCallId, r.run);
 		box.tainted = true;
-		log.box = { backend: boxDeps.backend?.name ?? "none", checkpoints: r.run.checkpoints.map((c) => c.id), follows: plan.follows };
+		log.box = { backend: boxDeps.backend?.name ?? "none", checkpoints: r.run.checkpoints.map((c) => c.id), follows: plan.follows, from: d.stage };
 		counters.auto++;
 		tags.set(toolCallId, plan.follows ? "boxed (follows)" : "boxed");
 		redraw.get(toolCallId)?.();
@@ -767,7 +766,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		return `Nothing matched. Current folder grants: ${paths.length ? paths.join("\n") : "none"}`;
 	}
 
-	async function boxCommand(ctx: ExtensionContext, st: RuleStore, arg: string | undefined): Promise<void> {
+	async function boxCommand(ctx: ExtensionContext, arg: string | undefined): Promise<void> {
 		if (arg === "off") {
 			box.enabled = false;
 			box.note = "box off";
@@ -782,7 +781,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			}
 		} else {
 			const state = !box.configured ? "not set up" : box.enabled ? `on (${boxDeps.backend?.name})` : (box.note ?? "off");
-			const walls = [...box.needsOutside.keys()].map((c) => `  needs outside: ${c.split("\n")[0]}`);
+			const walls = [...box.needsOutside].map(([c, w]) => `  needs outside: ${c.split("\n")[0]}${w.checkpointId ? ` (checkpoint ${w.checkpointId.slice(0, 12)} before it)` : ""}`);
 			ctx.ui.notify([`pi-guard sandbox: ${state}${box.tainted ? "; a boxed run happened, so calls that may run changed code are boxed or asked" : ""}`, ...walls].join("\n"), "info");
 		}
 		refreshStatus(ctx);
@@ -811,7 +810,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				return;
 			}
 			const boxArg = /^box(?:\s+(on|off))?$/u.exec(args.trim());
-			if (boxArg) return boxCommand(ctx, st, boxArg[1]);
+			if (boxArg) return boxCommand(ctx, boxArg[1]);
 			const rollback = /^rollback(?:\s+(.*))?$/u.exec(args.trim());
 			if (rollback) {
 				try {
