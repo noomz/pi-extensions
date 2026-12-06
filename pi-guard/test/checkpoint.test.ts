@@ -416,3 +416,72 @@ describe("locking", () => {
 		expect(events.sort()).toEqual(["prune", "restore", "snapshot-end", "snapshot-start"]);
 	});
 });
+
+describe("fix round 1", () => {
+	test("stale .lock files left by a killed git do not break the next snapshot", async () => {
+		const { store, base } = setup();
+		const root = project();
+		await snap(store, [root]);
+		const hash = hashRoot(root);
+		fs.writeFileSync(path.join(base, "indexes", `${hash}.lock`), "");
+		fs.mkdirSync(path.join(base, "store", "refs", "pi-guard"), { recursive: true });
+		fs.writeFileSync(path.join(base, "store", "refs", "pi-guard", `${hash}.lock`), "");
+		fs.writeFileSync(path.join(root, "a.txt"), "changed\n");
+		const r = await snap(store, [root]);
+		expect(r.checkpoints).toHaveLength(1);
+		expect(fs.existsSync(path.join(base, "indexes", `${hash}.lock`))).toBe(false);
+	});
+
+	function nestedRepo(root: string, commit: boolean) {
+		const sub = path.join(root, "sub");
+		fs.mkdirSync(sub, { recursive: true });
+		fs.writeFileSync(path.join(sub, "inner.txt"), "inner");
+		execFileSync("git", ["init", "-q"], { cwd: sub });
+		if (commit) {
+			execFileSync("git", ["add", "."], { cwd: sub });
+			execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "i"], { cwd: sub });
+		}
+	}
+
+	for (const commit of [true, false]) {
+		test(`a ${commit ? "committed" : "uncommitted"} nested repo is listed in nested, and the rest is stored`, async () => {
+			const { store } = setup();
+			const root = project({ "a.txt": "outer" });
+			nestedRepo(root, commit);
+			const r = await snap(store, [root]);
+			expect(r.nested).toEqual(["sub"]);
+			expect(await store.fileAt(root, r.checkpoints[0].id, "a.txt")).toBeDefined();
+			expect(await store.fileAt(root, r.checkpoints[0].id, "sub/inner.txt")).toBeUndefined();
+			expect(await store.nested(root)).toEqual(["sub"]);
+			expect((await snap(store, [root])).nested).toEqual(["sub"]);
+		});
+	}
+
+	test("a project with no nested repo reports an empty nested list", async () => {
+		const { store } = setup();
+		expect((await snap(store, [project()])).nested).toEqual([]);
+	});
+
+	test("the budget starts once the lock is held: lock wait does not count", async () => {
+		const { store, base } = setup({ budgetMs: 1500 });
+		const root = project();
+		const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "fixtures", "checkpoint-child.ts"), "hold", base, "2000"], { stdout: "pipe", stderr: "inherit" });
+		await child.stdout.getReader().read();
+		const r = await store.snapshot([root], "waited");
+		expect(r.ok).toBe(true);
+		expect(r.ms).toBeGreaterThan(1500);
+		await child.exited;
+	});
+
+	const node = Bun.which("node");
+	test.skipIf(!node)(`under node the lock and a snapshot work (node ${node ? "found" : "not on PATH, skipped"})`, async () => {
+		const { base, home } = setup();
+		const root = project();
+		const run = () => Bun.spawnSync([node as string, path.join(import.meta.dir, "fixtures", "checkpoint-node.ts"), base, root, home], { stdout: "pipe", stderr: "pipe" });
+		const res = run();
+		const err = res.stderr.toString();
+		expect(res.exitCode, err).toBe(0);
+		expect(JSON.parse(res.stdout.toString())).toMatchObject({ locked: true, ok: true, checkpoints: 1 });
+		expect(err).not.toContain("ExperimentalWarning");
+	});
+});

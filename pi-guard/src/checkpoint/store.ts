@@ -30,7 +30,15 @@ export interface Checkpoint {
 }
 
 export type SnapFailure = "too-broad" | "too-many-files" | "too-slow" | "git-failed" | "locked";
-export type SnapResult = { ok: true; checkpoints: Checkpoint[]; ms: number } | { ok: false; why: SnapFailure; ms: number; detail?: string };
+export type SnapResult =
+	| {
+			ok: true;
+			checkpoints: Checkpoint[];
+			/** Root-relative paths of nested git repos. Their files are not stored (at most a gitlink), so a rollback cannot restore them. */
+			nested: string[];
+			ms: number;
+	  }
+	| { ok: false; why: SnapFailure; ms: number; detail?: string };
 
 export interface StoreOptions {
 	maxSnapshots?: number;
@@ -137,14 +145,19 @@ function canonical(root: string): string {
 class GitError extends Error {}
 
 class SnapStop extends Error {
-	constructor(readonly why: SnapFailure, readonly detail?: string) {
+	readonly why: SnapFailure;
+	readonly detail: string | undefined;
+	constructor(why: SnapFailure, detail?: string) {
 		super(why);
+		this.why = why;
+		this.detail = detail;
 	}
 }
 
 interface Run {
 	code: number;
 	out: string;
+	err: string;
 }
 
 interface Staged {
@@ -155,6 +168,7 @@ interface Staged {
 	files: number;
 	added: number;
 	removed: number;
+	nestedHere: string[];
 }
 
 export class CheckpointStore {
@@ -182,8 +196,9 @@ export class CheckpointStore {
 		const t0 = performance.now();
 		const ms = () => Math.round(performance.now() - t0);
 		try {
-			const checkpoints = await this.locked(["store"], () => this.snapshotLocked(roots, label, this.max.budgetMs, t0));
-			return { ok: true, checkpoints, ms: ms() };
+			// The budget starts once the lock is held: time spent waiting for another process does not count.
+			const { checkpoints, nested } = await this.locked(["store"], () => this.snapshotLocked(roots, label, this.max.budgetMs, performance.now()));
+			return { ok: true, checkpoints, nested, ms: ms() };
 		} catch (err) {
 			if (err instanceof LockTimeout) return { ok: false, why: "locked", ms: ms(), detail: err.message };
 			if (err instanceof SnapStop) return { ok: false, why: err.why, ms: ms(), ...(err.detail ? { detail: err.detail } : {}) };
@@ -206,6 +221,12 @@ export class CheckpointStore {
 				const num = (key: string) => Number(new RegExp(`^${key}: (\\d+)$`, "mu").exec(body)?.[1] ?? 0);
 				return { id, root: r, label: body.split("\n")[0], at, files: num("files"), added: num("added"), removed: num("removed") };
 			});
+	}
+
+	/** Root-relative nested git repos seen at the last snapshot of this root; their files are not stored. */
+	async nested(root: string): Promise<string[]> {
+		const n = this.readProject(hashRoot(root))?.nested;
+		return Array.isArray(n) ? n.filter((x): x is string => typeof x === "string") : [];
 	}
 
 	/** What a restore of this checkpoint would change: the files now, turned into the checkpoint. */
@@ -259,16 +280,20 @@ export class CheckpointStore {
 		return withStoreLock(this.base, keys, fn, this.max.lockTimeoutMs);
 	}
 
-	private async snapshotLocked(roots: string[], label: string, budgetMs: number, t0: number): Promise<Checkpoint[]> {
+	private async snapshotLocked(roots: string[], label: string, budgetMs: number, t0: number): Promise<{ checkpoints: Checkpoint[]; nested: string[] }> {
 		const canon = [...new Set(roots.map(canonical))];
 		for (const r of canon) if (r === path.parse(r).root || r === this.home || this.home.startsWith(r + path.sep)) throw new SnapStop("too-broad", r);
 		for (const r of canon) if (!fs.statSync(r, { throwIfNoEntry: false })?.isDirectory()) throw new SnapStop("git-failed", `not a directory: ${r}`);
 		await this.ensureStore();
+		this.clearStaleLocks();
 		const overBudget = () => performance.now() - t0 > budgetMs;
 		const staged: Staged[] = [];
+		const nested = new Set<string>();
 		for (const r of canon) {
 			const s = await this.stage(r, overBudget);
-			if (s) staged.push(s);
+			for (const n of s.nested) nested.add(n);
+			if (s.staged) staged.push(s.staged);
+			else this.touchProject(r, hashRoot(r), s.nested);
 		}
 		const first = oneLine(label);
 		const stamp = new Date().toISOString();
@@ -277,15 +302,26 @@ export class CheckpointStore {
 			const message = `${first}\n\n${stamp}\nfiles: ${s.files}\nadded: ${s.added}\nremoved: ${s.removed}\n`;
 			const id = (await this.git(s.root, s.hash, ["commit-tree", s.tree, ...(s.parent ? ["-p", s.parent] : []), "-F", "-"], { input: message })).out.trim();
 			await this.git(s.root, s.hash, ["update-ref", refOf(s.hash), id, ...(s.parent ? [s.parent] : [])]);
-			this.touchProject(s.root, s.hash);
+			this.touchProject(s.root, s.hash, s.nestedHere);
 			await this.dropOldest(s.hash, this.max.maxSnapshots);
 			out.push({ id, root: s.root, label: first, at: stamp, files: s.files, added: s.added, removed: s.removed });
 		}
-		return out;
+		return { checkpoints: out, nested: [...nested] };
 	}
 
-	/** Bring one root's index up to date and compute its tree. Returns undefined when nothing changed. */
-	private async stage(root: string, overBudget: () => boolean): Promise<Staged | undefined> {
+	/** A killed git can leave its lock files behind. Under the exclusive store lock none of them is live. */
+	private clearStaleLocks(): void {
+		for (const dir of [path.join(this.base, "indexes"), this.gitDir, path.join(this.gitDir, "refs", "pi-guard")]) {
+			let names: string[] = [];
+			try {
+				names = fs.readdirSync(dir);
+			} catch {}
+			for (const name of names) if (name.endsWith(".lock")) fs.rmSync(path.join(dir, name), { force: true, recursive: false });
+		}
+	}
+
+	/** Bring one root's index up to date and compute its tree. `staged` is undefined when nothing changed. */
+	private async stage(root: string, overBudget: () => boolean): Promise<{ staged: Staged | undefined; nested: string[] }> {
 		const hash = hashRoot(root);
 		const excludes = path.join(this.base, "indexes", `${hash}.exclude`);
 		fs.mkdirSync(path.join(this.base, "indexes"), { recursive: true });
@@ -293,8 +329,11 @@ export class CheckpointStore {
 		fs.writeFileSync(excludes, ignore);
 		const listed = (await this.git(root, hash, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"])).out.split("\0").filter(Boolean);
 		const big: string[] = [];
+		const nested = new Set<string>();
 		let files = 0;
 		for (const rel of listed) {
+			// An untracked nested repo is listed as "dir/".
+			if (rel.endsWith("/")) nested.add(rel.slice(0, -1));
 			let st: fs.Stats;
 			try {
 				st = fs.lstatSync(path.join(root, rel));
@@ -310,13 +349,19 @@ export class CheckpointStore {
 			fs.appendFileSync(excludes, `${ignore.endsWith("\n") || !ignore ? "" : "\n"}${big.map(ignoreLine).join("\n")}\n`);
 			await this.git(root, hash, ["rm", "-q", "-f", "--cached", "--ignore-unmatch", "--pathspec-from-file=-", "--pathspec-file-nul"], { input: big.join("\0") });
 		}
+		// Exit 1 is a file git could not index, such as a nested repo with no commit; those are reported in `nested`.
 		await this.git(root, hash, ["add", "-A", "--ignore-errors"], { ok: [0, 1] });
 		if (overBudget()) throw new SnapStop("too-slow", "add");
 		const tree = (await this.git(root, hash, ["write-tree"])).out.trim();
+		// A committed nested repo is stored as a gitlink (mode 160000) with none of its files.
+		for (const entry of (await this.git(root, hash, ["ls-tree", "-r", "-z", tree])).out.split("\0")) {
+			if (entry.startsWith("160000 ")) nested.add(entry.slice(entry.indexOf("\t") + 1));
+		}
 		const head = await this.git(root, hash, ["rev-parse", "--verify", "-q", `${refOf(hash)}^{commit}`], { ok: [0, 1] });
 		const parent = head.code === 0 ? head.out.trim() : undefined;
 		const parentTree = parent ? (await this.git(root, hash, ["rev-parse", `${parent}^{tree}`])).out.trim() : EMPTY_TREE;
-		if (tree === parentTree) return undefined;
+		const nestedHere = [...nested].sort();
+		if (tree === parentTree) return { staged: undefined, nested: nestedHere };
 		const stat = (await this.git(root, hash, ["diff-tree", "-r", "--numstat", "--no-renames", parentTree, tree])).out.split("\n").filter(Boolean);
 		let added = 0;
 		let removed = 0;
@@ -326,7 +371,7 @@ export class CheckpointStore {
 			removed += Number(d) || 0;
 		}
 		if (overBudget()) throw new SnapStop("too-slow", "diff");
-		return { root, hash, tree, parent, files: stat.length, added, removed };
+		return { staged: { root, hash, tree, parent, files: stat.length, added, removed, nestedHere }, nested: nestedHere };
 	}
 
 	/** Make the commits past the newest `keep` (default: all but the newest) unreachable, without rewriting any commit. */
@@ -375,11 +420,11 @@ export class CheckpointStore {
 		}
 	}
 
-	private touchProject(root: string, hash: string): void {
+	private touchProject(root: string, hash: string, nested: string[]): void {
 		fs.mkdirSync(path.join(this.base, "projects"), { recursive: true });
 		const now = Date.now();
 		const meta = this.readProject(hash);
-		fs.writeFileSync(this.projectFile(hash), JSON.stringify({ ...meta, workdir: root, created: meta?.created ?? now, lastTouch: now }));
+		fs.writeFileSync(this.projectFile(hash), JSON.stringify({ ...meta, workdir: root, created: meta?.created ?? now, lastTouch: now, nested }));
 	}
 
 	private async requireKept(root: string, id: string): Promise<Checkpoint> {
@@ -448,8 +493,8 @@ export class CheckpointStore {
 			});
 			child.on("close", (code) => {
 				clearTimeout(timer);
-				const run = { code: code ?? -1, out: Buffer.concat(out).toString("utf8") };
-				if (!(o.ok ?? [0]).includes(run.code)) reject(new GitError(`git ${args[0]} exited ${run.code}: ${Buffer.concat(err).toString("utf8").trim().slice(0, 300)}`));
+				const run = { code: code ?? -1, out: Buffer.concat(out).toString("utf8"), err: Buffer.concat(err).toString("utf8") };
+				if (!(o.ok ?? [0]).includes(run.code)) reject(new GitError(`git ${args[0]} exited ${run.code}: ${run.err.trim().slice(0, 300)}`));
 				else resolve(run);
 			});
 			child.stdin.on("error", () => {});

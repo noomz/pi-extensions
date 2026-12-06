@@ -33,6 +33,10 @@ export async function runRollback(store: CheckpointStore, roots: string[], args:
 			if (roots.length > 1) lines.push(root);
 			for (const c of mine) lines.push(describeCheckpoint(++n, c));
 		}
+		for (const root of roots) {
+			const nested = await store.nested(root);
+			if (nested.length) lines.push(`Nested git repos are not stored, so a rollback does not touch them: ${nested.join(", ")}`);
+		}
 		lines.push("/guard rollback diff <n> | /guard rollback <n> | /guard rollback <n> <file>");
 		lines.push("Files that match the excludes (node_modules, .env, build output, logs, binaries, files over 10 MB) are not stored, so a rollback does not touch them.");
 		return ui.notify(lines.join("\n"), "info");
