@@ -326,7 +326,7 @@ export interface ParsedRule {
 }
 
 const KNOWN_KEYS = new Set(["effect", "tool", "program", "argv", "subcommand", "extraArgs", "flags", "pathGlob", "path", "net", "host", "readonly", "rule", "text"]);
-const HOST_RE = /^[A-Za-z0-9_][\w.-]*(@[A-Za-z0-9_][\w.-]*)?$/;
+const HOST_RE = /^([A-Za-z0-9_][\w.-]*@)?(tart:)?[A-Za-z0-9_][\w.-]*$/;
 const PROSE_TAIL =
 	/\s+(is|are)\s+(fine|ok|okay|allowed|safe|good)\b.*$|\s+(in|for|inside|within)\s+(this|the)\s+(project|repo|repository)\b.*$|\s*[,;]\s*(please|thanks).*$/i;
 const ANY_ARGS = /\b(any|all)\s+(args|arguments|flags|options|filter|filters)\b|\bwith\s+any\b/i;

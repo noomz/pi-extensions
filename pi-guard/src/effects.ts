@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { commandLookup, DYN, expandHome, isWriteRedirect, resolveIn, type SimpleCommand } from "./parse.ts";
+import { commandLookup, DYN, expandHome, isWriteRedirect, resolveIn, type SimpleCommand, TART_VM } from "./parse.ts";
 import type { CodeBearingSnapshot } from "./code-bearing.ts";
 import type { TrustedDir } from "./trusted-dirs.ts";
 
@@ -426,7 +426,7 @@ const GIT_READONLY = new Set(["status", "diff", "log", "show", "rev-parse", "ls-
  */
 export const READONLY_SHAPE = {
 	anyArgs: new Set([...READONLY, "find", "command"]),
-	firstWord: new Map([["git", [...GIT_READONLY]], ["tart", ["list"]]]),
+	firstWord: new Map([["git", [...GIT_READONLY]], ["tart", ["list", "ip"]]]),
 	only: new Map([["git", ["branch", "remote"]]]),
 	none: new Set(["hostname", ...VERSION_FLAGS.keys()]),
 };
@@ -959,6 +959,11 @@ function tartList(args: string[]): boolean {
 	return true;
 }
 
+/** `tart ip NAME` with no option: a lookup of the VM's address. */
+export function tartIp(args: string[]): boolean {
+	return args.length === 2 && args[0] === "ip" && TART_VM.test(args[1]);
+}
+
 /** Directories a bare program name resolves through, so naming one of their files adds nothing unknown. */
 const PROGRAM_DIRS = ["/bin", "/usr/bin", "/sbin", "/usr/sbin", "/usr/local/bin", "/opt/homebrew/bin", "/home/linuxbrew/.linuxbrew/bin"];
 
@@ -1020,7 +1025,7 @@ export function readonlyProgram(c: SimpleCommand): boolean {
 		(c.program === "git" && GIT_READONLY.has(sub)) ||
 		(c.program === "hostname" && (c.args.length === 0 || (c.args.length === 1 && c.args[0] === "-s"))) ||
 		(c.args.length === 1 && (VERSION_FLAGS.get(c.program)?.includes(c.args[0]) ?? false)) ||
-		(c.program === "tart" && tartList(c.args)) ||
+		(c.program === "tart" && (tartList(c.args) || tartIp(c.args))) ||
 		(c.program === "command" && commandLookup(c.args)) ||
 		(c.program === "git" && sub === "branch" && flags.every((f) => ["-a", "-r", "-v", "-vv", "--list", "--show-current"].includes(f)) && pos.length === 1) ||
 		(c.program === "git" && sub === "remote" && flags.includes("-v") && pos.length === 1) ||

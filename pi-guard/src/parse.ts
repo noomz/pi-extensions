@@ -13,6 +13,11 @@ import type { Env } from "./effects.ts";
 /** Placeholder for an argument whose value is not known statically. */
 export const DYN = "\u0000dyn";
 
+/** A tart VM name as `tart ip NAME` takes it. */
+export const TART_VM = /^[A-Za-z0-9_][\w.-]*$/;
+/** Marks the address of a tart VM inside a word (`admin@\x00tart:NAME\x00:/tmp`). The NUL cannot occur in a typed command. */
+export const TART_MARK = /\x00tart:([A-Za-z0-9_][\w.-]*)\x00/;
+
 export interface Redirect {
 	op: string;
 	/** Explicit file descriptor to the left of the operator. */
@@ -51,6 +56,12 @@ export interface SimpleCommand {
 	wrapperArgs?: string[];
 	/** Stdin comes from a pipe. */
 	piped?: boolean;
+	/**
+	 * For ssh, scp and rsync: words of args (by index) that are `user@` plus the address of a tart VM, written
+	 * `$(tart ip NAME)` or as a variable whose only assignment is that. The word carries TART_MARK where the address stood.
+	 * The word in args stays DYN, so every other reader sees an unknown value.
+	 */
+	tart?: Record<number, string>;
 	/**
 	 * Every unresolved word, prefix and redirect only stands for text: a plain `$name` or a `$(...)` whose commands are
 	 * walked, never arithmetic, a parameter operator or indirection. For printf, test and `[`, no unresolved word can
@@ -213,6 +224,11 @@ class Walker {
 	private bodies = new Map<Node, string>();
 	private called = new Set<Node>();
 	private calling = new Set<string>();
+	/** Variables whose one assignment in the call is `NAME=$(tart ip VM)`, run before any use; the value is the VM. */
+	private tartVars = new Map<string, string>();
+	/** Statements that run unconditionally in the main shell, so an assignment in them is set for later ones. */
+	private topStmts = new Set<Node>();
+	root: Node[] = [];
 	/** Count of cd, pushd and popd walked so far. A change inside a loop or branch makes its cwd uncertain. */
 	private cds = 0;
 	private depth = 0;
@@ -231,6 +247,15 @@ class Walker {
 		private home: string,
 		private cdpath: boolean,
 	) {}
+
+	/** The call's statements; finds the ones that run first and unconditionally. */
+	setRoot(stmts: Node[]): void {
+		this.root = stmts;
+		for (const s of stmts) {
+			if (s.background) continue;
+			for (let n = s; n; n = n.cmd?.type === "BinaryCmd" && (n.cmd.op === 11 || n.cmd.op === 12) ? n.cmd.x : undefined) this.topStmts.add(n);
+		}
+	}
 
 	stmts(list: Node[], st: State): void {
 		list.forEach((s, i) => {
@@ -285,6 +310,7 @@ class Walker {
 		});
 		switch (cmd.type) {
 			case "CallExpr":
+				if (this.topStmts.has(s) && !s.negated) this.noteTartAssign(cmd);
 				this.call(cmd, redirs, st, (s.redirs ?? []).every((r: Node) => (!r.word || textWord(r.word)) && (!r.hdoc || textWord(r.hdoc))), shifts);
 				return;
 			case "BinaryCmd":
@@ -583,7 +609,9 @@ class Walker {
 			this.deepSubst([a.index, a.array], st);
 			if (a.index) this.arith(numericArith(a.index));
 			const v = a.value ? this.word(a.value, st) : "";
-			assigns.push(`${name}=${v ?? DYN}`);
+			// A variable holding a tart VM's address is not a hook or a path, so it does not make later commands ask.
+			const vm = this.tartVars.get(name);
+			assigns.push(`${name}=${v ?? (vm !== undefined && !(cmd.args ?? []).length ? `\x00tart:${vm}\x00` : DYN)}`);
 		}
 		const args: Node[] = cmd.args ?? [];
 		if (args.length === 0) {
@@ -594,9 +622,54 @@ class Walker {
 		}
 		this.substProgs = [];
 		const words = args.map((w) => this.word(w, st));
+		const tart = words.map((w, i) => (w === null ? this.tartHost(args[i]) : undefined));
+		const first = this.commands.length;
 		const subst = this.substProgs;
 		const textOnly = textRedirs && assigns.length === 0 && args.every(textWord) && optionSafe(words, args);
 		this.simple(words, redirs, st, [], this.homeShifts !== shifts, assigns, subst, textOnly);
+		if (tart.some((t) => t !== undefined)) {
+			for (const c of this.commands.slice(first)) {
+				if (c.via.length || !["ssh", "scp", "rsync"].includes(c.program)) continue;
+				c.tart = Object.fromEntries(tart.flatMap((t, i) => (i > 0 && t !== undefined ? [[i - 1, t]] : [])));
+			}
+		}
+	}
+
+	/** `NAME=$(tart ip VM)` as a statement of its own, the only place the call names NAME: later `$NAME` is that VM's address. */
+	private noteTartAssign(cmd: Node): void {
+		if ((cmd.args ?? []).length) return;
+		for (const a of cmd.assigns ?? []) {
+			const name: string = a.name?.value ?? "";
+			const parts: Node[] = a.value?.parts ?? [];
+			const part = parts.length === 1 && parts[0].type === "DblQuoted" && !parts[0].dollar && parts[0].parts?.length === 1 ? parts[0].parts[0] : parts[0];
+			const vm = parts.length === 1 ? tartVm(part) : undefined;
+			const plain = /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !a.index && !a.array && !a.append && !a.naked && !DANGEROUS_ENV.has(name);
+			if (vm !== undefined && plain && mentionCount(this.root, name) === 1) this.tartVars.set(name, vm);
+			else this.tartVars.delete(name);
+		}
+	}
+
+	/** A word made of literal text and one tart VM address; the text before the address is `user@` or the address is quoted. */
+	private tartHost(w: Node): string | undefined {
+		let out = "";
+		let vm: string | undefined;
+		let quoted = false;
+		const visit = (parts: Node[], inQuote: boolean): boolean =>
+			parts.every((p) => {
+				if ((p.type === "Lit" || (p.type === "SglQuoted" && !p.dollar)) && /^[\w.@:/-]*$/.test(p.value)) out += p.value;
+				else if (p.type === "DblQuoted" && !p.dollar) return visit(p.parts ?? [], true);
+				else {
+					const name = p.type === "ParamExp" && plainParam(p) ? this.tartVars.get(p.param?.value) : tartVm(p);
+					if (name === undefined || vm !== undefined) return false;
+					vm = name;
+					quoted = inQuote;
+					out += `\x00tart:${name}\x00`;
+				}
+				return true;
+			});
+		if (!visit(w?.parts ?? [], false) || vm === undefined) return undefined;
+		const before = out.slice(0, out.indexOf("\x00"));
+		return quoted || /^[\w.-]+@$/.test(before) ? out : undefined;
 	}
 
 	simple(
@@ -1063,12 +1136,27 @@ function plainParam(p: Node): boolean {
 
 /** Body names the variable other than as a plain `$name` read: an assignment, `read name`, `${name:=x}`, a nested loop. */
 function mentions(node: Node, name: string): boolean {
-	if (!node || typeof node !== "object") return false;
-	if (Array.isArray(node)) return node.some((n) => mentions(n, name));
-	if (node.type === "ParamExp" && plainParam(node) && node.param?.value === name) return false;
-	if (node.type === "FuncDecl") return true;
-	if (node.type === "Lit" && typeof node.value === "string" && new RegExp(`(^|[^A-Za-z0-9_])${name}($|[^A-Za-z0-9_])`).test(node.value)) return true;
-	return Object.entries(node).some(([k, v]) => k !== "type" && mentions(v, name));
+	return mentionCount(node, name) > 0;
+}
+
+/** How many places name the variable other than as a plain `$name` read. A function declaration counts as two, since its calls are not followed. */
+function mentionCount(node: Node, name: string): number {
+	if (!node || typeof node !== "object") return 0;
+	if (Array.isArray(node)) return node.reduce((n: number, c: Node) => n + mentionCount(c, name), 0);
+	if (node.type === "ParamExp" && plainParam(node) && node.param?.value === name) return 0;
+	if (node.type === "FuncDecl") return 2;
+	if (node.type === "Lit" && typeof node.value === "string" && new RegExp(`(^|[^A-Za-z0-9_])${name}($|[^A-Za-z0-9_])`).test(node.value)) return 1;
+	return Object.entries(node).reduce((n, [k, v]) => (k === "type" ? n : n + mentionCount(v, name)), 0);
+}
+
+/** The VM of a substitution that is exactly `tart ip VM`, with literal words and nothing else. */
+function tartVm(p: Node): string | undefined {
+	if (p?.type !== "CmdSubst" || currentShell(p) || p.stmts?.length !== 1) return undefined;
+	const s = p.stmts[0];
+	const cmd = s.cmd;
+	if (s.background || s.negated || s.redirs?.length || cmd?.type !== "CallExpr" || cmd.assigns?.length || cmd.args?.length !== 3) return undefined;
+	const [prog, sub, vm] = cmd.args.map(literalText);
+	return prog === "tart" && sub === "ip" && vm !== null && TART_VM.test(vm) ? vm : undefined;
 }
 
 /** Whether `set`'s words leave errexit on, read left to right as bash does. A word not known statically counts as off. */
@@ -1144,6 +1232,7 @@ export function parseCommand(text: string, cwd: string, env: Pick<Env, "home" | 
 	const stmts: Node[] = file.stmts ?? [];
 	const walk = (errexit: boolean) => {
 		const w = new Walker(env.home, env.cdpath);
+		w.setRoot(stmts);
 		w.stmts(stmts, { cwd: [cwd], errexit });
 		w.uncalledBodies();
 		return w;

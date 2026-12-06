@@ -4,7 +4,7 @@
  * way are expanded; anything else stays one opaque remote-exec call.
  */
 import { ambiguousSubcommand, type Env, envKeepsReadonly, onlySetsDir, pathArgs, readonlyProgram, recursiveContent, sensitiveTags, sshArgs, standardProgram, tagsOf } from "./effects.ts";
-import { DYN, type ParseResult, parseCommand, type Redirect, searchesCdpath, type SimpleCommand } from "./parse.ts";
+import { DYN, isWriteRedirect, type ParseResult, parseCommand, type Redirect, searchesCdpath, type SimpleCommand, TART_MARK } from "./parse.ts";
 import { callKeepsEnv } from "./forge.ts";
 import type { Subject } from "./rules.ts";
 
@@ -13,6 +13,24 @@ export const REMOTE_ENV: Env = { root: "/remote-home", home: "/remote-home", cdp
 
 /** Destination as typed: `host` or `user@host`. No ports, URLs or options. */
 const HOST = /^[A-Za-z0-9_][\w.-]*(@[A-Za-z0-9_][\w.-]*)?$/;
+/**
+ * A word the parser read as `user@` plus the address of a tart VM, as the destination `user@tart:NAME` that a trust rule names.
+ * `rest` is the text after the address. Undefined for any other word.
+ */
+function tartDestination(word: string): { endpoint: string; rest: string } | undefined {
+	const m = TART_MARK.exec(word);
+	if (!m) return undefined;
+	const user = word.slice(0, m.index);
+	if (user !== "" && !/^[\w.-]+@$/.test(user)) return undefined;
+	return { endpoint: `${user}tart:${m[1]}`, rest: word.slice(m.index + m[0].length) };
+}
+
+/** Some word or write redirect is unknown, apart from the words that name a tart VM. */
+const unknownArgs = (c: SimpleCommand): boolean => c.args.some((a, i) => a.includes(DYN) && c.tart?.[i] === undefined) || c.redirects.some((r) => r.target === null && isWriteRedirect(r));
+
+/** The words of a command's args, with the ones that name a tart VM spelled as the parser read them. */
+const argWords = (c: SimpleCommand): string[] => c.args.map((a, i) => c.tart?.[i] ?? a);
+
 /** ssh flags that change neither who we are, where we connect, nor what runs locally. */
 const BENIGN_FLAGS = new Set("qTtn46Cvxa");
 const BENIGN_OPTIONS = /^(ConnectTimeout|BatchMode|ServerAliveInterval|ServerAliveCountMax|LogLevel)=[\w.-]+$/i;
@@ -78,10 +96,16 @@ function sshSplit(args: string[]): { host: string; command: string[]; noStdin: b
 export function transportEndpoints(c: SimpleCommand): string[] {
 	const copy = c.program === "scp" || c.program === "rsync";
 	if (!copy && c.program !== "ssh" && c.program !== "sftp") return [];
-	const operands = copy ? c.args : [sshArgs(c).host];
+	const words = argWords(c);
+	const operands = copy ? words : [sshArgs({ ...c, args: words }).host];
 	const hosts = new Set<string>();
 	for (const arg of operands) {
 		if (!arg || arg.startsWith("-")) continue;
+		const tart = tartDestination(arg);
+		if (tart) {
+			if (tart.rest === "" ? !copy : tart.rest.startsWith(":")) hosts.add(tart.endpoint);
+			continue;
+		}
 		const uri = /^(?:rsync|scp|sftp|ssh):\/\/([^/:]+)(?:[:/]|$)/.exec(arg);
 		const endpoint = uri?.[1] ?? (copy || c.program === "sftp" ? arg.split(":")[0] : arg);
 		if (copy && !arg.includes(":")) continue;
@@ -96,9 +120,11 @@ export function hostname(endpoint: string): string {
 
 /** The destination and the script of a plain ssh call, or undefined. */
 export function remoteScript(c: SimpleCommand): RemoteScript | undefined {
-	if (c.program !== "ssh" || c.dynamic || c.via.length || c.assigns.length || c.piped) return undefined;
-	const s = sshSplit(c.args);
-	if (!s || !HOST.test(s.host)) return undefined;
+	if (c.program !== "ssh" || unknownArgs(c) || c.via.length || c.assigns.length || c.piped) return undefined;
+	const s = sshSplit(argWords(c));
+	const tart = s && tartDestination(s.host);
+	if (!s || (tart ? tart.rest !== "" : !HOST.test(s.host))) return undefined;
+	if (tart) s.host = tart.endpoint;
 	const heredocs = c.redirects.filter((r) => r.op === "<<" || r.op === "<<-");
 	// Local output may only be merged or discarded (2>&1, 2>/dev/null); anything else is a local effect.
 	const harmless = (r: Redirect) => (r.op === ">" || r.op === ">&" || r.op === ">>") && (r.target === "/dev/null" || /^&[0-9]+$/.test(r.target ?? ""));
