@@ -126,12 +126,13 @@ describe("followsBox", () => {
 });
 
 describe("cardedAfterBox", () => {
-	const carded = (c: string, rs: string[] = []) => {
+	const carded = (c: string, rs: string[] = [], force = false) => {
 		const { d, prep } = run(bash(c), rules(...rs));
-		return { d, ok: cardedAfterBox(d, prep, env) };
+		// Rules never allow a remote copy or a remote build (only trust, read-only); the predicate reads the allow, so those tests force it.
+		return { d, ok: cardedAfterBox(force ? { ...d, decision: "allow" } : d, prep, env) };
 	};
 	test("an allowed net or publish call is carded", () => {
-		for (const [c, r] of [["npm install", "npm install"], ["curl https://x", "curl *"], ["npm publish", "npm publish"]]) {
+		for (const [c, r] of [["npm install", "npm install"], ["npm publish", "npm publish"]]) {
 			const x = carded(c, [r]);
 			expect(x.d.decision).toBe("allow");
 			expect(x.ok).toBe(true);
@@ -140,6 +141,57 @@ describe("cardedAfterBox", () => {
 	test("a local allowed call is not", () => expect(carded("bun test", ["bun test"]).ok).toBe(false));
 	test("a read-only call is not", () => expect(carded("git status").ok).toBe(false));
 	test("an ask is not", () => expect(carded("npm install").ok).toBe(false));
+
+	const HOST = ["trust mbp14"];
+	test("a read-only remote command on a trusted host is not carded", () => {
+		const x = carded("ssh mbp14 'grep -n x /tmp/a.log'", HOST);
+		expect(x.d.decision).toBe("allow");
+		expect(x.ok).toBe(false);
+	});
+	test("a read-only remote cd and grep is not carded", () => expect(carded("ssh mbp14 'cd /tmp/p && grep -n x a.log'", HOST).ok).toBe(false));
+	test("uploading local files is carded", () => {
+		const x = carded("rsync -a ./ mbp14:/tmp/p/", HOST, true);
+		expect(x.ok).toBe(true);
+	});
+	test("downloading from a host is not carded", () => {
+		const x = carded("rsync -a mbp14:/tmp/p/out.log ./", HOST, true);
+		expect(x.ok).toBe(false);
+	});
+	test("scp upload is carded, scp download is not", () => {
+		expect(carded("scp ./a.txt mbp14:/tmp/a.txt", HOST, true).ok).toBe(true);
+		expect(carded("scp mbp14:/tmp/a.txt ./", HOST, true).ok).toBe(false);
+	});
+	test("a tar or git archive piped to ssh is carded", () => {
+		const x = carded("git archive HEAD | ssh mbp14 'tar -xf - -C /tmp/p'", HOST, true);
+		expect(x.ok).toBe(true);
+	});
+	test("a remote build is carded", () => {
+		const x = carded("ssh mbp14 'cd /tmp/p && swift build'", HOST, true);
+		expect(x.ok).toBe(true);
+	});
+	test("an opaque remote-exec call (docker exec) is carded", () => expect(carded("docker exec c sh -c 'make'", ["docker exec *"], true).ok).toBe(true));
+	test("a package manager or git pull that reaches the net is carded", () => {
+		for (const [c, r] of [["npm install", "npm install"], ["cargo fetch", "cargo fetch *"], ["git pull", "git pull"]]) expect(carded(c, [r], true).ok).toBe(true);
+	});
+	test("a net call that runs no project code is not carded", () => {
+		const x = carded("curl -s https://example.com", ["curl *"]);
+		expect(x.d.decision).toBe("allow");
+		expect(x.ok).toBe(false);
+	});
+	test("a call with no parsed commands and no remote is not carded", () => {
+		const { d, prep } = run(bash("$X foo"));
+		expect(cardedAfterBox({ ...d, decision: "allow" }, prep, env)).toBe(false);
+	});
+	test("remote subjects or transports alone, with no remote-exec command, are not carded", () => {
+		const { d, prep } = run(bash("ls"));
+		const a = { ...d, decision: "allow" as const, subjects: [{ tool: "bash" as const, cmd: d.parsed!.commands[0], host: "h" }] };
+		expect(cardedAfterBox(a, prep, env)).toBe(false);
+		expect(cardedAfterBox({ ...a, subjects: d.subjects }, { ...prep, transports: [{ tool: "bash", cmd: d.parsed!.commands[0], host: "h" }] }, env)).toBe(false);
+	});
+	test("a non-bash call is not carded", () => {
+		const { d, prep } = run({ tool: "edit", input: { path: path.join(root, "a.ts") } });
+		expect(cardedAfterBox({ ...d, decision: "allow" }, prep, env)).toBe(false);
+	});
 });
 
 describe("never boxed", () => {

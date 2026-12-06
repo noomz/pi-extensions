@@ -1,5 +1,7 @@
 import type { Decision, Prepared } from "../decide.ts";
 import { type Env, tagsOf, within } from "../effects.ts";
+import type { SimpleCommand } from "../parse.ts";
+import { expandRemote, remoteReadonly, remoteSetsDir, transportEndpoints } from "../remote.ts";
 import type { BoxCtx, BoxVerdict } from "./types.ts";
 
 /** Stages (and user ask rules) that no box may replace: the call keeps its verdict and card. */
@@ -39,12 +41,37 @@ export function followsBox(d: Decision, prep: Prepared, env: Env): boolean {
 	return tags.some((t) => !t.has("readonly"));
 }
 
-/** Spec §14: after a boxed run, an allowed call that leaves the machine and is not read-only gets a card instead of the auto-allow. */
+/** Programs that run code the project defines (hooks, scripts, build files, lockfile installs) when they reach the net or publish. */
+const PROJECT_CODE = new Set(["git", "npm", "pnpm", "yarn", "bun", "npx", "bunx", "pnpx", "node", "deno", "pip", "pip3", "pipx", "uv", "uvx", "poetry", "cargo", "go", "swift", "make", "gradle", "mvn", "bundle", "gem", "composer", "dotnet", "mise"]);
+
+/** scp or rsync whose destination is another host and whose sources include a local path: the project's files leave this machine. */
+function uploads(c: SimpleCommand): boolean {
+	if ((c.program !== "scp" && c.program !== "rsync") || transportEndpoints(c).length === 0) return false;
+	const operands = c.args.filter((a) => !a.startsWith("-"));
+	const isRemote = (a: string) => /^([\w.-]+@)?[\w.-]+:/.test(a) || /^(rsync|scp|sftp|ssh):\/\//.test(a);
+	const dest = operands.at(-1);
+	return dest !== undefined && isRemote(dest) && operands.slice(0, -1).some((a) => !isRemote(a));
+}
+
+/** A plain ssh call that expands to remote commands runs code only if one of them is not read-only; any other remote-exec stays opaque. */
+function remoteRunsCode(c: SimpleCommand, env: Env): boolean {
+	const r = expandRemote(c);
+	if (!r) return tagsOf(c, env).has("remote-exec");
+	return !r.parsed.ok || r.parsed.commands.some((rc) => !remoteSetsDir(rc) && !remoteReadonly(rc));
+}
+
+/**
+ * Spec §14, narrowed: after a boxed run, an allowed call gets a card only when it can run code from this Mac's
+ * project: it uploads local files, runs a remote command that is not read-only, or reaches the net, pushes or
+ * publishes through a program that runs project-defined code.
+ */
 export function cardedAfterBox(d: Decision, prep: Prepared, env: Env): boolean {
 	if (prep.command === undefined || d.decision !== "allow") return false;
-	const tags = commandsOf(prep).map((c) => tagsOf(c, env));
-	const leaves = remoteCall(d, prep, env) || tags.some((t) => t.has("net") || t.has("remote-exec") || t.has("push") || t.has("publish"));
-	return leaves && (tags.length === 0 || tags.some((t) => !t.has("readonly")));
+	return commandsOf(prep).some((c) => {
+		if (uploads(c) || remoteRunsCode(c, env)) return true;
+		const t = tagsOf(c, env);
+		return PROJECT_CODE.has(c.program) && (t.has("net") || t.has("push") || t.has("publish")) && !t.has("readonly");
+	});
 }
 
 /** A Jev verdict that really came from a classifier answer: the cache rule. A "stop" with no probabilities still gets stage "jev". */
