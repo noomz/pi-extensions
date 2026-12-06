@@ -13,8 +13,9 @@ import fs from "node:fs";
 import { isSandbox, type Sandbox } from "./sandbox.ts";
 import type { ProvenanceConfig } from "./provenance.ts";
 import path from "node:path";
-import { ambiguousSubcommand, type Env, flagsOf, pathArgs, positional, tagsOf, within, writeTargets } from "./effects.ts";
+import { ambiguousSubcommand, type Env, flagsOf, isGuardPath, isSecretPath, pathArgs, positional, tagsOf, within, writeTargets } from "./effects.ts";
 import { gateOf } from "./gate.ts";
+import { HIDDEN_DIRS } from "./box/policy.ts";
 import { checkS3, dangerFlags } from "./harddeny.ts";
 import { conflicts, contains, describe, matches, parseRule, type Rule, type Subject } from "./rules.ts";
 
@@ -188,6 +189,9 @@ export class RuleStore {
 	settings: GuardConfig = {};
 	warnings: string[] = [];
 	box: BoxData = { grants: [], answers: [] };
+	/** The global rules file exists but did not parse: box writes must not overwrite it. */
+	private globalUnreadable = false;
+	private boxWarned = false;
 	private fs: FsLike;
 
 	constructor(private opts: StoreOptions) {
@@ -260,11 +264,32 @@ export class RuleStore {
 
 	private readBoxFile(): BoxData {
 		const text = this.fs.readFile(this.globalFile);
+		this.globalUnreadable = false;
+		this.boxWarned = false;
 		try {
-			return readBox(text === undefined ? undefined : JSON.parse(text));
+			const data: unknown = text === undefined ? undefined : JSON.parse(text);
+			this.globalUnreadable = text !== undefined && (!data || typeof data !== "object");
+			return readBox(data);
 		} catch {
+			this.globalUnreadable = true;
 			return readBox(undefined);
 		}
+	}
+
+	/** Saves the box key, unless the global file did not parse: then it warns once and keeps the change for this session only. */
+	private persistBox(): void {
+		if (!this.globalUnreadable) return this.persist("global");
+		if (this.boxWarned) return;
+		this.boxWarned = true;
+		this.warnings.push(`${this.globalFile}: did not parse, so sandbox grants and wall answers are not saved; fix it and run /guard reload`);
+	}
+
+	/** A grant may reach the policy only as an exact path strictly inside root that is no secret or guard path. */
+	private grantable(root: string, p: string): boolean {
+		const { env } = this.opts;
+		// A root at or above home is no project; the dirs the box hides (~/.ssh, ~/.aws, ...) are never writable.
+		if (within(env.home, root) || HIDDEN_DIRS.some((d) => within(p, path.join(env.home, d)))) return false;
+		return exactPath(root) && exactPath(p) && p !== root && within(p, root) && !isSecretPath(p, env) && !isGuardPath(p, env);
 	}
 
 	/** Config file: `{"rules": [...], "model": "...", "thresholds": {...}}`. Never throws. */
@@ -354,14 +379,14 @@ export class RuleStore {
 
 	/** Exact paths a boxed run in root may write although the policy denies them. */
 	boxGrants(root: string): string[] {
-		return this.box.grants.filter((g) => g.root === root).map((g) => g.path);
+		return this.box.grants.filter((g) => g.root === root && this.grantable(g.root, g.path)).map((g) => g.path);
 	}
 
 	/** Spec §13 "Always in this project": p becomes writable in the box for root. Only exact absolute paths are kept. */
 	grantBoxWrite(root: string, p: string): void {
-		if (!exactPath(root) || !exactPath(p) || this.box.grants.some((g) => g.root === root && g.path === p)) return;
+		if (!this.grantable(root, p) || this.box.grants.some((g) => g.root === root && g.path === p)) return;
 		this.box.grants.push({ root, path: p });
-		this.persist("global");
+		this.persistBox();
 	}
 
 	recordWallAnswer(root: string, kind: string, allowed: boolean): void {
@@ -372,7 +397,7 @@ export class RuleStore {
 		}
 		if (allowed) a.allows++;
 		else a.denies++;
-		this.persist("global");
+		this.persistBox();
 	}
 
 	wallHistory(root: string, kind: string): { allows: number; denies: number } {

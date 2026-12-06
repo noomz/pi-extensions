@@ -9,8 +9,8 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { createSeatbeltBackend, runBash, sandboxDenials } from "../src/box/seatbelt.ts";
-import type { BoxBackend, BoxPolicy, Wall } from "../src/box/types.ts";
-import { pathKind, verifyWall, wallFocus } from "../src/box/walls.ts";
+import type { BoxBackend, BoxPolicy, Denial, Wall } from "../src/box/types.ts";
+import { denialEvidence, pathKind, verifyWall, wallFocus } from "../src/box/walls.ts";
 import { CheckpointStore } from "../src/checkpoint/store.ts";
 import { KEY_SETTLE_MS } from "../src/ui.ts";
 
@@ -96,59 +96,62 @@ describe("wallFocus", () => {
 /** A record captured from `log stream --style ndjson --predicate 'sender == "Sandbox"'` on macOS 27.2.1, plus a second process. */
 const SAMPLE = [
 	'{"messageType":"Error","eventType":"logEvent","processImagePath":"\\/kernel","senderImagePath":"\\/System\\/Library\\/Extensions\\/Sandbox.kext\\/Contents\\/MacOS\\/Sandbox","timestamp":"2026-12-06 15:57:05.423333+0700","eventMessage":"Sandbox: touch(51354) deny(1) file-write-create \\/private\\/tmp\\/claude-501\\/sbx\\/ro\\/st55","processID":0}',
-	'{"messageType":"Error","eventType":"logEvent","eventMessage":"Sandbox: bash(51353) deny(1) file-write-data \\/Users\\/x\\/proj\\/My Makefile","processID":0}',
+	'{"messageType":"Error","eventType":"logEvent","timestamp":"2026-12-06 15:57:06-0130","eventMessage":"Sandbox: bash(51353) deny(1) file-write-data \\/Users\\/x\\/proj\\/My Makefile","processID":0}',
 	'{"messageType":"Error","eventType":"logEvent","eventMessage":"Sandbox: logd_helper(53515) deny(1) file-read-data \\/Applications\\/X.app","processID":0}',
 	"not json",
 	'{"count":3,"finished":1}',
 ].join("\n");
+const T1 = Date.parse("2026-12-06T15:57:05.423+07:00");
+const T2 = Date.parse("2026-12-06T15:57:06.000-01:30");
 
 describe("sandboxDenials (macOS sandbox log)", () => {
-	test("parses process, pid, operation and path from recorded ndjson", () => {
+	test("parses process, pid, operation, path and time from recorded ndjson", () => {
 		expect(sandboxDenials(SAMPLE)).toEqual([
-			{ process: "touch", pid: 51354, op: "file-write-create", path: "/private/tmp/claude-501/sbx/ro/st55" },
-			{ process: "bash", pid: 51353, op: "file-write-data", path: "/Users/x/proj/My Makefile" },
-			{ process: "logd_helper", pid: 53515, op: "file-read-data", path: "/Applications/X.app" },
+			{ process: "touch", pid: 51354, op: "file-write-create", path: "/private/tmp/claude-501/sbx/ro/st55", time: T1 },
+			{ process: "bash", pid: 51353, op: "file-write-data", path: "/Users/x/proj/My Makefile", time: T2 },
+			{ process: "logd_helper", pid: 53515, op: "file-read-data", path: "/Applications/X.app", time: undefined },
 		]);
 	});
-	test("evidence keeps only write denials by the wrapper's pid on a candidate path", async () => {
-		const b = createSeatbeltBackend({ profileDir: path.join(home, "sb-unit"), queryLog: async () => SAMPLE });
-		const pidFile = path.join(home, "sb-unit.pid");
-		fs.writeFileSync(pidFile, "51353\n");
-		expect(await b.evidence?.({ command: "", cleanup() {}, mode: "in-place", pidFile }, ["/Users/x/proj/My Makefile", "/private/tmp/claude-501/sbx/ro/st55"])).toEqual(["/Users/x/proj/My Makefile"]);
-		fs.writeFileSync(pidFile, "51354\n");
-		expect(await b.evidence?.({ command: "", cleanup() {}, mode: "in-place", pidFile }, ["/private/tmp/claude-501/sbx/ro/st55"])).toEqual(["/private/tmp/claude-501/sbx/ro/st55"]);
+});
+
+describe("denialEvidence", () => {
+	const denials = sandboxDenials(SAMPLE);
+	test("a write denial on the exact path inside the run's window, by any process, is evidence", () => {
+		expect(denialEvidence(denials, ["/private/tmp/claude-501/sbx/ro/st55", "/Users/x/proj/My Makefile"], T1 - 1, T2 + 1)).toEqual(["/private/tmp/claude-501/sbx/ro/st55", "/Users/x/proj/My Makefile"]);
 	});
-	test("an unavailable or slow log query, or no pid file, gives no evidence", async () => {
-		const pidFile = path.join(home, "sb-unit2.pid");
-		fs.writeFileSync(pidFile, "51353\n");
-		const w = { command: "", cleanup() {}, mode: "in-place" as const, pidFile };
-		const none = createSeatbeltBackend({ profileDir: path.join(home, "sb-unit"), queryLog: async () => undefined });
-		expect(await none.evidence?.(w, ["/Users/x/proj/My Makefile"])).toEqual([]);
-		const ok = createSeatbeltBackend({ profileDir: path.join(home, "sb-unit"), queryLog: async () => SAMPLE });
-		expect(await ok.evidence?.({ ...w, pidFile: path.join(home, "missing.pid") }, ["/Users/x/proj/My Makefile"])).toEqual([]);
+	test("a denial outside the window, on another path, a read, or with no time is not", () => {
+		expect(denialEvidence(denials, ["/private/tmp/claude-501/sbx/ro/st55"], T1 + 1, T2 + 1)).toEqual([]);
+		expect(denialEvidence(denials, ["/Users/x/proj/My Makefile"], T1 - 1, T2 - 1)).toEqual([]);
+		expect(denialEvidence(denials, ["/Users/x/proj/Makefile"], T1 - 1, T2 + 1)).toEqual([]);
+		expect(denialEvidence(denials, ["/Applications/X.app"], 0, Date.now())).toEqual([]);
+	});
+	test("paths are compared canonically on both sides", () => {
+		const tmp = fs.realpathSync(os.tmpdir());
+		const viaLink = path.join(os.tmpdir(), "pi-guard-x", "Makefile");
+		const real = path.join(tmp, "pi-guard-x", "Makefile");
+		expect(denialEvidence([{ process: "touch", pid: 1, op: "file-write-create", path: real, time: 5 }], [viaLink], 0, 10)).toEqual([viaLink]);
 	});
 });
 
 describe.if(process.platform === "darwin" && fs.existsSync("/usr/bin/sandbox-exec"))("darwin real run", () => {
-	test("the wrapper records its pid outside the box, and on this macOS the sandbox log keeps no denial record, so a real denied write fails closed", async () => {
+	test("a boxed touch Makefile (a child process) is recorded by the per-run log stream and verifies", async () => {
 		const proj = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-walls-real-")));
 		const b = createSeatbeltBackend({ profileDir: path.join(home, "sb-real") });
 		const pol = basePolicy({ roots: [proj], writable: [proj], readOnly: [], denyCreate: ["makefile"] });
-		const w = b.wrap("echo inside=$$; echo all: > Makefile", proj, pol, { shell: "/bin/bash", runId: "real1" });
+		const start = Date.now();
+		const watch = await b.watch?.();
+		expect(watch).toBeDefined();
+		const w = b.wrap("touch Makefile; echo done", proj, pol, { shell: "/bin/bash", runId: "real1" });
 		try {
 			const r = await runBash(w.command, proj, 10_000);
 			expect(r.out).toContain("Operation not permitted");
 			expect(fs.existsSync(path.join(proj, "Makefile"))).toBe(false);
-			const inside = Number(/inside=(\d+)/.exec(r.out)?.[1]);
-			expect(Number(fs.readFileSync(w.pidFile as string, "utf8"))).toBe(inside);
-			const started = Date.now();
-			const found = await b.evidence?.(w, [path.join(proj, "Makefile")]);
-			expect(Date.now() - started).toBeLessThan(4000);
-			// Probed on macOS 27.2.1: the denial reaches `log stream` but `log show` never returns it, so no evidence.
-			expect(found).toEqual([]);
-			const wall: Wall = { kind: "path", path: path.join(proj, "Makefile"), op: "create" };
-			expect(verifyWall(found?.length ? { ...wall, evidence: "sandbox-log" } : wall, pol, { root: proj, home, cdpath: false })).toBeUndefined();
+			const denials = (await watch?.collect()) ?? [];
+			const file = path.join(proj, "Makefile");
+			expect(denialEvidence(denials, [file], start, Date.now())).toEqual([file]);
+			expect(verifyWall({ kind: "path", path: file, op: "create", evidence: "sandbox-log" }, pol, { root: proj, home, cdpath: false })).toEqual({ kind: "makefile", path: file });
 		} finally {
+			watch?.stop();
 			w.cleanup();
 			fs.rmSync(proj, { recursive: true, force: true });
 		}
@@ -183,6 +186,20 @@ const fake: BoxBackend = {
 		return out;
 	},
 	selfTest: async () => ({ ok: true, detail: "fake walls hold" }),
+};
+/** When set, the fake backend watches for denials: the run's watch returns these (made at collect time, from the run's start). */
+let denials: ((start: number) => Denial[]) | undefined;
+const watches: { stopped: boolean }[] = [];
+const watching: BoxBackend = {
+	...fake,
+	async watch() {
+		if (!denials) return undefined;
+		const start = Date.now();
+		const make = denials;
+		const w = { stopped: false, collect: async () => ((w.stopped = true), make(start)), stop: () => void (w.stopped = true) };
+		watches.push(w);
+		return w;
+	},
 };
 const store = new CheckpointStore(path.join(home, ".pi", "agent", "pi-guard", "checkpoints"), { home });
 
@@ -292,7 +309,7 @@ async function hitMakefileWall(cmd: string, id: string) {
 
 beforeAll(async () => {
 	const mod = await import("../extensions/guard.ts");
-	mod.createGuard(pi as never, { home, now: () => clock, defer, box: fake, checkpoints: store });
+	mod.createGuard(pi as never, { home, now: () => clock, defer, box: watching, checkpoints: store });
 });
 
 describe("wall cards", () => {
@@ -425,6 +442,61 @@ describe("wall cards", () => {
 			expect(card).toContain("Blocked in the sandbox: ");
 			expect(saved().box?.grants ?? []).toEqual([]);
 			expect(saved().box?.answers ?? []).toEqual([]);
+		}
+	});
+	test("in place: a denial the watch recorded on the wall's path gives the wall card", async () => {
+		await start();
+		denials = (s) => [{ process: "touch", pid: 9, op: "file-write-create", path: MAKEFILE, time: s }];
+		try {
+			const cmd = `${PY}\n# watched`;
+			const c = call(cmd, "ip1");
+			await toolCall(c);
+			expect(watches.at(-1)?.stopped).toBe(false);
+			await toolResult(result(c, `touch: ${MAKEFILE}: Operation not permitted`));
+			expect(watches.at(-1)?.stopped).toBe(true);
+			const ctx = mkCtx({ keys: ["n"] });
+			await toolCall(call(cmd, "ip2"), ctx);
+			expect(flat(text(ctx.rendered[0]))).toContain(flat(`The sandboxed run tried to write ${MAKEFILE}`));
+		} finally {
+			denials = undefined;
+		}
+	});
+
+	test("in place: a wall path the watch did not record, or a denial outside the run's window, gives today's card", async () => {
+		for (const [i, make] of [
+			(s: number) => [{ process: "touch", pid: 9, op: "file-write-create", path: path.join(root, "go.mod"), time: s }],
+			(s: number) => [{ process: "touch", pid: 9, op: "file-write-create", path: MAKEFILE, time: s - 60_000 }],
+		].entries()) {
+			await start();
+			denials = make;
+			try {
+				const cmd = `${PY}\n# unwatched ${i}`;
+				const c = call(cmd, `iq${i}`);
+				await toolCall(c);
+				await toolResult(result(c, `touch: ${MAKEFILE}: Operation not permitted`));
+				const ctx = mkCtx({ keys: ["n"] });
+				await toolCall(call(cmd, `iq${i}b`), ctx);
+				const card = text(ctx.rendered[0]);
+				expect([i, card.includes("The sandboxed run tried to")]).toEqual([i, false]);
+				expect(card).toContain("Blocked in the sandbox: ");
+			} finally {
+				denials = undefined;
+			}
+		}
+	});
+
+	test("the watch is stopped when pi ends a boxed call without a result", async () => {
+		await start();
+		denials = () => [];
+		try {
+			const c = call(`${PY}\n# aborted`, "ab1");
+			await toolCall(c);
+			const w = watches.at(-1);
+			expect(w?.stopped).toBe(false);
+			await handlers.get("tool_execution_end")?.({ toolCallId: "ab1" }, mkCtx());
+			expect(w?.stopped).toBe(true);
+		} finally {
+			denials = undefined;
 		}
 	});
 });

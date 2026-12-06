@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Checkpoint } from "../checkpoint/store.ts";
 import type { Env } from "../effects.ts";
-import type { BoxPolicy, Wall, Wrapped } from "./types.ts";
+import type { BoxPolicy, DenialWatch, Wall, Wrapped } from "./types.ts";
 
 export interface BoxedRun {
 	/** The command the agent wrote. */
@@ -27,6 +27,10 @@ export interface BoxedRun {
 	cwd: string;
 	/** Root to the checkpoint id holding its files as they were when the run was released: the overlay apply's baseline. */
 	baseline: Map<string, string>;
+	/** The kernel denial watch for this run (macOS), started before the wrapper can act; stopped by wrappedRun.cleanup. */
+	watch?: DenialWatch;
+	/** When the run's window starts, for matching denial records (ms since the epoch). */
+	startedAt: number;
 	/** Set when the release failed: the wrapper printed this and stopped before the command ran. */
 	aborted?: string;
 }
@@ -75,6 +79,7 @@ export class BoxState {
 		this.enabled = false;
 		this.tainted = false;
 		// Runs of the last session keep their files (a bwrap run dir may still be in use); the session-start sweep removes old ones.
+		for (const run of this.boxed.values()) run.watch?.stop();
 		this.boxed.clear();
 		this.needsOutside.clear();
 		this.inflight.clear();

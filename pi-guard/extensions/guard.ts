@@ -629,7 +629,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			} else {
 				const labels: [string, WallChoice][] = [["Allow in the box once", "once"], ["Always in this project", "always"], ["Deny", "deny"]];
 				const ordered = model.focus === "always" ? [labels[1], labels[0], labels[2]] : labels;
-				const pick = await ctx.ui.select(`pi-guard: ${model.title}${model.checkpointLine ? `\n\n${model.checkpointLine}` : ""}`, ordered.map(([l]) => l));
+				const about = [model.title, ...model.others, ...(model.checkpointLine ? [model.checkpointLine] : []), ...model.historyLines];
+				const pick = await ctx.ui.select(`pi-guard: ${about.join("\n")}`, ordered.map(([l]) => l));
 				choice = ordered.find(([l]) => l === pick)?.[1] ?? "deny";
 			}
 		} finally {

@@ -183,4 +183,33 @@ describe("box grants and wall answers", () => {
 		expect(bare.global.length).toBe(1);
 		expect(bare.boxGrants(ROOT)).toEqual([]);
 	});
+	test("a global rules file that does not parse is never overwritten by box writes", () => {
+		const { store, fs } = mkStore({ "/g/rules.json": "{not json" });
+		store.grantBoxWrite(ROOT, `${ROOT}/Makefile`);
+		store.recordWallAnswer(ROOT, "makefile", true);
+		expect(fs.files["/g/rules.json"]).toBe("{not json");
+		expect(store.warnings.filter((w) => w.includes("sandbox")).length).toBe(1);
+	});
+	test("grants outside a root, on secrets or on guard paths are dropped before use", () => {
+		const { store } = mkStore({
+			"/g/rules.json": JSON.stringify({
+				rules: [],
+				box: {
+					grants: [
+						{ root: ROOT, path: "/home/dev/.ssh/authorized_keys" },
+						{ root: "/home/dev", path: "/home/dev/.ssh/authorized_keys" },
+						{ root: ROOT, path: `${ROOT}/.env` },
+						{ root: ROOT, path: `${ROOT}/.pi/pi-guard.json` },
+						{ root: ROOT, path: ROOT },
+						{ root: ROOT, path: `${ROOT}/Makefile` },
+					],
+					answers: [],
+				},
+			}),
+		});
+		expect(store.boxGrants(ROOT)).toEqual([`${ROOT}/Makefile`]);
+		expect(store.boxGrants("/home/dev")).toEqual([]);
+		store.grantBoxWrite(ROOT, `${ROOT}/.env.local`);
+		expect(store.boxGrants(ROOT)).toEqual([`${ROOT}/Makefile`]);
+	});
 });

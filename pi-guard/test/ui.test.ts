@@ -754,4 +754,16 @@ describe("wall card", () => {
 		expect(s.handle("right")).toBeUndefined();
 		expect(s.handle("enter")).toBe("always");
 	});
+	test("several targets and one-time history read correctly", () => {
+		const m = buildWallModel({
+			command: "make gen",
+			targets: [{ kind: "makefile", path: "/home/dev/proj/Makefile", op: "create" }, { kind: "go.mod", path: "/home/dev/proj/go.mod", op: "write" }],
+			history: [{ kind: "makefile", allows: 1, denies: 2 }],
+			env,
+		});
+		const s = strip(wallScreen(m, new WallState(m.focus), 200, t).lines).join("\n");
+		expect(s).toContain("also write /home/dev/proj/go.mod");
+		expect(s).toContain("also lets it write these 2 paths");
+		expect(s).toContain("You allowed makefile in this project 1 time, denied 2 times.");
+	});
 });

@@ -15,7 +15,7 @@ import { applyOverlay } from "./overlay.ts";
 import { buildPolicy, forgetSecretScan, resetSecretScans } from "./policy.ts";
 import { type BoxedRun, type BoxState, goFile, STOPPED_EXIT, WAIT_S, waitedMarker, waitPrelude, writeGo } from "./state.ts";
 import type { BoxBackend, Wall } from "./types.ts";
-import { wallTarget } from "./walls.ts";
+import { denialEvidence, wallTarget } from "./walls.ts";
 
 export interface BoxDeps {
 	backend: BoxBackend | undefined;
@@ -106,7 +106,10 @@ export async function startBox(
 		return fail(`the sandbox could not wrap the command: ${message(e)}`);
 	}
 	const go = goFile(deps.boxDir, runId);
-	const wrappedRun = { ...w, cleanup: () => (w.cleanup(), fs.rmSync(go, { force: true }), fs.rmSync(`${go}.tmp`, { force: true })) };
+	// Spec §14: watch the kernel's denial records from before the wrapper can act. No watch: the walls get no evidence.
+	const startedAt = Date.now();
+	const watch = w.mode === "in-place" && backend.watch ? await backend.watch().catch(() => undefined) : undefined;
+	const wrappedRun = { ...w, cleanup: () => (watch?.stop(), w.cleanup(), fs.rmSync(go, { force: true }), fs.rmSync(`${go}.tmp`, { force: true })) };
 	const run: BoxedRun = {
 		original: a.command,
 		wrapped: before.size ? waitPrelude(go, WAIT_S, waitedMarker(runId)) + w.command : w.command,
@@ -119,6 +122,8 @@ export async function startBox(
 		runId,
 		cwd: a.cwd,
 		baseline: snap?.ok ? snap.baseline : new Map(),
+		watch,
+		startedAt,
 	};
 	if (before.size) {
 		state.waitFor(a.toolCallId, before, async () => {
@@ -203,8 +208,9 @@ export async function finishBox(
 		} else resetSecretScans();
 		const seen = (backend?.walls(output, run.policy) ?? []).map((w) => (w.kind === "path" && !path.isAbsolute(w.path) ? { ...w, path: path.resolve(run.cwd, w.path) } : w));
 		// Spec §14: a wall read from output text may become a wall card only when the sandbox log recorded it (macOS).
-		const candidates = run.wrappedRun.mode === "in-place" && backend?.evidence ? seen.flatMap((w) => (w.kind === "path" && wallTarget(w, run.policy, run.env) ? [w.path] : [])) : [];
-		const recorded = new Set(candidates.length && backend?.evidence ? await backend.evidence(run.wrappedRun, candidates).catch(() => []) : []);
+		const candidates = run.watch ? seen.flatMap((w) => (w.kind === "path" && wallTarget(w, run.policy, run.env) ? [w.path] : [])) : [];
+		const recorded = new Set(run.watch && candidates.length ? denialEvidence(await run.watch.collect().catch(() => []), candidates, run.startedAt, Date.now()) : []);
+		run.watch?.stop();
 		for (const [i, w] of seen.entries()) if (w.kind === "path" && recorded.has(w.path)) seen[i] = { ...w, evidence: "sandbox-log" };
 		const conflictWalls: Wall[] = conflicts.map((c) => ({ kind: "other", text: `changed outside the sandbox during the run, not applied: ${c}` }));
 		walls.push(...seen, ...held, ...conflictWalls);

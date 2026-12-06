@@ -7,7 +7,7 @@ import path from "node:path";
 import { codeBearingName, gitControlPaths, gitPaths } from "../code-bearing.ts";
 import { type Env, isGuardPath, isSecretPath, physical, within } from "../effects.ts";
 import type { WallRecord } from "./state.ts";
-import type { BoxPolicy, Wall } from "./types.ts";
+import type { BoxPolicy, Denial, Wall } from "./types.ts";
 
 export interface WallTarget {
 	kind: string;
@@ -83,6 +83,16 @@ export function answerKinds(rec: WallRecord, env: Env): string[] {
 		if (t) out.add(t.kind);
 	}
 	return [...out];
+}
+
+/**
+ * Spec §14: the candidates a kernel denial record names, by any process of the run: a file-write denial on the same
+ * canonical path, timestamped inside the run's own window [start, end]. Records without a time never count.
+ */
+export function denialEvidence(denials: Denial[], candidates: string[], start: number, end: number): string[] {
+	const canon = (p: string) => physical(p) ?? p;
+	const seen = new Set(denials.filter((d) => d.op.startsWith("file-write") && d.time !== undefined && d.time >= start && d.time <= end).map((d) => canon(d.path)));
+	return candidates.filter((c) => seen.has(canon(c)));
 }
 
 /** Spec §13: after 3 allows and no denies for a kind in a project, the card's focus starts on Always. */

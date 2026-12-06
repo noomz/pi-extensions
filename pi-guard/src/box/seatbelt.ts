@@ -3,8 +3,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { physical } from "../effects.ts";
-import type { BoxBackend, BoxPolicy, Wall, WrapOptions, Wrapped } from "./types.ts";
+import type { BoxBackend, BoxPolicy, Denial, DenialWatch, Wall, WrapOptions, Wrapped } from "./types.ts";
 
 const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
 /** Helpers that act outside the box through launchd or Apple events (spec §8). */
@@ -197,17 +196,22 @@ export function seatbeltWalls(output: string, policy: BoxPolicy): Wall[] {
 }
 
 const SELFTEST_MS = 10_000;
-/** How long the sandbox log query may take before the evidence fails closed. Probed: about 1.4 s for 5 minutes. */
-export const LOG_MS = 3_000;
+/** How long the per-run sandbox log stream may take to start before the run goes on without evidence. Probed: about 0.1 s. */
+export const READY_MS = 2_000;
+/** Time for the kernel's last records to reach the stream after the command ended. */
+const SETTLE_MS = 300;
+/** A stream nobody stopped ends after this long. */
+const MAX_WATCH_MS = 4 * 60 * 60 * 1000;
 
-export interface Denial {
-	process: string;
-	pid: number;
-	op: string;
-	path: string;
+/** "2026-12-06 15:57:05.423333+0700" as ms since the epoch. */
+function logTime(s: unknown): number | undefined {
+	const m = typeof s === "string" ? /^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)(?:\.(\d+))?([+-]\d\d)(\d\d)$/.exec(s) : null;
+	if (!m) return undefined;
+	const t = Date.parse(`${m[1]}T${m[2]}.${(m[3] ?? "0").padEnd(3, "0").slice(0, 3)}${m[4]}:${m[5]}`);
+	return Number.isNaN(t) ? undefined : t;
 }
 
-/** Denials in `log show --style ndjson` output from the Sandbox sender: "Sandbox: name(pid) deny(n) op path". Other lines are skipped. */
+/** Denials in `log stream|show --style ndjson` output from the Sandbox sender: "Sandbox: name(pid) deny(n) op path". Other lines are skipped. */
 export function sandboxDenials(ndjson: string): Denial[] {
 	const out: Denial[] = [];
 	for (const line of ndjson.split("\n")) {
@@ -217,33 +221,79 @@ export function sandboxDenials(ndjson: string): Denial[] {
 		} catch {
 			continue;
 		}
-		const msg = (rec as { eventMessage?: unknown } | null)?.eventMessage;
-		if (typeof msg !== "string") continue;
-		const m = /^Sandbox: (.+)\((\d+)\) deny\(\d+\) (\S+) (\/.*)$/s.exec(msg);
-		if (m) out.push({ process: m[1], pid: Number(m[2]), op: m[3], path: m[4] });
+		const r = rec as { eventMessage?: unknown; timestamp?: unknown } | null;
+		if (typeof r?.eventMessage !== "string") continue;
+		const m = /^Sandbox: (.+)\((\d+)\) deny\(\d+\) (\S+) (\/.*)$/s.exec(r.eventMessage);
+		if (m) out.push({ process: m[1], pid: Number(m[2]), op: m[3], path: m[4], time: logTime(r.timestamp) });
 	}
 	return out;
 }
 
-/** The last 5 minutes of the sandbox's denial records, or undefined when the query fails or takes longer than ms. */
-export function querySandboxLog(ms = LOG_MS): Promise<string | undefined> {
+/**
+ * Spec §14: a per-run watch of the sandbox's denial records (`log stream`; `log show` does not return them on macOS
+ * 27.2.1). Resolves once the stream reports it is filtering, or undefined when it can't start within readyMs.
+ * Only write-denial lines are kept.
+ */
+export function watchSandboxLog(readyMs = READY_MS): Promise<DenialWatch | undefined> {
 	return new Promise((resolve) => {
-		let done = false;
-		let out = "";
-		const finish = (v: string | undefined) => {
-			if (done) return;
-			done = true;
+		let child: ReturnType<typeof spawn>;
+		try {
+			child = spawn("/usr/bin/log", ["stream", "--style", "ndjson", "--predicate", 'sender == "Sandbox"'], { stdio: ["ignore", "pipe", "pipe"] });
+		} catch {
+			return resolve(undefined);
+		}
+		let kept = "";
+		let partial = "";
+		let seen = "";
+		let ready = false;
+		let dead = false;
+		const stop = () => {
+			if (dead) return;
+			dead = true;
 			clearTimeout(timer);
-			resolve(v);
-		};
-		const child = spawn("/usr/bin/log", ["show", "--style", "ndjson", "--last", "5m", "--predicate", 'sender == "Sandbox"'], { stdio: ["ignore", "pipe", "ignore"] });
-		const timer = setTimeout(() => {
+			clearTimeout(cap);
 			child.kill("SIGKILL");
-			finish(undefined);
-		}, ms);
-		child.stdout.on("data", (d) => (out += d));
-		child.on("error", () => finish(undefined));
-		child.on("close", (code) => finish(code === 0 ? out : undefined));
+		};
+		const watch: DenialWatch = {
+			stop,
+			async collect() {
+				if (!dead) await new Promise((r) => setTimeout(r, SETTLE_MS));
+				stop();
+				return sandboxDenials(kept + partial).filter((d) => d.op.startsWith("file-write"));
+			},
+		};
+		const isReady = (text: string) => {
+			if (ready) return;
+			seen = (seen + text).slice(-4096);
+			if (!seen.includes("Filtering the log data")) return;
+			ready = true;
+			clearTimeout(timer);
+			resolve(watch);
+		};
+		const timer = setTimeout(() => {
+			if (ready) return;
+			stop();
+			resolve(undefined);
+		}, readyMs);
+		const cap = setTimeout(stop, MAX_WATCH_MS);
+		cap.unref?.();
+		child.stdout?.on("data", (d: Buffer) => {
+			const lines = (partial + d.toString("utf8")).split("\n");
+			partial = lines.pop() ?? "";
+			for (const l of lines) if (l.includes("deny(") && l.includes("file-write")) kept += `${l}\n`;
+			isReady(d.toString("utf8"));
+		});
+		child.stderr?.on("data", (d: Buffer) => isReady(d.toString("utf8")));
+		child.on("error", () => {
+			stop();
+			if (!ready) resolve(undefined);
+		});
+		child.on("close", () => {
+			dead = true;
+			clearTimeout(timer);
+			clearTimeout(cap);
+			if (!ready) resolve(undefined);
+		});
 	});
 }
 
@@ -293,7 +343,7 @@ function outsideTarget(probeDir: string, policy: BoxPolicy): string | undefined 
 	return found.find((d) => !homes.includes(d)) ?? found[0];
 }
 
-export function createSeatbeltBackend(opts: { profileDir?: string; queryLog?: () => Promise<string | undefined> } = {}): BoxBackend {
+export function createSeatbeltBackend(opts: { profileDir?: string } = {}): BoxBackend {
 	const profileDir = () => opts.profileDir ?? path.join(os.homedir(), ".pi/agent/pi-guard/box");
 	const available = () => process.platform === "darwin" && fs.existsSync(SANDBOX_EXEC);
 
@@ -306,17 +356,7 @@ export function createSeatbeltBackend(opts: { profileDir?: string; queryLog?: ()
 		fs.chmodSync(file, 0o600);
 		const script = o.prefix ? `${o.prefix}\n${command}` : command;
 		const argv = ["/usr/bin/env", ...policy.stripEnv.flatMap((n) => ["-u", n]), SANDBOX_EXEC, "-f", file, o.shell, "-c", script];
-		// The pid is written before the sandbox applies; exec keeps it, so the sandbox log names it. The box cannot write here.
-		const pidFile = path.join(dir, `${o.runId}.pid`);
-		return {
-			command: `echo $$ > ${q(pidFile)}; exec ${argv.map(q).join(" ")}`,
-			cleanup: () => {
-				fs.rmSync(file, { force: true });
-				fs.rmSync(pidFile, { force: true });
-			},
-			mode: "in-place",
-			pidFile,
-		};
+		return { command: argv.map(q).join(" "), cleanup: () => fs.rmSync(file, { force: true }), mode: "in-place" };
 	}
 
 	/** Spec §8: the box must (a) write in the project, and fail to (b) write outside, (c) read a hidden path, (d) connect. */
@@ -365,23 +405,7 @@ export function createSeatbeltBackend(opts: { profileDir?: string; queryLog?: ()
 		}
 	}
 
-	/** Spec §14: the sandbox's own denial record for the wrapper's pid. A child process's denial names its own pid, so it fails closed. */
-	async function evidence(w: Wrapped, candidates: string[]): Promise<string[]> {
-		if (!w.pidFile || !candidates.length) return [];
-		let pid: number;
-		try {
-			pid = Number(fs.readFileSync(w.pidFile, "utf8").trim());
-		} catch {
-			return [];
-		}
-		if (!Number.isInteger(pid) || pid <= 0) return [];
-		const log = await (opts.queryLog ?? querySandboxLog)();
-		if (log === undefined) return [];
-		const denied = sandboxDenials(log).filter((d) => d.pid === pid && d.op.startsWith("file-write"));
-		return candidates.filter((p) => denied.some((d) => d.path === p || d.path === physical(p)));
-	}
-
-	return { name: "seatbelt", available, wrap, walls: seatbeltWalls, selfTest, evidence };
+	return { name: "seatbelt", available, wrap, walls: seatbeltWalls, selfTest, watch: () => watchSandboxLog() };
 }
 
 export const seatbeltBackend: BoxBackend = createSeatbeltBackend();

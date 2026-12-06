@@ -130,8 +130,7 @@ describe("seatbelt wrap", () => {
 		const w = b.wrap("true", "/w", p, { shell: "/bin/bash", runId: "env" });
 		expect(w.command).toContain("-u GITHUB_TOKEN");
 		expect(w.command).toContain("-u AWS_SECRET_ACCESS_KEY");
-		// Only the pid write (a builtin, outside the box) comes before env strips the names.
-		expect(w.command.startsWith(`echo $$ > ${w.pidFile}; exec /usr/bin/env `)).toBe(true);
+		expect(w.command.startsWith("/usr/bin/env ")).toBe(true);
 		const file = path.join(profileDir, "env.sb");
 		expect(fs.statSync(file).mode & 0o777).toBe(0o600);
 		w.cleanup();

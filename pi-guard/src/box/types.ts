@@ -53,8 +53,6 @@ export interface Wrapped {
 	cleanup(): void;
 	mode: "in-place" | "overlay";
 	overlay?: { root: string; upper: string; work: string }[];
-	/** Where the wrapper wrote its pid, outside the box, before it exec'd the sandbox (macOS: the sandbox log names that pid). */
-	pidFile?: string;
 }
 
 export interface WrapOptions {
@@ -73,8 +71,27 @@ export interface BoxBackend {
 	/** Candidates only; Task 7 verifies before any grant. Relative paths are as printed, relative to the run's cwd. */
 	walls(output: string, policy: BoxPolicy): Wall[];
 	selfTest(policy: BoxPolicy, probeDir: string): Promise<{ ok: boolean; detail: string }>;
-	/** The paths among candidates the kernel's own record shows the run was denied writing. Fails closed: empty when unsure. */
-	evidence?(w: Wrapped, candidates: string[]): Promise<string[]>;
+	/**
+	 * Starts watching the kernel's denial records for one run (macOS: a per-run `log stream`). Undefined when the watch
+	 * could not start or was not ready in time: the run's walls then have no evidence (fail closed).
+	 */
+	watch?(): Promise<DenialWatch | undefined>;
+}
+
+/** A denial the kernel recorded: process, operation, path and, when the record has one, its time in ms since the epoch. */
+export interface Denial {
+	process: string;
+	pid: number;
+	op: string;
+	path: string;
+	time?: number;
+}
+
+export interface DenialWatch {
+	/** Waits briefly for late records, stops the watcher and returns the write denials it saw. */
+	collect(): Promise<Denial[]>;
+	/** Stops the watcher. Safe to call more than once. */
+	stop(): void;
 }
 
 export type BoxVerdict = { ok: true } | { ok: false; why: BoxRefusal };

@@ -925,8 +925,12 @@ export interface WallModel {
 	others: string[];
 	checkpointLine?: string;
 	historyLines: string[];
+	/** How many paths the card is about. */
+	paths: number;
 	focus: "once" | "always";
 }
+
+const times = (n: number) => `${n} time${n === 1 ? "" : "s"}`;
 
 export function buildWallModel(i: WallInput): WallModel {
 	const [first, ...rest] = i.targets;
@@ -936,7 +940,8 @@ export function buildWallModel(i: WallInput): WallModel {
 		command: printable(i.command),
 		others: rest.map((r) => printable(`also ${r.op} ${r.path}`)),
 		checkpointLine: i.checkpointId ? `checkpoint ${i.checkpointId.slice(0, 8)} was taken before the sandboxed attempt; /guard rollback undoes it` : undefined,
-		historyLines: i.history.filter((h) => h.allows || h.denies).map((h) => printable(`You allowed ${h.kind} in this project ${h.allows} times, denied ${h.denies}.`)),
+		historyLines: i.history.filter((h) => h.allows || h.denies).map((h) => printable(`You allowed ${h.kind} in this project ${times(h.allows)}, denied ${times(h.denies)}.`)),
+		paths: i.targets.length,
 		focus: i.targets.every((r) => wallFocus(seen(r.kind)) === "always") ? "always" : "once",
 	};
 }
@@ -981,7 +986,8 @@ export function wallScreen(m: WallModel, st: WallState, width: number, t: ThemeL
 	out.push(...wrap(`${t.fg("accent", "$")} ${t.bold(t.fg("text", m.command))}`, width));
 	for (const o of m.others) out.push(...wrap(t.fg("text", o), width, "  "));
 	out.push("");
-	out.push(...wrap(t.fg("text", "Allow in the box reruns the same command in the sandbox with only that path writable. Always saves it for this project."), width));
+	const which = m.paths === 1 ? "this path" : `these ${m.paths} paths`;
+	out.push(...wrap(t.fg("text", `Allow in the box reruns the same command in the sandbox and also lets it write ${which}. Always saves ${m.paths === 1 ? "it" : "them"} for this project.`), width));
 	if (m.checkpointLine) out.push(...wrap(t.fg("muted", m.checkpointLine), width));
 	for (const h of m.historyLines) out.push(...wrap(t.fg("dim", h), width));
 	out.push("");
