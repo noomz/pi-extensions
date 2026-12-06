@@ -232,25 +232,26 @@ class Apply {
 	}
 
 	/**
-	 * Drops links from `set` until every link left, and every real link that resolved inside the root before, stays inside
-	 * with all of `set` in place. A real link that would escape drops the new links it went through. Removing a link can
-	 * change how others resolve, so this repeats to a fixed point. `drop` is told each dropped path.
+	 * First check, before anything lands: drops pending links until every link left, and every real link that resolved
+	 * inside the root before, stays inside with the pending links in place. A real link is checked by its on-disk target
+	 * even where a replacement is pending (that replacement may still be held). A real link that would escape drops the
+	 * pending links it went through. Dropping a link changes how others resolve, so this repeats to a fixed point.
 	 */
-	settle(set: Map<string, string>, existing: string[], drop: (p: string) => void) {
+	settle(set: Map<string, string>, baseline: Map<string, string>) {
 		for (let changed = true; changed; ) {
 			changed = false;
 			for (const [dst, t] of set) {
 				if (this.resolve(dst, t, set).ok) continue;
 				set.delete(dst);
-				drop(dst);
+				this.hold(dst, "write");
 				changed = true;
 			}
-			for (const e of existing) {
-				const r = this.resolve(e, set.get(e) ?? fs.readlinkSync(e), set);
+			for (const [e, t] of baseline) {
+				const r = this.resolve(e, t, set);
 				if (r.ok) continue;
-				for (const u of r.used.filter((u) => set.has(u))) {
+				for (const u of r.used.filter((u) => u !== e && set.has(u))) {
 					set.delete(u);
-					drop(u);
+					this.hold(u, "write");
 					changed = true;
 				}
 			}
@@ -258,28 +259,59 @@ class Apply {
 	}
 
 	/**
+	 * Final check, on the real disk after landing: every link now in the root is walked. A landed link that escapes is
+	 * removed and held. A pre-existing link (same path and target as before, and inside then) that now escapes removes
+	 * and holds the landed links it goes through; the user's own links are never changed. Repeats to a fixed point.
+	 */
+	verifyDisk(landed: Set<string>, baseline: Map<string, string>) {
+		const unland = (p: string) => {
+			fs.unlinkSync(p);
+			landed.delete(p);
+			this.res.applied = this.res.applied.filter((a) => a !== p);
+			this.hold(p, "write");
+		};
+		for (let changed = true; changed; ) {
+			changed = false;
+			for (const l of this.realLinks()) {
+				const t = fs.readlinkSync(l);
+				const r = this.resolve(l, t, new Map());
+				if (r.ok) continue;
+				if (landed.has(l)) {
+					unland(l);
+					changed = true;
+				} else if (baseline.get(l) === t) {
+					for (const u of r.used.filter((u) => landed.has(u))) {
+						unland(u);
+						changed = true;
+					}
+				}
+			}
+		}
+	}
+
+	/**
 	 * Last pass: links land only after every other change, as a set that is checked together (links checked one by one
-	 * could team up: a -> b/../x with b -> .). The applied links are then checked again on the final disk.
+	 * could team up: a -> b/../x with b -> .). Then every link on the final disk is checked again.
 	 */
 	links() {
 		if (!this.pending.size) return;
 		const set = new Map(this.pending);
-		const existing = this.realLinks().filter((e) => !set.has(e) && this.resolve(e, fs.readlinkSync(e), new Map()).ok);
-		this.settle(set, existing, (p) => this.hold(p, "write"));
-		const landed = new Map<string, string>();
+		// Real links that resolve inside the root now, by path and on-disk target, including ones a pending link would replace.
+		const baseline = new Map<string, string>();
+		for (const l of this.realLinks()) {
+			const t = fs.readlinkSync(l);
+			if (this.resolve(l, t, new Map()).ok) baseline.set(l, t);
+		}
+		this.settle(set, baseline);
+		const landed = new Set<string>();
 		for (const [dst, target] of set) {
 			try {
-				if (this.landLink(dst, target)) landed.set(dst, target);
+				if (this.landLink(dst, target)) landed.add(dst);
 			} catch (e) {
 				this.res.held.push({ kind: "other", text: `could not apply ${dst}: ${(e as Error).message}` });
 			}
 		}
-		// The disk now holds exactly the landed links; a link the pass above did not land can only make paths more literal.
-		this.settle(new Map(landed), existing, (p) => {
-			fs.unlinkSync(p);
-			this.res.applied = this.res.applied.filter((a) => a !== p);
-			this.hold(p, "write");
-		});
+		this.verifyDisk(landed, baseline);
 	}
 
 	landLink(dst: string, target: string): boolean {

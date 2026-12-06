@@ -177,6 +177,28 @@ describe("apply containment", () => {
 		expect(fs.existsSync(f.real("b2"))).toBe(false);
 		expect(fs.existsSync(f.real("e"))).toBe(false);
 	});
+	test("a held replacement of a real link is still checked: e -> b2/../.zshrc stays put and b2 -> . is held", async () => {
+		const f = fixture();
+		fs.symlinkSync("b2/../.zshrc", f.real("e"));
+		fs.symlinkSync("/etc/passwd", f.up("e"));
+		fs.symlinkSync(".", f.up("b2"));
+		const r = await applyOverlay({ root: f.root, upper: f.upper }, f.policy, f.startedAt);
+		expect(r.held).toContainEqual({ kind: "path", path: f.real("e"), op: "write" });
+		expect(r.held).toContainEqual({ kind: "path", path: f.real("b2"), op: "write" });
+		expect(fs.readlinkSync(f.real("e"))).toBe("b2/../.zshrc");
+		expect(fs.existsSync(f.real("b2"))).toBe(false);
+		expect(r.applied).toEqual([]);
+	});
+	test("pre-existing links the run does not affect are left untouched, escaping ones included", async () => {
+		const f = fixture();
+		fs.symlinkSync("src/a.ts", f.real("keep"));
+		fs.symlinkSync("/etc/passwd", f.real("mine"));
+		fs.symlinkSync("src", f.up("n"));
+		write(f.up("new.txt"), "n");
+		const r = await applyOverlay({ root: f.root, upper: f.upper }, f.policy, f.startedAt);
+		expect([r.held, r.applied.sort()]).toEqual([[], [f.real("n"), f.real("new.txt")]]);
+		expect([fs.readlinkSync(f.real("keep")), fs.readlinkSync(f.real("mine")), fs.readlinkSync(f.real("n"))]).toEqual(["src/a.ts", "/etc/passwd", "src"]);
+	});
 	test("a file or dir deleted on the real side during the run is a conflict, not written back", async () => {
 		const f = fixture();
 		write(f.up("old.txt"), "boxed");
