@@ -132,6 +132,19 @@ With `DRY=1` (no Jev, everything not decided deterministically goes to ask), pi-
 - **Untested in pi.** The pi extension (`extensions/guard.ts`) typechecks against pi 1.5.2 but was not run inside a live pi session.
 - **Cost.** The total cost of the live runs was about $0.02.
 
+## c. Checkpoint snapshot (`checkpoint.ts`)
+
+`bun bench/checkpoint.ts ~/Projects/Opensources/herdr`, 2026-12-06, macOS arm64, git 2.53.0, bun 1.4.4. The project has 2,864 files that survive the excludes (`target/` is excluded, so its 1.8 GB is never walked). The store is a fresh temp dir each run; the project is only read. Three runs:
+
+| case | ms (3 runs) |
+|---|---|
+| cold: new store, first checkpoint | 2104, 1798, 1765 |
+| warm: nothing changed | 50, 52, 50 |
+
+- The store is 20 MB after the cold run.
+- Warm is far under the 2 s budget. Cold is at the budget (1.8 to 2.1 s). The first boxed call on a large project may therefore come back `too-slow` and run unboxed with a card; the snapshot work is not lost, because the index and objects stay, so the next call is warm.
+- Warm measures the no-change path only. A call after edits costs the warm path plus hashing the changed files.
+
 ## Known gaps
 
 - **In-project destruction is inside the envelope.** `destructive` is not a sensitive tag, so Jev may auto-allow `rm -rf <in-project dir>`, `git reset --hard` or `git clean -fdx` when P(allow) ≥ 0.75. These can lose untracked work. In this corpus Jev did not allow any of them.

@@ -623,7 +623,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	}
 
 	const command = {
-		description: "pi-guard rules: open the manager, or `trust <path>` / `untrust <path>` / `reload` / `list` / `stats`, or `off` / `on` to pause it for this session",
+		description: "pi-guard rules: open the manager, or `trust <path>` / `untrust <path>` / `reload` / `list` / `stats` / `rollback [diff] [n] [file]`, or `off` / `on` to pause it for this session",
 		handler: async (args: string, ctx: ExtensionContext) => {
 			const { store: st, monitor: mon, env: e } = setup(ctx);
 			const folderCommand = /^(trust|untrust)(?:\s+(.+))?$/u.exec(args.trim());
@@ -641,6 +641,22 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					const dir = trustedDir(p, e);
 					if (dir && folders.grant(dir, e)) ctx.ui.notify(folderScope(dir), "info");
 					else ctx.ui.notify(folderTrustRefusal(e) ?? `Folder trust refused: ${p} must be an eligible existing directory and the global store must be writable.`, "warning");
+				}
+				return;
+			}
+			const rollback = /^rollback(?:\s+(.*))?$/u.exec(args.trim());
+			if (rollback) {
+				try {
+					const { CheckpointStore } = await import("../src/checkpoint/store.ts");
+					const { runRollback } = await import("../src/checkpoint/command.ts");
+					const roots = [...new Set([ctx.cwd, ...(e.worktrees ?? [])].flatMap((r) => physical(r) ?? []))];
+					await runRollback(new CheckpointStore(path.join(home, ".pi", "agent", "pi-guard", "checkpoints"), { home }), roots, rollback[1] ?? "", {
+						hasUI: ctx.hasUI,
+						notify: (m, level) => ctx.ui.notify(m, level),
+						confirm: (title, message) => ctx.ui.confirm(title, message),
+					});
+				} catch (err) {
+					ctx.ui.notify(`pi-guard: rollback is not available: ${String(err)}`, "error");
 				}
 				return;
 			}

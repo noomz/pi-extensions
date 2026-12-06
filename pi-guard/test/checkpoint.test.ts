@@ -1,0 +1,418 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { withStoreLock } from "../src/checkpoint/lock.ts";
+import { CheckpointStore, hashRoot } from "../src/checkpoint/store.ts";
+
+const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-ckpt-")));
+afterAll(() => fs.rmSync(tmp, { recursive: true, force: true }));
+let n = 0;
+const fresh = (name: string) => {
+	const d = path.join(tmp, `${name}-${n++}`);
+	fs.mkdirSync(d, { recursive: true });
+	return d;
+};
+/** A store in a temp base, with a temp home that is not an ancestor of any project root. */
+function setup(opts: ConstructorParameters<typeof CheckpointStore>[1] = {}) {
+	const base = fresh("base");
+	const home = fresh("home");
+	return { base, home, store: new CheckpointStore(base, { home, ...opts }) };
+}
+function project(files: Record<string, string> = { "a.txt": "one\n" }): string {
+	const root = fresh("proj");
+	for (const [rel, text] of Object.entries(files)) {
+		fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+		fs.writeFileSync(path.join(root, rel), text);
+	}
+	return root;
+}
+const read = (...p: string[]) => fs.readFileSync(path.join(...p), "utf8");
+async function snap(store: CheckpointStore, roots: string[], label = "test") {
+	const r = await store.snapshot(roots, label);
+	if (!r.ok) throw new Error(`snapshot failed: ${r.why} ${r.detail ?? ""}`);
+	return r;
+}
+function treeHash(dir: string): string {
+	const h = createHash("sha256");
+	const walk = (d: string) => {
+		for (const e of fs.readdirSync(d, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+			const p = path.join(d, e.name);
+			h.update(path.relative(dir, p));
+			if (e.isDirectory()) walk(p);
+			else if (e.isSymbolicLink()) h.update(fs.readlinkSync(p));
+			else h.update(fs.readFileSync(p));
+		}
+	};
+	walk(dir);
+	return h.digest("hex");
+}
+
+describe("snapshot and restore", () => {
+	test("restore by id brings an edited file and a deleted file back", async () => {
+		const { store } = setup();
+		const root = project({ "a.txt": "one\n", "sub/b.txt": "bee\n" });
+		const first = await snap(store, [root], "before run");
+		expect(first.checkpoints).toHaveLength(1);
+		const ck = first.checkpoints[0];
+		expect(ck).toMatchObject({ root, label: "before run", files: 2 });
+		expect(ck.id).toMatch(/^[0-9a-f]{40}$/);
+		fs.writeFileSync(path.join(root, "a.txt"), "changed\n");
+		fs.rmSync(path.join(root, "sub"), { recursive: true });
+		const res = await store.restore(root, ck.id);
+		expect(res.restored.sort()).toEqual(["a.txt", "sub/b.txt"]);
+		expect(read(root, "a.txt")).toBe("one\n");
+		expect(read(root, "sub/b.txt")).toBe("bee\n");
+	});
+
+	test("excluded files are not captured: node_modules and .env", async () => {
+		const { store } = setup();
+		const root = project({ "a.txt": "x", "node_modules/x/index.js": "m", ".env": "SECRET=1", ".env.local": "S=2", "app.log": "l", "keep.txt": "k" });
+		const [ck] = (await snap(store, [root])).checkpoints;
+		expect(ck.files).toBe(2);
+		expect(await store.fileAt(root, ck.id, "node_modules/x/index.js")).toBeUndefined();
+		expect(await store.fileAt(root, ck.id, ".env")).toBeUndefined();
+		expect(await store.fileAt(root, ck.id, "keep.txt")).toMatch(/^[0-9a-f]{40}$/);
+	});
+
+	test("the root .gitignore is honored", async () => {
+		const { store } = setup();
+		const root = project({ ".gitignore": "secret-dir/\n*.tmp\n", "secret-dir/s": "s", "x.tmp": "t", "ok.txt": "o" });
+		const [ck] = (await snap(store, [root])).checkpoints;
+		expect(await store.fileAt(root, ck.id, "secret-dir/s")).toBeUndefined();
+		expect(await store.fileAt(root, ck.id, "x.tmp")).toBeUndefined();
+		expect(await store.fileAt(root, ck.id, "ok.txt")).toBeDefined();
+	});
+
+	test("a second snapshot with no change returns no checkpoints", async () => {
+		const { store } = setup();
+		const root = project();
+		await snap(store, [root]);
+		const again = await snap(store, [root]);
+		expect(again.checkpoints).toEqual([]);
+		expect(await store.list(root)).toHaveLength(1);
+		fs.writeFileSync(path.join(root, "a.txt"), "two\n");
+		expect((await snap(store, [root])).checkpoints).toHaveLength(1);
+	});
+
+	test("files over maxFileMb are skipped, also when they grew after being stored", async () => {
+		const { store } = setup({ maxFileMb: 1 });
+		const root = project({ "small.txt": "s" });
+		fs.writeFileSync(path.join(root, "big.bin"), Buffer.alloc(1.5 * 1024 * 1024, 1));
+		const [ck] = (await snap(store, [root])).checkpoints;
+		expect(await store.fileAt(root, ck.id, "big.bin")).toBeUndefined();
+		expect(await store.fileAt(root, ck.id, "small.txt")).toBeDefined();
+		fs.writeFileSync(path.join(root, "small.txt"), Buffer.alloc(1.5 * 1024 * 1024, 2));
+		const [next] = (await snap(store, [root])).checkpoints;
+		expect(await store.fileAt(root, next.id, "small.txt")).toBeUndefined();
+		expect(await store.fileAt(root, ck.id, "small.txt")).toBeDefined();
+	});
+
+	test("a non-git folder works and a git project's own .git stays byte-identical", async () => {
+		const { store } = setup();
+		const plain = project({ "a.txt": "plain" });
+		expect((await snap(store, [plain])).checkpoints).toHaveLength(1);
+		const repo = project({ "a.txt": "repo" });
+		execFileSync("git", ["init", "-q"], { cwd: repo });
+		execFileSync("git", ["add", "."], { cwd: repo });
+		execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"], { cwd: repo });
+		fs.writeFileSync(path.join(repo, "b.txt"), "untracked");
+		const before = treeHash(path.join(repo, ".git"));
+		const [ck] = (await snap(store, [repo])).checkpoints;
+		fs.writeFileSync(path.join(repo, "a.txt"), "edited");
+		await store.restore(repo, ck.id);
+		await store.diff(repo, ck.id);
+		expect(read(repo, "a.txt")).toBe("repo");
+		expect(treeHash(path.join(repo, ".git"))).toBe(before);
+		expect(await store.fileAt(repo, ck.id, ".git/HEAD")).toBeUndefined();
+	});
+});
+
+describe("limits", () => {
+	test("root = home, an ancestor of home, or / gives too-broad", async () => {
+		const { store, home } = setup();
+		for (const r of [home, path.dirname(home), "/"]) {
+			const res = await store.snapshot([r], "x");
+			expect(res).toMatchObject({ ok: false, why: "too-broad" });
+		}
+	});
+
+	test("maxFiles: 5 with 6 files gives too-many-files", async () => {
+		const { store } = setup({ maxFiles: 5 });
+		const root = project(Object.fromEntries([1, 2, 3, 4, 5, 6].map((i) => [`f${i}.txt`, String(i)])));
+		expect(await store.snapshot([root], "x")).toMatchObject({ ok: false, why: "too-many-files" });
+		expect(await store.list(root)).toEqual([]);
+	});
+
+	test("budgetMs: 0 gives too-slow and stores nothing for any root", async () => {
+		const { store } = setup({ budgetMs: 0 });
+		const a = project();
+		const b = project({ "b.txt": "b" });
+		expect(await store.snapshot([a, b], "x")).toMatchObject({ ok: false, why: "too-slow" });
+		expect(await store.list(a)).toEqual([]);
+		expect(await store.list(b)).toEqual([]);
+	});
+
+	test("all roots or none: one broad root leaves the others unstored", async () => {
+		const { store, home } = setup();
+		const a = project();
+		expect(await store.snapshot([a, home], "x")).toMatchObject({ ok: false, why: "too-broad" });
+		expect(await store.list(a)).toEqual([]);
+	});
+
+	test("21 snapshots keep 20; the dropped id is gone and a kept id stays valid", async () => {
+		const { store } = setup();
+		const root = project();
+		const ids: string[] = [];
+		for (let i = 0; i < 21; i++) {
+			fs.writeFileSync(path.join(root, "a.txt"), `v${i}\n`);
+			ids.push((await snap(store, [root], `s${i}`)).checkpoints[0].id);
+		}
+		const list = await store.list(root);
+		expect(list).toHaveLength(20);
+		expect(list.map((c) => c.id)).toEqual(ids.slice(1).reverse());
+		expect(list[0].label).toBe("s20");
+		await expect(store.restore(root, ids[0])).rejects.toThrow();
+		await store.restore(root, ids[1]);
+		expect(read(root, "a.txt")).toBe("v1\n");
+	});
+
+	test("prune after a pruned checkpoint really deletes its objects", async () => {
+		const { store, base } = setup({ maxSnapshots: 2 });
+		const root = project();
+		const ids: string[] = [];
+		for (let i = 0; i < 3; i++) {
+			fs.writeFileSync(path.join(root, "a.txt"), `v${i}\n`);
+			ids.push((await snap(store, [root])).checkpoints[0].id);
+		}
+		await store.prune();
+		const probe = () => {
+			try {
+				execFileSync("git", ["--git-dir", path.join(base, "store"), "cat-file", "-e", ids[0]], { stdio: "pipe" });
+				return true;
+			} catch {
+				return false;
+			}
+		};
+		expect(probe()).toBe(false);
+		expect((await store.list(root)).map((c) => c.id)).toEqual([ids[2], ids[1]]);
+	});
+
+	test("an id stays valid after newer snapshots", async () => {
+		const { store } = setup();
+		const root = project();
+		const [first] = (await snap(store, [root])).checkpoints;
+		for (let i = 0; i < 3; i++) {
+			fs.writeFileSync(path.join(root, "a.txt"), `n${i}`);
+			await snap(store, [root]);
+		}
+		expect((await store.list(root)).map((c) => c.id)).toContain(first.id);
+		expect(await store.fileAt(root, first.id, "a.txt")).toBeDefined();
+		await store.restore(root, first.id);
+		expect(read(root, "a.txt")).toBe("one\n");
+	});
+
+	test("restore with a file restores only that file", async () => {
+		const { store } = setup();
+		const root = project({ "a.txt": "A", "b.txt": "B" });
+		const [ck] = (await snap(store, [root])).checkpoints;
+		fs.writeFileSync(path.join(root, "a.txt"), "A2");
+		fs.writeFileSync(path.join(root, "b.txt"), "B2");
+		const res = await store.restore(root, ck.id, "a.txt");
+		expect(res.restored).toEqual(["a.txt"]);
+		expect(read(root, "a.txt")).toBe("A");
+		expect(read(root, "b.txt")).toBe("B2");
+		await expect(store.restore(root, ck.id, "../escape")).rejects.toThrow();
+		await expect(store.restore(root, ck.id, "nope.txt")).rejects.toThrow();
+	});
+
+	test("restore takes a pre-rollback checkpoint first, so the rollback can be undone", async () => {
+		const { store } = setup();
+		const root = project({ "a.txt": "A" });
+		const [ck] = (await snap(store, [root])).checkpoints;
+		fs.writeFileSync(path.join(root, "a.txt"), "later work");
+		await store.restore(root, ck.id);
+		const list = await store.list(root);
+		expect(list).toHaveLength(2);
+		expect(list[0].label).toStartWith("pre-rollback");
+		await store.restore(root, list[0].id);
+		expect(read(root, "a.txt")).toBe("later work");
+	});
+
+	test("diff shows what a restore would change", async () => {
+		const { store } = setup();
+		const root = project({ "a.txt": "A\n" });
+		const [ck] = (await snap(store, [root])).checkpoints;
+		fs.writeFileSync(path.join(root, "a.txt"), "B\n");
+		const d = await store.diff(root, ck.id);
+		expect(d).toContain("a.txt");
+		expect(d).toContain("-B");
+		expect(d).toContain("+A");
+		expect(read(root, "a.txt")).toBe("B\n");
+	});
+
+	test("two roots (project and worktree) both get checkpoints", async () => {
+		const { store } = setup();
+		const root = project({ "a.txt": "main" });
+		execFileSync("git", ["init", "-q"], { cwd: root });
+		execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "i", "--allow-empty"], { cwd: root });
+		const wt = path.join(fresh("wt"), "tree");
+		execFileSync("git", ["worktree", "add", "-q", wt, "-b", "side"], { cwd: root });
+		fs.writeFileSync(path.join(wt, "w.txt"), "wt");
+		const res = await snap(store, [root, wt], "two");
+		expect(res.checkpoints.map((c) => c.root).sort()).toEqual([root, wt].sort());
+		expect(await store.fileAt(wt, (await store.list(wt))[0].id, ".git")).toBeUndefined();
+		expect(await store.list(root)).toHaveLength(1);
+		expect(await store.list(wt)).toHaveLength(1);
+	});
+});
+
+describe("isolation from the user's git", () => {
+	test("a user-level gitconfig hook never runs", async () => {
+		const { store, home, base } = setup();
+		const marker = path.join(home, "marker");
+		const hooks = path.join(home, "hooks");
+		fs.mkdirSync(hooks);
+		for (const name of ["reference-transaction", "post-checkout", "pre-auto-gc", "post-index-change"]) {
+			fs.writeFileSync(path.join(hooks, name), `#!/bin/sh\necho ${name} >> ${marker}\nexit 0\n`, { mode: 0o755 });
+		}
+		const fsmon = path.join(home, "fsmon.sh");
+		fs.writeFileSync(fsmon, `#!/bin/sh\necho fsmonitor >> ${marker}\nexit 0\n`, { mode: 0o755 });
+		const gitconfig = path.join(home, ".gitconfig");
+		fs.writeFileSync(gitconfig, `[core]\n\thooksPath = ${hooks}\n\tfsmonitor = ${fsmon}\n`);
+		const saved = { c: process.env.GIT_CONFIG_GLOBAL, h: process.env.HOME };
+		process.env.GIT_CONFIG_GLOBAL = gitconfig;
+		process.env.HOME = home;
+		try {
+			// The trap is live: a plain git call in this environment runs the hooks.
+			const probe = project();
+			execFileSync("git", ["init", "-q"], { cwd: probe });
+			execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "i"], { cwd: probe, stdio: "ignore" });
+			execFileSync("git", ["status"], { cwd: probe, stdio: "ignore" });
+			expect(fs.existsSync(marker)).toBe(true);
+			fs.rmSync(marker);
+			const root = project({ "a.txt": "x" });
+			const [ck] = (await snap(store, [root])).checkpoints;
+			fs.writeFileSync(path.join(root, "a.txt"), "y");
+			await store.restore(root, ck.id);
+			await store.diff(root, ck.id);
+			await store.prune();
+			expect(fs.existsSync(marker)).toBe(false);
+			expect(fs.existsSync(path.join(base, "store"))).toBe(true);
+		} finally {
+			process.env.GIT_CONFIG_GLOBAL = saved.c;
+			process.env.HOME = saved.h;
+		}
+	});
+});
+
+describe("locking", () => {
+	test("concurrent snapshots serialize and both succeed", async () => {
+		const { store } = setup();
+		const root = project();
+		const [a, b] = await Promise.all([store.snapshot([root], "a"), store.snapshot([root], "b")]);
+		expect(a.ok && b.ok).toBe(true);
+		expect(await store.list(root)).toHaveLength(1);
+	});
+
+	test("a child process snapshotting the same root while the parent does both succeed", async () => {
+		const { store, base, home } = setup();
+		const root = project();
+		const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "fixtures", "checkpoint-child.ts"), "snap", base, root, home], { stdout: "pipe", stderr: "inherit" });
+		const mine = await store.snapshot([root], "parent");
+		const out = JSON.parse(await new Response(child.stdout).text());
+		expect(await child.exited).toBe(0);
+		expect(mine.ok).toBe(true);
+		expect(out.ok).toBe(true);
+		expect(await store.list(root)).toHaveLength(1);
+	});
+
+	async function holdInChild(base: string, ms: number) {
+		const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "fixtures", "checkpoint-child.ts"), "hold", base, String(ms)], { stdout: "pipe", stderr: "inherit" });
+		const reader = child.stdout.getReader();
+		const { value } = await reader.read();
+		expect(new TextDecoder().decode(value)).toContain("held");
+		return child;
+	}
+
+	test("a snapshot waits for a lock held by another process, then succeeds", async () => {
+		const { store, base } = setup();
+		const root = project();
+		const child = await holdInChild(base, 700);
+		const t = performance.now();
+		const r = await store.snapshot([root], "waits");
+		expect(r.ok).toBe(true);
+		expect(performance.now() - t).toBeGreaterThan(400);
+		await child.exited;
+	});
+
+	test("dead holder releases lock: a SIGKILLed holder frees it within 1 s", async () => {
+		const { base } = setup();
+		const child = await holdInChild(base, 60_000);
+		child.kill("SIGKILL");
+		await child.exited;
+		const t = performance.now();
+		await withStoreLock(base, ["store"], async () => {}, 1000);
+		expect(performance.now() - t).toBeLessThan(1000);
+	});
+
+	test("a held lock times out as locked", async () => {
+		const { store, base } = setup();
+		const root = project();
+		// nested in the same async context: re-entrant, no self-deadlock
+		await withStoreLock(base, ["store"], async () => {
+			await withStoreLock(base, ["store"], async () => {}, 150);
+		});
+		const holder = await holdInChild(base, 1500);
+		const t = performance.now();
+		const r = await new CheckpointStore(base, { home: fresh("h"), lockTimeoutMs: 200 }).snapshot([root], "x");
+		expect(r).toMatchObject({ ok: false, why: "locked" });
+		expect(performance.now() - t).toBeLessThan(1200);
+		await holder.exited;
+		expect((await store.snapshot([root], "later")).ok).toBe(true);
+	});
+
+	test("restore and overlay apply on the same root never overlap", async () => {
+		const { store, base } = setup();
+		const root = project();
+		const [ck] = (await snap(store, [root])).checkpoints;
+		const key = hashRoot(root);
+		const events: string[] = [];
+		const apply = withStoreLock(base, ["store", key], async () => {
+			events.push("apply-start");
+			await new Promise((r) => setTimeout(r, 200));
+			events.push("apply-end");
+		});
+		await new Promise((r) => setTimeout(r, 20));
+		fs.writeFileSync(path.join(root, "a.txt"), "x");
+		const restore = store.restore(root, ck.id).then(() => events.push("restore-done"));
+		await Promise.all([apply, restore]);
+		expect(events).toEqual(["apply-start", "apply-end", "restore-done"]);
+		expect(read(root, "a.txt")).toBe("one\n");
+	});
+
+	test("restore and prune wait for a running snapshot (shared store key)", async () => {
+		const { store, base } = setup();
+		const root = project();
+		const [ck] = (await snap(store, [root])).checkpoints;
+		let release!: () => void;
+		const gate = new Promise<void>((r) => (release = r));
+		const events: string[] = [];
+		const running = withStoreLock(base, ["store"], async () => {
+			events.push("snapshot-start");
+			await gate;
+			events.push("snapshot-end");
+		});
+		await new Promise((r) => setTimeout(r, 30));
+		const restore = store.restore(root, ck.id).then(() => events.push("restore"));
+		const prune = store.prune().then(() => events.push("prune"));
+		await new Promise((r) => setTimeout(r, 300));
+		expect(events).toEqual(["snapshot-start"]);
+		release();
+		await Promise.all([running, restore, prune]);
+		expect(events.slice(0, 2)).toEqual(["snapshot-start", "snapshot-end"]);
+		expect(events.sort()).toEqual(["prune", "restore", "snapshot-end", "snapshot-start"]);
+	});
+});

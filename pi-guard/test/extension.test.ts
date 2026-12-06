@@ -376,6 +376,47 @@ describe("extension wiring", () => {
 		expect(notified).toContain("answers: once 1 · deny 1");
 	});
 
+	test("/guard rollback lists checkpoints, shows a diff and restores through the command handler", async () => {
+		const { CheckpointStore } = await import("../src/checkpoint/store.ts");
+		const store = new CheckpointStore(path.join(home, ".pi", "agent", "pi-guard", "checkpoints"), { home });
+		const file = path.join(root, "rollback-me.txt");
+		fs.writeFileSync(file, "before\n");
+		const snap = await store.snapshot([root], "bun test");
+		expect(snap.ok).toBe(true);
+		fs.writeFileSync(file, "after\n");
+		const notes: string[] = [];
+		const asked: string[] = [];
+		let answer = false;
+		const mk = (hasUI: boolean) => {
+			const ctx = { ...mkCtx({ hasUI }) };
+			ctx.ui = { ...ctx.ui, notify: (m: string) => void notes.push(m), confirm: async (t: string) => (asked.push(t), answer) } as typeof ctx.ui;
+			return ctx;
+		};
+		const run = (args: string, hasUI = true) => (commands.get("guard") as { handler: (a: string, c: unknown) => Promise<void> }).handler(args, mk(hasUI));
+
+		await run("rollback");
+		expect(notes.at(-1)).toMatch(/^1\. [0-9a-f]{8}  \d{4}-\d\d-\d\d \d\d:\d\d  bun test  \(\d+ files?, \+\d+\/-\d+\)/u);
+		await run("rollback diff 1");
+		expect(notes.at(-1)).toContain("rollback-me.txt");
+		await run("rollback 9");
+		expect(notes.at(-1)).toContain("no checkpoint 9");
+
+		await run("rollback 1");
+		expect(asked).toHaveLength(1);
+		expect(fs.readFileSync(file, "utf8")).toBe("after\n");
+		answer = true;
+		await run("rollback 1");
+		expect(fs.readFileSync(file, "utf8")).toBe("before\n");
+		expect(notes.at(-1)).toContain("restored");
+		expect((await store.list(root))[0].label).toStartWith("pre-rollback");
+
+		fs.writeFileSync(file, "edited again\n");
+		await run("rollback 2 rollback-me.txt", false);
+		expect(asked).toHaveLength(2);
+		expect(fs.readFileSync(file, "utf8")).toBe("before\n");
+		fs.rmSync(file);
+	});
+
 	test("ssh ask card: Always… then Save & allow trusts the host globally; the next read-only call is auto-allowed", async () => {
 		const screens: string[][] = [];
 		const ctx = mkCtx({

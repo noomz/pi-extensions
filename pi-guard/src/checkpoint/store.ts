@@ -1,0 +1,487 @@
+/**
+ * Shadow-git checkpoints (spec section 7), after Hermes Agent's checkpoint manager.
+ *
+ * One bare repo at <base>/store holds every project. Per project: ref refs/pi-guard/<hash16 of
+ * the root>, index <base>/indexes/<hash16>, metadata <base>/projects/<hash16>.json. Git runs with
+ * GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE, so the project's own .git is never read or written,
+ * and with no user config, hooks or fsmonitor, so a hook in ~/.gitconfig never runs.
+ *
+ * A checkpoint is the commit id. Dropping the oldest checkpoint marks the oldest kept commit as a
+ * shallow boundary instead of rewriting the chain, so the ids of the others do not change.
+ * `git gc --prune=now` runs only from prune().
+ */
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { LockTimeout, withStoreLock } from "./lock.ts";
+
+export interface Checkpoint {
+	/** The commit sha. Stable for as long as the checkpoint is kept. */
+	id: string;
+	root: string;
+	label: string;
+	/** ISO time of the commit. */
+	at: string;
+	files: number;
+	added: number;
+	removed: number;
+}
+
+export type SnapFailure = "too-broad" | "too-many-files" | "too-slow" | "git-failed" | "locked";
+export type SnapResult = { ok: true; checkpoints: Checkpoint[]; ms: number } | { ok: false; why: SnapFailure; ms: number; detail?: string };
+
+export interface StoreOptions {
+	maxSnapshots?: number;
+	maxTotalMb?: number;
+	maxFileMb?: number;
+	maxFiles?: number;
+	budgetMs?: number;
+	/** The user's home: a root equal to it, or an ancestor of it, is too broad. */
+	home?: string;
+	/** How long to wait for the store lock before reporting "locked". */
+	lockTimeoutMs?: number;
+}
+
+/**
+ * Hermes Agent's DEFAULT_EXCLUDES, copied from agent/checkpoints/manager.py in
+ * https://github.com/NousResearch/hermes-agent (main, 2026-12-06). Hermes writes them to the
+ * store's info/exclude; so do we.
+ */
+export const DEFAULT_EXCLUDES = [
+	// Dependency / build output
+	"node_modules/",
+	"dist/",
+	"build/",
+	"target/",
+	"out/",
+	".next/",
+	".nuxt/",
+	// Caches
+	"__pycache__/",
+	"*.pyc",
+	"*.pyo",
+	".cache/",
+	".pytest_cache/",
+	".mypy_cache/",
+	".ruff_cache/",
+	"coverage/",
+	".coverage",
+	// Virtualenvs
+	".venv/",
+	"venv/",
+	"env/",
+	// VCS
+	".git/",
+	".hg/",
+	".svn/",
+	// Worktrees (Hermes convention — don't recursively snapshot siblings)
+	".worktrees/",
+	// Native / compiled binaries
+	"*.so",
+	"*.dylib",
+	"*.dll",
+	"*.o",
+	"*.a",
+	"*.jar",
+	"*.class",
+	"*.exe",
+	"*.obj",
+	// Media / large binaries
+	"*.mp4",
+	"*.mov",
+	"*.mkv",
+	"*.webm",
+	"*.zip",
+	"*.tar",
+	"*.tar.gz",
+	"*.tgz",
+	"*.7z",
+	"*.rar",
+	"*.iso",
+	// Secrets
+	".env",
+	".env.*",
+	".env.local",
+	".env.*.local",
+	// OS junk
+	".DS_Store",
+	"Thumbs.db",
+	// Logs
+	"*.log",
+	// Hermes browser profiles (CDP / agent-browser user-data dirs): locked SQLite files and
+	// hundreds of MB of cache that are never project state.
+	"chrome_cdp_profile/",
+];
+
+const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const MB = 1024 * 1024;
+const GIT_TIMEOUT_MS = 120_000;
+const SHA = /^[0-9a-f]{40}$/u;
+
+/** The key restore and overlay apply take, next to "store". */
+export function hashRoot(root: string): string {
+	return createHash("sha256").update(canonical(root)).digest("hex").slice(0, 16);
+}
+
+function canonical(root: string): string {
+	const abs = path.resolve(root);
+	try {
+		return fs.realpathSync(abs);
+	} catch {
+		return abs;
+	}
+}
+
+class GitError extends Error {}
+
+class SnapStop extends Error {
+	constructor(readonly why: SnapFailure, readonly detail?: string) {
+		super(why);
+	}
+}
+
+interface Run {
+	code: number;
+	out: string;
+}
+
+interface Staged {
+	root: string;
+	hash: string;
+	tree: string;
+	parent: string | undefined;
+	files: number;
+	added: number;
+	removed: number;
+}
+
+export class CheckpointStore {
+	private readonly base: string;
+	private readonly gitDir: string;
+	private readonly max: Required<Omit<StoreOptions, "home">>;
+	private readonly home: string;
+
+	constructor(base: string, opts: StoreOptions = {}) {
+		this.base = path.resolve(base);
+		this.gitDir = path.join(this.base, "store");
+		this.home = canonical(opts.home ?? os.homedir());
+		this.max = {
+			maxSnapshots: opts.maxSnapshots ?? 20,
+			maxTotalMb: opts.maxTotalMb ?? 500,
+			maxFileMb: opts.maxFileMb ?? 10,
+			maxFiles: opts.maxFiles ?? 50_000,
+			budgetMs: opts.budgetMs ?? 2000,
+			lockTimeoutMs: opts.lockTimeoutMs ?? 10_000,
+		};
+	}
+
+	/** Snapshot every root, or none. A root with no change since its last checkpoint adds nothing. */
+	async snapshot(roots: string[], label: string): Promise<SnapResult> {
+		const t0 = performance.now();
+		const ms = () => Math.round(performance.now() - t0);
+		try {
+			const checkpoints = await this.locked(["store"], () => this.snapshotLocked(roots, label, this.max.budgetMs, t0));
+			return { ok: true, checkpoints, ms: ms() };
+		} catch (err) {
+			if (err instanceof LockTimeout) return { ok: false, why: "locked", ms: ms(), detail: err.message };
+			if (err instanceof SnapStop) return { ok: false, why: err.why, ms: ms(), ...(err.detail ? { detail: err.detail } : {}) };
+			return { ok: false, why: "git-failed", ms: ms(), detail: String(err instanceof Error ? err.message : err) };
+		}
+	}
+
+	/** Checkpoints of one root, newest first. Display numbers are positions in this list. */
+	async list(root: string): Promise<Checkpoint[]> {
+		const r = canonical(root);
+		if (!fs.existsSync(path.join(this.gitDir, "HEAD"))) return [];
+		const res = await this.git(undefined, undefined, ["log", "-n", String(this.max.maxSnapshots), "--format=%H%x1f%cI%x1f%B%x1e", refOf(hashRoot(r))], { ok: [0, 128] });
+		if (res.code !== 0) return [];
+		return res.out
+			.split("\x1e")
+			.map((entry) => entry.replace(/^\n/u, ""))
+			.filter((entry) => entry.trim())
+			.map((entry) => {
+				const [id, at, body] = entry.split("\x1f");
+				const num = (key: string) => Number(new RegExp(`^${key}: (\\d+)$`, "mu").exec(body)?.[1] ?? 0);
+				return { id, root: r, label: body.split("\n")[0], at, files: num("files"), added: num("added"), removed: num("removed") };
+			});
+	}
+
+	/** What a restore of this checkpoint would change: the files now, turned into the checkpoint. */
+	async diff(root: string, id: string): Promise<string> {
+		const r = canonical(root);
+		await this.requireKept(r, id);
+		return (await this.git(r, hashRoot(r), ["diff", "-R", "--no-color", "--no-ext-diff", "--no-renames", "--stat", "--patch", id])).out;
+	}
+
+	/** Restore the files the checkpoint holds, or one path of them. Takes a pre-rollback checkpoint first. */
+	async restore(root: string, id: string, file?: string): Promise<{ restored: string[]; checkpoint: Checkpoint }> {
+		const r = canonical(root);
+		const hash = hashRoot(r);
+		const rel = file === undefined ? undefined : relativeIn(r, file);
+		return this.locked(["store", hash], async () => {
+			const checkpoint = await this.requireKept(r, id);
+			if (rel !== undefined && (await this.git(r, hash, ["rev-parse", "--verify", "-q", `${id}:${rel}`], { ok: [0, 1] })).code !== 0) throw new Error(`${rel} is not in checkpoint ${id.slice(0, 8)}`);
+			await this.snapshotLocked([r], `pre-rollback ${id.slice(0, 8)}`, Number.POSITIVE_INFINITY, performance.now());
+			const now = (await this.git(r, hash, ["write-tree"])).out.trim();
+			const changed = (await this.git(r, hash, ["diff-tree", "-r", "-z", "--name-only", "--no-renames", "--diff-filter=AMT", now, id, ...(rel === undefined ? [] : ["--", rel])])).out.split("\0").filter(Boolean);
+			if (changed.length) await this.git(r, hash, ["checkout", id, "--pathspec-from-file=-", "--pathspec-file-nul"], { input: changed.join("\0") });
+			return { restored: changed, checkpoint };
+		});
+	}
+
+	/** The blob sha1 of a file in a checkpoint, or undefined when the checkpoint does not hold it. */
+	async fileAt(root: string, id: string, rel: string): Promise<string | undefined> {
+		const r = canonical(root);
+		await this.requireKept(r, id);
+		const res = await this.git(r, hashRoot(r), ["rev-parse", "--verify", "-q", `${id}:${relativeIn(r, rel)}`], { ok: [0, 1] });
+		return res.code === 0 ? res.out.trim() : undefined;
+	}
+
+	/** Enforce the store size cap and delete dropped objects. Runs off the hot path; never throws. */
+	async prune(): Promise<void> {
+		try {
+			await this.locked(["store"], async () => {
+				if (!fs.existsSync(path.join(this.gitDir, "HEAD"))) return;
+				for (let round = 0; round < 25 && (await this.sizeMb()) > this.max.maxTotalMb; round++) {
+					let dropped = false;
+					for (const hash of this.projectHashes()) dropped = (await this.dropOldest(hash)) || dropped;
+					if (!dropped) break;
+					await this.gc();
+				}
+				await this.gc();
+			});
+		} catch {}
+	}
+
+	private locked<T>(keys: string[], fn: () => Promise<T>): Promise<T> {
+		return withStoreLock(this.base, keys, fn, this.max.lockTimeoutMs);
+	}
+
+	private async snapshotLocked(roots: string[], label: string, budgetMs: number, t0: number): Promise<Checkpoint[]> {
+		const canon = [...new Set(roots.map(canonical))];
+		for (const r of canon) if (r === path.parse(r).root || r === this.home || this.home.startsWith(r + path.sep)) throw new SnapStop("too-broad", r);
+		for (const r of canon) if (!fs.statSync(r, { throwIfNoEntry: false })?.isDirectory()) throw new SnapStop("git-failed", `not a directory: ${r}`);
+		await this.ensureStore();
+		const overBudget = () => performance.now() - t0 > budgetMs;
+		const staged: Staged[] = [];
+		for (const r of canon) {
+			const s = await this.stage(r, overBudget);
+			if (s) staged.push(s);
+		}
+		const first = oneLine(label);
+		const stamp = new Date().toISOString();
+		const out: Checkpoint[] = [];
+		for (const s of staged) {
+			const message = `${first}\n\n${stamp}\nfiles: ${s.files}\nadded: ${s.added}\nremoved: ${s.removed}\n`;
+			const id = (await this.git(s.root, s.hash, ["commit-tree", s.tree, ...(s.parent ? ["-p", s.parent] : []), "-F", "-"], { input: message })).out.trim();
+			await this.git(s.root, s.hash, ["update-ref", refOf(s.hash), id, ...(s.parent ? [s.parent] : [])]);
+			this.touchProject(s.root, s.hash);
+			await this.dropOldest(s.hash, this.max.maxSnapshots);
+			out.push({ id, root: s.root, label: first, at: stamp, files: s.files, added: s.added, removed: s.removed });
+		}
+		return out;
+	}
+
+	/** Bring one root's index up to date and compute its tree. Returns undefined when nothing changed. */
+	private async stage(root: string, overBudget: () => boolean): Promise<Staged | undefined> {
+		const hash = hashRoot(root);
+		const excludes = path.join(this.base, "indexes", `${hash}.exclude`);
+		fs.mkdirSync(path.join(this.base, "indexes"), { recursive: true });
+		const ignore = readIfSmall(path.join(root, ".gitignore"));
+		fs.writeFileSync(excludes, ignore);
+		const listed = (await this.git(root, hash, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"])).out.split("\0").filter(Boolean);
+		const big: string[] = [];
+		let files = 0;
+		for (const rel of listed) {
+			let st: fs.Stats;
+			try {
+				st = fs.lstatSync(path.join(root, rel));
+			} catch {
+				continue; // deleted since it was stored: git add -A stages the deletion
+			}
+			if (st.isFile() && st.size > this.max.maxFileMb * MB) big.push(rel);
+			else files++;
+		}
+		if (files > this.max.maxFiles) throw new SnapStop("too-many-files", `${files} files in ${root}`);
+		if (overBudget()) throw new SnapStop("too-slow", "listing");
+		if (big.length) {
+			fs.appendFileSync(excludes, `${ignore.endsWith("\n") || !ignore ? "" : "\n"}${big.map(ignoreLine).join("\n")}\n`);
+			await this.git(root, hash, ["rm", "-q", "-f", "--cached", "--ignore-unmatch", "--pathspec-from-file=-", "--pathspec-file-nul"], { input: big.join("\0") });
+		}
+		await this.git(root, hash, ["add", "-A", "--ignore-errors"], { ok: [0, 1] });
+		if (overBudget()) throw new SnapStop("too-slow", "add");
+		const tree = (await this.git(root, hash, ["write-tree"])).out.trim();
+		const head = await this.git(root, hash, ["rev-parse", "--verify", "-q", `${refOf(hash)}^{commit}`], { ok: [0, 1] });
+		const parent = head.code === 0 ? head.out.trim() : undefined;
+		const parentTree = parent ? (await this.git(root, hash, ["rev-parse", `${parent}^{tree}`])).out.trim() : EMPTY_TREE;
+		if (tree === parentTree) return undefined;
+		const stat = (await this.git(root, hash, ["diff-tree", "-r", "--numstat", "--no-renames", parentTree, tree])).out.split("\n").filter(Boolean);
+		let added = 0;
+		let removed = 0;
+		for (const line of stat) {
+			const [a, d] = line.split("\t");
+			added += Number(a) || 0;
+			removed += Number(d) || 0;
+		}
+		if (overBudget()) throw new SnapStop("too-slow", "diff");
+		return { root, hash, tree, parent, files: stat.length, added, removed };
+	}
+
+	/** Make the commits past the newest `keep` (default: all but the newest) unreachable, without rewriting any commit. */
+	private async dropOldest(hash: string, keep?: number): Promise<boolean> {
+		const listed = await this.git(undefined, undefined, ["rev-list", refOf(hash)], { ok: [0, 128] });
+		if (listed.code !== 0) return false;
+		const shas = listed.out.split("\n").filter(Boolean);
+		const kept = keep ?? shas.length - 1;
+		if (kept < 1 || shas.length <= kept) return false;
+		this.writeShallow(hash, shas[kept - 1]);
+		return true;
+	}
+
+	/** The shallow file lists one boundary per project; it is rebuilt from the project files. */
+	private writeShallow(hash: string, boundary: string): void {
+		fs.mkdirSync(path.join(this.base, "projects"), { recursive: true });
+		fs.writeFileSync(this.projectFile(hash), JSON.stringify({ ...this.readProject(hash), shallow: boundary }));
+		const all = new Set<string>();
+		for (const h of this.projectHashes()) {
+			const s = this.readProject(h)?.shallow;
+			if (typeof s === "string" && SHA.test(s)) all.add(s);
+		}
+		const shallow = path.join(this.gitDir, "shallow");
+		const tmp = `${shallow}.${process.pid}.tmp`;
+		fs.writeFileSync(tmp, `${[...all].sort().join("\n")}\n`);
+		fs.renameSync(tmp, shallow);
+	}
+
+	private projectFile(hash: string): string {
+		return path.join(this.base, "projects", `${hash}.json`);
+	}
+
+	private readProject(hash: string): Record<string, unknown> | undefined {
+		try {
+			return JSON.parse(fs.readFileSync(this.projectFile(hash), "utf8"));
+		} catch {
+			return undefined;
+		}
+	}
+
+	private projectHashes(): string[] {
+		try {
+			return fs.readdirSync(path.join(this.base, "projects")).flatMap((f) => (f.endsWith(".json") ? [f.slice(0, -5)] : []));
+		} catch {
+			return [];
+		}
+	}
+
+	private touchProject(root: string, hash: string): void {
+		fs.mkdirSync(path.join(this.base, "projects"), { recursive: true });
+		const now = Date.now();
+		const meta = this.readProject(hash);
+		fs.writeFileSync(this.projectFile(hash), JSON.stringify({ ...meta, workdir: root, created: meta?.created ?? now, lastTouch: now }));
+	}
+
+	private async requireKept(root: string, id: string): Promise<Checkpoint> {
+		if (!SHA.test(id)) throw new Error("not a checkpoint id");
+		const found = (await this.list(root)).find((c) => c.id === id);
+		if (!found) throw new Error(`no checkpoint ${id.slice(0, 8)} for ${root}`);
+		return found;
+	}
+
+	private async ensureStore(): Promise<void> {
+		fs.mkdirSync(this.base, { recursive: true, mode: 0o700 });
+		if (!fs.existsSync(path.join(this.gitDir, "HEAD"))) await this.git(undefined, undefined, ["init", "--bare", "-q"]);
+		const exclude = path.join(this.gitDir, "info", "exclude");
+		const text = `${[...DEFAULT_EXCLUDES, ".git"].join("\n")}\n`;
+		try {
+			if (fs.readFileSync(exclude, "utf8") === text) return;
+		} catch {}
+		fs.mkdirSync(path.dirname(exclude), { recursive: true });
+		fs.writeFileSync(exclude, text);
+	}
+
+	private async sizeMb(): Promise<number> {
+		const out = (await this.git(undefined, undefined, ["count-objects", "-v"])).out;
+		const kib = (key: string) => Number(new RegExp(`^${key}: (\\d+)$`, "mu").exec(out)?.[1] ?? 0);
+		return (kib("size") + kib("size-pack")) / 1024;
+	}
+
+	private async gc(): Promise<void> {
+		await this.git(undefined, undefined, ["-c", "gc.autoDetach=false", "gc", "--prune=now", "-q"]);
+	}
+
+	/** Run git against the store, with no user config, hooks or fsmonitor. */
+	private git(root: string | undefined, hash: string | undefined, args: string[], o: { input?: string; ok?: number[] } = {}): Promise<Run> {
+		const env: Record<string, string> = {};
+		for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !k.startsWith("GIT_")) env[k] = v;
+		Object.assign(env, {
+			GIT_DIR: this.gitDir,
+			GIT_CONFIG_NOSYSTEM: "1",
+			GIT_CONFIG_GLOBAL: "/dev/null",
+			GIT_TERMINAL_PROMPT: "0",
+			GIT_OPTIONAL_LOCKS: "0",
+			GIT_LITERAL_PATHSPECS: "1",
+			GIT_AUTHOR_NAME: "pi-guard",
+			GIT_AUTHOR_EMAIL: "pi-guard@localhost",
+			GIT_COMMITTER_NAME: "pi-guard",
+			GIT_COMMITTER_EMAIL: "pi-guard@localhost",
+			HOME: this.base,
+			LC_ALL: "C",
+		});
+		const config = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.ignoreCase=false", "-c", "core.quotepath=false", "-c", "core.autocrlf=false", "-c", "gc.auto=0", "-c", "commit.gpgsign=false"];
+		if (root && hash) {
+			env.GIT_WORK_TREE = root;
+			env.GIT_INDEX_FILE = path.join(this.base, "indexes", hash);
+			config.push("-c", `core.excludesFile=${path.join(this.base, "indexes", `${hash}.exclude`)}`);
+		}
+		return new Promise((resolve, reject) => {
+			const child = spawn("git", [...config, ...args], { cwd: root ?? this.base, env, stdio: ["pipe", "pipe", "pipe"] });
+			const out: Buffer[] = [];
+			const err: Buffer[] = [];
+			child.stdout.on("data", (b: Buffer) => out.push(b));
+			child.stderr.on("data", (b: Buffer) => err.push(b));
+			const timer = setTimeout(() => child.kill("SIGKILL"), GIT_TIMEOUT_MS);
+			child.on("error", (e) => {
+				clearTimeout(timer);
+				reject(e);
+			});
+			child.on("close", (code) => {
+				clearTimeout(timer);
+				const run = { code: code ?? -1, out: Buffer.concat(out).toString("utf8") };
+				if (!(o.ok ?? [0]).includes(run.code)) reject(new GitError(`git ${args[0]} exited ${run.code}: ${Buffer.concat(err).toString("utf8").trim().slice(0, 300)}`));
+				else resolve(run);
+			});
+			child.stdin.on("error", () => {});
+			child.stdin.end(o.input ?? "");
+		});
+	}
+}
+
+function refOf(hash: string): string {
+	return `refs/pi-guard/${hash}`;
+}
+
+function oneLine(label: string): string {
+	return (label.split("\n")[0] ?? "").replace(/[\x00-\x1f\x7f]/gu, " ").trim().slice(0, 200) || "checkpoint";
+}
+
+/** A path inside root, relative and literal; throws on one that leaves it. */
+function relativeIn(root: string, p: string): string {
+	const rel = path.relative(root, path.resolve(root, p));
+	if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) throw new Error(`${p} is outside ${root}`);
+	return rel.split(path.sep).join("/");
+}
+
+function readIfSmall(file: string): string {
+	try {
+		return fs.statSync(file).size <= MB ? fs.readFileSync(file, "utf8") : "";
+	} catch {
+		return "";
+	}
+}
+
+/** An exclude line that matches exactly this path from the root. */
+function ignoreLine(rel: string): string {
+	return `/${rel.replace(/[\\*?[\]]/gu, "\\$&").replace(/ $/u, "\\ ")}`;
+}
