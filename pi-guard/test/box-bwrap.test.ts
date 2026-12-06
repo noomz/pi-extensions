@@ -506,6 +506,19 @@ describe.if(linux)("bwrap real runs", () => {
 		expect(r3.held).toEqual([]);
 		expect(fs.readdirSync(path.join(f.root, "docs"))).toEqual(["y"]);
 	});
+	test("(o) a missing exec dir under a writable cache dir stays uncreatable", async () => {
+		const g = fixture((_root, home) => fs.mkdirSync(path.join(home, ".cache/other"), { recursive: true }));
+		const q = buildPolicy(g.env, { caches: true, processEnv: {} });
+		const pc = path.join(g.home, ".cache/pre-commit");
+		expect(q.writable).toContain(path.join(g.home, ".cache"));
+		expect(q.readOnly).toContain(pc);
+		const ctl = fixture((_root, home) => fs.mkdirSync(path.join(home, ".cache"), { recursive: true }));
+		expect((await run(ctl, "mkdir -p $HOME/.cache/pre-commit/x")).code).toBe(0);
+		const r = await run(g, "touch $HOME/.cache/other/ok && mkdir -p $HOME/.cache/pre-commit/x", q);
+		expect(r.code).not.toBe(0);
+		expect(fs.existsSync(path.join(g.home, ".cache/other/ok"))).toBe(true);
+		expect(fs.existsSync(path.join(pc, "x"))).toBe(false);
+	});
 	test("selfTest ok", async () => {
 		const probe = fs.mkdtempSync(path.join(top, "probe-"));
 		const r = await f.backend.selfTest(p, probe);

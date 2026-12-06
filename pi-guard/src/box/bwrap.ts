@@ -32,12 +32,38 @@ export interface BwrapArgOptions {
  * missing mount point under the read-only root aborts the run (probed with bwrap 0.13.1), while one under a writable bind
  * would be created on the host. Inside the roots, missing read-only and code-bearing paths are enforced at apply time.
  */
+/** Writable dirs outside the roots that the box binds read-write: not /tmp itself (a private tmpfs), parents first. */
+function writableBinds(policy: BoxPolicy): string[] {
+	const inRoot = (p: string) => policy.roots.some((r) => atOrUnder(p, r));
+	return mountable(policy.writable).filter((w) => w !== "/tmp" && !inRoot(w) && lstat(w)?.isDirectory()).sort((x, y) => x.length - y.length);
+}
+
+/**
+ * A missing read-only path under a writable bind (e.g. ~/.cache/pre-commit with caches on) could be created in the box,
+ * and bwrap cannot mount on a missing path. So it is made on the host as an empty 0700 dir, which bwrapArgs then binds
+ * read-only. Skipped when the nearest existing parent is not a real dir inside that bind (no mkdir through a link).
+ */
+export function precreateReadOnly(policy: BoxPolicy): string[] {
+	const binds = writableBinds(policy);
+	const made: string[] = [];
+	for (const r of uniq(policy.readOnly)) {
+		if (lstat(r) || policy.roots.some((root) => atOrUnder(r, root))) continue;
+		const w = binds.find((b) => under(r, b));
+		if (!w) continue;
+		let a = path.dirname(r);
+		while (!lstat(a)) a = path.dirname(a);
+		if (!lstat(a)?.isDirectory() || !atOrUnder(fs.realpathSync(a), fs.realpathSync(w))) continue;
+		fs.mkdirSync(r, { recursive: true, mode: 0o700 });
+		made.push(r);
+	}
+	return made;
+}
+
 export function bwrapArgs(policy: BoxPolicy, cwd: string, overlays: { root: string; upper: string; work: string }[], opts: BwrapArgOptions = {}): string[] {
 	const inRoot = (p: string) => policy.roots.some((r) => atOrUnder(p, r));
 	const a = ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"];
 	// Scratch and cache dirs, parents first. /tmp itself stays the private tmpfs.
-	const binds = mountable(policy.writable).filter((w) => w !== "/tmp" && !inRoot(w) && lstat(w)?.isDirectory()).sort((x, y) => x.length - y.length);
-	for (const w of binds) a.push("--bind", w, w);
+	for (const w of writableBinds(policy)) a.push("--bind", w, w);
 	for (const o of overlays) a.push("--overlay-src", o.root, "--overlay", o.upper, o.work, o.root);
 	for (const r of mountable(policy.readOnly).filter((r) => !inRoot(r))) a.push("--ro-bind", r, r);
 	const hidden = outermost(mountable(policy.hidden));
@@ -151,6 +177,7 @@ export function createBwrapBackend(opts: { workDir?: string } = {}): BoxBackend 
 		if (!/^[\w.-]+$/.test(o.runId) || o.runId === "." || o.runId === "..") throw new Error(`bwrap: bad runId ${JSON.stringify(o.runId)}`);
 		const filter = seccompFilter();
 		if (!filter) throw new Error(`bwrap: no seccomp filter for ${process.arch}`);
+		precreateReadOnly(policy);
 		const run = path.join(workDir(), o.runId);
 		fs.mkdirSync(workDir(), { recursive: true, mode: 0o700 });
 		removeTree(run);

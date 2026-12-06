@@ -137,6 +137,29 @@ describe("apply containment", () => {
 		expect(fs.readlinkSync(f.real("in"))).toBe("src/a.ts");
 		for (const n of ["x", "rel", "via"]) expect(fs.existsSync(f.real(n))).toBe(false);
 	});
+	test("a link target with .. after a real link is resolved on disk, one step at a time, and held", async () => {
+		const f = fixture();
+		fs.symlinkSync(f.home, f.real("homelink"));
+		fs.symlinkSync(`homelink/../${path.basename(f.home)}/.zshrc`, f.up("esc"));
+		fs.symlinkSync("src/../src/a.ts", f.up("ok"));
+		fs.symlinkSync(`../${path.basename(f.root)}/src/a.ts`, f.up("out-and-back"));
+		const r = await applyOverlay({ root: f.root, upper: f.upper }, f.policy, f.startedAt);
+		expect(r.held).toContainEqual({ kind: "path", path: f.real("esc"), op: "write" });
+		expect(r.held).toContainEqual({ kind: "path", path: f.real("out-and-back"), op: "write" });
+		expect(fs.existsSync(f.real("esc"))).toBe(false);
+		expect(r.applied).toEqual([f.real("ok")]);
+	});
+	test("a file or dir deleted on the real side during the run is a conflict, not written back", async () => {
+		const f = fixture();
+		write(f.up("old.txt"), "boxed");
+		write(f.up("build/new.js"), "n");
+		fs.rmSync(f.real("old.txt"));
+		fs.rmSync(f.real("build"), { recursive: true });
+		const r = await applyOverlay({ root: f.root, upper: f.upper }, f.policy, f.startedAt);
+		expect(r.conflicts.sort()).toEqual([f.real("build/out.js"), f.real("old.txt")]);
+		expect(r.applied).toEqual([]);
+		expect([fs.existsSync(f.real("old.txt")), fs.existsSync(f.real("build"))]).toEqual([false, false]);
+	});
 	test("an upper dir over a real symlink to $HOME is held and nothing lands in $HOME", async () => {
 		const f = fixture();
 		fs.symlinkSync(f.home, f.real("link"));

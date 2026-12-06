@@ -160,19 +160,52 @@ class Apply {
 		}
 	}
 
-	/** A link at dst with this target resolves inside the root, through any real links on the way. */
+	/**
+	 * A link at dst with this target stays inside the root at every step. The target is walked one component at a time
+	 * against the real disk, following each real link as it is met (so "link/.." goes to the link target's parent), with
+	 * a hop limit. An absolute target must spell out the root first.
+	 */
 	linkInside(dst: string, target: string): boolean {
-		const abs = path.resolve(path.dirname(dst), target);
-		if (!under(abs, this.root)) return false;
-		let base = abs;
-		while (!lstat(base)) base = path.dirname(base);
-		let real: string;
+		const root = this.root;
+		const queue: string[] = [];
+		let cur = path.dirname(dst);
+		const enter = (t: string): boolean => {
+			if (path.isAbsolute(t)) {
+				if (t !== root && !t.startsWith(`${root}/`)) return false;
+				cur = root;
+				t = t.slice(root.length);
+			}
+			queue.unshift(...t.split("/"));
+			return true;
+		};
+		if (!enter(target)) return false;
+		let hops = 0;
 		try {
-			real = path.join(fs.realpathSync(base), path.relative(base, abs));
+			while (queue.length) {
+				const c = queue.shift() as string;
+				if (c === "" || c === ".") continue;
+				if (c === "..") cur = path.dirname(cur);
+				else {
+					const next = path.join(cur, c);
+					if (lstat(next)?.isSymbolicLink()) {
+						if (++hops > 40 || !enter(fs.readlinkSync(next))) return false;
+						continue;
+					}
+					cur = next;
+				}
+				if (!atOrUnder(cur, root)) return false;
+			}
 		} catch {
 			return false;
 		}
-		return atOrUnder(real, this.root);
+		return true;
+	}
+
+	/** dst is missing on the real side: it, or a file under it, existed when the run started and was deleted since. */
+	goneConflict(dst: string): boolean {
+		const rel = this.rel(dst);
+		const self = this.conflict(rel);
+		return this.subtreeConflict(rel) || self;
 	}
 
 	/** Clears the real path at dst before a replacement. False when the replacement is held or conflicts. */
@@ -242,7 +275,7 @@ class Apply {
 		if (real?.isSymbolicLink()) return this.hold(dst, "write");
 		if (this.readOnly(dst)) return this.hold(dst, "write");
 		if (!real && (this.deniedName(dst) || this.aboveReadOnly(dst))) return this.hold(dst, "create");
-		if (real && !this.clear(dst, real)) return;
+		if (real ? !this.clear(dst, real) : this.goneConflict(dst)) return;
 		fs.mkdirSync(dst, 0o700);
 		this.res.applied.push(dst);
 		try {
@@ -266,7 +299,7 @@ class Apply {
 		if (this.readOnly(dst)) return this.hold(dst, "write");
 		if (!real && this.deniedName(dst)) return this.hold(dst, "create");
 		if (link && !this.linkInside(dst, target as string)) return this.hold(dst, "write");
-		if (real && !this.clear(dst, real)) return;
+		if (real ? !this.clear(dst, real) : this.goneConflict(dst)) return;
 		const tmp = path.join(path.dirname(dst), `.pi-guard-apply-${randomBytes(6).toString("hex")}`);
 		if (link) fs.symlinkSync(target as string, tmp);
 		else {
