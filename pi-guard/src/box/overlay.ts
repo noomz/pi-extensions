@@ -1,0 +1,306 @@
+import { createHash, randomBytes } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { codeBearingName } from "../code-bearing.ts";
+import type { BoxPolicy, Wall } from "./types.ts";
+
+/**
+ * Applying a finished bwrap run's overlay upper dir to the real root (spec §14, "Linux uses an overlay").
+ * Lock-free: the caller holds the per-root lock and computes startedAt (Task 6). No boxed process is left when this runs:
+ * the run's pid namespace died with it.
+ */
+
+export interface ApplyResult {
+	/** Real paths written, created, replaced or deleted. */
+	applied: string[];
+	/** Changes held back. */
+	held: Wall[];
+	/** Real paths left alone because they changed on the real side during the run. */
+	conflicts: string[];
+}
+
+const under = (p: string, dir: string) => (dir === "/" ? p !== "/" : p.startsWith(`${dir}/`));
+const atOrUnder = (p: string, dir: string) => p === dir || under(p, dir);
+const lstat = (p: string) => fs.lstatSync(p, { throwIfNoEntry: false });
+/** Mode bits applied: setuid, setgid and sticky are dropped. */
+const perm = (s: fs.Stats) => s.mode & 0o777;
+const SKIP_DIRS = new Set(["node_modules"]);
+
+/** The git blob id of data, so values compare with what the checkpoint store reports for a file. */
+export function blobHash(data: Buffer | string): string {
+	const b = typeof data === "string" ? Buffer.from(data) : data;
+	return createHash("sha1").update(`blob ${b.length}\0`).update(b).digest("hex");
+}
+
+/** Stands for a file the guard cannot read: it never equals a blob id, so a check against it fails safe. */
+const UNREADABLE = "?";
+
+/** The blob id at p: file content, or a symlink's target text; "" when missing; undefined for a dir or a special file. */
+function hashAt(p: string): string | undefined {
+	const s = lstat(p);
+	if (!s) return "";
+	if (s.isSymbolicLink()) return blobHash(fs.readlinkSync(p));
+	if (!s.isFile()) return undefined;
+	try {
+		return blobHash(readNoFollow(p));
+	} catch {
+		return UNREADABLE;
+	}
+}
+
+/** rel → git blob id at root now ("" for a missing path). Dirs and special files are left out. Links are not followed. */
+export function snapshotHashes(root: string, rels: string[]): Map<string, string> {
+	const out = new Map<string, string>();
+	for (const rel of rels) {
+		const h = hashAt(path.join(root, rel));
+		if (h !== undefined && h !== UNREADABLE) out.set(rel, h);
+	}
+	return out;
+}
+
+type GetXattr = (file: string, name: string) => string | undefined;
+let getXattr: GetXattr | undefined;
+
+/** lgetxattr through bun:ffi, loaded on first use and only on Linux, where overlayfs runs. */
+async function xattrReader(): Promise<GetXattr> {
+	if (getXattr) return getXattr;
+	if (process.platform !== "linux") return (getXattr = () => undefined);
+	const { dlopen, FFIType, ptr } = await import("bun:ffi");
+	let lib: ReturnType<typeof open> | undefined;
+	function open(name: string) {
+		return dlopen(name, { lgetxattr: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.u64], returns: FFIType.i64 } });
+	}
+	for (const name of ["libc.so.6", "libc.so"]) {
+		try {
+			lib = open(name);
+			break;
+		} catch {}
+	}
+	if (!lib) throw new Error("overlay: cannot load libc to read overlay xattrs");
+	const sym = lib.symbols;
+	const cstr = (s: string) => Buffer.from(`${s}\0`);
+	getXattr = (file, name) => {
+		const buf = Buffer.alloc(64);
+		const f = cstr(file);
+		const n = cstr(name);
+		const len = Number(sym.lgetxattr(ptr(f), ptr(n), ptr(buf), buf.length));
+		return len < 0 ? undefined : buf.toString("utf8", 0, len);
+	};
+	return getXattr;
+}
+
+/** Overlay xattrs come in the user. namespace when mounted in a user namespace (bwrap), trusted. otherwise. */
+const overlayAttr = (x: GetXattr, file: string, key: "opaque" | "whiteout") => x(file, `user.overlay.${key}`) ?? x(file, `trusted.overlay.${key}`);
+
+class Apply {
+	readonly res: ApplyResult = { applied: [], held: [], conflicts: [] };
+	constructor(readonly root: string, readonly policy: BoxPolicy, readonly startedAt: Map<string, string>, readonly x: GetXattr) {}
+
+	hold(p: string, op: "write" | "create") {
+		this.res.held.push({ kind: "path", path: p, op });
+	}
+	exact(p: string) {
+		return this.policy.allowExact.includes(p);
+	}
+	readOnly(p: string) {
+		return !this.exact(p) && this.policy.readOnly.some((r) => atOrUnder(p, r));
+	}
+	/** A read-only path, existing or not, lies strictly under p: replacing or removing p would move it. */
+	aboveReadOnly(p: string) {
+		return this.policy.readOnly.some((r) => under(r, p));
+	}
+	deniedName(p: string) {
+		return !this.exact(p) && this.policy.denyCreate.includes(path.basename(p).toLowerCase());
+	}
+	rel(p: string) {
+		return path.relative(this.root, p);
+	}
+
+	/** The real tree at dir holds a read-only, hidden, git-control or code-bearing path: removing or replacing it is held whole. */
+	sensitiveTree(dir: string): boolean {
+		const { readOnly, hidden, hiddenPatterns } = this.policy;
+		if (this.aboveReadOnly(dir) || hidden.some((h) => atOrUnder(h, dir))) return true;
+		const walk = (d: string): boolean => {
+			if (SKIP_DIRS.has(path.basename(d))) return false;
+			let entries: fs.Dirent[];
+			try {
+				entries = fs.readdirSync(d, { withFileTypes: true });
+			} catch {
+				return true;
+			}
+			for (const e of entries) {
+				const p = path.join(d, e.name);
+				if (e.name === ".git" || codeBearingName(this.rel(p)) || hiddenPatterns.some((re) => re.test(e.name)) || readOnly.includes(p)) return true;
+				if (e.isDirectory() && walk(p)) return true;
+			}
+			return false;
+		};
+		return codeBearingName(this.rel(dir)) || walk(dir);
+	}
+
+	/** rel changed on the real side since the run started: record it and report true. Paths startedAt lacks are not checked. */
+	conflict(rel: string): boolean {
+		const want = this.startedAt.get(rel);
+		if (want === undefined || hashAt(path.join(this.root, rel)) === want) return false;
+		this.res.conflicts.push(path.join(this.root, rel));
+		return true;
+	}
+	subtreeConflict(rel: string): boolean {
+		let hit = false;
+		for (const k of this.startedAt.keys()) if (k.startsWith(`${rel}/`) && this.conflict(k)) hit = true;
+		return hit;
+	}
+
+	/** Every dir from the root down to p's parent is a real dir, checked with lstat, so no write goes through a link. */
+	parentOk(p: string): boolean {
+		for (let d = path.dirname(p); ; d = path.dirname(d)) {
+			if (!lstat(d)?.isDirectory()) return false;
+			if (d === this.root) return true;
+			if (!under(d, this.root)) return false;
+		}
+	}
+
+	/** A link at dst with this target resolves inside the root, through any real links on the way. */
+	linkInside(dst: string, target: string): boolean {
+		const abs = path.resolve(path.dirname(dst), target);
+		if (!under(abs, this.root)) return false;
+		let base = abs;
+		while (!lstat(base)) base = path.dirname(base);
+		let real: string;
+		try {
+			real = path.join(fs.realpathSync(base), path.relative(base, abs));
+		} catch {
+			return false;
+		}
+		return atOrUnder(real, this.root);
+	}
+
+	/** Clears the real path at dst before a replacement. False when the replacement is held or conflicts. */
+	clear(dst: string, real: fs.Stats): boolean {
+		if (real.isDirectory()) {
+			if (this.sensitiveTree(dst)) {
+				this.hold(dst, "write");
+				return false;
+			}
+			if (this.subtreeConflict(this.rel(dst))) return false;
+			fs.rmSync(dst, { recursive: true, force: true });
+		} else {
+			if (this.conflict(this.rel(dst))) return false;
+			fs.unlinkSync(dst);
+		}
+		return true;
+	}
+
+	/** Applies each entry of upDir. One entry's I/O failure becomes a wall and the walk goes on. */
+	dir(upDir: string, realDir: string) {
+		// The upper tree is the guard's own and the box is gone: open it up so modes like 000 can still be read.
+		fs.chmodSync(upDir, 0o700);
+		for (const name of fs.readdirSync(upDir).sort()) {
+			const dst = path.join(realDir, name);
+			try {
+				this.entry(path.join(upDir, name), dst);
+			} catch (e) {
+				this.res.held.push({ kind: "other", text: `could not apply ${dst}: ${(e as Error).message}` });
+			}
+		}
+	}
+
+	entry(up: string, dst: string) {
+		const u = fs.lstatSync(up);
+		if (!this.parentOk(dst)) return this.hold(dst, "write");
+		const real = lstat(dst);
+		const isWhiteout = (u.isCharacterDevice() && u.rdev === 0) || (u.isFile() && u.size === 0 && overlayAttr(this.x, up, "whiteout") !== undefined);
+		if (isWhiteout) return this.remove(dst, real);
+		if (u.isDirectory()) return this.mkdir(up, u, dst, real);
+		if (u.isFile() || u.isSymbolicLink()) return this.put(up, u, dst, real);
+		this.res.held.push({ kind: "other", text: `unsupported file type in the box: ${dst}` });
+	}
+
+	remove(dst: string, real: fs.Stats | undefined) {
+		if (!real) return;
+		if (this.readOnly(dst)) return this.hold(dst, "write");
+		if (!this.clear(dst, real)) return;
+		this.res.applied.push(dst);
+	}
+
+	mkdir(up: string, u: fs.Stats, dst: string, real: fs.Stats | undefined) {
+		const opaque = overlayAttr(this.x, up, "opaque") === "y";
+		if (real?.isDirectory() && !opaque) {
+			// A plain upper dir only holds changes below it, unless its mode changed.
+			const chmod = perm(u) !== perm(real);
+			if (chmod && this.readOnly(dst)) return this.hold(dst, "write");
+			// Write into it with u+wx for the walk, then set the final mode: the box may have done chmod u+w, write, chmod u-w.
+			if ((real.mode & 0o300) !== 0o300) fs.chmodSync(dst, perm(real) | 0o300);
+			try {
+				this.dir(up, dst);
+			} finally {
+				fs.chmodSync(dst, chmod ? perm(u) : perm(real));
+			}
+			if (chmod) this.res.applied.push(dst);
+			return;
+		}
+		if (real?.isSymbolicLink()) return this.hold(dst, "write");
+		if (this.readOnly(dst)) return this.hold(dst, "write");
+		if (!real && (this.deniedName(dst) || this.aboveReadOnly(dst))) return this.hold(dst, "create");
+		if (real && !this.clear(dst, real)) return;
+		fs.mkdirSync(dst, 0o700);
+		this.res.applied.push(dst);
+		try {
+			this.dir(up, dst);
+		} finally {
+			fs.chmodSync(dst, perm(u));
+		}
+	}
+
+	put(up: string, u: fs.Stats, dst: string, real: fs.Stats | undefined) {
+		const link = u.isSymbolicLink();
+		const target = link ? fs.readlinkSync(up) : undefined;
+		if (!link && (u.mode & 0o400) === 0) fs.chmodSync(up, perm(u) | 0o400);
+		const data = link ? undefined : readNoFollow(up);
+		if (real && !real.isDirectory()) {
+			const same = link
+				? real.isSymbolicLink() && fs.readlinkSync(dst) === target
+				: real.isFile() && perm(real) === perm(u) && hashAt(dst) === blobHash(data as Buffer);
+			if (same) return;
+		}
+		if (this.readOnly(dst)) return this.hold(dst, "write");
+		if (!real && this.deniedName(dst)) return this.hold(dst, "create");
+		if (link && !this.linkInside(dst, target as string)) return this.hold(dst, "write");
+		if (real && !this.clear(dst, real)) return;
+		const tmp = path.join(path.dirname(dst), `.pi-guard-apply-${randomBytes(6).toString("hex")}`);
+		if (link) fs.symlinkSync(target as string, tmp);
+		else {
+			const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600);
+			try {
+				fs.writeSync(fd, data as Buffer);
+				fs.fchmodSync(fd, perm(u));
+			} finally {
+				fs.closeSync(fd);
+			}
+		}
+		fs.renameSync(tmp, dst);
+		this.res.applied.push(dst);
+	}
+}
+
+function readNoFollow(p: string): Buffer {
+	const fd = fs.openSync(p, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+	try {
+		return fs.readFileSync(fd);
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+/**
+ * Applies the changes in o.upper to o.root. A whiteout deletes; an opaque dir replaces; a change at a read-only path, a
+ * new file or dir named in denyCreate, a new dir above a read-only path, and the removal or replacement of a real tree
+ * holding a read-only, hidden, git-control or code-bearing path are held as walls. A path whose real blob id no longer
+ * matches startedAt (rel → git blob id at run start, "" for absent) is left alone and listed in conflicts.
+ */
+export async function applyOverlay(o: { root: string; upper: string }, policy: BoxPolicy, startedAt: Map<string, string>): Promise<ApplyResult> {
+	const a = new Apply(o.root, policy, startedAt, await xattrReader());
+	if (!lstat(o.upper)?.isDirectory() || !lstat(o.root)?.isDirectory()) return a.res;
+	a.dir(o.upper, o.root);
+	return a.res;
+}

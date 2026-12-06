@@ -149,9 +149,9 @@ export function seatbeltProfile(policy: BoxPolicy): string {
 }
 
 /** A word bash reads back as s. */
-const q = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`);
+export const q = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`);
 
-const NETWORK = /connect: Operation not permitted|\/dev\/(tcp|udp)\/|Failed to connect to|Couldn't connect to server|Could not resolve host|Network is unreachable|Temporary failure in name resolution/;
+export const NETWORK = /connect: Operation not permitted|\/dev\/(tcp|udp)\/|Failed to connect to|Couldn't connect to server|Could not resolve host|Network is unreachable|Temporary failure in name resolution/;
 /** "could not lock config file /x" (git) and the like: leading words before a path. */
 const PHRASE = /^(?:[a-z]+ )+?((?:[/.~'"]).*)$/;
 const unquote = (s: string) => s.replace(/^(['"])(.*)\1$/, "$2");
@@ -198,7 +198,7 @@ export function seatbeltWalls(output: string, policy: BoxPolicy): Wall[] {
 const SELFTEST_MS = 10_000;
 
 /** Runs command under bash; a run past ms is killed and reported as timedOut. */
-function runBash(command: string, cwd: string, ms: number): Promise<{ code: number | null; out: string; timedOut: boolean }> {
+export function runBash(command: string, cwd: string, ms: number): Promise<{ code: number | null; out: string; timedOut: boolean }> {
 	return new Promise((resolve) => {
 		const child = spawn("/bin/bash", ["-c", command], { cwd, stdio: ["ignore", "pipe", "pipe"] });
 		let out = "";
@@ -220,7 +220,7 @@ function runBash(command: string, cwd: string, ms: number): Promise<{ code: numb
 	});
 }
 
-const canAccess = (p: string, mode: number) => {
+export const canAccess = (p: string, mode: number) => {
 	try {
 		fs.accessSync(p, mode);
 		return true;
