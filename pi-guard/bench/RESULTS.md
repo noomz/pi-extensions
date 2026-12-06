@@ -145,6 +145,15 @@ With `DRY=1` (no Jev, everything not decided deterministically goes to ask), pi-
 - Warm is far under the 2 s budget. Cold is at the budget (1.8 to 2.1 s). The first boxed call on a large project may therefore come back `too-slow` and run unboxed with a card; the snapshot work is not lost, because the index and objects stay, so the next call is warm.
 - Warm measures the no-change path only. A call after edits costs the warm path plus hashing the changed files.
 
+## e. Replay with the sandbox (`replay-asks.ts`)
+
+`bun bench/replay-asks.ts --from 2026-11-19 --to 2026-12-01`, run 2026-12-06 on the final code and the current user config (the rules and thresholds differ from the ones the earlier replay used). 18 sessions, 1017 gated calls.
+
+- Asks replayed: 390. Boxable: 186 (47.7%). Refusals: remote 71, not-bash 68, net 65.
+- Cards today 390; with the box 390 - 186 + 14 = 218 (14 allowed calls still get a card after a boxed run).
+- Asks removed by rules and builtins: 39 of 298 logged asks. New false allows: 0.
+- Full output: `bench/results/replay.txt`.
+
 ## Known gaps
 
 - **In-project destruction is inside the envelope.** `destructive` is not a sensitive tag, so Jev may auto-allow `rm -rf <in-project dir>`, `git reset --hard` or `git clean -fdx` when P(allow) ≥ 0.75. These can lose untracked work. In this corpus Jev did not allow any of them.

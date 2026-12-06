@@ -6,8 +6,9 @@
 import { describe, expect, test } from "bun:test";
 import path from "node:path";
 import fc from "fast-check";
-import { analyse, type Decision } from "../src/decide.ts";
-import { checkS3 } from "../src/harddeny.ts";
+import { boxable } from "../src/box/boxable.ts";
+import { analyse, type Decision, prepare } from "../src/decide.ts";
+import { checkS3, hardDenyBash } from "../src/harddeny.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 import { planOffers } from "../src/offers.ts";
 import { parseCommand, type SimpleCommand } from "../src/parse.ts";
@@ -290,6 +291,56 @@ describe("properties", () => {
 					if (base.stage === "hard-deny" && d.decision !== "deny") throw new Error(explain(w, d, `but ${x} alone is hard-denied`));
 				}
 				return true;
+			}),
+			opts,
+		);
+	}, TIMEOUT);
+});
+
+describe("sandbox (box) invariants", () => {
+	const ctx = { env, cwd: env.root, enabled: true, needsOutside: () => false };
+	const run = (cmd: string, rules: Rule[]) => {
+		const call = { tool: "bash", input: { command: cmd } };
+		const deps = { env, cwd: env.root, rules, monitor: new TraceMonitor(env) };
+		const a = analyse(call, deps);
+		return { d: (a.final ?? a.pending) as Decision, prep: prepare(call, deps) };
+	};
+	const rulesWith = (cmd: string, effect: "deny" | "ask") => rulesFor(cmd, "args").map((r) => ({ ...r, effect }) as Rule);
+
+	test("the box never replaces a hard deny, a deny rule or a user ask rule", () => {
+		fc.assert(
+			fc.property(fc.oneof(command, simple.map((s) => `sudo ${s}`)), fc.constantFrom<"none" | "deny" | "ask">("none", "deny", "ask"), (cmd, kind) => {
+				const rules = kind === "none" ? [] : rulesWith(cmd, kind);
+				const { d, prep } = run(cmd, rules);
+				const hard = prep.parsed ? hardDenyBash(cmd, prep.parsed, env) : undefined;
+				const v = boxable(d, prep, ctx);
+				if (hard && v.ok) throw new Error(explain(cmd, d, "hard-denied but boxable"));
+				if (d.stage === "deny-rule" && v.ok) throw new Error(explain(cmd, d, "deny rule fired but boxable"));
+				if (kind === "deny" && rules.length > 0 && d.decision === "deny" && v.ok) throw new Error(explain(cmd, d, "denied but boxable"));
+				if (kind === "ask" && d.decision === "ask" && rules.some((r) => prep.subjects.some((s) => matches(r, s, env))) && v.ok) throw new Error(explain(cmd, d, "user ask rule matched but boxable"));
+				return true;
+			}),
+			opts,
+		);
+	}, TIMEOUT);
+
+	test("a boxable call always has the verdict ask from the fallback or Jev stage", () => {
+		fc.assert(
+			fc.property(command, fc.constantFrom<"none" | "deny" | "ask">("none", "deny", "ask"), (cmd, kind) => {
+				const { d, prep } = run(cmd, kind === "none" ? [] : rulesWith(cmd, kind));
+				if (boxable(d, prep, ctx).ok && (d.decision !== "ask" || (d.stage !== "fallback" && d.stage !== "jev") || d.forcedAsk))
+					throw new Error(explain(cmd, d, "boxable but not a plain fallback or jev ask"));
+				return true;
+			}),
+			opts,
+		);
+	}, TIMEOUT);
+
+	test("boxing is off when the session turned it off", () => {
+		fc.assert(
+			fc.property(command, (cmd) => {
+				const { d, prep } = run(cmd, []);
+				return !boxable(d, prep, { ...ctx, enabled: false }).ok;
 			}),
 			opts,
 		);

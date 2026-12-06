@@ -2,36 +2,35 @@ pi-guard replay of gated calls in pi sessions from 2026-11-19 to 2026-12-01
 sessions 18, gated calls 1017
 
 logged \ replayed     allow      ask     deny  unknown    total
-allow                   383      141        0        1      525
-allow:off               169       15        0        0      184
-ask                      38      252        0        8      298
+allow                   385      139        0        1      525
+allow:off               184        0        0        0      184
+ask                      39      251        0        8      298
 deny                      0        0       10        0       10
-total                   590      408       10        9     1017
+total                   608      390       10        9     1017
 
-asks removed: 38 of 298 logged asks now decided without a card (1 of them by a config rule with no save time)
+asks removed: 39 of 298 logged asks now decided without a card (1 of them by a config rule with no save time)
 approved on the card: 297 of 298 logged asks, so replay false allows are near zero by construction; the bench corpus is the check that discriminates
 new false allows: 0 calls the log denied or the user refused now allowed deterministically
 refused calls allowed by the reused Jev verdict: 0
 possible false allows (unknown): 0 calls the log denied or the user refused could not be replayed
-Jev verdicts reused from the log: 385 (Jev never re-runs in replay)
+Jev verdicts reused from the log: 384 (Jev never re-runs in replay)
 
-asks: 408, boxable: 184 (45.1%), by refusal: {"remote":94,"not-bash":68,"net":62}, follow-boxed allows: 260, carded after box: 31
-cards: today 408 (replayed asks) -> with box 408 - 184 + 31 = 255
+asks: 390, boxable: 186 (47.7%), by refusal: {"remote":71,"not-bash":68,"net":65}, follow-boxed allows: 258, carded after box: 14
+cards: today 390 (replayed asks) -> with box 390 - 186 + 14 = 218
 
-fidelity: 203 of 1017 replayed decisions differ from the log, by cause:
-   188  code or rules changed since the call
+fidelity: 187 of 1017 replayed decisions differ from the log, by cause:
+   172  code or rules changed since the call
      6  logged Jev probabilities under the current thresholds or envelope
      5  allowed only by a re-derived session rule (rule width not logged)
      4  call input not recoverable from the session
 
 changes (logged -> replayed (stage)); reasons in replay.jsonl:
-   135  allow -> ask (fallback)
+   133  allow -> ask (fallback)
     35  ask -> allow (builtin)
-    15  allow:off -> ask (fallback)
      6  allow -> ask (jev)
      5  ask -> unknown (rule)
+     3  ask -> allow (rule)
      3  ask -> unknown (not replayed)
-     2  ask -> allow (rule)
      1  ask -> allow (host-trust)
      1  allow -> unknown (not replayed)
 
