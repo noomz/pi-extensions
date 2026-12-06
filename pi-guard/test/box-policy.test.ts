@@ -89,6 +89,19 @@ describe("buildPolicy review fixes", () => {
 		const q = buildPolicy({ ...f.env, pathDirs: ["node_modules/.bin", "bin"] }, { caches: false, processEnv: {} });
 		for (const r of [f.root, f.wt]) for (const e of ["node_modules/.bin", "bin"]) expect(q.readOnly).toContain(path.join(r, e));
 	});
+	test("hidden entries behind symlinks are hidden by their real path too", () => {
+		const f = fixture();
+		write(path.join(f.home, "dotfiles/gh/hosts.yml"));
+		write(path.join(f.home, "dotfiles/env"));
+		fs.mkdirSync(path.join(f.home, ".config"), { recursive: true });
+		fs.symlinkSync(path.join(f.home, "dotfiles/gh"), path.join(f.home, ".config/gh"));
+		fs.symlinkSync(path.join(f.home, "dotfiles/env"), path.join(f.root, ".env.prod"));
+		forgetSecretScan(path.join(f.root, ".env.prod"));
+		const q = buildPolicy(f.env, { caches: false, processEnv: {} });
+		for (const x of [".config/gh", "dotfiles/gh", "dotfiles/env"]) expect(q.hidden).toContain(path.join(f.home, x));
+		expect(q.hidden).toContain(path.join(f.root, ".env.prod"));
+		expect(q.home).toBe(f.home);
+	});
 	test("tool caches that run code are exec dirs", () => {
 		expect(EXEC_DIRS).toContain(".cache/pre-commit");
 		expect(EXEC_DIRS).toContain(".cache/node/corepack");

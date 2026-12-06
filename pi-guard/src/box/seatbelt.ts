@@ -97,6 +97,12 @@ export function seatbeltRegex(patterns: RegExp[], dirs: string[]): { deny: strin
 	return { deny, allow };
 }
 
+/** Where secret basename patterns apply: the roots and home, without dirs another one covers. System files such as /etc/ssl/cert.pem stay readable. */
+function secretDirs(policy: BoxPolicy): string[] {
+	const dirs = [...new Set([...policy.roots, policy.home].filter(Boolean))];
+	return dirs.filter((d) => !dirs.some((o) => o !== d && under(d, o)));
+}
+
 /** Dirs strictly inside a writable dir that hold a read-only path: renaming or replacing one would move the path. */
 function readOnlyAncestors(policy: BoxPolicy): string[] {
 	const out = new Set<string>();
@@ -115,7 +121,7 @@ export function seatbeltProfile(policy: BoxPolicy): string {
 	const lit = (ps: string[]) => ps.map((p) => `(literal ${str(p)})`);
 	const sub = (ps: string[]) => ps.map((p) => `(subpath ${str(p)})`);
 	const rx = (rs: string[]) => rs.map((r) => `(regex ${str(r)})`);
-	const secrets = seatbeltRegex(policy.hiddenPatterns, policy.roots);
+	const secrets = seatbeltRegex(policy.hiddenPatterns, secretDirs(policy));
 	// One regex per name: sandbox-exec fails with "Error reading string" on one long alternation (probed).
 	// A regex that starts with a group fails to compile ("unterminated ("), so one per root as well (probed).
 	const creates = policy.roots.flatMap((r) => policy.denyCreate.map((n) => `^${reLit(r)}(/.*)?/${reFold(n)}$`));
@@ -165,7 +171,7 @@ function pathsIn(line: string): string[] {
 function classify(p: string, policy: BoxPolicy): Wall {
 	if (EXEC_DENIED.includes(p)) return { kind: "other", text: `exec ${p}` };
 	const cands = path.isAbsolute(p) ? [path.normalize(p)] : policy.roots.map((r) => path.resolve(r, p));
-	const inRoot = (c: string) => policy.roots.some((r) => under(c, r));
+	const inRoot = (c: string) => secretDirs(policy).some((r) => under(c, r));
 	const base = path.basename(p);
 	if (cands.some((c) => policy.hidden.some((h) => atOrUnder(c, h)) || (inRoot(c) && policy.hiddenPatterns.some((re) => re.test(base)))))
 		return { kind: "path", path: p, op: "read" };
@@ -189,23 +195,52 @@ export function seatbeltWalls(output: string, policy: BoxPolicy): Wall[] {
 	return [...seen.values()];
 }
 
-function runBash(command: string, cwd: string): Promise<{ code: number | null; out: string }> {
+const SELFTEST_MS = 10_000;
+
+/** Runs command under bash; a run past ms is killed and reported as timedOut. */
+function runBash(command: string, cwd: string, ms: number): Promise<{ code: number | null; out: string; timedOut: boolean }> {
 	return new Promise((resolve) => {
 		const child = spawn("/bin/bash", ["-c", command], { cwd, stdio: ["ignore", "pipe", "pipe"] });
 		let out = "";
+		let timedOut = false;
+		const timer = setTimeout(() => {
+			timedOut = true;
+			child.kill("SIGKILL");
+		}, ms);
 		child.stdout.on("data", (d) => (out += d));
 		child.stderr.on("data", (d) => (out += d));
-		child.on("error", (e) => resolve({ code: null, out: String(e) }));
-		child.on("close", (code) => resolve({ code, out }));
+		child.on("error", (e) => {
+			clearTimeout(timer);
+			resolve({ code: null, out: String(e), timedOut });
+		});
+		child.on("close", (code) => {
+			clearTimeout(timer);
+			resolve({ code, out, timedOut });
+		});
 	});
 }
 
-/** A dir above probeDir that no writable rule covers, so writing into it must fail. */
-function unwritableAbove(probeDir: string, policy: BoxPolicy): string | undefined {
-	for (let d = path.dirname(probeDir); ; d = path.dirname(d)) {
-		if (!policy.writable.some((w) => atOrUnder(d, w))) return d;
-		if (d === "/") return undefined;
+const canAccess = (p: string, mode: number) => {
+	try {
+		fs.accessSync(p, mode);
+		return true;
+	} catch {
+		return false;
 	}
+};
+
+/**
+ * A dir above probeDir that no writable rule covers but the user can write unboxed, so the probe shows the box made the
+ * difference. Home is the last choice.
+ */
+function outsideTarget(probeDir: string, policy: BoxPolicy): string | undefined {
+	const found: string[] = [];
+	for (let d = path.dirname(probeDir); ; d = path.dirname(d)) {
+		if (!policy.writable.some((w) => atOrUnder(d, w)) && canAccess(d, fs.constants.W_OK)) found.push(d);
+		if (d === "/") break;
+	}
+	const homes = [policy.home, os.homedir()];
+	return found.find((d) => !homes.includes(d)) ?? found[0];
 }
 
 export function createSeatbeltBackend(opts: { profileDir?: string } = {}): BoxBackend {
@@ -227,35 +262,43 @@ export function createSeatbeltBackend(opts: { profileDir?: string } = {}): BoxBa
 	/** Spec §8: the box must (a) write in the project, and fail to (b) write outside, (c) read a hidden path, (d) connect. */
 	async function selfTest(policy: BoxPolicy, probeDir: string): Promise<{ ok: boolean; detail: string }> {
 		if (!available()) return { ok: false, detail: "sandbox-exec not available" };
-		const outsideDir = unwritableAbove(probeDir, policy);
-		if (!outsideDir) return { ok: false, detail: `no unwritable dir above ${probeDir} to probe` };
+		const outsideDir = outsideTarget(probeDir, policy);
+		if (!outsideDir) return { ok: false, detail: `no dir above ${probeDir} that is writable unboxed and not in the box` };
+		const hidden = policy.hidden.find((h) => canAccess(h, fs.constants.R_OK));
+		if (!hidden) return { ok: false, detail: "no hidden path is readable unboxed to probe" };
 		const id = `pi-guard-selftest-${process.pid}-${Date.now()}`;
 		const inside = path.join(probeDir, id);
 		const outside = path.join(outsideDir, id);
-		const hidden = policy.hidden.find((h) => fs.existsSync(h));
 		const server = net.createServer((s) => s.end());
-		await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-		const port = (server.address() as net.AddressInfo).port;
-		const lines = [
-			`echo ok > ${q(inside)} 2>/dev/null; echo "a=$?"`,
-			`echo no > ${q(outside)} 2>/dev/null; echo "b=$?"`,
-			hidden ? `${fs.statSync(hidden).isDirectory() ? "ls" : "cat"} ${q(hidden)} >/dev/null 2>&1; echo "c=$?"` : "",
-			`(exec 3<>/dev/tcp/127.0.0.1/${port}) 2>/dev/null; echo "d=$?"`,
-		];
-		const w = wrap(lines.filter(Boolean).join("\n"), probeDir, policy, { shell: "/bin/bash", runId: id });
+		let w: Wrapped | undefined;
 		try {
-			const r = await runBash(w.command, probeDir);
+			await new Promise<void>((resolve, reject) => {
+				server.once("error", reject);
+				server.listen(0, "127.0.0.1", resolve);
+			});
+			const port = (server.address() as net.AddressInfo).port;
+			const lines = [
+				`echo ok > ${q(inside)} 2>/dev/null; echo "a=$?"`,
+				`echo no > ${q(outside)} 2>/dev/null; echo "b=$?"`,
+				`${fs.statSync(hidden).isDirectory() ? "ls" : "cat"} ${q(hidden)} >/dev/null 2>&1; echo "c=$?"`,
+				`(exec 3<>/dev/tcp/127.0.0.1/${port}) 2>/dev/null; echo "d=$?"`,
+			];
+			w = wrap(lines.join("\n"), probeDir, policy, { shell: "/bin/bash", runId: id });
+			const r = await runBash(w.command, probeDir, SELFTEST_MS);
+			if (r.timedOut) return { ok: false, detail: `probe did not finish in ${SELFTEST_MS} ms` };
 			const got = Object.fromEntries([...r.out.matchAll(/^([abcd])=(\d+)$/gm)].map((m) => [m[1], Number(m[2])]));
-			const leaked = fs.existsSync(outside);
 			const fails: string[] = [];
 			if (got.a !== 0 || !fs.existsSync(inside)) fails.push("cannot write in the project");
-			if (got.b === 0 || got.b === undefined || leaked) fails.push(`wrote ${outside}`);
-			if (hidden && (got.c === 0 || got.c === undefined)) fails.push(`read ${hidden}`);
+			if (got.b === 0 || got.b === undefined || fs.existsSync(outside)) fails.push(`wrote ${outside}`);
+			if (got.c === 0 || got.c === undefined) fails.push(`read ${hidden}`);
 			if (got.d === 0 || got.d === undefined) fails.push("connected to 127.0.0.1");
-			const skipped = hidden ? "" : " (no hidden path exists to probe)";
-			return fails.length ? { ok: false, detail: `${fails.join("; ")}: ${r.out.trim().slice(0, 300)}` } : { ok: true, detail: `seatbelt walls hold${skipped}` };
+			return fails.length
+				? { ok: false, detail: `${fails.join("; ")}: ${r.out.trim().slice(0, 300)}` }
+				: { ok: true, detail: `seatbelt walls hold (outside ${outsideDir}, hidden ${hidden})` };
+		} catch (e) {
+			return { ok: false, detail: `self-test error: ${String(e)}` };
 		} finally {
-			w.cleanup();
+			w?.cleanup();
 			fs.rmSync(inside, { force: true });
 			fs.rmSync(outside, { force: true });
 			server.close();

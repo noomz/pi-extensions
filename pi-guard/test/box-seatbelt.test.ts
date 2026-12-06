@@ -19,7 +19,7 @@ const write = (file: string, text = "x") => {
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" });
 
 const empty: BoxPolicy = {
-	roots: [], writable: [], readOnly: [], denyCreate: [], allowExact: [], hidden: [], hiddenPatterns: [], ipcHidden: [], stripEnv: [], network: "none",
+	home: "/h", roots: [], writable: [], readOnly: [], denyCreate: [], allowExact: [], hidden: [], hiddenPatterns: [], ipcHidden: [], stripEnv: [], network: "none",
 };
 
 /** A temp home holding a git project with one commit, never the real ~. */
@@ -344,6 +344,56 @@ describe.if(process.platform === "darwin")("seatbelt real runs", () => {
 		fs.mkdirSync(probe, { recursive: true });
 		const r = await f.backend.selfTest(p, probe);
 		expect(r).toEqual({ ok: true, detail: expect.any(String) });
+	});
+	test("(n) secret names under home are unreadable, system certs are not", async () => {
+		const g = fixture((_root, home) => {
+			write(path.join(home, ".npmrc"), "//r/:_authToken=t");
+			write(path.join(home, "sub/dir/credentials.json"), "{}");
+		});
+		const q = g.policy();
+		for (const c of ["cat $HOME/.npmrc", "cat $HOME/sub/dir/credentials.json"]) {
+			expect([c, (await run(g, c)).code]).toEqual([c, 0]);
+			expect([c, (await run(g, c, q)).code === 0]).toEqual([c, false]);
+		}
+		expect((await run(g, "cat /etc/ssl/cert.pem > /dev/null", q)).code).toBe(0);
+	});
+	test("(o) hidden paths behind symlinks are unreadable by their real path too", async () => {
+		const g = fixture((root, home) => {
+			write(path.join(home, "dotfiles/gh/hosts.yml"), "tok");
+			write(path.join(home, "dotfiles/env"), "K=v");
+			fs.mkdirSync(path.join(home, ".config"), { recursive: true });
+			fs.symlinkSync(path.join(home, "dotfiles/gh"), path.join(home, ".config/gh"));
+			fs.symlinkSync(path.join(home, "dotfiles/env"), path.join(root, ".env.prod"));
+		});
+		const q = g.policy();
+		for (const c of ["cat $HOME/dotfiles/gh/hosts.yml", "cat $HOME/.config/gh/hosts.yml", "cat $HOME/dotfiles/env", "cat .env.prod"]) {
+			expect([c, (await run(g, c)).code]).toEqual([c, 0]);
+			expect([c, (await run(g, c, q)).code === 0]).toEqual([c, false]);
+		}
+	});
+	test("selfTest skips an outside dir that is not writable unboxed", async () => {
+		const g = fixture();
+		const probe = path.join(g.root, ".probe");
+		fs.mkdirSync(probe, { recursive: true });
+		fs.mkdirSync(g.profileDir, { recursive: true });
+		fs.chmodSync(g.home, 0o555);
+		try {
+			const r = await g.backend.selfTest(g.policy(), probe);
+			expect(r).toEqual({ ok: true, detail: expect.stringContaining(`outside ${top},`) });
+		} finally {
+			fs.chmodSync(g.home, 0o755);
+		}
+	});
+	test("selfTest fails when no hidden path is readable unboxed", async () => {
+		const locked = path.join(top, "locked-secret");
+		write(locked, "s");
+		fs.chmodSync(locked, 0o000);
+		const probe = path.join(f.root, ".probe3");
+		fs.mkdirSync(probe, { recursive: true });
+		const r = await f.backend.selfTest({ ...p, hidden: [locked, path.join(top, "missing")] }, probe);
+		fs.chmodSync(locked, 0o600);
+		expect(r.ok).toBe(false);
+		expect(r.detail).toContain("hidden");
 	});
 	test("selfTest fails for a policy with no walls", async () => {
 		const open: BoxPolicy = { ...p, writable: ["/"], hidden: [], hiddenPatterns: [], readOnly: [], denyCreate: [] };

@@ -99,13 +99,15 @@ export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: stri
 		(penv[k]?.split(k === "KUBECONFIG" ? path.delimiter : "\n") ?? []).map((v) => expandHome(v, env.home)).filter((v): v is string => !!v).map((v) => real(path.resolve(env.root, v))));
 	const gnupg = env.gnupgHome ? [real(path.resolve(env.root, expandHome(env.gnupgHome, env.home) ?? env.gnupgHome))] : [];
 	const secretParents = SECRET_DIRS.map((d) => path.join(home, d.replace(/^\/|\/$/g, "")));
-	const hidden = uniq([
-		...underHome([...HIDDEN_DIRS, ...HIDDEN_FILES]),
+	const listed = [
+		...[...HIDDEN_DIRS, ...HIDDEN_FILES].map((r) => path.join(home, r)),
 		...configured,
 		...gnupg,
 		...roots.flatMap(scanSecrets),
 		...[...secretParents, path.join(home, ".config")].flatMap(scanSecrets),
-	]);
+	];
+	// A sandbox checks the resolved path, so an entry that is or passes through a symlink is hidden by its real path too.
+	const hidden = uniq(listed.flatMap((h) => [h, real(h)]));
 
 	const ipcHidden = uniq(
 		["/run", "/var/run", penv.XDG_RUNTIME_DIR, penv.SSH_AUTH_SOCK && path.dirname(penv.SSH_AUTH_SOCK)]
@@ -113,6 +115,7 @@ export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: stri
 	);
 
 	return {
+		home,
 		roots,
 		writable: uniq([...roots, ...scratch, ...caches]),
 		readOnly,

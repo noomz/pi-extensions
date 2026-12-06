@@ -14,6 +14,8 @@ export interface BoxCtx {
 
 /** What the sandbox lets a boxed command touch (spec §8, §12, §14). Backends turn it into Seatbelt or bubblewrap rules. */
 export interface BoxPolicy {
+	/** The user's home, physical. Secret basename patterns apply under it and under the roots. */
+	home: string;
 	/** Writable project roots (env.root and its live worktrees), physical. */
 	roots: string[];
 	/** Roots, scratch (/tmp, $TMPDIR) and, when allowed, build caches. */
