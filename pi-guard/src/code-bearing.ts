@@ -48,16 +48,40 @@ function gitPaths(root: string): [gitDir: string, commonDir: string, hooksDir: s
 }
 
 /** The existing files and dirs through which git runs code for root: its hooks dir, config, config.worktree and every included config. */
-export function gitControlPaths(root: string, _env: Env): string[] {
+export function gitControlPaths(root: string, env: Env): string[] {
 	const found = gitPaths(root);
 	if (!found) return [];
 	const [gitDir, commonDir, hooksDir] = found;
 	const out = new Set([hooksDir, path.join(commonDir, "config"), path.join(gitDir, "config.worktree")]);
+	// A linked worktree's admin dir: rewriting commondir or gitdir points it at another repo's config.
+	if (gitDir !== commonDir) for (const n of ["commondir", "gitdir"]) out.add(path.join(gitDir, n));
+	// Missing targets count: a boxed command must not create a hooks dir or include file that git then runs.
 	const listed = spawnSync("git", ["-c", "core.fsmonitor=false", "--git-dir", gitDir, "config", "--local", "--show-origin", "--includes", "--list", "-z"], { encoding: "utf8", timeout: 1500 });
-	for (const entry of listed.status === 0 ? listed.stdout.split("\0") : []) {
-		if (entry.startsWith("file:")) out.add(path.resolve(gitDir, entry.slice(5)));
+	const entries = listed.status === 0 ? listed.stdout.split("\0") : [];
+	for (let i = 0; i + 1 < entries.length; i += 2) {
+		const origin = path.resolve(gitDir, entries[i].replace(/^file:/, ""));
+		out.add(origin);
+		const [key, ...value] = entries[i + 1].split("\n");
+		if (/^include(if\..*)?\.path$/i.test(key) && value.length) out.add(path.resolve(path.dirname(origin), expandHome(value.join("\n"), env.home) ?? value.join("\n")));
 	}
-	return [...out].flatMap(p => (fs.existsSync(p) ? [...new Set([p, physical(p) ?? p])] : []));
+	for (const module of submoduleGitDirs(path.join(commonDir, "modules"))) {
+		for (const n of ["hooks", "config", "config.worktree"]) out.add(path.join(module, n));
+	}
+	return [...out].flatMap(p => [...new Set([p, physical(p) ?? p])]);
+}
+
+/** The git dirs under a modules dir, nested ones included: a dir holding HEAD is one, any other is a name prefix. */
+function submoduleGitDirs(modules: string): string[] {
+	let names: fs.Dirent[];
+	try {
+		names = fs.readdirSync(modules, { withFileTypes: true });
+	} catch {
+		return [];
+	}
+	return names.filter(e => e.isDirectory()).flatMap(e => {
+		const dir = path.join(modules, e.name);
+		return fs.existsSync(path.join(dir, "HEAD")) ? [dir, ...submoduleGitDirs(path.join(dir, "modules"))] : submoduleGitDirs(dir);
+	});
 }
 
 function gitReviewDirs(env: Env): string[] | null {

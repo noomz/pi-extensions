@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { gitControlPaths } from "../src/code-bearing.ts";
 import { BUILD_CACHE_DIRS, buildPolicy, EXEC_DIRS, forgetSecretScan, HIDDEN_DIRS } from "../src/box/policy.ts";
 import type { Env } from "../src/effects.ts";
 
@@ -37,6 +38,47 @@ function fixture(name = "proj") {
 	const env: Env = { root, home, cdpath: false, worktrees: [wt] };
 	return { env, root, home, wt };
 }
+
+describe("buildPolicy review fixes", () => {
+	test("a missing hooksPath dir and a missing include target are read-only", () => {
+		const f = fixture();
+		git(f.root, "config", "core.hooksPath", "tools/hooks");
+		fs.appendFileSync(path.join(f.root, ".git/config"), "[include]\n\tpath = missing.cfg\n[includeIf \"gitdir:/nowhere/\"]\n\tpath = ~/cond.cfg\n");
+		const paths = gitControlPaths(f.root, f.env);
+		for (const x of [path.join(f.root, "tools/hooks"), path.join(f.root, ".git/missing.cfg"), path.join(f.home, "cond.cfg"), path.join(f.root, ".git/config.worktree")]) expect(paths).toContain(x);
+		const q = buildPolicy(f.env, { caches: false, processEnv: {} });
+		expect(q.readOnly).toContain(path.join(f.root, ".git/missing.cfg"));
+		expect(q.readOnly).toContain(path.join(f.root, "tools/hooks"));
+	});
+	test("a missing $PATH dir under the root is read-only", () => {
+		const f = fixture();
+		const bin = path.join(f.root, "bin");
+		expect(buildPolicy({ ...f.env, pathDirs: [bin] }, { caches: false, processEnv: {} }).readOnly).toContain(bin);
+	});
+	test("nested .git dirs and submodule gitdirs are read-only", () => {
+		const f = fixture();
+		write(path.join(f.root, "vendor/x/.git/HEAD"), "ref: refs/heads/m");
+		write(path.join(f.root, ".git/modules/sub/HEAD"), "ref: refs/heads/m");
+		const q = buildPolicy(f.env, { caches: false, processEnv: {} });
+		expect(q.readOnly).toContain(path.join(f.root, "vendor/x/.git"));
+		for (const n of ["hooks", "config", "config.worktree"]) expect(q.readOnly).toContain(path.join(f.root, ".git/modules/sub", n));
+		expect(q.readOnly).not.toContain(path.join(f.root, ".git"));
+	});
+	test("a linked worktree's admin commondir and gitdir are read-only", () => {
+		const f = fixture();
+		const admin = fs.readdirSync(path.join(f.root, ".git/worktrees")).map((n) => path.join(f.root, ".git/worktrees", n));
+		const paths = gitControlPaths(f.wt, f.env);
+		for (const a of admin) for (const n of ["commondir", "gitdir"]) expect(paths).toContain(path.join(a, n));
+	});
+	test("AUTH matches only as a whole segment", () => {
+		const q = buildPolicy(fixture().env, { caches: false, processEnv: { GIT_AUTHOR_NAME: "a", GIT_AUTHOR_EMAIL: "b", GH_AUTH_TOKEN: "c", MY_AUTH: "d", AUTH_X: "e" } });
+		expect(q.stripEnv).toEqual(["GH_AUTH_TOKEN", "MY_AUTH", "AUTH_X"]);
+	});
+	test("tool caches that run code are exec dirs", () => {
+		expect(EXEC_DIRS).toContain(".cache/pre-commit");
+		expect(EXEC_DIRS).toContain(".cache/node/corepack");
+	});
+});
 
 describe("buildPolicy", () => {
 	const f = fixture();

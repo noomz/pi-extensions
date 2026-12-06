@@ -8,7 +8,7 @@ import type { BoxPolicy } from "./types.ts";
 /** Relative to home. */
 export const BUILD_CACHE_DIRS = [".cache", "Library/Caches", "Library/Developer/Xcode/DerivedData", "Library/Caches/ccache", ".ccache", "Library/Caches/Mozilla.sccache"];
 /** Relative to home: tools the agent runs, so a boxed command must not replace them. */
-export const EXEC_DIRS = [".cargo/bin", ".bun/bin", ".local/bin", "go/bin", ".rustup/toolchains", ".npm/_npx"];
+export const EXEC_DIRS = [".cargo/bin", ".bun/bin", ".local/bin", "go/bin", ".rustup/toolchains", ".npm/_npx", ".cache/pre-commit", ".cache/node/corepack"];
 /** Relative to home. */
 export const HIDDEN_DIRS = [
 	".ssh", ".pi", ".aws", ".gnupg", ".config/gh", ".config/gcloud", ".docker", ".kube", "Library/Keychains",
@@ -17,7 +17,7 @@ export const HIDDEN_DIRS = [
 ];
 const HIDDEN_FILES = [".netrc", ".git-credentials"];
 const CREDENTIAL_ENV = [...credentialFiles, ...credentialDirs, "KUBECONFIG", "SSH_AUTH_SOCK"];
-const SECRET_ENV = /TOKEN|SECRET|PASSW|API_?KEY|CREDENTIAL|AUTH|SESSION/i;
+const SECRET_ENV = /TOKEN|SECRET|PASSW|API_?KEY|CREDENTIAL|(^|_)AUTH(_|$)|SESSION/i;
 const SKIP_DIRS = new Set(["node_modules"]);
 
 const real = (p: string) => physical(p) ?? p;
@@ -68,9 +68,10 @@ function codeBearingIn(root: string): string[] {
 		for (const e of entries) {
 			const p = path.join(dir, e.name);
 			const r = rel ? `${rel}/${e.name}` : e.name;
-			if (e.name === ".git") {
-				if (!e.isDirectory()) found.push(p);
-			} else if (e.isDirectory()) {
+			// A .git dir that is not the root's own (a vendored clone) holds hooks and config git would run.
+			if (e.name === ".git" && rel === "" && e.isDirectory()) continue;
+			if (e.name === ".git") found.push(p);
+			else if (e.isDirectory()) {
 				if (codeBearingName(r)) found.push(p);
 				else if (!SKIP_DIRS.has(e.name)) walk(p, r);
 			} else if (codeBearingName(r)) found.push(p);
@@ -88,7 +89,7 @@ export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: stri
 	const underHome = (rels: string[]) => rels.map((r) => real(path.join(home, r)));
 	const scratch = scratchRoots(env);
 	const caches = opts.caches ? underHome(BUILD_CACHE_DIRS) : [];
-	const exec = uniq([...underHome(EXEC_DIRS), ...(env.pathDirs ?? []).filter((d) => path.isAbsolute(d)).map(real)]).filter((d) => fs.existsSync(d));
+	const exec = uniq([...underHome(EXEC_DIRS), ...(env.pathDirs ?? []).filter((d) => path.isAbsolute(d)).map(real)]);
 
 	const readOnly = uniq([...roots.flatMap((r) => [...gitControlPaths(r, env).map(real), ...codeBearingIn(r)]), ...exec]);
 
