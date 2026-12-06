@@ -18,7 +18,7 @@ export interface BoxPolicy {
 	roots: string[];
 	/** Roots, scratch (/tmp, $TMPDIR) and, when allowed, build caches. */
 	writable: string[];
-	/** Existing paths that must not change: git control paths, code-bearing files and settings dirs in the roots, exec dirs. */
+	/** Paths that must not change; some may not exist yet, so backends must deny creating them: git control paths, code-bearing files and settings dirs in the roots, exec dirs. */
 	readOnly: string[];
 	/** Lowercase basenames that may not be created inside roots. */
 	denyCreate: string[];

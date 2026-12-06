@@ -74,6 +74,21 @@ describe("buildPolicy review fixes", () => {
 		const q = buildPolicy(fixture().env, { caches: false, processEnv: { GIT_AUTHOR_NAME: "a", GIT_AUTHOR_EMAIL: "b", GH_AUTH_TOKEN: "c", MY_AUTH: "d", AUTH_X: "e" } });
 		expect(q.stripEnv).toEqual(["GH_AUTH_TOKEN", "MY_AUTH", "AUTH_X"]);
 	});
+	test("AUTHKEY, AUTHORIZATION and OAUTH names are stripped, GIT_AUTHOR_* kept", () => {
+		const q = buildPolicy(fixture().env, { caches: false, processEnv: { TS_AUTHKEY: "a", X_AUTHORIZATION: "b", GOOGLE_OAUTH_CLIENT: "c", GIT_AUTHOR_NAME: "d" } });
+		expect(q.stripEnv).toEqual(["TS_AUTHKEY", "X_AUTHORIZATION", "GOOGLE_OAUTH_CLIENT"]);
+	});
+	test("the whole modules dir is read-only, even when missing", () => {
+		const f = fixture();
+		expect(fs.existsSync(path.join(f.root, ".git/modules"))).toBe(false);
+		expect(gitControlPaths(f.root, f.env)).toContain(path.join(f.root, ".git/modules"));
+		expect(buildPolicy(f.env, { caches: false, processEnv: {} }).readOnly).toContain(path.join(f.root, ".git/modules"));
+	});
+	test("relative $PATH entries resolve against every root", () => {
+		const f = fixture();
+		const q = buildPolicy({ ...f.env, pathDirs: ["node_modules/.bin", "bin"] }, { caches: false, processEnv: {} });
+		for (const r of [f.root, f.wt]) for (const e of ["node_modules/.bin", "bin"]) expect(q.readOnly).toContain(path.join(r, e));
+	});
 	test("tool caches that run code are exec dirs", () => {
 		expect(EXEC_DIRS).toContain(".cache/pre-commit");
 		expect(EXEC_DIRS).toContain(".cache/node/corepack");

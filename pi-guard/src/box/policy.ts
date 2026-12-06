@@ -17,7 +17,7 @@ export const HIDDEN_DIRS = [
 ];
 const HIDDEN_FILES = [".netrc", ".git-credentials"];
 const CREDENTIAL_ENV = [...credentialFiles, ...credentialDirs, "KUBECONFIG", "SSH_AUTH_SOCK"];
-const SECRET_ENV = /TOKEN|SECRET|PASSW|API_?KEY|CREDENTIAL|(^|_)AUTH(_|$)|SESSION/i;
+const SECRET_ENV = /TOKEN|SECRET|PASSW|API_?KEY|CREDENTIAL|(^|_)AUTH(_|$)|AUTHKEY|AUTHORIZATION|OAUTH|SESSION/i;
 const SKIP_DIRS = new Set(["node_modules"]);
 
 const real = (p: string) => physical(p) ?? p;
@@ -91,7 +91,9 @@ export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: stri
 	const caches = opts.caches ? underHome(BUILD_CACHE_DIRS) : [];
 	const exec = uniq([...underHome(EXEC_DIRS), ...(env.pathDirs ?? []).filter((d) => path.isAbsolute(d)).map(real)]);
 
-	const readOnly = uniq([...roots.flatMap((r) => [...gitControlPaths(r, env).map(real), ...codeBearingIn(r)]), ...exec]);
+	// A relative $PATH entry resolves against the cwd, which may be any root. A root itself cannot be read-only.
+	const relativePath = (env.pathDirs ?? []).filter((d) => !path.isAbsolute(d)).flatMap((d) => roots.map((r) => path.resolve(r, d))).filter((d) => !roots.includes(d));
+	const readOnly = uniq([...roots.flatMap((r) => [...gitControlPaths(r, env).map(real), ...codeBearingIn(r)]), ...exec, ...relativePath]);
 
 	const configured = [...credentialFiles, ...credentialDirs, "KUBECONFIG"].flatMap((k) =>
 		(penv[k]?.split(k === "KUBECONFIG" ? path.delimiter : "\n") ?? []).map((v) => expandHome(v, env.home)).filter((v): v is string => !!v).map((v) => real(path.resolve(env.root, v))));

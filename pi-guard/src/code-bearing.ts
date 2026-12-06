@@ -47,7 +47,7 @@ function gitPaths(root: string): [gitDir: string, commonDir: string, hooksDir: s
 	return paths as [string, string, string];
 }
 
-/** The existing files and dirs through which git runs code for root: its hooks dir, config, config.worktree and every included config. */
+/** The files and dirs, existing or not, through which git runs code for root: hooks dir, config, config.worktree, included configs, modules and a worktree's admin links. */
 export function gitControlPaths(root: string, env: Env): string[] {
 	const found = gitPaths(root);
 	if (!found) return [];
@@ -55,6 +55,8 @@ export function gitControlPaths(root: string, env: Env): string[] {
 	const out = new Set([hooksDir, path.join(commonDir, "config"), path.join(gitDir, "config.worktree")]);
 	// A linked worktree's admin dir: rewriting commondir or gitdir points it at another repo's config.
 	if (gitDir !== commonDir) for (const n of ["commondir", "gitdir"]) out.add(path.join(gitDir, n));
+	// Planting modules/<name> for a declared but uninitialised submodule could be reused by a later submodule update.
+	out.add(path.join(commonDir, "modules"));
 	// Missing targets count: a boxed command must not create a hooks dir or include file that git then runs.
 	const listed = spawnSync("git", ["-c", "core.fsmonitor=false", "--git-dir", gitDir, "config", "--local", "--show-origin", "--includes", "--list", "-z"], { encoding: "utf8", timeout: 1500 });
 	const entries = listed.status === 0 ? listed.stdout.split("\0") : [];
