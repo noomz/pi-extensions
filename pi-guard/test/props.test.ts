@@ -307,13 +307,22 @@ describe("sandbox (box) invariants", () => {
 	};
 	const rulesWith = (cmd: string, effect: "deny" | "ask") => rulesFor(cmd, "args").map((r) => ({ ...r, effect }) as Rule);
 
+	const NEVER = new Set<Decision["stage"]>(["hard-deny", "monitor", "deny-rule", "provenance"]);
 	test("the box never replaces a hard deny, a deny rule or a user ask rule", () => {
+		const seen = { runs: 0, hard: 0, denyRule: 0, forcedAsk: 0, boxedNoRules: 0 };
 		fc.assert(
 			fc.property(fc.oneof(command, simple.map((s) => `sudo ${s}`)), fc.constantFrom<"none" | "deny" | "ask">("none", "deny", "ask"), (cmd, kind) => {
+				seen.runs++;
 				const rules = kind === "none" ? [] : rulesWith(cmd, kind);
 				const { d, prep } = run(cmd, rules);
 				const hard = prep.parsed ? hardDenyBash(cmd, prep.parsed, env) : undefined;
 				const v = boxable(d, prep, ctx);
+				if (hard) seen.hard++;
+				if (d.stage === "deny-rule") seen.denyRule++;
+				if (d.forcedAsk) seen.forcedAsk++;
+				if (v.ok && kind === "none") seen.boxedNoRules++;
+				if (d.decision === "ask" && NEVER.has(d.stage) && v.ok) throw new Error(explain(cmd, d, `ask at stage ${d.stage} but boxable`));
+				if (d.forcedAsk && v.ok) throw new Error(explain(cmd, d, "forcedAsk but boxable"));
 				if (hard && v.ok) throw new Error(explain(cmd, d, "hard-denied but boxable"));
 				if (d.stage === "deny-rule" && v.ok) throw new Error(explain(cmd, d, "deny rule fired but boxable"));
 				if (kind === "deny" && rules.length > 0 && d.decision === "deny" && v.ok) throw new Error(explain(cmd, d, "denied but boxable"));
@@ -322,6 +331,11 @@ describe("sandbox (box) invariants", () => {
 			}),
 			opts,
 		);
+		// Non-vacuity: every branch above was reached.
+		expect(seen.hard).toBeGreaterThan(0);
+		expect(seen.denyRule).toBeGreaterThan(0);
+		expect(seen.forcedAsk).toBeGreaterThan(0);
+		expect(seen.boxedNoRules).toBeGreaterThan(0);
 	}, TIMEOUT);
 
 	test("a boxable call always has the verdict ask from the fallback or Jev stage", () => {
