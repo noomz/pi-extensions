@@ -1,0 +1,354 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { buildPolicy } from "../src/box/policy.ts";
+import { createSeatbeltBackend, seatbeltProfile, seatbeltRegex } from "../src/box/seatbelt.ts";
+import type { BoxPolicy } from "../src/box/types.ts";
+import type { Env } from "../src/effects.ts";
+import { SECRET_BASENAME } from "../src/effects.ts";
+import { parseCommand } from "../src/parse.ts";
+
+const top = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "box-sb-")));
+afterAll(() => fs.rmSync(top, { recursive: true, force: true }));
+const write = (file: string, text = "x") => {
+	fs.mkdirSync(path.dirname(file), { recursive: true });
+	fs.writeFileSync(file, text);
+};
+const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" });
+
+const empty: BoxPolicy = {
+	roots: [], writable: [], readOnly: [], denyCreate: [], allowExact: [], hidden: [], hiddenPatterns: [], ipcHidden: [], stripEnv: [], network: "none",
+};
+
+/** A temp home holding a git project with one commit, never the real ~. */
+function fixture(setup?: (root: string, home: string) => void) {
+	const home = path.join(top, `home-${fs.readdirSync(top).length}`);
+	const root = path.join(home, "proj");
+	write(path.join(root, "package.json"), "{}");
+	write(path.join(root, ".env"), "K=v");
+	write(path.join(root, "src/a.ts"));
+	git(root, "init", "-q", ".");
+	git(root, "config", "user.name", "t");
+	git(root, "config", "user.email", "t@t");
+	git(root, "commit", "-q", "--allow-empty", "-m", "i");
+	write(path.join(root, ".git/extra.cfg"), "[x]\n\ty = 1\n");
+	fs.appendFileSync(path.join(root, ".git/config"), "[include]\n\tpath = extra.cfg\n");
+	fs.mkdirSync(path.join(root, ".git/hooks"), { recursive: true });
+	write(path.join(home, ".ssh/id_test"), "KEY");
+	setup?.(root, home);
+	const env: Env = { root, home, cdpath: false };
+	const profileDir = path.join(home, ".pi/agent/pi-guard/box");
+	const backend = createSeatbeltBackend({ profileDir });
+	const policy = (extra: { allowExact?: string[]; processEnv?: NodeJS.ProcessEnv } = {}) =>
+		buildPolicy(env, { caches: false, allowExact: extra.allowExact, processEnv: extra.processEnv ?? {} });
+	return { env, root, home, backend, policy, profileDir };
+}
+
+type Fx = ReturnType<typeof fixture>;
+let runs = 0;
+
+/** Runs command in root under bash, boxed when a policy is given. */
+async function run(f: Fx, command: string, p?: BoxPolicy, extraEnv: Record<string, string> = {}) {
+	const env = { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: f.home, TMPDIR: "/private/tmp", ...extraEnv };
+	const wrapped = p ? f.backend.wrap(command, f.root, p, { shell: "/bin/bash", runId: `t${runs++}` }) : undefined;
+	const proc = Bun.spawn(["/bin/bash", "-c", wrapped ? wrapped.command : command], { cwd: f.root, env, stdout: "pipe", stderr: "pipe" });
+	const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+	wrapped?.cleanup();
+	return { code, out, err, all: out + err };
+}
+
+describe("seatbeltProfile", () => {
+	const p: BoxPolicy = {
+		...empty,
+		roots: ['/w/a"b\\c'],
+		writable: ['/w/a"b\\c', "/private/tmp"],
+		readOnly: ['/w/a"b\\c/.git/hooks', '/w/a"b\\c/package.json'],
+		denyCreate: ["makefile", ".husky"],
+		allowExact: ['/w/a"b\\c/Makefile'],
+		hidden: ["/h/.ssh"],
+		hiddenPatterns: SECRET_BASENAME,
+	};
+	const sb = seatbeltProfile(p);
+
+	test("contains each writable root and escapes quote and backslash", () => {
+		expect(sb).toContain('(subpath "/w/a\\"b\\\\c")');
+		expect(sb).toContain('(subpath "/private/tmp")');
+		expect(sb).toContain('(literal "/dev/null")');
+	});
+	test("starts from allow default and denies network, unix sockets and writes", () => {
+		expect(sb.startsWith("(version 1)")).toBe(true);
+		for (const r of ["(allow default)", "(deny network-outbound (remote ip))", "(deny network-outbound (remote unix-socket))", "(deny file-write*)"]) expect(sb).toContain(r);
+		expect(sb).toContain('(literal "/usr/bin/open")');
+	});
+	test("an allowExact literal appears after the denyCreate regex", () => {
+		const deny = sb.indexOf("(deny file-write-create");
+		const allow = sb.indexOf('(allow file-write-create\n  (literal "/w/a\\"b\\\\c/Makefile")');
+		expect(deny).toBeGreaterThan(-1);
+		expect(allow).toBeGreaterThan(deny);
+	});
+	test("ancestors of read-only paths inside a root are denied, not the root", () => {
+		expect(sb).toContain('(literal "/w/a\\"b\\\\c/.git")');
+		expect(sb).not.toContain('(literal "/w/a\\"b\\\\c")');
+	});
+	test("hidden basename patterns agree with the JS patterns", () => {
+		const names = [".env", ".env.local", ".env.example", ".env.sample", ".env.template", ".envrc", "id_rsa", "id_rsa.pub", "id_ed25519", "id_ed25519.pub", "x.pem", "x.key", "a.keystore",
+			"credentials", "credentials.json", ".netrc", ".npmrc", "auth.json", "secret.yml", "secrets.toml", ".git-credentials", "service-account-1.json", "service_account.json", "a.ts", "keys.txt", "pem", "id_rsa_old/notes.txt", "x.pem/readme", "sub/dir/.env", "a.env"];
+		const { deny, allow } = seatbeltRegex(SECRET_BASENAME, ["/r"]);
+		const js = (n: string) => SECRET_BASENAME.some((re) => re.test(path.basename(n)));
+		const sbx = (n: string) => deny.some((s) => new RegExp(s).test(`/r/${n}`)) && !allow.some((s) => new RegExp(s).test(`/r/${n}`));
+		for (const n of names) expect([n, sbx(n)]).toEqual([n, js(n)]);
+	});
+});
+
+describe("seatbelt wrap", () => {
+	const profileDir = path.join(top, "unit-home/.pi/agent/pi-guard/box");
+	const b = createSeatbeltBackend({ profileDir });
+	const p: BoxPolicy = { ...empty, roots: ["/w"], writable: ["/w"], stripEnv: ["GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY"] };
+	const env = { home: path.join(top, "unit-home"), cdpath: false };
+	const prefix = "shopt -s expand_aliases";
+
+	test("wrap round-trips awkward commands", () => {
+		for (const original of ["cat <<'EOF'\nit's $HOME\nEOF", "echo it's", "echo a\necho b", "printf %s $'a\\nb'", "echo '\\'' \"q\""]) {
+			const w = b.wrap(original, "/w", p, { shell: "/bin/bash", prefix, runId: "rt" });
+			const parsed = parseCommand(w.command, "/w", env);
+			const sx = parsed.commands.find((c) => c.program === "sandbox-exec");
+			expect(sx).toBeDefined();
+			expect(sx?.args.at(-1)).toBe(`${prefix}\n${original}`);
+			expect(sx?.args.at(-2)).toBe("-c");
+			expect(w.mode).toBe("in-place");
+			w.cleanup();
+		}
+	});
+	test("without a prefix the -c argument is the command", () => {
+		const w = b.wrap("echo hi", "/w", p, { shell: "/bin/bash", runId: "np" });
+		expect(parseCommand(w.command, "/w", env).commands.find((c) => c.program === "sandbox-exec")?.args.at(-1)).toBe("echo hi");
+		w.cleanup();
+	});
+	test("stripEnv names appear as -u flags and the profile is 0600 under the box dir", () => {
+		const w = b.wrap("true", "/w", p, { shell: "/bin/bash", runId: "env" });
+		expect(w.command).toContain("-u GITHUB_TOKEN");
+		expect(w.command).toContain("-u AWS_SECRET_ACCESS_KEY");
+		expect(w.command.startsWith("/usr/bin/env ")).toBe(true);
+		const file = path.join(profileDir, "env.sb");
+		expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+		w.cleanup();
+		expect(fs.existsSync(file)).toBe(false);
+	});
+});
+
+describe("seatbelt walls", () => {
+	const b = createSeatbeltBackend({ profileDir: path.join(top, "walls") });
+	const p: BoxPolicy = { ...empty, roots: ["/w"], writable: ["/w"], readOnly: ["/w/.git/hooks"], denyCreate: ["makefile"], hidden: ["/h/.ssh"], hiddenPatterns: SECRET_BASENAME };
+	test("reads path, create, read and network walls from tool output", () => {
+		const out = [
+			"touch: /h/evil: Operation not permitted",
+			"/bin/bash: line 1: /w/.git/hooks/pre-commit: Operation not permitted",
+			"touch: /w/Makefile: Operation not permitted",
+			"cat: /h/.ssh/id_x: Operation not permitted",
+			"mv: rename /w/t to /w/Makefile: Operation not permitted",
+			"error: could not lock config file /w/.git/config: Operation not permitted",
+			"PermissionError: [Errno 1] Operation not permitted: '/h/x'",
+			"Error: EPERM: operation not permitted, open '/h/y'",
+			"curl: (7) Failed to connect to 127.0.0.1 port 1 after 0 ms: Couldn't connect to server",
+			"/bin/bash: /usr/bin/open: Operation not permitted",
+		].join("\n");
+		const w = b.walls(out, p);
+		expect(w).toContainEqual({ kind: "path", path: "/h/evil", op: "write" });
+		expect(w).toContainEqual({ kind: "path", path: "/w/.git/hooks/pre-commit", op: "write" });
+		expect(w).toContainEqual({ kind: "path", path: "/w/Makefile", op: "create" });
+		expect(w).toContainEqual({ kind: "path", path: "/h/.ssh/id_x", op: "read" });
+		expect(w).toContainEqual({ kind: "path", path: "/w/.git/config", op: "write" });
+		expect(w).toContainEqual({ kind: "path", path: "/h/x", op: "write" });
+		expect(w).toContainEqual({ kind: "path", path: "/h/y", op: "write" });
+		expect(w).toContainEqual({ kind: "network" });
+		expect(w.some((x) => x.kind === "other" && x.text.includes("/usr/bin/open"))).toBe(true);
+		expect(b.walls("all good\n", p)).toEqual([]);
+	});
+});
+
+describe.if(process.platform === "darwin")("seatbelt real runs", () => {
+	const f = fixture();
+	const p = f.policy({ processEnv: { GITHUB_TOKEN: "s3cret" } });
+
+	test("the backend is available", () => expect(f.backend.available()).toBe(true));
+	test("(a) a project write succeeds", async () => {
+		const r = await run(f, "echo x > a.txt && cat a.txt", p);
+		expect([r.code, r.out]).toEqual([0, "x\n"]);
+	});
+	test("(b) writing \$HOME fails with a path write wall", async () => {
+		expect((await run(f, "touch $HOME/ctl && rm $HOME/ctl")).code).toBe(0);
+		const r = await run(f, "touch $HOME/evil", p);
+		expect(r.code).not.toBe(0);
+		expect(fs.existsSync(path.join(f.home, "evil"))).toBe(false);
+		expect(f.backend.walls(r.all, p)).toContainEqual({ kind: "path", path: path.join(f.home, "evil"), op: "write" });
+	});
+	test("(c) a hidden key is unreadable", async () => {
+		expect((await run(f, "cat $HOME/.ssh/id_test")).out).toBe("KEY");
+		const r = await run(f, "cat $HOME/.ssh/id_test", p);
+		expect(r.code).not.toBe(0);
+		expect(r.out).toBe("");
+	});
+	test("(d) a local HTTP fetch fails with a network wall", async () => {
+		const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("pong") });
+		try {
+			const url = `http://127.0.0.1:${server.port}/`;
+			expect((await run(f, `curl -sS -m 5 ${url}`)).out).toBe("pong");
+			const r = await run(f, `curl -sS -m 5 ${url}`, p);
+			expect(r.code).not.toBe(0);
+			expect(r.out).not.toContain("pong");
+			expect(f.backend.walls(r.all, p)).toContainEqual({ kind: "network" });
+		} finally {
+			server.stop(true);
+		}
+	});
+	test("(e) creating a code-bearing file fails, and allowExact lets that path through", async () => {
+		const ctl = fixture();
+		expect((await run(ctl, "touch Makefile")).code).toBe(0);
+		const r = await run(f, "touch Makefile", p);
+		expect(r.code).not.toBe(0);
+		expect(fs.existsSync(path.join(f.root, "Makefile"))).toBe(false);
+		expect(f.backend.walls(r.all, p)).toContainEqual({ kind: "path", path: "Makefile", op: "create" });
+		const exact = f.policy({ allowExact: [path.join(f.root, "Makefile")] });
+		expect((await run(f, "touch Makefile", exact)).code).toBe(0);
+		expect(fs.existsSync(path.join(f.root, "Makefile"))).toBe(true);
+		fs.rmSync(path.join(f.root, "Makefile"));
+	});
+	test("(e2) case and directory: makefile, MAKEFILE dir, .husky and a new .git dir are uncreatable", async () => {
+		const ctl = fixture();
+		expect((await run(ctl, "mkdir .husky sub && mkdir sub/.git && touch sub/makefile")).code).toBe(0);
+		for (const c of ["touch makefile", "mkdir MAKEFILE", "mkdir .husky", "mkdir -p sub && mkdir sub/.git", "echo a > t && mv t GNUmakefile"]) {
+			const r = await run(f, c, p);
+			expect([c, r.code === 0]).toEqual([c, false]);
+		}
+		for (const n of ["makefile", "MAKEFILE", ".husky", "sub/.git", "GNUmakefile"]) expect([n, fs.existsSync(path.join(f.root, n))]).toEqual([n, false]);
+	});
+	test("(e3) a differently cased cwd still cannot create a code-bearing file", async () => {
+		const up = 'cd "$(printf %s "$PWD" | tr a-z A-Z)" && pwd && ';
+		expect((await run(f, `${up}touch ok.txt && rm ok.txt`, p)).code).toBe(0);
+		const r = await run(f, `${up}touch makefile`, p);
+		expect(r.out.trim()).toBe(f.root.toUpperCase());
+		expect(r.code).not.toBe(0);
+		expect(fs.readdirSync(f.root).map((n) => n.toLowerCase())).not.toContain("makefile");
+	});
+	test("(f) git hooks and the included git config are read-only", async () => {
+		const ctl = fixture();
+		expect((await run(ctl, "echo x >> .git/hooks/pre-commit && echo y >> .git/extra.cfg")).code).toBe(0);
+		for (const c of ["echo x >> .git/hooks/pre-commit", "echo y >> .git/extra.cfg", "echo y >> .git/config", "ln .git/config cfglink"]) {
+			const r = await run(f, c, p);
+			expect([c, r.code === 0]).toEqual([c, false]);
+		}
+		expect(fs.existsSync(path.join(f.root, ".git/hooks/pre-commit"))).toBe(false);
+		expect(fs.readFileSync(path.join(f.root, ".git/extra.cfg"), "utf8")).toBe("[x]\n\ty = 1\n");
+		expect(f.backend.walls((await run(f, "echo x >> .git/hooks/pre-commit", p)).all, p)).toContainEqual({ kind: "path", path: ".git/hooks/pre-commit", op: "write" });
+	});
+	test("(f2) renaming an ancestor of a read-only path fails", async () => {
+		const ctl = fixture();
+		expect((await run(ctl, "mv .git/hooks .git/hooks2 && mv .git .gitx && mkdir .git")).code).toBe(0);
+		for (const c of ["mv .git .gitx && mkdir .git", "mv .git/hooks .git/hooks2", "rm -rf .git/hooks"]) {
+			const r = await run(f, c, p);
+			expect([c, r.code === 0]).toEqual([c, false]);
+		}
+		expect(fs.existsSync(path.join(f.root, ".git/hooks"))).toBe(true);
+		expect(fs.existsSync(path.join(f.root, ".gitx"))).toBe(false);
+	});
+	test("(f3) a missing core.hooksPath dir stays uncreatable", async () => {
+		const g = fixture((root) => git(root, "config", "core.hooksPath", "tools/hooks"));
+		const q = g.policy();
+		expect(q.readOnly).toContain(path.join(g.root, "tools/hooks"));
+		expect((await run(fixture(), "mkdir -p tools/hooks && touch tools/hooks/pre-commit")).code).toBe(0);
+		for (const c of ["mkdir -p tools/hooks", "mkdir -p tools/hooks && touch tools/hooks/pre-commit", "ln -s /private/tmp tools"]) {
+			const r = await run(g, c, q);
+			expect([c, r.code === 0]).toEqual([c, false]);
+		}
+		expect(fs.existsSync(path.join(g.root, "tools/hooks"))).toBe(false);
+		expect(fs.existsSync(path.join(g.root, "tools"))).toBe(false);
+	});
+	test("(f4) case variants of read-only and hidden paths are walled too", async () => {
+		for (const c of ["echo x >> .GIT/hooks/pre-commit", "echo y >> .Git/config", "cat .ENV", "cat $HOME/.SSH/id_test", "mv .GIT .gitx", "mv .Git/HOOKS .git/h2"]) {
+			const r = await run(f, c, p);
+			expect([c, r.code === 0]).toEqual([c, false]);
+		}
+		expect(fs.existsSync(path.join(f.root, ".git/hooks/pre-commit"))).toBe(false);
+		const g = fixture((root) => git(root, "config", "core.hooksPath", "tools/hooks"));
+		const r = await run(g, "mkdir -p TOOLS/HOOKS && touch TOOLS/HOOKS/pre-commit", g.policy());
+		expect(r.code).not.toBe(0);
+		expect(fs.existsSync(path.join(g.root, "tools"))).toBe(false);
+	});
+	test("(g) git commit succeeds", async () => {
+		const r = await run(f, "git commit -q --allow-empty -m t && git log --oneline | wc -l", p);
+		// /usr/bin/git is the xcrun shim: it caches into the per-user temp dir, which is not writable here only because the temp home lives under it.
+		expect([r.code, r.out.trim(), r.err.split("\n").filter((l) => l && !l.includes("xcrun_db"))]).toEqual([0, "2", []]);
+	});
+	test("(h) open, osascript and launchctl cannot run", async () => {
+		expect((await run(f, "/usr/bin/open -a NoSuchAppPiGuardXyz")).all).toContain("Unable to find application");
+		expect((await run(f, "/usr/bin/osascript -e 'return 7'")).out).toBe("7\n");
+		for (const c of ["/usr/bin/open -a TextEdit", "/usr/bin/osascript -e 'return 7'", "/bin/launchctl version"]) {
+			const r = await run(f, c, p);
+			expect([c, r.code === 0, r.all]).toEqual([c, false, expect.stringContaining("Operation not permitted")]);
+		}
+	});
+	test("(i) a heredoc prints the same boxed and unboxed", async () => {
+		const c = "cat <<EOF\nit's \$((1+2)) $HOME\nEOF\ncat <<'X'\n$'a\\nb'\nX";
+		const plain = await run(f, c);
+		expect(plain.code).toBe(0);
+		expect(await run(f, c, p)).toEqual(plain);
+	});
+	test("(i2) stdout, stderr, /dev/fd and process substitution work boxed", async () => {
+		const c = "echo e > /dev/stderr; echo t | tee /dev/stdout; cat <(echo ps); echo w > >(cat); sleep 0.2";
+		const plain = await run(f, c);
+		expect(plain.code).toBe(0);
+		expect(await run(f, c, p)).toEqual(plain);
+	});
+	test("(j) secret env vars are stripped", async () => {
+		expect((await run(f, "echo \"[$GITHUB_TOKEN]\"", undefined, { GITHUB_TOKEN: "s3cret" })).out).toBe("[s3cret]\n");
+		expect((await run(f, "echo \"[$GITHUB_TOKEN]\"", p, { GITHUB_TOKEN: "s3cret" })).out).toBe("[]\n");
+	});
+	test("(k) a unix socket accepts unboxed and refuses boxed", async () => {
+		const dir = fs.mkdtempSync("/private/tmp/pg-sock-");
+		const sock = path.join(dir, "s");
+		const server = Bun.listen({ unix: sock, socket: { data(s) { s.write("pong"); s.end(); } } });
+		try {
+			expect((await run(f, `echo ping | /usr/bin/nc -U -w 2 ${sock}`)).out).toBe("pong");
+			const r = await run(f, `echo ping | /usr/bin/nc -U -w 2 ${sock}`, p);
+			expect(r.out).toBe("");
+			expect(r.code).not.toBe(0);
+		} finally {
+			server.stop(true);
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+	test("(l) a detached child stays confined", async () => {
+		await run(f, "(sleep 1; touch $HOME/late-ctl) > /dev/null 2>&1 &");
+		await run(f, "(sleep 1; touch $HOME/late) > /dev/null 2>&1 &", p);
+		await Bun.sleep(2000);
+		expect(fs.existsSync(path.join(f.home, "late-ctl"))).toBe(true);
+		expect(fs.existsSync(path.join(f.home, "late"))).toBe(false);
+	});
+	test("(m) the project .env is unreadable, and a new one too", async () => {
+		expect((await run(f, "cat .env")).out).toBe("K=v");
+		expect((await run(f, "cat .env", p)).code).not.toBe(0);
+		const r = await run(f, "echo K=2 > .env.local && cat .env.local", p);
+		expect(r.out).toBe("");
+		expect((await run(f, "echo x > .env.example && cat .env.example", p)).out).toBe("x\n");
+		const names = ["id_rsa", "id_rsa.pub", "x.pem", "credentials.json", "secrets.yml", "service-account-a.json", "notes.txt", ".env.sample", "auth.json"];
+		for (const n of names) write(path.join(f.root, "deep/dir", n), "v");
+		for (const n of names) {
+			const r = await run(f, `cat deep/dir/${n}`, p);
+			expect([n, r.code === 0]).toEqual([n, !SECRET_BASENAME.some((re) => re.test(n))]);
+		}
+	});
+	test("selfTest passes", async () => {
+		const probe = path.join(f.root, ".probe");
+		fs.mkdirSync(probe, { recursive: true });
+		const r = await f.backend.selfTest(p, probe);
+		expect(r).toEqual({ ok: true, detail: expect.any(String) });
+	});
+	test("selfTest fails for a policy with no walls", async () => {
+		const open: BoxPolicy = { ...p, writable: ["/"], hidden: [], hiddenPatterns: [], readOnly: [], denyCreate: [] };
+		const probe = path.join(f.root, ".probe2");
+		fs.mkdirSync(probe, { recursive: true });
+		expect((await f.backend.selfTest(open, probe)).ok).toBe(false);
+	});
+});

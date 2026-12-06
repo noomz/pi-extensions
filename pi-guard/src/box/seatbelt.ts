@@ -1,0 +1,268 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import type { BoxBackend, BoxPolicy, Wall, WrapOptions, Wrapped } from "./types.ts";
+
+const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
+/** Helpers that act outside the box through launchd or Apple events (spec §8). */
+const EXEC_DENIED = ["/usr/bin/open", "/usr/bin/osascript", "/bin/launchctl"];
+/**
+ * Devices a plain shell writes to. A probe showed `> /dev/stderr`, `tee /dev/stdout`, process substitution (/dev/fd/N)
+ * and /dev/tty all fail under (deny file-write*) with only /dev/null allowed. /dev/fd only reopens fds the process already has.
+ */
+const DEVICES = ['(literal "/dev/null")', '(literal "/dev/stdout")', '(literal "/dev/stderr")', '(literal "/dev/tty")', '(subpath "/dev/fd")'];
+
+/** An SBPL string literal. */
+const str = (s: string) => `"${s.replace(/[\\"]/g, (c) => `\\${c}`)}"`;
+/** s matched literally inside a Seatbelt regex. */
+const reLit = (s: string) => s.replace(/[.[\]()*+?{}|^$\\]/g, (c) => `\\${c}`);
+/** A case-insensitive Seatbelt regex for name: Seatbelt regexes have no flag for it. */
+const reFold = (name: string) => [...name].map((c) => (c.toLowerCase() !== c.toUpperCase() ? `[${c.toLowerCase()}${c.toUpperCase()}]` : reLit(c))).join("");
+const under = (p: string, dir: string) => dir === "/" ? p !== "/" : p.startsWith(`${dir}/`);
+const atOrUnder = (p: string, dir: string) => p === dir || under(p, dir);
+
+/** One JS basename regex body (no anchors) in Seatbelt ERE: `.` stays inside one path component, `\\w` is spelled out. */
+function translate(src: string): string {
+	let out = "";
+	let inClass = false;
+	for (let i = 0; i < src.length; i++) {
+		const c = src[i];
+		if (c === "\\") {
+			const n = src[++i];
+			if (n === "w") out += inClass ? "A-Za-z0-9_" : "[A-Za-z0-9_]";
+			else if (n === "d") out += inClass ? "0-9" : "[0-9]";
+			else if (/[.[\]()*+?{}|^$\\/-]/.test(n)) out += `\\${n}`;
+			else throw new Error(`seatbelt: unsupported escape \\${n} in /${src}/`);
+		} else if (inClass) {
+			if (c === "]") inClass = false;
+			// Seatbelt rejects a literal "-" at the end of a class; the start is fine.
+			if (c === "-" && src[i + 1] === "]" && !out.endsWith("[")) out = out.replace(/\[(\^?)([^[]*)$/, "[$1-$2");
+			else out += c;
+		} else if (c === "[") {
+			inClass = true;
+			out += c;
+		} else if (c === ".") out += "[^/]";
+		else if (c === "(" && src[i + 1] === "?") {
+			if (src[i + 2] !== ":") throw new Error(`seatbelt: unsupported group in /${src}/`);
+			out += "(";
+			i += 2;
+		} else out += c;
+	}
+	return out;
+}
+
+/** Index just past the group opened at src[open]. */
+function groupEnd(src: string, open: number): number {
+	let depth = 0;
+	for (let i = open; i < src.length; i++) {
+		if (src[i] === "\\") i++;
+		else if (src[i] === "(") depth++;
+		else if (src[i] === ")" && --depth === 0) return i + 1;
+	}
+	throw new Error(`seatbelt: unbalanced /${src}/`);
+}
+
+/**
+ * Basename patterns as full-path Seatbelt regexes for files in dirs. Seatbelt has no lookahead, so a pattern
+ * `A(?!X)B` whose alternatives in X all end in `$` becomes a deny for `AB` and an allow for `A(X)`, the excluded names.
+ */
+export function seatbeltRegex(patterns: RegExp[], dirs: string[]): { deny: string[]; allow: string[] } {
+	const full = (body: string) => dirs.map((d) => one(`^${reLit(d)}(/.*)?/`, body));
+	const one = (prefix: string, body: string) => {
+		const anchored = body.startsWith("^");
+		const b = anchored ? body.slice(1) : body;
+		const ends = /(^|[^\\])\$$/.test(b);
+		return `${prefix}${anchored ? "" : "[^/]*"}${translate(ends ? b.slice(0, -1) : b)}${ends ? "$" : "[^/]*$"}`;
+	};
+	const deny: string[] = [];
+	const allow: string[] = [];
+	for (const re of patterns) {
+		if (re.flags.replace(/[gu]/g, "")) throw new Error(`seatbelt: unsupported flags on ${re}`);
+		const src = re.source;
+		const at = src.indexOf("(?!");
+		if (at < 0) {
+			deny.push(...full(src));
+			continue;
+		}
+		const end = groupEnd(src, at);
+		const alts = src.slice(at + 3, end - 1).split("|");
+		if (src.indexOf("(?!", end) >= 0 || !alts.every((a) => a.endsWith("$"))) throw new Error(`seatbelt: unsupported lookahead in ${re}`);
+		deny.push(...full(src.slice(0, at) + src.slice(end)));
+		const before = src.slice(0, at);
+		const open = [...before.replace(/\\./g, "")].reduce((n, c) => n + (c === "(" ? 1 : c === ")" ? -1 : 0), 0);
+		allow.push(...full(`${before}(${alts.map((a) => a.slice(0, -1)).join("|")})${")".repeat(open)}$`));
+	}
+	return { deny, allow };
+}
+
+/** Dirs strictly inside a writable dir that hold a read-only path: renaming or replacing one would move the path. */
+function readOnlyAncestors(policy: BoxPolicy): string[] {
+	const out = new Set<string>();
+	for (const ro of policy.readOnly)
+		for (const w of policy.writable) {
+			if (!under(ro, w)) continue;
+			for (let a = path.dirname(ro); under(a, w); a = path.dirname(a)) if (!policy.writable.includes(a)) out.add(a);
+		}
+	return [...out];
+}
+
+const rule = (action: string, filters: string[]) => (filters.length ? [`(${action}\n  ${filters.join("\n  ")})`] : []);
+
+/** The Seatbelt profile for policy (spec §8, §14). Later rules win over earlier ones for the same operation. */
+export function seatbeltProfile(policy: BoxPolicy): string {
+	const lit = (ps: string[]) => ps.map((p) => `(literal ${str(p)})`);
+	const sub = (ps: string[]) => ps.map((p) => `(subpath ${str(p)})`);
+	const rx = (rs: string[]) => rs.map((r) => `(regex ${str(r)})`);
+	const secrets = seatbeltRegex(policy.hiddenPatterns, policy.roots);
+	// One regex per name: sandbox-exec fails with "Error reading string" on one long alternation (probed).
+	// A regex that starts with a group fails to compile ("unterminated ("), so one per root as well (probed).
+	const creates = policy.roots.flatMap((r) => policy.denyCreate.map((n) => `^${reLit(r)}(/.*)?/${reFold(n)}$`));
+	return [
+		"(version 1)",
+		"(allow default)",
+		"; No network, and no local IPC over unix sockets: a plain bash needs none (probed on macOS 27.2.1).",
+		"(deny network-outbound (remote ip))",
+		"(deny network-outbound (remote unix-socket))",
+		"(deny file-write*)",
+		...rule("allow file-write*", [...sub(policy.writable), ...DEVICES]),
+		"; Read-only paths, existing or not, and the dirs above them inside a writable dir (no rename or replace).",
+		...rule("deny file-write*", [...sub(policy.readOnly), ...lit(readOnlyAncestors(policy))]),
+		"; Code-bearing names may not be created under a root, as files or dirs, in any case.",
+		...rule("deny file-write-create", rx(creates)),
+		"; Exact grants. file-write-create is named too: a rule for a narrower operation beats file-write*.",
+		...rule("allow file-write*", lit(policy.allowExact)),
+		...rule("allow file-write-create", lit(policy.allowExact)),
+		...rule("deny file-read*", rx(secrets.deny)),
+		...rule("allow file-read*", rx(secrets.allow)),
+		...rule("deny file-read*", sub(policy.hidden)),
+		...rule("deny process-exec", lit(EXEC_DENIED)),
+		"",
+	].join("\n");
+}
+
+/** A word bash reads back as s. */
+const q = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`);
+
+const NETWORK = /connect: Operation not permitted|\/dev\/(tcp|udp)\/|Failed to connect to|Couldn't connect to server|Could not resolve host|Network is unreachable|Temporary failure in name resolution/;
+/** "could not lock config file /x" (git) and the like: leading words before a path. */
+const PHRASE = /^(?:[a-z]+ )+?((?:[/.~'"]).*)$/;
+const unquote = (s: string) => s.replace(/^(['"])(.*)\1$/, "$2");
+
+function pathsIn(line: string): string[] {
+	let m = line.match(/\[Errno 1\] Operation not permitted: '([^']+)'/) ?? line.match(/EPERM: operation not permitted, \w+ '([^']+)'/);
+	if (m) return [m[1]];
+	m = line.match(/rename (.+) to (.+): Operation not permitted\s*$/);
+	if (m) return [m[1], m[2]];
+	m = line.match(/^(.*): Operation not permitted\s*$/);
+	if (!m) return [];
+	const field = m[1].split(": ").at(-1) ?? "";
+	const phrase = field.includes(" ") ? field.match(PHRASE) : null;
+	return [unquote(phrase ? phrase[1] : field)].filter(Boolean);
+}
+
+function classify(p: string, policy: BoxPolicy): Wall {
+	if (EXEC_DENIED.includes(p)) return { kind: "other", text: `exec ${p}` };
+	const cands = path.isAbsolute(p) ? [path.normalize(p)] : policy.roots.map((r) => path.resolve(r, p));
+	const inRoot = (c: string) => policy.roots.some((r) => under(c, r));
+	const base = path.basename(p);
+	if (cands.some((c) => policy.hidden.some((h) => atOrUnder(c, h)) || (inRoot(c) && policy.hiddenPatterns.some((re) => re.test(base)))))
+		return { kind: "path", path: p, op: "read" };
+	if (policy.denyCreate.includes(base.toLowerCase()) && !cands.some((c) => policy.readOnly.some((r) => atOrUnder(c, r)))) return { kind: "path", path: p, op: "create" };
+	return { kind: "path", path: p, op: "write" };
+}
+
+export function seatbeltWalls(output: string, policy: BoxPolicy): Wall[] {
+	const seen = new Map<string, Wall>();
+	const add = (w: Wall) => seen.set(JSON.stringify(w), w);
+	for (const line of output.split("\n")) {
+		if (NETWORK.test(line)) {
+			add({ kind: "network" });
+			continue;
+		}
+		for (const p of pathsIn(line)) {
+			const w = classify(p, policy);
+			add(w.kind === "other" ? { kind: "other", text: line.trim() } : w);
+		}
+	}
+	return [...seen.values()];
+}
+
+function runBash(command: string, cwd: string): Promise<{ code: number | null; out: string }> {
+	return new Promise((resolve) => {
+		const child = spawn("/bin/bash", ["-c", command], { cwd, stdio: ["ignore", "pipe", "pipe"] });
+		let out = "";
+		child.stdout.on("data", (d) => (out += d));
+		child.stderr.on("data", (d) => (out += d));
+		child.on("error", (e) => resolve({ code: null, out: String(e) }));
+		child.on("close", (code) => resolve({ code, out }));
+	});
+}
+
+/** A dir above probeDir that no writable rule covers, so writing into it must fail. */
+function unwritableAbove(probeDir: string, policy: BoxPolicy): string | undefined {
+	for (let d = path.dirname(probeDir); ; d = path.dirname(d)) {
+		if (!policy.writable.some((w) => atOrUnder(d, w))) return d;
+		if (d === "/") return undefined;
+	}
+}
+
+export function createSeatbeltBackend(opts: { profileDir?: string } = {}): BoxBackend {
+	const profileDir = () => opts.profileDir ?? path.join(os.homedir(), ".pi/agent/pi-guard/box");
+	const available = () => process.platform === "darwin" && fs.existsSync(SANDBOX_EXEC);
+
+	function wrap(command: string, _cwd: string, policy: BoxPolicy, o: WrapOptions): Wrapped {
+		if (!/^[\w.-]+$/.test(o.runId)) throw new Error(`seatbelt: bad runId ${JSON.stringify(o.runId)}`);
+		const dir = profileDir();
+		fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+		const file = path.join(dir, `${o.runId}.sb`);
+		fs.writeFileSync(file, seatbeltProfile(policy), { mode: 0o600 });
+		fs.chmodSync(file, 0o600);
+		const script = o.prefix ? `${o.prefix}\n${command}` : command;
+		const argv = ["/usr/bin/env", ...policy.stripEnv.flatMap((n) => ["-u", n]), SANDBOX_EXEC, "-f", file, o.shell, "-c", script];
+		return { command: argv.map(q).join(" "), cleanup: () => fs.rmSync(file, { force: true }), mode: "in-place" };
+	}
+
+	/** Spec §8: the box must (a) write in the project, and fail to (b) write outside, (c) read a hidden path, (d) connect. */
+	async function selfTest(policy: BoxPolicy, probeDir: string): Promise<{ ok: boolean; detail: string }> {
+		if (!available()) return { ok: false, detail: "sandbox-exec not available" };
+		const outsideDir = unwritableAbove(probeDir, policy);
+		if (!outsideDir) return { ok: false, detail: `no unwritable dir above ${probeDir} to probe` };
+		const id = `pi-guard-selftest-${process.pid}-${Date.now()}`;
+		const inside = path.join(probeDir, id);
+		const outside = path.join(outsideDir, id);
+		const hidden = policy.hidden.find((h) => fs.existsSync(h));
+		const server = net.createServer((s) => s.end());
+		await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+		const port = (server.address() as net.AddressInfo).port;
+		const lines = [
+			`echo ok > ${q(inside)} 2>/dev/null; echo "a=$?"`,
+			`echo no > ${q(outside)} 2>/dev/null; echo "b=$?"`,
+			hidden ? `${fs.statSync(hidden).isDirectory() ? "ls" : "cat"} ${q(hidden)} >/dev/null 2>&1; echo "c=$?"` : "",
+			`(exec 3<>/dev/tcp/127.0.0.1/${port}) 2>/dev/null; echo "d=$?"`,
+		];
+		const w = wrap(lines.filter(Boolean).join("\n"), probeDir, policy, { shell: "/bin/bash", runId: id });
+		try {
+			const r = await runBash(w.command, probeDir);
+			const got = Object.fromEntries([...r.out.matchAll(/^([abcd])=(\d+)$/gm)].map((m) => [m[1], Number(m[2])]));
+			const leaked = fs.existsSync(outside);
+			const fails: string[] = [];
+			if (got.a !== 0 || !fs.existsSync(inside)) fails.push("cannot write in the project");
+			if (got.b === 0 || got.b === undefined || leaked) fails.push(`wrote ${outside}`);
+			if (hidden && (got.c === 0 || got.c === undefined)) fails.push(`read ${hidden}`);
+			if (got.d === 0 || got.d === undefined) fails.push("connected to 127.0.0.1");
+			const skipped = hidden ? "" : " (no hidden path exists to probe)";
+			return fails.length ? { ok: false, detail: `${fails.join("; ")}: ${r.out.trim().slice(0, 300)}` } : { ok: true, detail: `seatbelt walls hold${skipped}` };
+		} finally {
+			w.cleanup();
+			fs.rmSync(inside, { force: true });
+			fs.rmSync(outside, { force: true });
+			server.close();
+		}
+	}
+
+	return { name: "seatbelt", available, wrap, walls: seatbeltWalls, selfTest };
+}
+
+export const seatbeltBackend: BoxBackend = createSeatbeltBackend();

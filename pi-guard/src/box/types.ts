@@ -35,4 +35,34 @@ export interface BoxPolicy {
 	network: "none";
 }
 
+/** A wall a boxed run may have hit, read from its output. Candidates only: a grant needs verification first (spec §14). */
+export type Wall = { kind: "network" } | { kind: "path"; path: string; op: "write" | "create" | "read" } | { kind: "other"; text: string };
+
+export interface Wrapped {
+	/** The shell string to run in place of the original command. */
+	command: string;
+	/** Removes the per-run files wrap wrote. */
+	cleanup(): void;
+	mode: "in-place" | "overlay";
+	overlay?: { root: string; upper: string; work: string }[];
+}
+
+export interface WrapOptions {
+	/** e.g. "/bin/bash" */
+	shell: string;
+	/** pi's shellCommandPrefix, run inside the box before the command. */
+	prefix?: string;
+	/** Names the per-run files, e.g. the tool call id. */
+	runId: string;
+}
+
+export interface BoxBackend {
+	name: "seatbelt" | "bwrap" | "fake";
+	available(): boolean;
+	wrap(command: string, cwd: string, policy: BoxPolicy, opts: WrapOptions): Wrapped;
+	/** Candidates only; Task 7 verifies before any grant. Relative paths are as printed, relative to the run's cwd. */
+	walls(output: string, policy: BoxPolicy): Wall[];
+	selfTest(policy: BoxPolicy, probeDir: string): Promise<{ ok: boolean; detail: string }>;
+}
+
 export type BoxVerdict = { ok: true } | { ok: false; why: BoxRefusal };
