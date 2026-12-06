@@ -1,0 +1,201 @@
+/**
+ * The box flow between pi's tool_call and tool_result (spec §5, §6, §7, §14): decide whether a call runs boxed, take
+ * the checkpoint, wrap the command, and at the result apply the overlay, read the walls and record them.
+ */
+import { randomBytes } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import type { Decision, Prepared } from "../decide.ts";
+import type { Env } from "../effects.ts";
+import type { BoxResultEntry } from "../log.ts";
+import { withStoreLock } from "../checkpoint/lock.ts";
+import { type Checkpoint, type CheckpointStore, hashRoot } from "../checkpoint/store.ts";
+import { boxable, cardedAfterBox, followsBox, jevPassed } from "./boxable.ts";
+import { applyOverlay } from "./overlay.ts";
+import { buildPolicy, forgetSecretScan, resetSecretScans } from "./policy.ts";
+import { type BoxedRun, type BoxState, goFile, WAITED, waitPrelude, writeGo } from "./state.ts";
+import type { BoxBackend, Wall } from "./types.ts";
+
+export interface BoxDeps {
+	backend: BoxBackend | undefined;
+	store: CheckpointStore;
+	/** The checkpoint store's base dir: the store lock lives there. */
+	lockBase: string;
+	/** Per-run files: go-files here, profiles and run dirs from the backend. */
+	boxDir: string;
+	state: BoxState;
+}
+
+/** What the box does with a decided bash call: run it boxed, show a card although a rule allowed it, or nothing. */
+export type BoxPlan = { kind: "box"; follows: boolean } | { kind: "card"; why: string } | undefined;
+
+export function planBox(d: Decision, prep: Prepared, state: BoxState, env: Env, cwd: string): BoxPlan {
+	if (prep.command === undefined) return undefined;
+	if (d.decision === "ask") {
+		const v = boxable(d, prep, { env, cwd, enabled: state.enabled, needsOutside: (c) => state.needsOutside.has(c) });
+		return v.ok ? { kind: "box", follows: false } : undefined;
+	}
+	if (d.decision !== "allow" || !state.tainted) return undefined;
+	if (state.needsOutside.has(prep.command)) return { kind: "card", why: "it hit a wall in the sandbox before" };
+	if (cardedAfterBox(d, prep, env)) return { kind: "card", why: "it may run project code that an earlier sandboxed run changed" };
+	if (followsBox(d, prep, env)) return { kind: "box", follows: true };
+	return undefined;
+}
+
+type Fail = { ok: false; why: string };
+const fail = (why: string): Fail => ({ ok: false, why });
+const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+type Snap = { ok: true; checkpoints: Checkpoint[]; baseline: Map<string, string> } | Fail;
+
+/** Spec §7: a checkpoint of every root, and each root's newest checkpoint as the run's baseline. Fails closed. */
+async function checkpoint(deps: BoxDeps, roots: string[], label: string): Promise<Snap> {
+	try {
+		return await withStoreLock(deps.lockBase, ["store"], async (): Promise<Snap> => {
+			const snap = await deps.store.snapshot(roots, label);
+			if (!snap.ok) return fail(`checkpoint ${snap.why}${snap.detail ? ` (${snap.detail})` : ""}`);
+			if (snap.nested.length) return fail(`nested git repos a rollback cannot restore: ${snap.nested.join(", ")}`);
+			const baseline = new Map<string, string>();
+			for (const r of roots) {
+				const id = snap.checkpoints.find((c) => c.root === r)?.id ?? (await deps.store.list(r))[0]?.id;
+				if (!id) return fail(`no checkpoint holds ${r}`);
+				baseline.set(r, id);
+			}
+			return { ok: true, checkpoints: snap.checkpoints, baseline };
+		});
+	} catch (e) {
+		return fail(message(e));
+	}
+}
+
+const runIdOf = (toolCallId: string) => `${toolCallId.replace(/[^\w.-]/g, "_").slice(0, 64)}-${randomBytes(4).toString("hex")}`;
+
+/**
+ * Wraps the command for the box. With no earlier call of the batch in flight, the checkpoint is taken now, and a failure
+ * returns ok false (the caller shows the card). Otherwise the wrapper waits for its go-file, written when the earlier
+ * calls have finished, after the checkpoint; a checkpoint that fails then aborts the run (spec §14, same-batch ordering).
+ */
+export async function startBox(
+	deps: BoxDeps,
+	a: { d: Decision; command: string; cwd: string; env: Env; toolCallId: string; follows: boolean },
+): Promise<{ ok: true; run: BoxedRun } | Fail> {
+	const { backend, state } = deps;
+	if (!backend) return fail("no sandbox on this system");
+	if (!state.enabled) return fail("the sandbox is off for this session");
+	if (!(await state.ready)) return fail("the sandbox self-test failed");
+	const policy = buildPolicy(a.env, { caches: jevPassed(a.d), allowExact: [], processEnv: process.env });
+	const before = new Set([...state.inflight].filter((id) => id !== a.toolCallId));
+	let snap: Snap | undefined;
+	if (before.size === 0) {
+		snap = await checkpoint(deps, policy.roots, a.command);
+		if (!snap.ok) return snap;
+	}
+	const runId = runIdOf(a.toolCallId);
+	let w: BoxedRun["wrappedRun"];
+	try {
+		w = backend.wrap(a.command, a.cwd, policy, { shell: "/bin/bash", runId });
+	} catch (e) {
+		return fail(`the sandbox could not wrap the command: ${message(e)}`);
+	}
+	const go = goFile(deps.boxDir, runId);
+	const wrappedRun = { ...w, cleanup: () => (w.cleanup(), fs.rmSync(go, { force: true }), fs.rmSync(`${go}.tmp`, { force: true })) };
+	const run: BoxedRun = {
+		original: a.command,
+		wrapped: before.size ? waitPrelude(go) + w.command : w.command,
+		root: policy.roots[0] ?? a.env.root,
+		checkpoints: snap?.ok ? snap.checkpoints : [],
+		policy,
+		wrappedRun,
+		follows: a.follows,
+		runId,
+		cwd: a.cwd,
+		baseline: snap?.ok ? snap.baseline : new Map(),
+	};
+	if (before.size) {
+		state.waitFor(a.toolCallId, before, async () => {
+			const s = await checkpoint(deps, policy.roots, a.command);
+			try {
+				if (s.ok) {
+					run.checkpoints = s.checkpoints;
+					run.baseline = s.baseline;
+					writeGo(go, "go");
+				} else {
+					run.aborted = `pi-guard sandbox: ${s.why}; the command did not run`;
+					writeGo(go, run.aborted);
+				}
+			} catch (e) {
+				// No go-file: the wrapper gives up after its wait and the run hits a wall.
+				run.aborted ??= `pi-guard sandbox: could not release the run (${message(e)})`;
+			}
+		});
+	}
+	return { ok: true, run };
+}
+
+export const blockedLine = (walls: Wall[]) =>
+	`pi-guard sandbox blocked: ${describeWalls(walls)}. If this is needed, run the same command again and pi-guard will ask the user.`;
+
+export function describeWalls(walls: Wall[]): string {
+	return [...new Set(walls.map((w) => (w.kind === "network" ? "network access" : w.kind === "path" ? `${w.op} ${w.path}` : w.text)))].join("; ");
+}
+
+function textOf(content: unknown): string {
+	if (!Array.isArray(content)) return typeof content === "string" ? content : "";
+	return content.map((b) => (b && typeof b === "object" && (b as { type?: string }).type === "text" ? String((b as { text?: string }).text ?? "") : "")).join("\n");
+}
+
+/**
+ * Spec §6, §14 at tool_result: check the wrapper ran as set, restore the original command, apply the overlay under the
+ * store and root lock, collect walls (output, held changes, conflicts), record them, clean up and return the log entry.
+ * Every "other" wall from the apply also gets a warning: those changes did not land.
+ */
+export async function finishBox(
+	deps: BoxDeps,
+	toolCallId: string,
+	run: BoxedRun,
+	event: { input: Record<string, unknown>; content: unknown },
+	warn: (m: string) => void,
+): Promise<{ content?: unknown[]; entry: BoxResultEntry }> {
+	const { state, backend } = deps;
+	const tampered = event.input.command !== run.wrapped;
+	if (tampered) warn("pi-guard: the sandboxed command was replaced before it ran (another extension's tool_call hook?). It may have run outside the sandbox.");
+	event.input.command = run.original;
+	const output = textOf(event.content);
+	const held: Wall[] = [];
+	const conflicts: string[] = [];
+	const walls: Wall[] = [];
+	try {
+		if (run.aborted) walls.push({ kind: "other", text: run.aborted.replace(/^pi-guard sandbox: /, "") });
+		else if (output.includes(WAITED)) walls.push({ kind: "other", text: "waited for earlier calls" });
+		else if (run.wrappedRun.mode === "overlay") {
+			for (const ov of run.wrappedRun.overlay ?? []) {
+				try {
+					const r = await withStoreLock(deps.lockBase, ["store", hashRoot(ov.root)], async () => {
+						const id = run.baseline.get(ov.root);
+						if (!id) throw new Error("no baseline checkpoint");
+						return applyOverlay(ov, run.policy, await deps.store.filesAt(ov.root, id));
+					});
+					held.push(...r.held);
+					conflicts.push(...r.conflicts);
+					for (const p of r.applied) forgetSecretScan(p);
+				} catch (e) {
+					held.push({ kind: "other", text: `could not apply the sandbox's changes to ${ov.root}: ${message(e)}` });
+				}
+			}
+		} else resetSecretScans();
+		const seen = (backend?.walls(output, run.policy) ?? []).map((w) => (w.kind === "path" && !path.isAbsolute(w.path) ? { ...w, path: path.resolve(run.cwd, w.path) } : w));
+		const conflictWalls: Wall[] = conflicts.map((c) => ({ kind: "other", text: `changed outside the sandbox during the run, not applied: ${c}` }));
+		walls.push(...seen, ...held, ...conflictWalls);
+		const notLanded = [...held, ...conflictWalls].filter((w) => w.kind === "other");
+		if (notLanded.length) warn(`pi-guard: some sandboxed changes were not applied: ${describeWalls(notLanded)}`);
+		let content: unknown[] | undefined;
+		if (walls.length) {
+			content = [...(Array.isArray(event.content) ? event.content : []), { type: "text", text: blockedLine(walls) }];
+			state.needsOutside.set(run.original, { walls, checkpointId: run.checkpoints[0]?.id, root: run.root });
+		}
+		return { content, entry: { type: "box-result", toolCallId, walls, held, conflicts, tampered } };
+	} finally {
+		run.wrappedRun.cleanup();
+		state.boxed.delete(toolCallId);
+	}
+}

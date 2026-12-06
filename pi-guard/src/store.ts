@@ -41,6 +41,8 @@ export interface GuardConfig {
 	model?: string;
 	thresholds?: { allowMin?: number; denyMin?: number };
 	provenance?: ProvenanceConfig;
+	/** "on" runs unjudgeable bash calls in the OS sandbox instead of asking (spec §5). Unset means off. */
+	sandbox?: "on" | "off";
 }
 
 export interface FsLike {
@@ -250,11 +252,13 @@ export class RuleStore {
 			return [];
 		}
 		const o = data as Record<string, unknown>;
-		for (const k of Object.keys(o)) if (!["rules", "model", "thresholds", "version", "provenance", "sandboxes"].includes(k)) this.warnings.push(`${file}: unknown key "${k}" ignored`);
+		for (const k of Object.keys(o)) if (!["rules", "model", "thresholds", "version", "provenance", "sandboxes", "sandbox"].includes(k)) this.warnings.push(`${file}: unknown key "${k}" ignored`);
 		if (o.sandboxes !== undefined) {
 			if (Array.isArray(o.sandboxes) && o.sandboxes.every(isSandbox)) this.settings.sandboxes = o.sandboxes;
 			else this.warnings.push(`${file}: sandboxes should be a list of name, user, IP host and numeric port entries; ignored`);
 		}
+		if (o.sandbox === "on" || o.sandbox === "off") this.settings.sandbox = o.sandbox;
+		else if (o.sandbox !== undefined) this.warnings.push(`${file}: sandbox should be "on" or "off"; ignored`);
 		if (typeof o.model === "string") this.settings.model = o.model;
 		else if (o.model !== undefined) this.warnings.push(`${file}: "model" should be a string; ignored`);
 		if (o.thresholds && typeof o.thresholds === "object") {

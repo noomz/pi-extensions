@@ -1,0 +1,150 @@
+/**
+ * Session state of the box (spec §5, §6, §14): the self-test result, box-what-follows, boxed runs by toolCallId, commands
+ * that hit a wall, and the go-files that hold a boxed run until the earlier calls of its batch have finished.
+ */
+import fs from "node:fs";
+import path from "node:path";
+import type { Checkpoint } from "../checkpoint/store.ts";
+import type { BoxPolicy, Wall, Wrapped } from "./types.ts";
+
+export interface BoxedRun {
+	/** The command the agent wrote. */
+	original: string;
+	/** What input.command was set to: the backend's wrapper, after the wait prelude when the run waits. */
+	wrapped: string;
+	/** The first writable root, for the wall record. */
+	root: string;
+	/** Checkpoints taken before the run; empty when no root changed since its last one. */
+	checkpoints: Checkpoint[];
+	policy: BoxPolicy;
+	wrappedRun: Wrapped;
+	/** Boxed only because an earlier boxed run may have changed the code it runs (box what follows). */
+	follows: boolean;
+	runId: string;
+	cwd: string;
+	/** Root to the checkpoint id holding its files as they were when the run was released: the overlay apply's baseline. */
+	baseline: Map<string, string>;
+	/** Set when the release failed: the wrapper printed this and stopped before the command ran. */
+	aborted?: string;
+}
+
+export interface WallRecord {
+	walls: Wall[];
+	checkpointId?: string;
+	root: string;
+}
+
+const DAY_MS = 86_400_000;
+/** How long a waiting wrapper polls for its go-file. */
+export const WAIT_S = 60;
+/** Printed by a wrapper that gave up waiting; tool_result turns it into a wall. */
+export const WAITED = "pi-guard sandbox: waited for earlier calls";
+
+const sq = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
+
+export class BoxState {
+	/** The self-test result for this session. */
+	ready: Promise<boolean> = Promise.resolve(false);
+	/** The config said sandbox "on" at session start. Fixed for the session, so a reload cannot drop the follow rules. */
+	configured = false;
+	/** /guard box on|off; on at session start when the config says sandbox "on". */
+	enabled = false;
+	/** A boxed run happened this session: later calls that may run the code it changed are boxed or carded. */
+	tainted = false;
+	boxed = new Map<string, BoxedRun>();
+	/** By original command text: these hit a wall, so the next identical call gets a card. */
+	needsOutside = new Map<string, WallRecord>();
+	/** Gated calls pi-guard let through whose result has not arrived. */
+	inflight = new Set<string>();
+	/** Why boxing is off this session, for the status line. */
+	note?: string;
+	private waiting = new Map<string, { before: Set<string>; release: () => Promise<void> }>();
+
+	reset(): void {
+		this.ready = Promise.resolve(false);
+		this.configured = false;
+		this.enabled = false;
+		this.tainted = false;
+		// Runs of the last session keep their files (a bwrap run dir may still be in use); the session-start sweep removes old ones.
+		this.boxed.clear();
+		this.needsOutside.clear();
+		this.inflight.clear();
+		this.waiting.clear();
+		this.note = undefined;
+	}
+
+	/** Runs release once every id in before has finished. */
+	waitFor(id: string, before: Set<string>, release: () => Promise<void>): void {
+		this.waiting.set(id, { before, release });
+	}
+
+	/** id finished (its result arrived, or pi ended it unrun): release the runs that waited only on it. */
+	async finished(id: string): Promise<void> {
+		this.inflight.delete(id);
+		const due: (() => Promise<void>)[] = [];
+		for (const [rid, w] of this.waiting) {
+			w.before.delete(id);
+			if (w.before.size === 0) {
+				this.waiting.delete(rid);
+				due.push(w.release);
+			}
+		}
+		await Promise.all(due.map((r) => r()));
+	}
+
+	/** A new turn: nothing of the last batch is still running. Waits left over belong to runs that never started. */
+	newTurn(): void {
+		this.inflight.clear();
+		this.waiting.clear();
+	}
+}
+
+export const goFile = (dir: string, runId: string) => path.join(dir, `${runId}.go`);
+
+/** Writes the go-file whole (rename), so the polling wrapper never reads half of it. "go" lets the run start; anything else aborts it with that text. */
+export function writeGo(file: string, text: string): void {
+	fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+	const tmp = `${file}.tmp`;
+	fs.writeFileSync(tmp, text, { mode: 0o600 });
+	fs.renameSync(tmp, file);
+}
+
+/**
+ * Bash that waits, outside the box and with no network, for the go-file: up to seconds, polling every 0.1 s. "go" falls
+ * through to the wrapper that follows; any other text is printed and the command stops; no file in time stops it too.
+ */
+export function waitPrelude(go: string, seconds = WAIT_S): string {
+	const g = sq(go);
+	const n = Math.max(1, Math.round(seconds * 10));
+	return `__pi_guard_i=0; while [ ! -e ${g} ]; do __pi_guard_i=$((__pi_guard_i+1)); if [ "$__pi_guard_i" -gt ${n} ]; then echo ${sq(WAITED)} >&2; exit 125; fi; sleep 0.1; done; if [ "$(cat ${g})" != go ]; then cat ${g} >&2; echo >&2; exit 125; fi\n`;
+}
+
+/** Removes box dir entries (profiles, go-files, run dirs) older than maxAgeMs: what aborted runs left behind. */
+export function sweepBox(dir: string, now = Date.now(), maxAgeMs = DAY_MS): void {
+	let names: string[] = [];
+	try {
+		names = fs.readdirSync(dir);
+	} catch {
+		return;
+	}
+	for (const name of names) {
+		const p = path.join(dir, name);
+		try {
+			if (now - fs.lstatSync(p).mtimeMs <= maxAgeMs) continue;
+			fs.rmSync(p, { recursive: true, force: true });
+		} catch {
+			// A run dir with read-only parts: make it writable, then try once more.
+			try {
+				makeWritable(p);
+				fs.rmSync(p, { recursive: true, force: true });
+			} catch {}
+		}
+	}
+}
+
+function makeWritable(p: string): void {
+	const s = fs.lstatSync(p);
+	if (!s.isDirectory()) return;
+	fs.chmodSync(p, 0o700);
+	for (const n of fs.readdirSync(p)) makeWritable(path.join(p, n));
+}

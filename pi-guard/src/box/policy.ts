@@ -55,6 +55,11 @@ export function forgetSecretScan(file: string): void {
 	if (SECRET_BASENAME.some((re) => re.test(path.basename(file)))) scans.clear();
 }
 
+/** Forget every scan: a new session may have new secret files. */
+export function resetSecretScans(): void {
+	scans.clear();
+}
+
 /** Code-bearing files and settings dirs under root, as paths. A settings dir is listed whole; .git only as a worktree's pointer file. */
 function codeBearingIn(root: string): string[] {
 	const found: string[] = [];

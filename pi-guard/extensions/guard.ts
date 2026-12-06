@@ -16,6 +16,13 @@ import { describe, matches, parseRule, type Rule } from "../src/rules.ts";
 import { LOG_TYPE, logEntries, logEntry, statsText, type UserChoice, userChoice } from "../src/log.ts";
 import { parseCommand, resolveIn, resolveToolPath } from "../src/parse.ts";
 import { originOwnerOf, untrustedSource } from "../src/provenance.ts";
+import { buildPolicy, forgetSecretScan, resetSecretScans } from "../src/box/policy.ts";
+import { type BoxDeps, finishBox, planBox, startBox } from "../src/box/run.ts";
+import { pickBackend } from "../src/box/select.ts";
+import { BoxState, sweepBox } from "../src/box/state.ts";
+import type { BoxBackend } from "../src/box/types.ts";
+import { CheckpointStore } from "../src/checkpoint/store.ts";
+import { prepare } from "../src/decide.ts";
 
 /** Session entries that change the monitor's state (clears, vouches); replayed on session_start. */
 const STATE_TYPE = "pi-guard-state";
@@ -78,6 +85,15 @@ function readText(p: string): string | undefined {
 	} catch {
 		return undefined;
 	}
+}
+
+/** What gate() learned about a call, for its log entry. */
+interface GateLog {
+	d?: Decision;
+	user?: UserChoice;
+	askMs?: number;
+	error?: string;
+	box?: { backend: string; checkpoints: string[]; follows: boolean };
 }
 
 /** The key guard's time source. Tests pass fake ones. */
@@ -172,6 +188,10 @@ export interface GuardOptions {
 	now?: () => number;
 	/** Timer for the key guard's settle time. Tests pass a fake one. */
 	defer?: Defer;
+	/** The OS sandbox backend. Default: Seatbelt on macOS, bubblewrap on Linux, when available. Tests pass a fake one. */
+	box?: BoxBackend;
+	/** The checkpoint store. Default: ~/.pi/agent/pi-guard/checkpoints under home. */
+	checkpoints?: CheckpointStore;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -196,6 +216,34 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	const redraw = new Map<string, () => void>();
 	/** Calls that were let through, so only their results count as read. */
 	const ran = new Set<string>();
+	/** The OS sandbox (spec §5, §14): session state, and where its per-run files and checkpoints live. */
+	const box = new BoxState();
+	const boxDir = path.join(home, ".pi", "agent", "pi-guard", "box");
+	const checkpointBase = path.join(home, ".pi", "agent", "pi-guard", "checkpoints");
+	const checkpoints = opts.checkpoints ?? new CheckpointStore(checkpointBase, { home });
+	const boxDeps: BoxDeps = { backend: undefined, store: checkpoints, lockBase: checkpointBase, boxDir, state: box };
+
+	/** Spec §8: prove the walls hold before the first boxed run. Runs in a temp probe dir; on failure boxing stays off this session. */
+	async function selfTest(ctx: ExtensionContext, backend: BoxBackend, e: Env): Promise<boolean> {
+		let probe: string | undefined;
+		let res: { ok: boolean; detail: string };
+		try {
+			probe = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-probe-")));
+			const policy = buildPolicy(e, { caches: false, processEnv: process.env });
+			res = await backend.selfTest({ ...policy, writable: [...policy.writable, probe] }, probe);
+		} catch (err) {
+			res = { ok: false, detail: String(err) };
+		} finally {
+			if (probe) fs.rmSync(probe, { recursive: true, force: true });
+		}
+		if (!res.ok) {
+			box.enabled = false;
+			box.note = "box off: self-test failed";
+			if (ctx.hasUI) ctx.ui.notify(`pi-guard: the sandbox self-test failed (${res.detail}). Calls that would run in the sandbox get a card this session.`, "warning");
+			refreshStatus(ctx);
+		}
+		return res.ok;
+	}
 
 	/** Feed one finished call to the monitor: its words, and its result when a third party wrote it. */
 	function observeResult(st: RuleStore, mon: TraceMonitor, e: Env, cwd: string, tool: string, input: Record<string, unknown>, text: string, userText?: () => string[]): void {
@@ -276,7 +324,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 
 	function refreshStatus(ctx: ExtensionContext): void {
 		if (!ctx.hasUI) return;
-		ctx.ui.setStatus("pi-guard", statusText(counters, Boolean(monitor?.taint), ctx.ui.theme, paused));
+		const s = statusText(counters, Boolean(monitor?.taint), ctx.ui.theme, paused);
+		ctx.ui.setStatus("pi-guard", box.note ? `${s}  ${ctx.ui.theme.fg("warning", box.note)}` : s);
 	}
 
 	function classifierFor(ctx: ExtensionContext, st: RuleStore): ClassifyFn | undefined {
@@ -319,15 +368,19 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		st: RuleStore,
 		mon: TraceMonitor,
 		e: Env,
+		/** Why no rule may be offered: the call is approved one at a time. */
+		noOffers?: string,
 	): Promise<{ allowed: boolean; tag?: string; user: UserChoice; askMs: number }> {
 		const rules = st.all().map((r) => r.rule);
 		const tainted = d.stage === "monitor";
 		const offerEnv = mon.fileTrustEnv(e);
 		const plan: OfferPlan = tainted
 			? { uncovered: [], options: [] }
-			: d.stage === "provenance"
-				? { uncovered: [], options: [], reason: "it uses text a third party wrote, so it is approved one call at a time" }
-				: planOffers(d.subjects, d.parsed, rules, offerEnv, ctx.isProjectTrusted());
+			: noOffers
+				? { uncovered: [], options: [], reason: noOffers }
+				: d.stage === "provenance"
+					? { uncovered: [], options: [], reason: "it uses text a third party wrote, so it is approved one call at a time" }
+					: planOffers(d.subjects, d.parsed, rules, offerEnv, ctx.isProjectTrusted());
 		const [subject] = d.subjects;
 		const file = subject && subject.tool !== "bash" && !tainted && !d.provenance && d.envelopeReason !== "a saved ask rule matches" ? subject.path : undefined;
 		const parent = mon.mayUseFolderTrust && file && !inProject(file, e) ? trustedDir(path.dirname(file), e) : undefined;
@@ -407,17 +460,61 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		store = undefined;
 		paused = false;
 		counters.auto = counters.asking = counters.blocked = 0;
+		box.reset();
+		sweepBox(boxDir);
+		resetSecretScans();
 		const { store: st, monitor: mon, env: e } = setup(ctx);
 		replayBranch(ctx, st, mon, e);
+		// Box what follows lasts for the session: a resumed or forked branch that holds a boxed run stays tainted.
+		box.tainted = logEntries(ctx.sessionManager.getBranch()).some((x) => x.stage === "box");
+		boxDeps.backend = undefined;
+		if (st.settings.sandbox === "on") {
+			box.configured = true;
+			const backend = opts.box ?? pickBackend(process.platform, home);
+			boxDeps.backend = backend;
+			if (!backend) box.note = "box off: no sandbox on this system";
+			else {
+				box.enabled = true;
+				box.ready = selfTest(ctx, backend, e);
+			}
+		}
 		refreshStatus(ctx);
 	});
 
+	pi.on("turn_start", async () => {
+		box.newTurn();
+	});
+
+	/** Every call pi ends emits this, also one another extension blocked: it leaves the in-flight set. */
+	pi.on("tool_execution_end", async (event) => {
+		const run = box.boxed.get(event.toolCallId);
+		if (run) {
+			// Ended without a tool_result (aborted before it ran).
+			run.wrappedRun.cleanup();
+			box.boxed.delete(event.toolCallId);
+		}
+		await box.finished(event.toolCallId);
+	});
+
 	pi.on("tool_result", async (event, ctx) => {
-		if (!ran.delete(event.toolCallId)) return undefined;
+		const input = event.input as Record<string, unknown>;
+		const run = box.boxed.get(event.toolCallId);
+		let out: { content: never } | undefined;
+		if (run) {
+			// Restores input.command to the original before the monitor reads it below.
+			const res = await finishBox(boxDeps, event.toolCallId, run, { input, content: event.content }, (m) => ctx.hasUI && ctx.ui.notify(m, "warning"));
+			pi.appendEntry(LOG_TYPE, res.entry);
+			if (res.content) out = { content: res.content as never };
+		} else if ((event.toolName === "edit" || event.toolName === "write") && typeof input.path === "string") {
+			const p = resolveToolPath(input.path, ctx.cwd, home);
+			if (p) forgetSecretScan(p);
+		}
+		await box.finished(event.toolCallId);
+		if (!ran.delete(event.toolCallId)) return out;
 		const { store: st, monitor: mon, env: e } = setup(ctx);
-		if (GATED_TOOLS.has(event.toolName)) mon.noteWrote(event.toolCallId, observationOf(event.toolName, event.input, ctx.cwd, e));
-		observeResult(st, mon, e, ctx.cwd, event.toolName, event.input, textOf(event.content), () => recentUserMessages(ctx, 50));
-		return undefined;
+		if (GATED_TOOLS.has(event.toolName)) mon.noteWrote(event.toolCallId, observationOf(event.toolName, input, ctx.cwd, e));
+		observeResult(st, mon, e, ctx.cwd, event.toolName, input, textOf(event.content), () => recentUserMessages(ctx, 50));
+		return out;
 	});
 
 	pi.on("tool_call", async (event, ctx) => {
@@ -436,14 +533,17 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		}
 		const started = performance.now();
 		const label = event.toolName === "bash" ? String(input.command ?? "") : `${event.toolName} ${String(input.path ?? "")}`;
-		const log: { d?: Decision; user?: UserChoice; askMs?: number; error?: string } = {};
+		const log: GateLog = {};
+		/** What the agent wrote: a boxed call's input.command becomes the wrapper, but the monitor sees the original. */
+		const original = { ...input };
 		let result: { block: true; reason: string } | undefined;
 		try {
 			result = await gate(event.toolName, event.toolCallId, input, label, log, ctx, st, mon, e);
 			if (!result) {
 				ran.add(event.toolCallId);
-				mon.noteAllowed(event.toolCallId, observationOf(event.toolName, input, ctx.cwd, e), log.d?.stage === "builtin" || log.d?.stage === "folder-trust");
-				mon.noteKnown(JSON.stringify(input));
+				box.inflight.add(event.toolCallId);
+				mon.noteAllowed(event.toolCallId, observationOf(event.toolName, original, ctx.cwd, e), log.d?.stage === "builtin" || log.d?.stage === "folder-trust");
+				mon.noteKnown(JSON.stringify(original));
 			}
 			return result;
 		} catch (err) {
@@ -451,16 +551,53 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			throw err;
 		} finally {
 			const outcome = result || log.error ? "block" : "allow";
-			pi.appendEntry(LOG_TYPE, logEntry({ tool: event.toolName, label, d: log.d, outcome, user: log.user, askMs: log.askMs, error: log.error, taint: mon.taint, ms: performance.now() - started }));
+			pi.appendEntry(
+				LOG_TYPE,
+				logEntry({
+					tool: event.toolName,
+					toolCallId: event.toolCallId,
+					label,
+					d: log.d,
+					...(log.box ? { stage: "box" as const, box: log.box } : {}),
+					outcome,
+					user: log.user,
+					askMs: log.askMs,
+					error: log.error,
+					taint: mon.taint,
+					ms: performance.now() - started,
+				}),
+			);
 		}
 	});
+
+	/**
+	 * Spec §5, §14: run a boxable ask, or an allowed call after a boxed run, in the box. Returns "boxed" when input.command
+	 * now holds the wrapper, the reason for a card when the call may not run unboxed, or undefined to go on as before.
+	 * Paused, or with sandbox unset, it does nothing.
+	 */
+	async function boxGate(tool: string, toolCallId: string, input: Record<string, unknown>, d: Decision, log: GateLog, ctx: ExtensionContext, e: Env): Promise<"boxed" | string | undefined> {
+		if (tool !== "bash" || paused || !box.configured || typeof input.command !== "string") return undefined;
+		const plan = planBox(d, prepare({ tool, input }, { env: e, cwd: ctx.cwd }), box, e, ctx.cwd);
+		if (!plan) return undefined;
+		if (plan.kind === "card") return `after a sandboxed run this call gets a card: ${plan.why}`;
+		const r = await startBox(boxDeps, { d, command: input.command, cwd: ctx.cwd, env: e, toolCallId, follows: plan.follows });
+		if (!r.ok) return plan.follows ? `after a sandboxed run this call must run in the sandbox, and it can't: ${r.why}` : `not sandboxed: ${r.why}`;
+		input.command = r.run.wrapped;
+		box.boxed.set(toolCallId, r.run);
+		box.tainted = true;
+		log.box = { backend: boxDeps.backend?.name ?? "none", checkpoints: r.run.checkpoints.map((c) => c.id), follows: plan.follows };
+		counters.auto++;
+		tags.set(toolCallId, plan.follows ? "boxed (follows)" : "boxed");
+		redraw.get(toolCallId)?.();
+		return "boxed";
+	}
 
 	async function gate(
 		tool: string,
 		toolCallId: string,
 		input: Record<string, unknown>,
 		label: string,
-		log: { d?: Decision; user?: UserChoice; askMs?: number },
+		log: GateLog,
 		ctx: ExtensionContext,
 		st: RuleStore,
 		mon: TraceMonitor,
@@ -497,9 +634,17 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		};
 		let tag = allowTag(d, st.all());
 		if (d.stage === "hard-deny") return block(`■ blocked by pi-guard (hard rule): ${d.reason}. Hard rules never prompt; do this another way.`);
-		if (d.decision === "ask" || (d.stage === "monitor" && ctx.hasUI)) {
-			if (!ctx.hasUI) return block(`pi-guard: needs approval and no UI is available (${d.reason})`);
-			const res = await ask(ctx, tool, label, d, st, mon, e);
+		const boxed = await boxGate(tool, toolCallId, input, d, log, ctx, e);
+		if (boxed === "boxed") {
+			if (d.parsed) mon.observe({ tool: "bash", parsed: d.parsed });
+			refreshStatus(ctx);
+			return undefined;
+		}
+		// A box that could not run: an ask keeps its card; an allowed call that had to be boxed gets one (fail closed).
+		const shown: Decision = !boxed ? d : d.decision === "allow" ? { ...d, decision: "ask", reason: `${boxed}. ${d.reason}` } : { ...d, reason: `${d.reason} (${boxed})` };
+		if (shown.decision === "ask" || (d.stage === "monitor" && ctx.hasUI)) {
+			if (!ctx.hasUI) return block(`pi-guard: needs approval and no UI is available (${shown.reason})`);
+			const res = await ask(ctx, tool, label, shown, st, mon, e, boxed && d.decision === "allow" ? "an earlier sandboxed run may have changed the code it runs, so it is approved one call at a time" : undefined);
 			log.user = res.user;
 			log.askMs = res.askMs;
 			if (!res.allowed) return block("pi-guard: blocked by user");
@@ -622,8 +767,29 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		return `Nothing matched. Current folder grants: ${paths.length ? paths.join("\n") : "none"}`;
 	}
 
+	async function boxCommand(ctx: ExtensionContext, st: RuleStore, arg: string | undefined): Promise<void> {
+		if (arg === "off") {
+			box.enabled = false;
+			box.note = "box off";
+			ctx.ui.notify("pi-guard: sandbox off for this session. Calls it would have run boxed get a card.", "info");
+		} else if (arg === "on") {
+			if (!box.configured) ctx.ui.notify(`pi-guard: the sandbox is not set up. Add "sandbox": "on" to ${CONFIG_FILE} and start a new session.`, "warning");
+			else if (!boxDeps.backend || !(await box.ready)) ctx.ui.notify("pi-guard: the sandbox is not available this session (no backend, or its self-test failed).", "warning");
+			else {
+				box.enabled = true;
+				box.note = undefined;
+				ctx.ui.notify("pi-guard: sandbox on.", "info");
+			}
+		} else {
+			const state = !box.configured ? "not set up" : box.enabled ? `on (${boxDeps.backend?.name})` : (box.note ?? "off");
+			const walls = [...box.needsOutside.keys()].map((c) => `  needs outside: ${c.split("\n")[0]}`);
+			ctx.ui.notify([`pi-guard sandbox: ${state}${box.tainted ? "; a boxed run happened, so calls that may run changed code are boxed or asked" : ""}`, ...walls].join("\n"), "info");
+		}
+		refreshStatus(ctx);
+	}
+
 	const command = {
-		description: "pi-guard rules: open the manager, or `trust <path>` / `untrust <path>` / `reload` / `list` / `stats` / `rollback [diff] [n] [file]`, or `off` / `on` to pause it for this session",
+		description: "pi-guard rules: open the manager, or `trust <path>` / `untrust <path>` / `reload` / `list` / `stats` / `rollback [diff] [n] [file]` / `box [on|off]`, or `off` / `on` to pause it for this session",
 		handler: async (args: string, ctx: ExtensionContext) => {
 			const { store: st, monitor: mon, env: e } = setup(ctx);
 			const folderCommand = /^(trust|untrust)(?:\s+(.+))?$/u.exec(args.trim());
@@ -644,13 +810,14 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				}
 				return;
 			}
+			const boxArg = /^box(?:\s+(on|off))?$/u.exec(args.trim());
+			if (boxArg) return boxCommand(ctx, st, boxArg[1]);
 			const rollback = /^rollback(?:\s+(.*))?$/u.exec(args.trim());
 			if (rollback) {
 				try {
-					const { CheckpointStore } = await import("../src/checkpoint/store.ts");
 					const { runRollback } = await import("../src/checkpoint/command.ts");
 					const roots = [...new Set([ctx.cwd, ...(e.worktrees ?? [])].flatMap((r) => physical(r) ?? []))];
-					await runRollback(new CheckpointStore(path.join(home, ".pi", "agent", "pi-guard", "checkpoints"), { home }), roots, rollback[1] ?? "", {
+					await runRollback(checkpoints, roots, rollback[1] ?? "", {
 						hasUI: ctx.hasUI,
 						notify: (m, level) => ctx.ui.notify(m, level),
 						confirm: (title, message) => ctx.ui.confirm(title, message),

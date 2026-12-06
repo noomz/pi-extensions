@@ -260,6 +260,22 @@ export class CheckpointStore {
 		return res.code === 0 ? res.out.trim() : undefined;
 	}
 
+	/**
+	 * Every file the checkpoint holds, root-relative ("/"-separated) to its blob sha1, symlinks included (their blob is
+	 * the target text). One git call, so an overlay apply can check any path it touches against the run's baseline.
+	 */
+	async filesAt(root: string, id: string): Promise<Map<string, string>> {
+		const r = canonical(root);
+		await this.requireKept(r, id);
+		const res = await this.git(r, hashRoot(r), ["ls-tree", "-r", "-z", "--full-tree", id]);
+		const out = new Map<string, string>();
+		for (const rec of res.out.split("\0")) {
+			const m = /^(\d+) blob ([0-9a-f]{40})\t(.+)$/su.exec(rec);
+			if (m) out.set(m[3], m[2]);
+		}
+		return out;
+	}
+
 	/** Enforce the store size cap and delete dropped objects. Runs off the hot path; never throws. */
 	async prune(): Promise<void> {
 		try {

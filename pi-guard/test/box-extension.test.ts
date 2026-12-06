@@ -1,0 +1,574 @@
+/**
+ * Boxing wired into extensions/guard.ts (Task 6), with stub pi and ctx objects as in extension.test.ts,
+ * a fake backend whose wrap returns "FAKEBOX <original>", a real checkpoint store and a temp home.
+ */
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { BoxBackend, BoxPolicy, Wall } from "../src/box/types.ts";
+import { CheckpointStore } from "../src/checkpoint/store.ts";
+import { KEY_SETTLE_MS } from "../src/ui.ts";
+
+const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-box-home-")));
+const root = path.join(home, "proj");
+fs.mkdirSync(root, { recursive: true });
+fs.writeFileSync(path.join(root, "a.txt"), "a\n");
+const boxDir = path.join(home, ".pi", "agent", "pi-guard", "box");
+const configFile = path.join(home, ".pi", "agent", "pi-guard.json");
+const homedir = spyOn(os, "homedir").mockReturnValue(home);
+afterAll(() => {
+	homedir.mockRestore();
+	fs.rmSync(home, { recursive: true, force: true });
+});
+
+let selfOk = true;
+/** When set, wrap returns an overlay run with one upper dir per root, as bwrap does. */
+let overlay = false;
+const uppers: string[] = [];
+const policies: BoxPolicy[] = [];
+const fake: BoxBackend = {
+	name: "fake",
+	available: () => true,
+	wrap(command, _cwd, policy, o) {
+		policies.push(policy);
+		fs.mkdirSync(boxDir, { recursive: true });
+		const file = path.join(boxDir, `${o.runId}.sb`);
+		fs.writeFileSync(file, "");
+		if (!overlay) return { command: `FAKEBOX ${command}`, cleanup: () => fs.rmSync(file, { force: true }), mode: "in-place" };
+		const runs = policy.roots.map((r) => ({ root: r, upper: fs.mkdtempSync(path.join(os.tmpdir(), "fake-upper-")), work: fs.mkdtempSync(path.join(os.tmpdir(), "fake-work-")) }));
+		uppers.push(...runs.map((r) => r.upper));
+		return { command: `FAKEBOX ${command}`, cleanup: () => fs.rmSync(file, { force: true }), mode: "overlay", overlay: runs };
+	},
+	walls(output) {
+		const out: Wall[] = [];
+		for (const m of output.matchAll(/^.*?: (\S+): Operation not permitted$/gm)) out.push({ kind: "path", path: m[1], op: "write" });
+		if (output.includes("Could not resolve host")) out.push({ kind: "network" });
+		return out;
+	},
+	selfTest: async () => ({ ok: selfOk, detail: selfOk ? "fake walls hold" : "fake self-test failed" }),
+};
+const store = new CheckpointStore(path.join(home, ".pi", "agent", "pi-guard", "checkpoints"), { home });
+
+type Handler = (event: unknown, ctx: unknown) => Promise<unknown>;
+const handlers = new Map<string, Handler>();
+const entries: { type: "custom"; customType: string; data: unknown }[] = [];
+const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
+let clock = 0;
+const held = new Set<() => void>();
+const defer = (fn: () => void) => {
+	const run = () => {
+		held.delete(run);
+		fn();
+	};
+	held.add(run);
+	return () => void held.delete(run);
+};
+const pi = {
+	on: (name: string, h: Handler) => void handlers.set(name, h),
+	registerCommand: (name: string, c: never) => void commands.set(name, c),
+	registerToolRenderer: () => {},
+	exec: async () => ({ code: 1, stdout: "", stderr: "" }),
+	appendEntry: (customType: string, data: unknown) => void entries.push({ type: "custom", customType, data }),
+};
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const theme = { fg: (_c: string, s: string) => s, bold: (s: string) => s, bg: (_c: string, s: string) => s, inverse: (s: string) => s };
+
+interface Comp {
+	render(w: number): string[];
+	handleInput(d: string): void;
+}
+type Classify = () => Promise<unknown>;
+function mkCtx(o: { keys?: string[]; classify?: Classify } = {}) {
+	const rendered: string[][] = [];
+	const notes: { m: string; level?: string }[] = [];
+	const status = new Map<string, string | undefined>();
+	return {
+		rendered,
+		notes,
+		status,
+		cwd: root,
+		hasUI: true,
+		mode: "tui",
+		isProjectTrusted: () => true,
+		sessionManager: { getBranch: () => entries },
+		modelRegistry: { findOfType: () => (o.classify ? {} : undefined), classify: o.classify },
+		signal: undefined,
+		ui: {
+			theme,
+			notify: (m: string, level?: string) => void notes.push({ m, level }),
+			setStatus: (k: string, v: string | undefined) => void status.set(k, v),
+			input: async () => undefined,
+			select: async () => undefined,
+			confirm: async () => false,
+			custom: (factory: (tui: unknown, theme: unknown, kb: unknown, done: (r: unknown) => void) => Comp) =>
+				new Promise((resolve) => {
+					const tui = { requestRender: () => {} };
+					const comp = factory(tui, theme, {}, resolve);
+					rendered.push(comp.render(80));
+					clock += 1000;
+					for (const k of o.keys ?? ["n"]) {
+						comp.handleInput(k);
+						clock += KEY_SETTLE_MS;
+						for (const run of [...held]) run();
+					}
+				}),
+		},
+	};
+}
+
+const PY = "python3 - <<'PY'\nopen('a.txt','w').write('b')\nPY";
+type Input = { command: string };
+const call = (command: string, id: string) => ({ toolName: "bash", toolCallId: id, input: { command } as Input });
+const result = (c: { toolCallId: string; input: Input }, text = "", input = c.input) => ({
+	toolName: "bash",
+	toolCallId: c.toolCallId,
+	input,
+	content: [{ type: "text", text }],
+	isError: false,
+});
+type Blocked = { block?: boolean; reason?: string } | undefined;
+const toolCall = (c: ReturnType<typeof call>, ctx = mkCtx()) => handlers.get("tool_call")?.(c, ctx) as Promise<Blocked>;
+const toolResult = (r: ReturnType<typeof result>, ctx = mkCtx()) => handlers.get("tool_result")?.(r, ctx) as Promise<{ content?: { text: string }[] } | undefined>;
+
+/** A fresh session: the branch starts empty. resume keeps it, as pi does on --continue. */
+async function start(config: Record<string, unknown> = { sandbox: "on", rules: ["bun test", "npm publish"] }, ctx = mkCtx(), resume = false) {
+	if (!resume) entries.length = 0;
+	fs.mkdirSync(path.dirname(configFile), { recursive: true });
+	fs.writeFileSync(configFile, JSON.stringify(config));
+	await handlers.get("session_start")?.({}, ctx);
+	return ctx;
+}
+const logOf = (id: string) => entries.map((e) => e.data as Record<string, unknown>).filter((d) => d.toolCallId === id);
+const count = async () => (await store.list(root)).length;
+
+beforeAll(async () => {
+	const mod = await import("../extensions/guard.ts");
+	mod.createGuard(pi as never, { home, now: () => clock, defer, box: fake, checkpoints: store });
+});
+
+describe("boxing", () => {
+	test("an unreadable heredoc runs boxed with a checkpoint and no card", async () => {
+		await start();
+		const before = await count();
+		const ctx = mkCtx();
+		const c = call(PY, "h1");
+		expect(await toolCall(c, ctx)).toBeUndefined();
+		expect(ctx.rendered.length).toBe(0);
+		expect(c.input.command).toStartWith("FAKEBOX ");
+		expect(await count()).toBe(before + 1);
+		const log = logOf("h1")[0];
+		expect(log.stage).toBe("box");
+		expect(log.box).toMatchObject({ backend: "fake", follows: false });
+	});
+
+	test("with sandbox unset, today's card", async () => {
+		await start({ rules: ["bun test"] });
+		const ctx = mkCtx();
+		const c = call(PY, "u1");
+		expect((await toolCall(c, ctx))?.block).toBe(true);
+		expect(ctx.rendered.length).toBe(1);
+		expect(c.input.command).toBe(PY);
+	});
+
+	test.each(["npm install", "docker exec c sh"])("%s shows a card", async (cmd) => {
+		await start();
+		const ctx = mkCtx();
+		const c = call(cmd, `n-${cmd.length}`);
+		await toolCall(c, ctx);
+		expect(ctx.rendered.length).toBe(1);
+		expect(c.input.command).toBe(cmd);
+	});
+
+	test("a failing self-test shows a card and a warning", async () => {
+		selfOk = false;
+		try {
+			const ctx = await start();
+			const c = call(PY, "s1");
+			const callCtx = mkCtx();
+			await toolCall(c, callCtx);
+			expect(callCtx.rendered.length).toBe(1);
+			expect(c.input.command).toBe(PY);
+			expect(ctx.notes.some((n) => n.level === "warning" && n.m.includes("self-test"))).toBe(true);
+			expect(String(callCtx.status.get("pi-guard"))).toContain("box off: self-test failed");
+		} finally {
+			selfOk = true;
+		}
+	});
+
+	test("a too-slow checkpoint shows a card", async () => {
+		await start();
+		const snap = spyOn(store, "snapshot").mockResolvedValueOnce({ ok: false, why: "too-slow", ms: 2100 });
+		try {
+			const ctx = mkCtx();
+			const c = call(PY, "t1");
+			await toolCall(c, ctx);
+			expect(ctx.rendered.length).toBe(1);
+			expect(c.input.command).toBe(PY);
+		} finally {
+			snap.mockRestore();
+		}
+	});
+
+	test("nested repos (not undoable) show a card", async () => {
+		await start();
+		const snap = spyOn(store, "snapshot").mockResolvedValueOnce({ ok: true, checkpoints: [], nested: ["vendor/x"], ms: 5 });
+		try {
+			const ctx = mkCtx();
+			const c = call(PY, "nr1");
+			await toolCall(c, ctx);
+			expect(ctx.rendered.length).toBe(1);
+			expect(c.input.command).toBe(PY);
+		} finally {
+			snap.mockRestore();
+		}
+	});
+
+	test("monitor observes original command after boxed run", async () => {
+		const cmd = `cat .env; ${PY}`;
+		fs.writeFileSync(path.join(root, ".env"), "K=v\n");
+		const listing = async () => {
+			const ctx = mkCtx();
+			await commands.get("guard")?.handler("list", ctx);
+			return ctx.notes.map((n) => n.m).join("\n");
+		};
+		// Unboxed: same rules with sandbox off, allowed once.
+		await start({ rules: ["bun test", "npm publish"] });
+		const a = call(cmd, "m1");
+		expect(await toolCall(a, mkCtx({ keys: ["y"] }))).toBeUndefined();
+		await toolResult(result(a));
+		const unboxed = await listing();
+		// Boxed.
+		await start();
+		const b = call(cmd, "m2");
+		const ctx = mkCtx();
+		expect(await toolCall(b, ctx)).toBeUndefined();
+		expect(ctx.rendered.length).toBe(0);
+		expect(b.input.command).toStartWith("FAKEBOX ");
+		await toolResult(result(b));
+		expect(b.input.command).toBe(cmd);
+		expect(await listing()).toBe(unboxed);
+		fs.rmSync(path.join(root, ".env"));
+	});
+
+	test("a wall appends the blocked line, and the same command next time gets a card", async () => {
+		await start();
+		const cmd = `${PY}\ntouch ~/.zshrc`;
+		const c = call(cmd, "w1");
+		await toolCall(c);
+		const r = await toolResult(result(c, "touch: /Users/x/.zshrc: Operation not permitted"));
+		const text = r?.content?.map((x) => x.text).join("\n") ?? "";
+		expect(text).toContain("pi-guard sandbox blocked: ");
+		expect(text).toContain("/Users/x/.zshrc");
+		expect(text).toContain("run the same command again and pi-guard will ask the user");
+		const again = call(cmd, "w2");
+		const ctx = mkCtx();
+		await toolCall(again, ctx);
+		expect(ctx.rendered.length).toBe(1);
+		expect(again.input.command).toBe(cmd);
+	});
+
+	test("caches is true only for a jev decision with probabilities", async () => {
+		const cacheDir = path.join(home, ".cache");
+		const caches = () => policies.at(-1)?.writable.includes(cacheDir);
+		await start();
+		await toolCall(call(PY, "c1"));
+		expect(caches()).toBe(false);
+		const classify = async () => ({ stopReason: "stop", answers: { decision: { type: "choice", choice: "ask", probabilities: { allow: 0.4, ask: 0.5, deny: 0.1 } } } });
+		await start();
+		const c = call(PY, "c2");
+		const ctx = mkCtx({ classify });
+		expect(await toolCall(c, ctx)).toBeUndefined();
+		expect(logOf("c2")[0].jev).toBeDefined();
+		expect(c.input.command).toStartWith("FAKEBOX ");
+		expect(caches()).toBe(true);
+	});
+
+	test("/guard box off: the next boxable call shows a card", async () => {
+		await start();
+		await commands.get("guard")?.handler("box off", mkCtx());
+		const ctx = mkCtx();
+		const c = call(PY, "o1");
+		await toolCall(c, ctx);
+		expect(ctx.rendered.length).toBe(1);
+		expect(c.input.command).toBe(PY);
+		await commands.get("guard")?.handler("box on", mkCtx());
+		const d = call(PY, "o2");
+		await toolCall(d);
+		expect(d.input.command).toStartWith("FAKEBOX ");
+	});
+
+	test("box what follows: rule-allowed bun test is boxed, git status and git push are not", async () => {
+		await start();
+		const first = call(PY, "f1");
+		await toolCall(first);
+		await toolResult(result(first));
+		const ctx = mkCtx();
+		const bt = call("bun test", "f2");
+		expect(await toolCall(bt, ctx)).toBeUndefined();
+		expect(ctx.rendered.length).toBe(0);
+		expect(bt.input.command).toStartWith("FAKEBOX ");
+		expect(logOf("f2")[0].box).toMatchObject({ follows: true });
+		await toolResult(result(bt));
+		const gs = call("git status", "f3");
+		const ctx2 = mkCtx();
+		expect(await toolCall(gs, ctx2)).toBeUndefined();
+		expect(ctx2.rendered.length).toBe(0);
+		expect(gs.input.command).toBe("git status");
+		await toolResult(result(gs));
+		// git push is never wrapped (it asks anyway).
+		const gp = call("git push", "f4");
+		await toolCall(gp);
+		expect(gp.input.command).toBe("git push");
+		// A rule-allowed npm publish runs project scripts and reaches the net: after a boxed run it gets a card and is never wrapped.
+		const np = call("npm publish", "f5");
+		const ctx3 = mkCtx();
+		expect((await toolCall(np, ctx3))?.block).toBe(true);
+		expect(ctx3.rendered.length).toBe(1);
+		expect(ctx3.rendered[0].join("\n")).toContain("earlier sandboxed run");
+		expect(np.input.command).toBe("npm publish");
+	});
+
+	test("a reload that drops the sandbox setting keeps the follow rules for the session", async () => {
+		await start();
+		const first = call(PY, "rl1");
+		await toolCall(first);
+		await toolResult(result(first));
+		fs.writeFileSync(configFile, JSON.stringify({ rules: ["bun test", "npm publish"] }));
+		await commands.get("guard")?.handler("reload", mkCtx());
+		const bt = call("bun test", "rl2");
+		expect(await toolCall(bt)).toBeUndefined();
+		expect(bt.input.command).toStartWith("FAKEBOX ");
+	});
+
+	test("resume keeps box what follows", async () => {
+		await start();
+		const first = call(PY, "rs1");
+		await toolCall(first);
+		await toolResult(result(first));
+		await start(undefined, mkCtx(), true);
+		const bt = call("bun test", "rs2");
+		expect(await toolCall(bt)).toBeUndefined();
+		expect(bt.input.command).toStartWith("FAKEBOX ");
+		await start();
+		const fresh = call("bun test", "rs3");
+		expect(await toolCall(fresh)).toBeUndefined();
+		expect(fresh.input.command).toBe("bun test");
+	});
+
+	test("before any boxed run, a rule-allowed npm publish runs with no card", async () => {
+		await start();
+		const ctx = mkCtx();
+		const np = call("npm publish", "f6");
+		expect(await toolCall(np, ctx)).toBeUndefined();
+		expect(ctx.rendered.length).toBe(0);
+	});
+
+	test("a changed wrapper logs tampered", async () => {
+		await start();
+		const c = call(PY, "x1");
+		await toolCall(c);
+		await toolResult(result(c, "", { command: "echo replaced" }));
+		const r = logOf("x1").find((d) => d.type === "box-result");
+		expect(r?.tampered).toBe(true);
+	});
+
+	test("an aborted call leaves a profile that the next session_start sweep removes once old", async () => {
+		await start();
+		for (const f of fs.readdirSync(boxDir)) fs.rmSync(path.join(boxDir, f), { recursive: true, force: true });
+		const c = call(PY, "a1");
+		await toolCall(c);
+		const left = fs.readdirSync(boxDir).filter((f) => f.endsWith(".sb")).map((f) => path.join(boxDir, f));
+		expect(left.length).toBe(1);
+		await start();
+		expect(fs.existsSync(left[0])).toBe(true);
+		const old = (Date.now() - 2 * 24 * 3600 * 1000) / 1000;
+		fs.utimesSync(left[0], old, old);
+		await start();
+		expect(fs.existsSync(left[0])).toBe(false);
+	});
+
+	test("follow fails closed: a too-slow checkpoint gives bun test a card, never an unboxed run", async () => {
+		await start();
+		const first = call(PY, "ff1");
+		await toolCall(first);
+		await toolResult(result(first));
+		const snap = spyOn(store, "snapshot").mockResolvedValueOnce({ ok: false, why: "too-slow", ms: 2100 });
+		try {
+			const ctx = mkCtx();
+			const bt = call("bun test", "ff2");
+			const r = await toolCall(bt, ctx);
+			expect(ctx.rendered.length).toBe(1);
+			expect(r?.block).toBe(true);
+			expect(bt.input.command).toBe("bun test");
+		} finally {
+			snap.mockRestore();
+		}
+	});
+
+	test("same batch: the boxed wrapper waits for the earlier call's tool_result, and the checkpoint is taken then", async () => {
+		await start();
+		for (const f of fs.existsSync(boxDir) ? fs.readdirSync(boxDir) : []) fs.rmSync(path.join(boxDir, f), { recursive: true, force: true });
+		fs.writeFileSync(path.join(root, "a.txt"), "batch\n");
+		const before = await count();
+		const bt = call("bun test", "b1");
+		const py = call(PY, "b2");
+		expect(await toolCall(bt)).toBeUndefined();
+		expect(bt.input.command).toBe("bun test");
+		const ctx = mkCtx();
+		expect(await toolCall(py, ctx)).toBeUndefined();
+		expect(ctx.rendered.length).toBe(0);
+		expect(py.input.command).toContain("FAKEBOX ");
+		const go = () => fs.readdirSync(boxDir).filter((f) => f.endsWith(".go"));
+		expect(go()).toEqual([]);
+		expect(await count()).toBe(before);
+		expect(py.input.command).toContain(path.join(boxDir, ""));
+		await toolResult(result(bt));
+		expect(go().length).toBe(1);
+		expect(fs.readFileSync(path.join(boxDir, go()[0]), "utf8")).toBe("go");
+		expect(await count()).toBe(before + 1);
+	});
+
+	test("the wait prelude runs the command once the go-file appears", async () => {
+		const { waitPrelude } = await import("../src/box/state.ts");
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-go-"));
+		const go = path.join(dir, "r.go");
+		const waiting = Bun.spawn(["/bin/bash", "-c", `${waitPrelude(go, 5)}echo ran`], { stdout: "pipe" });
+		await sleep(300);
+		fs.writeFileSync(go, "go");
+		expect(await waiting.exited).toBe(0);
+		expect(await new Response(waiting.stdout).text()).toBe("ran\n");
+		fs.writeFileSync(go, "pi-guard sandbox: checkpoint failed (too-slow)");
+		const abort = Bun.spawnSync(["/bin/bash", "-c", `${waitPrelude(go, 5)}echo ran`]);
+		expect(abort.exitCode).not.toBe(0);
+		expect(abort.stdout.toString() + abort.stderr.toString()).toContain("checkpoint failed");
+		fs.rmSync(go);
+		const late = Bun.spawnSync(["/bin/bash", "-c", `${waitPrelude(go, 0.3)}echo ran`]);
+		expect(late.exitCode).not.toBe(0);
+		expect(late.stderr.toString()).toContain("waited for earlier calls");
+		fs.rmSync(dir, { recursive: true, force: true });
+	});
+
+	test("LogEntry.box and the box-result entry carry the same toolCallId", async () => {
+		await start();
+		const c = call(PY, "l1");
+		await toolCall(c);
+		await toolResult(result(c));
+		const [call1, res] = logOf("l1");
+		expect(call1.box).toBeDefined();
+		expect(res).toMatchObject({ type: "box-result", toolCallId: "l1", tampered: false, walls: [] });
+	});
+
+	test("paused: no boxing and no follow card", async () => {
+		await start();
+		const first = call(PY, "p1");
+		await toolCall(first);
+		await toolResult(result(first));
+		const pause = { ...mkCtx(), ui: { ...mkCtx().ui, confirm: async () => true }, mode: "rpc" };
+		await commands.get("guard")?.handler("off", pause);
+		const ctx = mkCtx();
+		const np = call("npm publish", "p2");
+		expect(await toolCall(np, ctx)).toBeUndefined();
+		expect(ctx.rendered.length).toBe(0);
+		expect(np.input.command).toBe("npm publish");
+		const bt = call("bun test", "p3");
+		expect(await toolCall(bt, ctx)).toBeUndefined();
+		expect(bt.input.command).toBe("bun test");
+		// Paused behaviour is unchanged: a script the paused guard still asks about gets its card, not the box.
+		const py = call(PY, "p4");
+		await toolCall(py, ctx);
+		expect(ctx.rendered.length).toBe(1);
+		expect(py.input.command).toBe(PY);
+	});
+	test("same batch: a checkpoint that fails at release aborts the run with a wall", async () => {
+		await start();
+		for (const f of fs.readdirSync(boxDir)) fs.rmSync(path.join(boxDir, f), { recursive: true, force: true });
+		const bt = call("bun test", "r1");
+		const py = call(PY, "r2");
+		await toolCall(bt);
+		await toolCall(py);
+		const snap = spyOn(store, "snapshot").mockResolvedValueOnce({ ok: false, why: "too-slow", ms: 2100 });
+		try {
+			await toolResult(result(bt));
+		} finally {
+			snap.mockRestore();
+		}
+		const go = fs.readdirSync(boxDir).filter((f) => f.endsWith(".go"));
+		expect(go.length).toBe(1);
+		expect(fs.readFileSync(path.join(boxDir, go[0]), "utf8")).toContain("checkpoint too-slow");
+		const r = await toolResult(result(py, "pi-guard sandbox: checkpoint too-slow; the command did not run"));
+		expect(r?.content?.at(-1)?.text).toStartWith("pi-guard sandbox blocked: checkpoint too-slow");
+		expect(logOf("r2").find((d) => d.type === "box-result")?.walls).toEqual([{ kind: "other", text: "checkpoint too-slow; the command did not run" }]);
+		expect(fs.readdirSync(boxDir).filter((f) => f.endsWith(".go"))).toEqual([]);
+	});
+
+	test("same batch: an earlier call another extension blocked releases the run at tool_execution_end", async () => {
+		await start();
+		for (const f of fs.readdirSync(boxDir)) fs.rmSync(path.join(boxDir, f), { recursive: true, force: true });
+		const bt = call("bun test", "e1");
+		const py = call(PY, "e2");
+		await toolCall(bt);
+		await toolCall(py);
+		const go = () => fs.readdirSync(boxDir).filter((f) => f.endsWith(".go"));
+		expect(go()).toEqual([]);
+		await handlers.get("tool_execution_end")?.({ toolCallId: "e1", toolName: "bash", result: {}, isError: true }, mkCtx());
+		expect(go().length).toBe(1);
+	});
+
+	test("a relative wall path is resolved against the run's cwd", async () => {
+		await start();
+		const c = call(`${PY}\ntouch sub/x`, "rel1");
+		await toolCall(c);
+		await toolResult(result(c, "touch: sub/x: Operation not permitted"));
+		expect(logOf("rel1").find((d) => d.type === "box-result")?.walls).toEqual([{ kind: "path", path: path.join(root, "sub/x"), op: "write" }]);
+	});
+
+	test("overlay: changes land under the store lock; a file changed on the real side is a conflict wall with a warning", async () => {
+		await start();
+		fs.writeFileSync(path.join(root, "a.txt"), "base a\n");
+		fs.writeFileSync(path.join(root, "b.txt"), "base b\n");
+		overlay = true;
+		try {
+			const cmd = `${PY}\n# overlay`;
+			const c = call(cmd, "ov1");
+			await toolCall(c);
+			const up = uppers.at(-1) as string;
+			fs.writeFileSync(path.join(up, "a.txt"), "boxed a\n");
+			fs.writeFileSync(path.join(up, "b.txt"), "boxed b\n");
+			fs.writeFileSync(path.join(up, "new.txt"), "new\n");
+			fs.writeFileSync(path.join(root, "b.txt"), "real side\n");
+			const ctx = mkCtx();
+			const r = await toolResult(result(c), ctx);
+			expect(fs.readFileSync(path.join(root, "a.txt"), "utf8")).toBe("boxed a\n");
+			expect(fs.readFileSync(path.join(root, "new.txt"), "utf8")).toBe("new\n");
+			expect(fs.readFileSync(path.join(root, "b.txt"), "utf8")).toBe("real side\n");
+			expect(r?.content?.at(-1)?.text).toContain(`changed outside the sandbox during the run, not applied: ${path.join(root, "b.txt")}`);
+			expect(ctx.notes.some((n) => n.level === "warning" && n.m.includes("not applied"))).toBe(true);
+			expect(logOf("ov1").find((d) => d.type === "box-result")?.conflicts).toEqual([path.join(root, "b.txt")]);
+			overlay = false;
+			const again = call(cmd, "ov2");
+			const card = mkCtx();
+			await toolCall(again, card);
+			expect(card.rendered.length).toBe(1);
+		} finally {
+			overlay = false;
+			fs.rmSync(path.join(root, "new.txt"), { force: true });
+		}
+	});
+
+	test("a write to a secret-named file makes the next policy see it", async () => {
+		await start();
+		await toolCall(call(PY, "sec1"));
+		const secret = path.join(root, ".env.local");
+		fs.writeFileSync(secret, "K=v\n");
+		try {
+			await toolCall(call(PY, "sec2"));
+			expect(policies.at(-1)?.hidden).not.toContain(secret);
+			await toolResult({ toolName: "write", toolCallId: "sec3", input: { path: ".env.local" } as never, content: [], isError: false });
+			await toolCall(call(PY, "sec4"));
+			expect(policies.at(-1)?.hidden).toContain(secret);
+		} finally {
+			fs.rmSync(secret, { force: true });
+		}
+	});
+});

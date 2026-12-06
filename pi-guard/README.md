@@ -207,6 +207,39 @@ A standalone SSH call can run supported reads, file operations, and builds such 
 - The parser blocks shell scripts that exceed 20,000 statement visits. Splitting a long loop into smaller calls avoids that limit.
 - Sandbox builds can run arbitrary scripts and contact other hosts. The SSH probe uses the user's configuration, including `Match exec`. The endpoint or executable can change between the probe and the call.
 
+## Sandbox
+
+With `"sandbox": "on"` in `~/.pi/agent/pi-guard.json`, a bash call that would end in an ask card runs in an OS sandbox instead, with a checkpoint taken first. The transcript tags it `boxed`. Seatbelt (`sandbox-exec`) is used on macOS and bubblewrap on Linux. A self-test at session start proves that the walls hold. If it fails, boxing is off for the session, a warning says so, and the status line shows "box off: self-test failed". Code: [`src/box/`](src/box/), wired in [`extensions/guard.ts`](extensions/guard.ts); tests: [box-extension](test/box-extension.test.ts).
+
+**What is boxed.** An ask from the fallback or Jev stage, cwd inside the project. Never boxed (today's card): hard-deny, monitor, deny rules, the user's ask rules, provenance, ssh and other remote calls, calls with a `net` tag (`npm install`, `git fetch`, `curl`), and a command that already hit a wall this session. The call is not boxed, and gets the card, when the checkpoint fails: too slow (2 s budget, so a cold first snapshot of a large repo may get a card), too many files, the home dir or `/`, nested git repos a rollback cannot restore, or the checkpoint lock is unavailable. While the guard is paused (`/guard off`), nothing is boxed.
+
+**Box what follows.** After a boxed run, a rule-allowed bash call that may change files and does not leave the machine (`bun test`) also runs boxed, tagged `boxed (follows)`, because the boxed run may have changed the code it runs. Read-only calls (`git status`) run as before. An allowed call that can run project code and leave the machine gets a card instead: uploads of local files, remote commands that are not read-only, and net, push or publish calls through programs that run project code (`npm publish`, `git push` hooks). Trusted read-only ssh checks stay allowed. A call that must follow the box but cannot be boxed (self-test, checkpoint or lock failure, `/guard box off`) gets a card, never an unboxed run.
+
+**Same batch.** pi prepares a batch's calls in order, then runs them at once. A boxed run waits until every earlier allowed call of its batch has finished (`tool_result`, or `tool_execution_end` for a call another extension blocked). It polls for a go-file under `~/.pi/agent/pi-guard/box/`, outside the box and with no network, for up to 60 s. The checkpoint is taken when the go-file is written, so the earlier calls' writes are in it. If the checkpoint fails then, or the wait times out, the run stops and reports a wall.
+
+**What the box allows** (spec §8, §12, §14):
+
+| | Allowed | Denied |
+|---|---|---|
+| Write | the project roots and live worktrees, `/tmp`, `$TMPDIR`; build caches (`~/.cache`, `~/Library/Caches`, DerivedData, ccache, sccache) only when Jev ran and did not deny | everything else; inside the roots: git hooks and config, code-bearing files and settings dirs (`package.json`, `Makefile`, `.pi`, ...), creating new ones; executable trees (`~/.cargo/bin`, `~/.bun/bin`, `~/.local/bin`, `~/go/bin`, `~/.rustup/toolchains`, `~/.npm/_npx`, every `$PATH` dir) |
+| Read | everything not hidden | `~/.ssh`, `~/.pi`, `~/.aws`, `~/.gnupg`, `~/.config/gh`, `~/.docker`, `~/.kube`, keychains, browser profiles, `.netrc`, `.git-credentials`, configured credential files, secret-named files (`.env*`, keys) in the roots and config dirs |
+| Network | nothing | all outbound connects; local IPC sockets (`/run`, `/var/run`, `$XDG_RUNTIME_DIR`, the `$SSH_AUTH_SOCK` dir; unix sockets by seccomp on Linux) |
+| Env | | secret-looking variables (`TOKEN`, `SECRET`, `PASSW`, `API_KEY`, `AUTH`, `SESSION`, ...) and credential variables |
+
+**Walls.** When the output shows a denied write, read or connect, pi-guard appends "pi-guard sandbox blocked: <what>. If this is needed, run the same command again and pi-guard will ask the user." The same command then gets a card. The decision log records the call with stage `box` and a second `box-result` entry (walls, held changes, conflicts, tampered) under the same `toolCallId`.
+
+**Linux overlay.** Each root is mounted as an overlay. When the run ends, pi-guard applies the changes under the checkpoint store's lock. It holds back changes to read-only paths and new code-bearing files, and leaves alone any file that changed on the real disk during the run (a conflict, checked against the run's checkpoint). Held changes and conflicts are walls, with a warning.
+
+**Commands.** `/guard box` shows the state; `/guard box off` and `/guard box on` turn boxing off and on for the session. `/guard rollback` lists checkpoints; `/guard rollback diff <n>`, `/guard rollback <n>` and `/guard rollback <n> <file>` show and restore one.
+
+**Known gaps.**
+- macOS: Mach and XPC services stay reachable (`(allow default)`).
+- Files the checkpoint store excludes (`node_modules`, `.env*`, build output, files over 10 MB) cannot be restored by rollback. On Linux they are applied with no conflict check, and so is a file both the run and an unboxed tool created during the run.
+- Linux: changes land when the script ends, not while it runs. An unboxed tool that writes during an apply races it; both the hash check and the copy run under the per-root lock, which keeps the window small.
+- pi's `shellCommandPrefix` runs outside the wrapper: pi's bash tool puts it in front of the command it gets, and extensions cannot read it.
+- Another extension's later `tool_call` hook can replace the wrapper. pi-guard only detects that at `tool_result` (logged as `tampered`, with a warning).
+- Profiles, go-files and run dirs of aborted runs stay in `~/.pi/agent/pi-guard/box/` until a session start more than a day later.
+
 ## UI
 
 All screens follow the approved mockups and use pi theme tokens (accent, warning, error, success, dim, muted).

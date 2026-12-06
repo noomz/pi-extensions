@@ -72,7 +72,7 @@ export interface DecideDeps {
 	signal?: AbortSignal;
 }
 
-export type Stage = "not-gated" | "hard-deny" | "monitor" | "deny-rule" | "provenance" | "builtin" | "rule" | "host-trust" | "folder-trust" | "jev" | "fallback" | "off";
+export type Stage = "not-gated" | "hard-deny" | "monitor" | "deny-rule" | "provenance" | "builtin" | "rule" | "host-trust" | "folder-trust" | "jev" | "fallback" | "off" | "box";
 
 export interface JevInfo {
 	choice?: string;

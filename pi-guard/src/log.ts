@@ -4,6 +4,7 @@
  */
 import { redact } from "./context.ts";
 import type { Decision, Stage, Verdict } from "./decide.ts";
+import type { Wall } from "./box/types.ts";
 import type { AskResult } from "./ui.ts";
 
 export const LOG_TYPE = "pi-guard";
@@ -14,6 +15,8 @@ export type UserChoice = "folder" | "once" | "session" | "project" | "global" | 
 export interface LogEntry {
 	v: 1;
 	tool: string;
+	/** pi's id for the call; a boxed run's box-result entry carries the same one. */
+	toolCallId?: string;
 	/** Programs of a bash call, in order, without repeats. */
 	programs?: string[];
 	/** Redacted label, at most SUMMARY_MAX chars. */
@@ -34,6 +37,18 @@ export interface LogEntry {
 	ms: number;
 	/** The guard threw; the call's fate is up to pi. */
 	error?: string;
+	/** The call ran in the OS sandbox (stage "box"): the backend, the checkpoints taken before it, and whether it was boxed only because an earlier boxed run may have changed the code it runs. */
+	box?: { backend: string; checkpoints: string[]; follows: boolean };
+}
+
+/** Logged at tool_result for a boxed call, under the same toolCallId as its LogEntry. Has no `v`, so stats skip it. */
+export interface BoxResultEntry {
+	type: "box-result";
+	toolCallId: string;
+	walls: Wall[];
+	held: Wall[];
+	conflicts: string[];
+	tampered: boolean;
 }
 
 const SUMMARY_MAX = 200;
@@ -46,16 +61,31 @@ export function userChoice(r: AskResult | undefined): UserChoice {
 
 const clip = (s: string) => (s.length > SUMMARY_MAX ? `${s.slice(0, SUMMARY_MAX - 1)}…` : s);
 
-export function logEntry(a: { tool: string; label: string; d?: Decision; outcome: "allow" | "block"; user?: UserChoice; askMs?: number; error?: string; taint?: string | null; ms: number }): LogEntry {
+export function logEntry(a: {
+	tool: string;
+	toolCallId?: string;
+	label: string;
+	d?: Decision;
+	/** Overrides d.stage for the log only (stage "box"). */
+	stage?: Stage;
+	outcome: "allow" | "block";
+	user?: UserChoice;
+	askMs?: number;
+	error?: string;
+	taint?: string | null;
+	ms: number;
+	box?: LogEntry["box"];
+}): LogEntry {
 	const { d } = a;
 	const programs = d?.parsed ? [...new Set(d.parsed.commands.map((c) => c.program))] : undefined;
 	const label = redact(a.label);
 	return {
 		v: 1,
 		tool: a.tool,
+		...(a.toolCallId ? { toolCallId: a.toolCallId } : {}),
 		...(programs?.length ? { programs } : {}),
 		summary: label.length > SUMMARY_MAX ? `${label.slice(0, SUMMARY_MAX - 1)}…` : label,
-		stage: d?.stage ?? "fallback",
+		stage: a.stage ?? d?.stage ?? "fallback",
 		guard: d?.decision ?? "deny",
 		outcome: a.outcome,
 		...(d?.reason ? { reason: clip(redact(d.reason)) } : {}),
@@ -65,6 +95,7 @@ export function logEntry(a: { tool: string; label: string; d?: Decision; outcome
 		...(a.askMs !== undefined ? { askMs: Math.round(a.askMs) } : {}),
 		ms: Math.round(a.ms),
 		...(a.error ? { error: a.error.slice(0, SUMMARY_MAX) } : {}),
+		...(a.box ? { box: a.box } : {}),
 	};
 }
 
