@@ -1,9 +1,9 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { applyOverlay, OverlayApply, snapshotHashes } from "../src/box/overlay.ts";
+import { applyOverlay, getfattrReader, OverlayApply, snapshotHashes } from "../src/box/overlay.ts";
 import { buildPolicy } from "../src/box/policy.ts";
 import type { Env } from "../src/effects.ts";
 
@@ -329,5 +329,54 @@ describe("apply containment", () => {
 	test("a missing upper dir applies nothing", async () => {
 		const f = fixture();
 		expect(await applyOverlay({ root: f.root, upper: path.join(f.upper, "none") }, f.policy, f.startedAt)).toEqual({ applied: [], held: [], conflicts: [] });
+	});
+});
+
+describe("getfattrReader (the Node path)", () => {
+	/** A stand-in getfattr: the value of name on file lives in "<file>.<name>"; it logs its argv. */
+	function fakeGetfattr() {
+		const dir = fs.mkdtempSync(path.join(top, "getfattr-"));
+		const bin = path.join(dir, "getfattr");
+		const log = path.join(dir, "argv");
+		fs.writeFileSync(
+			bin,
+			`#!/bin/sh
+[ "$1" = --version ] && exit 0
+echo "$@" >> '${log}'
+name=$5 file=$7
+if [ -f "$file.$name" ]; then cat "$file.$name"; exit 0; fi
+echo "$file: $name: No such attribute" >&2
+exit 1
+`,
+			{ mode: 0o755 },
+		);
+		return { bin, log, dir };
+	}
+	test("reads a present value, an empty value, and a missing one as undefined", () => {
+		const g = fakeGetfattr();
+		const f = path.join(g.dir, "f");
+		write(f, "");
+		fs.writeFileSync(`${f}.user.overlay.opaque`, "y");
+		fs.writeFileSync(`${f}.user.overlay.whiteout`, "");
+		const x = getfattrReader(g.bin);
+		expect(x(f, "user.overlay.opaque")).toBe("y");
+		expect(x(f, "user.overlay.whiteout")).toBe("");
+		expect(x(f, "trusted.overlay.opaque")).toBeUndefined();
+		expect(fs.readFileSync(g.log, "utf8").split("\n")[0]).toBe(`--absolute-names --only-values -h -n user.overlay.opaque -- ${f}`);
+	});
+	test("a getfattr that cannot run throws, so the self-test fails closed", () => {
+		expect(() => getfattrReader(path.join(top, "no-such-getfattr"))).toThrow("overlay: neither bun:ffi nor getfattr is available to read overlay xattrs");
+	});
+	const realGetfattr = linux && spawnSync("getfattr", ["--version"]).status === 0;
+	test.if(realGetfattr)("the real getfattr reads overlay xattrs without following links", () => {
+		const d = fs.mkdtempSync(path.join(top, "xattr-"));
+		const target = path.join(d, "target");
+		fs.mkdirSync(target);
+		opaque(target);
+		fs.symlinkSync(target, path.join(d, "link"));
+		const x = getfattrReader();
+		expect(x(target, "user.overlay.opaque")).toBe("y");
+		expect(x(path.join(d, "link"), "user.overlay.opaque")).toBeUndefined();
+		expect(x(target, "user.overlay.whiteout")).toBeUndefined();
 	});
 });

@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -61,10 +62,27 @@ export function snapshotHashes(root: string, rels: string[]): Map<string, string
 type GetXattr = (file: string, name: string) => string | undefined;
 let getXattr: GetXattr | undefined;
 
-/** lgetxattr through bun:ffi, loaded on first use and only on Linux, where overlayfs runs. */
+/**
+ * lgetxattr through getfattr (attr package), for Node, which has no bun:ffi. One spawn per file and name: the apply walk
+ * asks only for dirs (opaque) and empty files (whiteout), so the count stays small, and a batched dump would need its
+ * value encoding parsed. -h reads a link itself, as lgetxattr does. Any failure for one file (no such attribute, no
+ * xattr support) reads as missing, as lgetxattr's -1 does. Throws when bin cannot run, so the bwrap self-test fails closed.
+ */
+export function getfattrReader(bin = "getfattr"): GetXattr {
+	if (spawnSync(bin, ["--version"], { stdio: "ignore" }).error)
+		throw new Error("overlay: neither bun:ffi nor getfattr is available to read overlay xattrs");
+	return (file, name) => {
+		const r = spawnSync(bin, ["--absolute-names", "--only-values", "-h", "-n", name, "--", file], { stdio: ["ignore", "pipe", "ignore"] });
+		if (r.error) throw new Error(`overlay: getfattr failed: ${r.error.message}`);
+		return r.status === 0 ? r.stdout.toString("utf8") : undefined;
+	};
+}
+
+/** Overlay xattr reader, made on first use and only on Linux, where overlayfs runs: bun:ffi lgetxattr under Bun, getfattr under Node. */
 async function xattrReader(): Promise<GetXattr> {
 	if (getXattr) return getXattr;
 	if (process.platform !== "linux") return (getXattr = () => undefined);
+	if (!process.versions.bun) return (getXattr = getfattrReader());
 	const { dlopen, FFIType, ptr } = await import("bun:ffi");
 	let lib: ReturnType<typeof open> | undefined;
 	function open(name: string) {
