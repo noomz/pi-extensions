@@ -627,10 +627,10 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		const shown = performance.now();
 		try {
 			if (ctx.mode === "tui") {
-				const state = new WallState(model.focus);
+				const state = new WallState(model.focus, model.always);
 				choice = await show<WallChoice>(ctx, (w, t) => wallScreen(model, state, w, t), (k) => state.handle(k), state, { ...keyClock, reads: (k) => state.reads(k) });
 			} else {
-				const labels: [string, WallChoice][] = [["Allow in the box once", "once"], ["Always in this project", "always"], ["Deny", "deny"]];
+				const labels = ([["Allow in the box once", "once"], ["Always in this project", "always"], ["Deny", "deny"]] as [string, WallChoice][]).filter(([, c]) => model.always || c !== "always");
 				const ordered = model.focus === "always" ? [labels[1], labels[0], labels[2]] : labels;
 				const about = [model.title, ...model.others, ...(model.checkpointLine ? [model.checkpointLine] : []), ...model.historyLines];
 				const pick = await ctx.ui.select(`pi-guard: ${about.join("\n")}`, ordered.map(([l]) => l));
@@ -640,6 +640,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			counters.asking--;
 		}
 		log.askMs = performance.now() - shown;
+		// A git hook or git config path is never saved for good, whatever the answer said.
+		if (choice === "always" && !model.always) choice = "once";
 		const allowed = choice === "once" || choice === "always";
 		log.user = choice === "once" ? "box-once" : choice === "always" ? "box-always" : "deny";
 		for (const k of kinds) st.recordWallAnswer(rec.root, k, allowed);

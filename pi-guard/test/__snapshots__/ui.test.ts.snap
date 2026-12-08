@@ -427,6 +427,25 @@ exports[`screens render within the width rules @ 120 1`] = `
 ]
 `;
 
+exports[`wall card renders a git hooks card at 80 columns 1`] = `
+[
+  "────────────────────────────────────────────────────────────────────────────────",
+  "◆ pi-guard  The sandboxed run tried to create",
+  "/home/dev/proj/.git/hooks/pre-commit",
+  "",
+  "$ npx husky install",
+  "",
+  "Allow in the box reruns the same command in the sandbox and also lets it write",
+  "this path. Git hooks and git config are never saved: each run asks.",
+  "checkpoint 3f9c2a7b was taken before the sandboxed attempt; /guard rollback",
+  "undoes it",
+  "You allowed .git/hooks in this project 3 times, denied 0 times.",
+  "",
+  " ⏎ y  Allow in the box once     n/esc  Deny ",
+  "────────────────────────────────────────────────────────────────────────────────",
+]
+`;
+
 exports[`wall card renders at 80 columns 1`] = `
 [
   "────────────────────────────────────────────────────────────────────────────────",

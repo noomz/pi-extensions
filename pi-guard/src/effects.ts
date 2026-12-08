@@ -393,6 +393,7 @@ const PKG_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun", "pip", "pip3", "uv",
 const PKG_NET_SUB = new Set(["install", "i", "add", "update", "upgrade", "up", "ci", "get", "fetch", "sync", "dlx", "x", "create", "init"]);
 const PUBLISH_SUB = new Set(["publish", "push", "release", "upload"]);
 const RUNNERS_NET = new Set(["npx", "pnpx", "bunx", "uvx", "pipx"]);
+const TERRAFORM_NET_SUB = new Set(["init", "get", "plan", "apply", "destroy", "import", "refresh"]);
 /** These reach the network too, but where they go depends on the host, which callers of netByTable judge themselves. */
 const HOST_PROGRAMS = new Set(["ssh", "scp", "rsync"]);
 
@@ -677,6 +678,9 @@ export function tagsOf(c: SimpleCommand, env: Env): Set<Tag> {
 		if (c.program === "npm" && sub === "run" && pos[1] === "publish") tags.add("publish");
 	}
 	if (RUNNERS_NET.has(c.program)) tags.add("net");
+	// brew bundle installs what the project's Brewfile lists; terraform fetches providers and modules and calls cloud APIs.
+	if (c.program === "brew" && sub === "bundle") tags.add("net");
+	if (c.program === "terraform" && TERRAFORM_NET_SUB.has(sub)) tags.add("net");
 	if (c.program === "twine" || c.program === "vsce") tags.add("publish").add("net");
 
 	if (remoteExec(c)) tags.add("remote-exec");

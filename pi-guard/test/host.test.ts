@@ -86,6 +86,15 @@ describe("trusted host: never auto-allowed", () => {
 		expect(decide(cmd)?.decision).not.toBe("allow");
 	});
 
+	test("a HOME shifted earlier in the call still asks on a trusted host, and ~ is not expanded with the old home", () => {
+		const mbp = [trust("mbp")];
+		for (const cmd of ["export HOME=~/.kube; ssh mbp cat ~/config", "export HOME=~/.kube; ssh mbp grep token ~/config", "HOME=/x; ssh mbp cat ~/config"]) {
+			expect([cmd, decide(cmd, mbp)?.decision]).toEqual([cmd, "ask"]);
+			expect([cmd, remoteScript(parseCommand(cmd, env.root, env).commands.at(-1)!)]).toEqual([cmd, undefined]);
+		}
+		// Ordinary trusted reads keep their verdict.
+		for (const cmd of ["ssh mbp cat ~/config", "ssh mbp grep token ~/config"]) expect([cmd, verdict(cmd, mbp)]).toEqual([cmd, "allow host-trust"]);
+	});
 	test("untrusted host, path inside the local project: no local read-only shortcut", () => {
 		expect(verdict(`ssh other 'cd ${env.root} && ls'`, [])).not.toStartWith("allow");
 		expect(verdict(`ssh other 'cd ${env.root} && ls'`)).not.toStartWith("allow");

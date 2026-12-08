@@ -45,7 +45,7 @@ export function followsBox(d: Decision, prep: Prepared, env: Env): boolean {
 }
 
 /** Programs that run code the project defines (hooks, scripts, build files, lockfile installs) when they reach the net or publish. */
-const PROJECT_CODE = new Set(["git", "npm", "pnpm", "yarn", "bun", "npx", "bunx", "pnpx", "node", "deno", "pip", "pip3", "pipx", "uv", "uvx", "poetry", "cargo", "go", "swift", "make", "gradle", "mvn", "bundle", "gem", "composer", "dotnet", "mise", "docker", "podman"]);
+const PROJECT_CODE = new Set(["git", "npm", "pnpm", "yarn", "bun", "npx", "bunx", "pnpx", "node", "deno", "pip", "pip3", "pipx", "uv", "uvx", "poetry", "cargo", "go", "swift", "make", "gradle", "mvn", "bundle", "gem", "composer", "dotnet", "mise", "docker", "podman", "just", "rake", "bazel", "cmake", "terraform", "brew"]);
 
 /** scp or rsync whose destination is another host and whose sources include a local path: the project's files leave this machine. */
 function uploads(c: SimpleCommand): boolean {

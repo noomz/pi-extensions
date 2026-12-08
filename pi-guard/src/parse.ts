@@ -46,6 +46,8 @@ export interface SimpleCommand {
 	redirects: Redirect[];
 	/** Some argument or redirect target is unresolved. */
 	dynamic: boolean;
+	/** Dynamic because of where it runs, not its own words: an earlier statement may have changed HOME (so a resolved ~ may be stale), or xargs feeds it. */
+	dynamicContext?: true;
 	/** Wrappers stripped to reach this command (sudo, env, xargs, find). */
 	via: string[];
 	/** Environment assignments prefixed to the command (`LC_ALL=C sort`). */
@@ -784,6 +786,7 @@ class Walker {
 			via,
 			assigns,
 			envSet: [...this.envSet],
+			...(dynamicIn ? { dynamicContext: true as const } : {}),
 			...(wrapped.length ? { wrapperArgs: wrapped } : {}),
 			...(textOnly && via.length === 0 ? { textOnly } : {}),
 		};

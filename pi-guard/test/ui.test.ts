@@ -731,6 +731,13 @@ describe("a command that may run in two dirs", () => {
 });
 
 describe("wall card", () => {
+	const hooksCard = {
+		command: "npx husky install",
+		targets: [{ kind: ".git/hooks", path: "/home/dev/proj/.git/hooks/pre-commit", op: "create" as const }],
+		checkpointId: "3f9c2a7be81d4c00",
+		history: [{ kind: ".git/hooks", allows: 3, denies: 0 }],
+		env,
+	};
 	const model = buildWallModel({
 		command: "python3 gen.py",
 		targets: [{ kind: "makefile", path: "/home/dev/proj/Makefile", op: "create" }],
@@ -753,6 +760,30 @@ describe("wall card", () => {
 		const s = new WallState("once");
 		expect(s.handle("right")).toBeUndefined();
 		expect(s.handle("enter")).toBe("always");
+	});
+	test("a .git/hooks or .git/config wall offers no Always, and focus never starts there", () => {
+		for (const kind of [".git/hooks", ".git/config"]) {
+			const m = buildWallModel({
+				command: "python3 gen.py",
+				targets: [{ kind: "makefile", path: "/home/dev/proj/Makefile", op: "create" }, { kind, path: `/home/dev/proj/${kind}/x`, op: "write" }],
+				history: [{ kind, allows: 5, denies: 0 }, { kind: "makefile", allows: 5, denies: 0 }],
+				env,
+			});
+			expect([kind, m.always, m.focus]).toEqual([kind, false, "once"]);
+			const s = new WallState(m.focus, m.always);
+			expect(s.reads("a")).toBe(false);
+			expect(s.handle("a")).toBeUndefined();
+			expect(s.handle("right")).toBeUndefined();
+			expect(s.handle("enter")).toBe("deny");
+			expect(strip(wallScreen(m, new WallState(m.focus, m.always), 200, t).lines).join("\n")).not.toContain("Always");
+		}
+		expect(buildWallModel({ ...hooksCard, targets: [{ kind: "makefile", path: "/home/dev/proj/Makefile", op: "create" }] }).always).toBe(true);
+	});
+	test("renders a git hooks card at 80 columns", () => {
+		const m = buildWallModel(hooksCard);
+		const lines = wallScreen(m, new WallState(m.focus, m.always), 80, t).lines;
+		for (const l of lines) expect(visibleWidth(l)).toBeLessThanOrEqual(80);
+		expect(strip(lines)).toMatchSnapshot();
 	});
 	test("several targets and one-time history read correctly", () => {
 		const m = buildWallModel({

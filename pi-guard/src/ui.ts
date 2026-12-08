@@ -928,13 +928,19 @@ export interface WallModel {
 	/** How many paths the card is about. */
 	paths: number;
 	focus: "once" | "always";
+	/** False when a target is a git hook or git config: code git runs is never granted for good, each run asks. */
+	always: boolean;
 }
+
+/** Wall kinds that never get Always: git runs what they hold on later, unboxed calls. */
+const NEVER_ALWAYS = new Set([".git/hooks", ".git/config"]);
 
 const times = (n: number) => `${n} time${n === 1 ? "" : "s"}`;
 
 export function buildWallModel(i: WallInput): WallModel {
 	const [first, ...rest] = i.targets;
 	const seen = (kind: string) => i.history.find((h) => h.kind === kind) ?? { allows: 0, denies: 0 };
+	const always = !i.targets.some((r) => NEVER_ALWAYS.has(r.kind));
 	return {
 		title: printable(`The sandboxed run tried to ${first.op} ${first.path}`),
 		command: printable(i.command),
@@ -942,7 +948,8 @@ export function buildWallModel(i: WallInput): WallModel {
 		checkpointLine: i.checkpointId ? `checkpoint ${i.checkpointId.slice(0, 8)} was taken before the sandboxed attempt; /guard rollback undoes it` : undefined,
 		historyLines: i.history.filter((h) => h.allows || h.denies).map((h) => printable(`You allowed ${h.kind} in this project ${times(h.allows)}, denied ${times(h.denies)}.`)),
 		paths: i.targets.length,
-		focus: i.targets.every((r) => wallFocus(seen(r.kind)) === "always") ? "always" : "once",
+		focus: always && i.targets.every((r) => wallFocus(seen(r.kind)) === "always") ? "always" : "once",
+		always,
 	};
 }
 
@@ -952,24 +959,26 @@ const WALL_BUTTONS = [
 	{ id: "n", cap: "n/esc", label: "Deny", color: "accent" },
 ] as const;
 
-/** The wall card: Enter presses the focused button; focus starts where wallFocus put it. */
+/** The wall card: Enter presses the focused button; focus starts where wallFocus put it. Without always, there is no Always button. */
 export class WallState {
 	hover?: string;
 	focus: number;
-	constructor(focus: "once" | "always" = "once") {
-		this.focus = focus === "always" ? 1 : 0;
+	readonly buttons: (typeof WALL_BUTTONS)[number][];
+	constructor(focus: "once" | "always" = "once", readonly always = true) {
+		this.buttons = WALL_BUTTONS.filter((b) => always || b.id !== "a");
+		this.focus = focus === "always" && always ? 1 : 0;
 	}
 	reads(k: string): boolean {
-		return k === "y" || k === "a" || k === "n" || k === "escape" || k === "enter" || FOCUS_KEYS.has(k);
+		return k === "y" || (k === "a" && this.always) || k === "n" || k === "escape" || k === "enter" || FOCUS_KEYS.has(k);
 	}
 	handle(k: string): WallChoice | undefined {
 		if (FOCUS_KEYS.has(k)) {
-			this.focus = moveFocus(this.focus, k, WALL_BUTTONS.length);
+			this.focus = moveFocus(this.focus, k, this.buttons.length);
 			return undefined;
 		}
-		if (k === "enter") return this.handle(WALL_BUTTONS[this.focus].id);
+		if (k === "enter") return this.handle(this.buttons[this.focus].id);
 		if (k === "y") return "once";
-		if (k === "a") return "always";
+		if (k === "a") return this.always ? "always" : undefined;
 		if (k === "n" || k === "escape") return "deny";
 		return undefined;
 	}
@@ -987,11 +996,12 @@ export function wallScreen(m: WallModel, st: WallState, width: number, t: ThemeL
 	for (const o of m.others) out.push(...wrap(t.fg("text", o), width, "  "));
 	out.push("");
 	const which = m.paths === 1 ? "this path" : `these ${m.paths} paths`;
-	out.push(...wrap(t.fg("text", `Allow in the box reruns the same command in the sandbox and also lets it write ${which}. Always saves ${m.paths === 1 ? "it" : "them"} for this project.`), width));
+	const always = m.always ? ` Always saves ${m.paths === 1 ? "it" : "them"} for this project.` : " Git hooks and git config are never saved: each run asks.";
+	out.push(...wrap(t.fg("text", `Allow in the box reruns the same command in the sandbox and also lets it write ${which}.${always}`), width));
 	if (m.checkpointLine) out.push(...wrap(t.fg("muted", m.checkpointLine), width));
 	for (const h of m.historyLines) out.push(...wrap(t.fg("dim", h), width));
 	out.push("");
-	packHints(out, regions, focusHints(t, [...WALL_BUTTONS], st.focus, st.hover), width, " ");
+	packHints(out, regions, focusHints(t, [...st.buttons], st.focus, st.hover), width, " ");
 	out.push(rule(width, t, "warning"));
 	return { lines: out.map((l) => truncateToWidth(l, width)), regions };
 }

@@ -186,6 +186,13 @@ describe("cardedAfterBox", () => {
 			expect([c, cardedAfterBox({ ...d, decision: "allow" }, prep, env)]).toEqual([c, true]);
 		}
 	});
+	test("brew bundle and terraform apply reach the net and run project-defined code: carded", () => {
+		for (const [c, r] of [["brew bundle", "brew bundle"], ["terraform apply", "terraform apply"], ["terraform init", "terraform init"]]) {
+			const x = carded(c, [r]);
+			expect([c, x.d.decision]).toEqual([c, "allow"]);
+			expect([c, x.ok]).toEqual([c, true]);
+		}
+	});
 	test("a net call that runs no project code is not carded", () => {
 		const x = carded("curl -s https://example.com", ["curl *"]);
 		expect(x.d.decision).toBe("allow");

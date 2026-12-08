@@ -118,9 +118,13 @@ export function hostname(endpoint: string): string {
 	return endpoint.slice(endpoint.lastIndexOf("@") + 1);
 }
 
-/** The destination and the script of a plain ssh call, or undefined. */
-export function remoteScript(c: SimpleCommand): RemoteScript | undefined {
-	if (c.program !== "ssh" || unknownArgs(c) || c.via.length || c.assigns.length || c.piped) return undefined;
+/**
+ * The destination and the script of a plain ssh call, or undefined. A call whose HOME an earlier statement changed is
+ * refused: its words were resolved with the old ~ (`export HOME=~/.kube; ssh h cat ~/config` reads ~/.kube/config).
+ * o.staleHome lets hard-deny still read such a script, as a denylist that only adds denies.
+ */
+export function remoteScript(c: SimpleCommand, o: { staleHome?: boolean } = {}): RemoteScript | undefined {
+	if (c.program !== "ssh" || (c.dynamicContext && !o.staleHome) || unknownArgs(c) || c.via.length || c.assigns.length || c.piped) return undefined;
 	const s = sshSplit(argWords(c));
 	const tart = s && tartDestination(s.host);
 	if (!s || (tart ? tart.rest !== "" : !HOST.test(s.host))) return undefined;
@@ -151,8 +155,8 @@ export interface Remote extends RemoteScript {
 }
 
 /** Keep complete remote scripts for policy and exhausted walks for hard-deny. */
-export function expandRemote(c: SimpleCommand): Remote | undefined {
-	const r = remoteScript(c);
+export function expandRemote(c: SimpleCommand, o: { staleHome?: boolean } = {}): Remote | undefined {
+	const r = remoteScript(c, o);
 	if (!r) return undefined;
 	const parsed = parseCommand(r.script, REMOTE_ENV.root, REMOTE_ENV);
 	if (!parsed.budgetExhausted && (!parsed.ok || parsed.commands.length === 0)) return undefined;
@@ -199,10 +203,10 @@ export function bashSubjects(parsed: ParseResult, text?: string): { subjects: Su
 			const host = hostname(endpoint);
 			if (endpoint !== host) transports.push({ tool: "bash", cmd, host });
 		}
-		const r = expandRemote(cmd);
+		const r = expandRemote(cmd, { staleHome: true });
 		if (r) remotes.push(r);
-		// Hard-deny reads every remote script, but only a real ssh with a clean environment speaks for the host.
-		if (!r?.parsed.ok || !standardProgram(cmd) || !envKeepsReadonly(cmd)) {
+		// Hard-deny reads every remote script, but only a real ssh with a clean environment and a known HOME speaks for the host.
+		if (!r?.parsed.ok || cmd.dynamicContext || !standardProgram(cmd) || !envKeepsReadonly(cmd)) {
 			subjects.push({ tool: "bash", cmd, ...fixed });
 			continue;
 		}
