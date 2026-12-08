@@ -231,15 +231,17 @@ With `"sandbox": "on"` in `~/.pi/agent/pi-guard.json`, a bash call that would en
 
 **Linux overlay.** Each root is mounted as an overlay. When the run ends, pi-guard applies the changes under the checkpoint store's lock. It holds back changes to read-only paths and new code-bearing files, and leaves alone any file that changed on the real disk during the run (a conflict, checked against the run's checkpoint). Held changes and conflicts are walls, with a warning.
 
-**Commands.** `/guard box` shows the state; `/guard box off` and `/guard box on` turn boxing off and on for the session. `/guard rollback` lists checkpoints; `/guard rollback diff <n>`, `/guard rollback <n>` and `/guard rollback <n> <file>` show and restore one.
+**Commands.** `/guard box` shows the state; `/guard box off` and `/guard box on` turn boxing off and on for the session. `/guard box on` works only when `~/.pi/agent/pi-guard.json` has `"sandbox": "on"`, which is read once at session start; otherwise it warns and boxing stays off. `/guard rollback` lists checkpoints; `/guard rollback diff <n>`, `/guard rollback <n>` and `/guard rollback <n> <file>` show and restore one.
 
 **Known gaps.**
 - macOS: Mach and XPC services stay reachable (`(allow default)`). The `security` binary cannot run, but any program that talks to the Keychain over Mach/XPC itself still can, with the user's unlocked keychain.
 - A symlink inside a hidden dir that points elsewhere (`~/.ssh/config -> ~/dotfiles/ssh/config`) is readable: the sandbox checks the resolved path, and only the hidden entries themselves (and their own real paths) are denied.
 - Box what follows lasts for the session. A new session, or a fork or resume to a point before the first boxed run, starts untainted while the files a boxed run changed stay on disk, so a rule-allowed `bun test` there runs unboxed.
 - Writable build caches (`~/.cache` with go-build, ccache, sccache, pip and uv wheels, Playwright and other browser binaries, deno's cache) can hold code that a later unboxed call runs.
+- Linux under Node (no `bun:ffi`): the overlay's xattrs are read with `getfattr` from the `attr` package, one process per dir and empty file in the run's changes. Without `getfattr` the self-test fails and boxing is off for the session.
 - On macOS a network wall from the sandbox log is matched by time, not by process: another sandboxed app's denied connect during a failed run also counts. That only turns the next run of the command into today's card.
-- Files the checkpoint store excludes (`node_modules`, `.env*`, build output, files over 10 MB) cannot be restored by rollback. On Linux they are applied with no conflict check, and so is a file both the run and an unboxed tool created during the run.
+- Files the checkpoint store excludes (`node_modules`, `.env*`, build output, files over 10 MB, and the project's own `.pi/pi-guard.json`, which pi-guard rewrites on rule hits) cannot be restored by rollback, and a rollback leaves them as they are. On Linux they are applied with no conflict check, and so is a file both the run and an unboxed tool created during the run.
+- A deleted `.pi/pi-guard.json` cannot be brought back by rollback: no checkpoint stores it. Keep the project's rules file in git if you need its history.
 - Linux: changes land when the script ends, not while it runs. An unboxed tool that writes during an apply races it; both the hash check and the copy run under the per-root lock, which keeps the window small.
 - pi's `shellCommandPrefix` runs outside the wrapper: pi's bash tool puts it in front of the command it gets, and extensions cannot read it.
 - Another extension's later `tool_call` hook can replace the wrapper. pi-guard only detects that at `tool_result` (logged as `tampered`, with a warning).

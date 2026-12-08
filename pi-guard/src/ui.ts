@@ -257,6 +257,10 @@ export interface AskInput {
 	pushDiff?: PushDiff;
 	/** Spec §6: why the sandbox could not run it, on a re-run after a wall. */
 	wallNote?: string[];
+	/** Spec §6: the command's last sandboxed run hit a network wall. */
+	netWall?: boolean;
+	/** Why a call the policy allowed still gets a card (after a sandboxed run). */
+	allowedWhy?: string;
 }
 
 export interface Part {
@@ -343,6 +347,19 @@ function jevReason(d: Decision, t: Thresholds): string {
 	return `Jev gives it ${pa.toFixed(2)} to allow, below the ${t.allowMin} bar, so it asks.`;
 }
 
+/** Who allowed a call that still gets a card after a sandboxed run. */
+function allowedBy(d: Decision, parts: Part[], env: Env): string {
+	const labels = [...new Set((d.matched ?? []).map((r) => `“${ruleLabel(r, env)}”`))];
+	const readonly = parts.some((p) => p.role === "readonly");
+	if (d.stage === "rule" && labels.length) return `Your rule${labels.length > 1 ? "s" : ""} ${labels.join(", ")}${readonly ? " and read-only checks cover" : labels.length > 1 ? " cover" : " covers"} it`;
+	if (d.stage === "rule") return "Read-only checks cover it";
+	if (d.stage === "jev") return "Jev allowed it";
+	if (d.stage === "host-trust") return "Your host trust covers it";
+	if (d.stage === "folder-trust") return "Folder trust covers it";
+	if (d.stage === "builtin") return "pi-guard's built-in checks allow it";
+	return "It is allowed";
+}
+
 function nearMissWhy(r: Rule, s: Subject | undefined): string {
 	if (!s || s.tool !== "bash") return "does not match";
 	const sub = positional(s.cmd)[0];
@@ -406,8 +423,8 @@ export function buildAskModel(i: AskInput): AskModel {
 		return { text: first.text, role };
 	});
 	if (!parts.length) parts.push({ text: printable(i.label), role: "needs" });
-	const needs = parts.filter((p) => p.role === "needs").map((p) => p.text);
-	const net = cmds.some((c) => tagsOf(c, env).has("net"));
+	const needs = parts.filter((p) => (i.allowedWhy ? p.role !== "dir" && p.role !== "readonly" : p.role === "needs")).map((p) => p.text);
+	const net = i.netWall || cmds.some((c) => tagsOf(c, env).has("net"));
 	const actions = groups.filter((_, index) => parts[index].role !== "dir");
 	const phrases = [...new Set(actions.flat().flatMap((c) => c.effects))];
 	const locations = actions.length ? actions : groups;
@@ -427,14 +444,17 @@ export function buildAskModel(i: AskInput): AskModel {
 	const uncovered = judged.filter((j) => j.role === "needs").map((j) => j.subject);
 	const hosts = [...new Set(uncovered.map((s) => (s.tool === "bash" ? s.host : undefined)))];
 	const onHosts = hosts.length > 0 && hosts.every((h): h is string => h !== undefined);
-	const lead = nearMiss
+	const lead = i.allowedWhy
+		? `${allowedBy(d, parts, env)}, but ${i.allowedWhy}.`
+		: nearMiss
 		? `Your rule “${ruleLabel(nearMiss, env)}” doesn't cover it.`
 		: onHosts
 			? `No rule covers commands on ${hosts.length === 1 ? hosts[0] : `${hosts.slice(0, -1).join(", ")} or ${hosts.at(-1)}`}.`
 			: "No saved rule covers it.";
 	const refusal = i.tool !== "bash" && folderTrustRefusal(env);
-	const reason =
-		d.stage === "provenance"
+	const reason = i.allowedWhy
+		? `${lead}${d.jev ? "" : " Jev was not asked."}`
+		: d.stage === "provenance"
 			? `${d.reason}. Saved rules don't apply to it; check the value before you allow it.`
 			: d.stage === "fallback" && d.reason.startsWith("cannot resolve")
 				? `${d.reason}, so it asks.`
@@ -921,7 +941,8 @@ export interface WallInput {
 
 export interface WallModel {
 	title: string;
-	command: string;
+	/** The command's lines, each made printable. */
+	command: string[];
 	others: string[];
 	checkpointLine?: string;
 	historyLines: string[];
@@ -943,7 +964,7 @@ export function buildWallModel(i: WallInput): WallModel {
 	const always = !i.targets.some((r) => NEVER_ALWAYS.has(r.kind));
 	return {
 		title: printable(`The sandboxed run tried to ${first.op} ${first.path}`),
-		command: printable(i.command),
+		command: i.command.split("\n").map((l) => printable(l.replace(/\t/g, "  "))),
 		others: rest.map((r) => printable(`also ${r.op} ${r.path}`)),
 		checkpointLine: i.checkpointId ? `checkpoint ${i.checkpointId.slice(0, 8)} was taken before the sandboxed attempt; /guard rollback undoes it` : undefined,
 		historyLines: i.history.filter((h) => h.allows || h.denies).map((h) => printable(`You allowed ${h.kind} in this project ${times(h.allows)}, denied ${times(h.denies)}.`)),
@@ -952,6 +973,9 @@ export function buildWallModel(i: WallInput): WallModel {
 		always,
 	};
 }
+
+/** Lines of a multi-line command the wall card shows after its first. */
+const WALL_COMMAND_LINES = 8;
 
 const WALL_BUTTONS = [
 	{ id: "y", label: "Allow in the box once", color: "accent" },
@@ -994,7 +1018,10 @@ export function wallScreen(m: WallModel, st: WallState, width: number, t: ThemeL
 	const out = [rule(width, t, "warning")];
 	out.push(...wrap(`${t.bold(t.fg("warning", "◆ pi-guard"))}  ${t.fg("text", m.title)}`, width));
 	out.push("");
-	out.push(...wrap(`${t.fg("accent", "$")} ${t.bold(t.fg("text", m.command))}`, width));
+	const [head, ...more] = m.command;
+	out.push(...wrap(`${t.fg("accent", "$")} ${t.bold(t.fg("text", head))}`, width));
+	for (const l of more.slice(0, WALL_COMMAND_LINES)) out.push(...wrap(t.bold(t.fg("text", l)), width, "  "));
+	if (more.length > WALL_COMMAND_LINES) out.push(...wrap(t.fg("dim", `… ${more.length - WALL_COMMAND_LINES} more lines`), width, "  "));
 	for (const o of m.others) out.push(...wrap(t.fg("text", o), width, "  "));
 	out.push("");
 	const which = m.paths === 1 ? "this path" : `these ${m.paths} paths`;

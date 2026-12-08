@@ -38,7 +38,7 @@ export async function runRollback(store: CheckpointStore, roots: string[], args:
 			if (nested.length) lines.push(`Nested git repos are not stored, so a rollback does not touch them: ${nested.join(", ")}`);
 		}
 		lines.push("/guard rollback diff <n> | /guard rollback <n> | /guard rollback <n> <file>");
-		lines.push("Files that match the excludes (node_modules, .env, build output, logs, binaries, files over 10 MB) are not stored, so a rollback does not touch them.");
+		lines.push("Files that match the excludes (node_modules, .env, build output, logs, binaries, files over 10 MB) and the project's own .pi/pi-guard.json are not stored, so a rollback does not touch them.");
 		return ui.notify(lines.join("\n"), "info");
 	}
 
@@ -57,7 +57,12 @@ export async function runRollback(store: CheckpointStore, roots: string[], args:
 		}
 		const res = await store.restore(target.root, target.id, file);
 		const names = res.restored.length ? `: ${res.restored.slice(0, 20).join(", ")}${res.restored.length > 20 ? `, and ${res.restored.length - 20} more` : ""}` : "";
-		ui.notify(`pi-guard: restored ${plural(res.restored.length, "file")} from ${what}${names}. A pre-rollback checkpoint was taken; /guard rollback lists it.`, "info");
+		const done = !file
+			? `restored ${plural(res.restored.length, "file")} from ${what}${names}`
+			: res.restored.length
+				? `restored ${res.restored.join(", ")} from checkpoint ${first}`
+				: `${file} already matches checkpoint ${first}`;
+		ui.notify(`pi-guard: ${done}. A pre-rollback checkpoint was taken; /guard rollback lists it.`, "info");
 	} catch (err) {
 		ui.notify(`pi-guard: rollback failed: ${err instanceof Error ? err.message : String(err)}`, "error");
 	}

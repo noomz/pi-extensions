@@ -260,7 +260,9 @@ export async function finishBox(
 		if (notLanded.length) warn(`pi-guard: some sandboxed changes were not applied: ${describeWalls(notLanded)}`);
 		let content: unknown[] | undefined;
 		if (walls.length) {
-			content = [...(Array.isArray(event.content) ? event.content : []), { type: "text", text: blockedLine(walls) }];
+			// pi joins text blocks with nothing between them.
+			const sep = output && !output.endsWith("\n") ? "\n" : "";
+			content = [...(Array.isArray(event.content) ? event.content : []), { type: "text", text: sep + blockedLine(walls) }];
 			// The checkpoint before the run: a new one, or the root's newest when nothing changed since.
 			state.needsOutside.set(run.original, { walls, checkpointId: run.checkpoints[0]?.id ?? run.baseline.get(run.root), root: run.root, policy: run.policy });
 		}

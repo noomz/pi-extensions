@@ -278,6 +278,19 @@ describe("boxing", () => {
 		expect(again.input.command).toBe(cmd);
 	});
 
+	test("the blocked line starts on a new line after pi's text, and only adds one when needed", async () => {
+		await start();
+		const c = call(`${PY}\ntouch ~/.zprofile`, "nl1");
+		await toolCall(c);
+		const r = await toolResult(result(c, "touch: /Users/x/.zprofile: Operation not permitted", c.input, 1));
+		// pi shows the text blocks joined with nothing between them.
+		expect(r?.content?.map((x) => x.text).join("")).toContain("Command exited with code 1\npi-guard sandbox blocked: ");
+		const d = call(`${PY}\ntouch ~/.zlogin`, "nl2");
+		await toolCall(d);
+		const r2 = await toolResult(result(d, "touch: /Users/x/.zlogin: Operation not permitted\n"));
+		expect(r2?.content?.map((x) => x.text).join("")).toContain("Operation not permitted\npi-guard sandbox blocked: ");
+	});
+
 	test("caches is true only for a jev decision with probabilities", async () => {
 		const cacheDir = path.join(home, ".cache");
 		const caches = () => policies.at(-1)?.writable.includes(cacheDir);
@@ -332,11 +345,36 @@ describe("boxing", () => {
 		expect(gp.input.command).toBe("git push");
 		// A rule-allowed npm publish runs project scripts and reaches the net: after a boxed run it gets a card and is never wrapped.
 		const np = call("npm publish", "f5");
-		const ctx3 = mkCtx();
+		let classified = 0;
+		const classify = async () => (classified++, { stopReason: "stop", answers: { decision: { type: "choice", choice: "ask", probabilities: { allow: 0.4, ask: 0.5, deny: 0.1 } } } });
+		const ctx3 = mkCtx({ classify });
 		expect((await toolCall(np, ctx3))?.block).toBe(true);
 		expect(ctx3.rendered.length).toBe(1);
 		expect(ctx3.rendered[0].join("\n")).toContain("earlier sandboxed run");
+		// The rule matched and Jev was never asked: the card says so, and names the call that needs OK.
+		const card = ctx3.rendered[0].join(" ").replace(/\s+/g, " ");
+		expect(card).toContain("needs OK: npm publish");
+		expect(card).toMatch(/Your rule “npm publish[^”]*” covers it, but after a sandboxed run this call gets a card: it may run project code that an earlier sandboxed run changed\. Jev was not asked\./);
+		expect(card).toContain("Jev was not asked.");
+		expect(card).not.toContain("needs OK: —");
+		expect(card).not.toContain("No saved rule covers it");
+		expect(card).not.toContain("Jev is not set up");
+		expect(classified).toBe(0);
 		expect(np.input.command).toBe("npm publish");
+	});
+
+	test("a rule-allowed call that must follow the box but can't gets a card that says why", async () => {
+		await start();
+		const first = call(PY, "mf1");
+		await toolCall(first);
+		await toolResult(result(first));
+		await commands.get("guard")?.handler("box off", mkCtx());
+		const ctx = mkCtx();
+		const bt = call("bun test", "mf2");
+		expect((await toolCall(bt, ctx))?.block).toBe(true);
+		const card = ctx.rendered[0].join(" ").replace(/\s+/g, " ");
+		expect(card).toContain("Your rule “bun test” covers it, but after a sandboxed run this call must run in the sandbox, and it can't: ");
+		expect(card).not.toContain("an earlier sandboxed run may have changed the code it runs");
 	});
 
 	test("a reload that drops the sandbox setting keeps the follow rules for the session", async () => {
@@ -507,7 +545,7 @@ describe("boxing", () => {
 		expect(go.length).toBe(1);
 		expect(fs.readFileSync(path.join(boxDir, go[0]), "utf8")).toContain("checkpoint too-slow");
 		const r = await toolResult(result(py, "pi-guard sandbox: checkpoint too-slow; the command did not run"));
-		expect(r?.content?.at(-1)?.text).toStartWith("pi-guard sandbox blocked: checkpoint too-slow");
+		expect(r?.content?.at(-1)?.text).toStartWith("\npi-guard sandbox blocked: checkpoint too-slow");
 		expect(logOf("r2").find((d) => d.type === "box-result")?.walls).toEqual([{ kind: "other", text: "checkpoint too-slow; the command did not run" }]);
 		expect(fs.readdirSync(boxDir).filter((f) => f.endsWith(".go"))).toEqual([]);
 	});
@@ -654,7 +692,7 @@ describe("boxing", () => {
 		const marker = /echo '(pi-guard sandbox: waited for earlier calls[^']*)'/.exec(py.input.command)?.[1];
 		expect(marker).toContain("run ");
 		const r = await toolResult(result(py, marker, py.input, 125));
-		expect(r?.content?.at(-1)?.text).toStartWith("pi-guard sandbox blocked: waited for earlier calls");
+		expect(r?.content?.at(-1)?.text).toStartWith("\npi-guard sandbox blocked: waited for earlier calls");
 	});
 
 	test("box.from records the stage the box replaced", async () => {

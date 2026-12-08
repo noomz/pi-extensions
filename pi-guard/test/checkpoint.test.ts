@@ -77,6 +77,54 @@ describe("snapshot and restore", () => {
 		expect(await store.fileAt(root, ck.id, "keep.txt")).toMatch(/^[0-9a-f]{40}$/);
 	});
 
+	test("the project's own .pi/pi-guard.json is neither stored nor put back by a restore", async () => {
+		const { store } = setup();
+		const root = project({ "a.txt": "one\n", ".pi/pi-guard.json": '{"rules":[]}\n', "sub/.pi/pi-guard.json": "{}\n" });
+		const [ck] = (await snap(store, [root])).checkpoints;
+		expect(ck.files).toBe(1);
+		expect(await store.fileAt(root, ck.id, ".pi/pi-guard.json")).toBeUndefined();
+		expect(await store.fileAt(root, ck.id, "sub/.pi/pi-guard.json")).toBeUndefined();
+		fs.writeFileSync(path.join(root, "a.txt"), "two\n");
+		fs.writeFileSync(path.join(root, ".pi/pi-guard.json"), '{"rules":["npm install"]}\n');
+		const res = await store.restore(root, ck.id);
+		expect(res.restored).toEqual(["a.txt"]);
+		expect(read(root, "a.txt")).toBe("one\n");
+		expect(read(root, ".pi/pi-guard.json")).toBe('{"rules":["npm install"]}\n');
+	});
+
+	test("a checkpoint made before the guard file was left out: diff hides it, restore never writes it, a per-file restore refuses it", async () => {
+		const { base, store } = setup();
+		const root = project({ "a.txt": "one\n" });
+		const [ck] = (await snap(store, [root])).checkpoints;
+		// Build the older checkpoint by hand: ck's tree plus .pi/pi-guard.json, as stores made before the exclusion hold it.
+		const git = (args: string[], input?: string, index?: string) =>
+			execFileSync("git", args, { input, encoding: "utf8", env: { ...process.env, GIT_DIR: path.join(base, "store"), ...(index ? { GIT_INDEX_FILE: index } : {}) } }).trim();
+		const index = path.join(fresh("idx"), "index");
+		const blob = git(["hash-object", "-w", "--stdin"], '{"rules":["old"]}\n');
+		git(["read-tree", ck.id], undefined, index);
+		git(["update-index", "--add", "--cacheinfo", `100644,${blob},.pi/pi-guard.json`], undefined, index);
+		const tree = git(["write-tree"], undefined, index);
+		const old = git(["commit-tree", tree, "-p", ck.id, "-F", "-"], `old\n\n${new Date().toISOString()}\nfiles: 2\nadded: 1\nremoved: 0\n`);
+		git(["update-ref", `refs/pi-guard/${hashRoot(root)}`, old]);
+		fs.mkdirSync(path.join(root, ".pi"));
+		fs.writeFileSync(path.join(root, ".pi/pi-guard.json"), '{"rules":["new"]}\n');
+		fs.writeFileSync(path.join(root, "a.txt"), "two\n");
+		const diff = await store.diff(root, old);
+		expect(diff).toContain("a.txt");
+		expect(diff).not.toContain("pi-guard.json");
+		await expect(store.restore(root, old, ".pi/pi-guard.json")).rejects.toThrow("pi-guard's own rules file");
+		expect((await store.restore(root, old)).restored).toEqual(["a.txt"]);
+		expect(read(root, ".pi/pi-guard.json")).toBe('{"rules":["new"]}\n');
+	});
+
+	test.if(process.platform === "darwin")("on macOS the guard file is left out whatever its case", async () => {
+		const { store } = setup();
+		const root = project({ "a.txt": "one\n", ".PI/Pi-Guard.json": "{}\n" });
+		const [ck] = (await snap(store, [root])).checkpoints;
+		expect(ck.files).toBe(1);
+		expect(await store.fileAt(root, ck.id, ".PI/Pi-Guard.json")).toBeUndefined();
+	});
+
 	test("the root .gitignore is honored", async () => {
 		const { store } = setup();
 		const root = project({ ".gitignore": "secret-dir/\n*.tmp\n", "secret-dir/s": "s", "x.tmp": "t", "ok.txt": "o" });
@@ -250,6 +298,8 @@ describe("limits", () => {
 		expect(d).toContain("a.txt");
 		expect(d).toContain("-B");
 		expect(d).toContain("+A");
+		expect(d).toContain("diff --git now/a.txt rollback/a.txt");
+		expect(d).toContain("--- now/a.txt\n+++ rollback/a.txt");
 		expect(read(root, "a.txt")).toBe("B\n");
 	});
 

@@ -233,7 +233,14 @@ export class CheckpointStore {
 	async diff(root: string, id: string): Promise<string> {
 		const r = canonical(root);
 		await this.requireKept(r, id);
-		return (await this.git(r, hashRoot(r), ["diff", "-R", "--no-color", "--no-ext-diff", "--no-renames", "--stat", "--patch", id])).out;
+		const hash = hashRoot(r);
+		const rev = ["diff", "-R", "--no-color", "--no-ext-diff", "--no-renames"];
+		// Older checkpoints can hold pi-guard's rules file; a restore leaves it, so the diff does too (pathspecs are literal).
+		const names = (await this.git(r, hash, [...rev, "--name-only", "-z", id])).out.split("\0").filter(Boolean);
+		const kept = names.filter((rel) => !isGuardFile(rel));
+		if (!kept.length) return "";
+		// -R swaps the prefixes: --- now/ is the files now, +++ rollback/ is what the rollback writes.
+		return (await this.git(r, hash, [...rev, "--src-prefix=rollback/", "--dst-prefix=now/", "--stat", "--patch", id, ...(kept.length < names.length ? ["--", ...kept] : [])])).out;
 	}
 
 	/** Restore the files the checkpoint holds, or one path of them. Takes a pre-rollback checkpoint first. */
@@ -243,10 +250,11 @@ export class CheckpointStore {
 		const rel = file === undefined ? undefined : relativeIn(r, file);
 		return this.locked(["store", hash], async () => {
 			const checkpoint = await this.requireKept(r, id);
+			if (rel !== undefined && isGuardFile(rel)) throw new Error(`${rel} is pi-guard's own rules file; checkpoints do not store it and a rollback never restores it`);
 			if (rel !== undefined && (await this.git(r, hash, ["rev-parse", "--verify", "-q", `${id}:${rel}`], { ok: [0, 1] })).code !== 0) throw new Error(`${rel} is not in checkpoint ${id.slice(0, 8)}`);
 			await this.snapshotLocked([r], `pre-rollback ${id.slice(0, 8)}`, Number.POSITIVE_INFINITY, performance.now());
 			const now = (await this.git(r, hash, ["write-tree"])).out.trim();
-			const changed = (await this.git(r, hash, ["diff-tree", "-r", "-z", "--name-only", "--no-renames", "--diff-filter=AMT", now, id, ...(rel === undefined ? [] : ["--", rel])])).out.split("\0").filter(Boolean);
+			const changed = (await this.git(r, hash, ["diff-tree", "-r", "-z", "--name-only", "--no-renames", "--diff-filter=AMT", now, id, ...(rel === undefined ? [] : ["--", rel])])).out.split("\0").filter((rel) => rel && !isGuardFile(rel));
 			if (changed.length) await this.git(r, hash, ["checkout", id, "--pathspec-from-file=-", "--pathspec-file-nul"], { input: changed.join("\0") });
 			return { restored: changed, checkpoint };
 		});
@@ -344,26 +352,31 @@ export class CheckpointStore {
 		const ignore = readIfSmall(path.join(root, ".gitignore"));
 		fs.writeFileSync(excludes, ignore);
 		const listed = (await this.git(root, hash, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"])).out.split("\0").filter(Boolean);
-		const big: string[] = [];
+		// Files not stored: over the size cap, or pi-guard's own project file, which it rewrites on rule hits.
+		const unstored: string[] = [];
 		const nested = new Set<string>();
 		let files = 0;
 		for (const rel of listed) {
 			// An untracked nested repo is listed as "dir/".
 			if (rel.endsWith("/")) nested.add(rel.slice(0, -1));
+			if (isGuardFile(rel)) {
+				unstored.push(rel);
+				continue;
+			}
 			let st: fs.Stats;
 			try {
 				st = fs.lstatSync(path.join(root, rel));
 			} catch {
 				continue; // deleted since it was stored: git add -A stages the deletion
 			}
-			if (st.isFile() && st.size > this.max.maxFileMb * MB) big.push(rel);
+			if (st.isFile() && st.size > this.max.maxFileMb * MB) unstored.push(rel);
 			else files++;
 		}
 		if (files > this.max.maxFiles) throw new SnapStop("too-many-files", `${files} files in ${root}`);
 		if (overBudget()) throw new SnapStop("too-slow", "listing");
-		if (big.length) {
-			fs.appendFileSync(excludes, `${ignore.endsWith("\n") || !ignore ? "" : "\n"}${big.map(ignoreLine).join("\n")}\n`);
-			await this.git(root, hash, ["rm", "-q", "-f", "--cached", "--ignore-unmatch", "--pathspec-from-file=-", "--pathspec-file-nul"], { input: big.join("\0") });
+		if (unstored.length) {
+			fs.appendFileSync(excludes, `${ignore.endsWith("\n") || !ignore ? "" : "\n"}${unstored.map(ignoreLine).join("\n")}\n`);
+			await this.git(root, hash, ["rm", "-q", "-f", "--cached", "--ignore-unmatch", "--pathspec-from-file=-", "--pathspec-file-nul"], { input: unstored.join("\0") });
 		}
 		// Exit 1 is a file git could not index, such as a nested repo with no commit; those are reported in `nested`.
 		await this.git(root, hash, ["add", "-A", "--ignore-errors"], { ok: [0, 1] });
@@ -540,6 +553,15 @@ function readIfSmall(file: string): string {
 	} catch {
 		return "";
 	}
+}
+
+/** macOS file systems (APFS) are case-insensitive by default: .PI/Pi-Guard.json is the same file. */
+const CASE_FOLD = process.platform === "darwin";
+
+/** pi-guard's project rules file (.pi/pi-guard.json in any dir): checkpoints neither store nor restore it. */
+function isGuardFile(rel: string): boolean {
+	const p = CASE_FOLD ? rel.toLowerCase() : rel;
+	return p === ".pi/pi-guard.json" || p.endsWith("/.pi/pi-guard.json");
 }
 
 /** An exclude line that matches exactly this path from the root. */

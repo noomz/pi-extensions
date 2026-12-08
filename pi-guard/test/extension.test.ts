@@ -414,6 +414,7 @@ describe("extension wiring", () => {
 		await run("rollback 2 rollback-me.txt", false);
 		expect(asked).toHaveLength(2);
 		expect(fs.readFileSync(file, "utf8")).toBe("before\n");
+		expect(notes.at(-1)).toBe("pi-guard: restored rollback-me.txt from checkpoint 2. A pre-rollback checkpoint was taken; /guard rollback lists it.");
 		fs.rmSync(file);
 	});
 

@@ -372,10 +372,12 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		st: RuleStore,
 		mon: TraceMonitor,
 		e: Env,
-		/** Why no rule may be offered: the call is approved one at a time. */
+		/** Why a call the policy allowed still gets a card; no rule may be offered, it is approved one at a time. */
 		noOffers?: string,
 		/** Spec §6: lines about the wall this command hit in the sandbox. */
 		wallNote?: string[],
+		/** Spec §6: that wall was a network wall. */
+		netWall?: boolean,
 	): Promise<{ allowed: boolean; tag?: string; user: UserChoice; askMs: number }> {
 		const rules = st.all().map((r) => r.rule);
 		const tainted = d.stage === "monitor";
@@ -383,7 +385,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		const plan: OfferPlan = tainted
 			? { uncovered: [], options: [] }
 			: noOffers
-				? { uncovered: [], options: [], reason: noOffers }
+				? { uncovered: [], options: [], reason: `${noOffers}, so it is approved one call at a time` }
 				: d.stage === "provenance"
 					? { uncovered: [], options: [], reason: "it uses text a third party wrote, so it is approved one call at a time" }
 					: planOffers(d.subjects, d.parsed, rules, offerEnv, ctx.isProjectTrusted());
@@ -408,6 +410,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			egressHost: tainted ? mon.egressHostOf(d.parsed) : undefined,
 			pushDiff: tainted ? await pushSummary(target) : undefined,
 			wallNote,
+			netWall,
+			allowedWhy: noOffers,
 		});
 		const defaults = { project: defaultWhat(plan, "project"), global: defaultWhat(plan, "global"), session: defaultWhat(plan, "session") };
 		counters.asking++;
@@ -722,7 +726,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		if (shown.decision === "ask" || (d.stage === "monitor" && ctx.hasUI)) {
 			if (!ctx.hasUI) return block(`pi-guard: needs approval and no UI is available (${shown.reason})`);
 			const wallNote = wallRec ? [`Blocked in the sandbox: ${describeWalls(wallRec.walls)}`, ...(wallRec.checkpointId ? [`checkpoint ${wallRec.checkpointId.slice(0, 8)} was taken before the sandboxed attempt; /guard rollback undoes it`] : [])] : undefined;
-			const res = await ask(ctx, tool, label, shown, st, mon, e, boxed && d.decision === "allow" ? "an earlier sandboxed run may have changed the code it runs, so it is approved one call at a time" : undefined, wallNote);
+			const res = await ask(ctx, tool, label, shown, st, mon, e, boxed && d.decision === "allow" ? boxed : undefined, wallNote, wallRec?.walls.some((w) => w.kind === "network"));
 			log.user = res.user;
 			log.askMs = res.askMs;
 			if (wallRec) for (const k of answerKinds(wallRec, e)) st.recordWallAnswer(wallRec.root, k, res.allowed);

@@ -440,6 +440,9 @@ describe("wall cards", () => {
 		expect(card).toContain("wants to run");
 		expect(card).toContain("Blocked in the sandbox: network");
 		expect(card).not.toContain("The sandboxed run tried to");
+		// The box saw it reach for the network, so the subject line does not guess "no network".
+		expect(flat(card)).toContain(flat("· uses the network"));
+		expect(flat(card)).not.toContain(flat("no network"));
 		// Allow once runs it unboxed.
 		expect(again.input.command).toBe(cmd);
 		expect(saved().box?.answers).toEqual([{ root, kind: "network", allows: 1, denies: 0 }]);

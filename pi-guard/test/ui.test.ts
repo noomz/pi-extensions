@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { StdinBuffer, visibleWidth } from "@earendil-works/pi-tui";
 import { ansiTheme as t, askSample, env, mainSample, rmSample, rulesSample, sshSample, taintSample, transcriptSample } from "../bench/ui-samples.ts";
 import { parseRule, type Rule } from "../src/rules.ts";
-import { AskState, askScreen, buildWallModel, KEY_GUARD_MS, KEY_SETTLE_MS, KeyGuard, OffState, offScreen, PASTE_GUARD_MS, keyName, renderAsk, renderRules, renderTranscript, statusText, WallState, wallScreen, withTag } from "../src/ui.ts";
+import { DEFAULT_THRESHOLDS, type Decision } from "../src/decide.ts";
+import { AskState, askScreen, buildAskModel, buildWallModel, KEY_GUARD_MS, KEY_SETTLE_MS, KeyGuard, OffState, offScreen, PASTE_GUARD_MS, keyName, renderAsk, renderRules, renderTranscript, statusText, WallState, wallScreen, withTag } from "../src/ui.ts";
 
 const strip = (lines: string[]) => lines.map((l) => l.replace(/\x1b\[[0-9;]*m/g, ""));
 
@@ -123,6 +124,29 @@ test("mixed card marks a covered forge read in both views", () => {
 	expect(model.parts.map((part) => part.role)).toEqual(["readonly", "needs"]);
 	expect(model.effects).toContain("needs OK: pnpm test");
 	expect(model.details.parsed[0].role).toBe("read-only");
+});
+
+describe("card for a call the policy allowed, after a sandboxed run", () => {
+	const WHY = "after a sandboxed run this call gets a card: it hit a wall in the sandbox before";
+	const rule = (s: string) => parseRule(s, env).rule as Rule;
+	const card = (command: string, rules: Rule[], over: Partial<Decision> = {}) => {
+		const s = askSample(command, { rules });
+		const decision: Decision = { ...s.decision, ...over, decision: "ask" };
+		return buildAskModel({ tool: "bash", label: command, cwd: env.root, env, decision, plan: { uncovered: [], options: [] }, saved: s.store.all(), thresholds: DEFAULT_THRESHOLDS, trusted: true, allowedWhy: WHY });
+	};
+	test("names every matched rule, states the real cause, and lists only the parts that act", () => {
+		const m = card("cd ~/proj && git status && pnpm test && npm test", [rule("pnpm test"), rule("npm test")]);
+		expect(m.reason).toBe(`Your rules “pnpm test”, “npm test” and read-only checks cover it, but ${WHY}. Jev was not asked.`);
+		expect(m.effects).toStartWith("needs OK: pnpm test, npm test ·");
+	});
+	test("a rule matched twice is named once", () => {
+		const npmTest = rule("npm test");
+		expect(card("npm test", [npmTest], { matched: [npmTest, npmTest] }).reason).toStartWith(`Your rule “npm test” covers it, but ${WHY}.`);
+	});
+	test("a call Jev allowed does not claim a rule covers it", () => {
+		const m = card("pnpm test", [], { stage: "jev", jev: { probabilities: { allow: 0.9 }, latencyMs: 1 }, matched: [rule("npm test")] });
+		expect(m.reason).toBe(`Jev allowed it, but ${WHY}.`);
+	});
 });
 
 describe("ask card lead for commands on a host", () => {
@@ -785,6 +809,18 @@ describe("wall card", () => {
 		for (const l of lines) expect(visibleWidth(l)).toBeLessThanOrEqual(80);
 		expect(strip(lines)).toMatchSnapshot();
 	});
+	test("a multi-line command shows its own lines, not \\n escapes, and long ones are cut", () => {
+		const body = Array.from({ length: 10 }, (_, n) => `print(${n})`);
+		const m = buildWallModel({ command: ["python3 - <<'PY'", "open('Makefile','w')", ...body, "PY"].join("\n"), targets: [{ kind: "makefile", path: "/home/dev/proj/Makefile", op: "create" }], history: [], env });
+		const s = strip(wallScreen(m, new WallState(m.focus), 120, t).lines);
+		expect(s.join("\n")).not.toContain("\\n");
+		expect(s).toContain("$ python3 - <<'PY'");
+		expect(s).toContain("  open('Makefile','w')");
+		expect(s).toContain("  print(6)");
+		expect(s).not.toContain("  print(7)");
+		expect(s).toContain("  … 4 more lines");
+	});
+
 	test("several targets and one-time history read correctly", () => {
 		const m = buildWallModel({
 			command: "make gen",
