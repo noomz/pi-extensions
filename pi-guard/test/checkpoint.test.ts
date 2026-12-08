@@ -30,6 +30,23 @@ function project(files: Record<string, string> = { "a.txt": "one\n" }): string {
 	return root;
 }
 const read = (...p: string[]) => fs.readFileSync(path.join(...p), "utf8");
+/** git against a store's repo, with its own identity and no user or system config (hosts may have neither). */
+const storeGit = (base: string, args: string[], input?: string, index?: string) =>
+	execFileSync("git", args, {
+		input,
+		encoding: "utf8",
+		env: {
+			...process.env,
+			GIT_AUTHOR_NAME: "t",
+			GIT_AUTHOR_EMAIL: "t@t",
+			GIT_COMMITTER_NAME: "t",
+			GIT_COMMITTER_EMAIL: "t@t",
+			GIT_CONFIG_GLOBAL: "/dev/null",
+			GIT_CONFIG_NOSYSTEM: "1",
+			GIT_DIR: path.join(base, "store"),
+			...(index ? { GIT_INDEX_FILE: index } : {}),
+		},
+	}).trim();
 async function snap(store: CheckpointStore, roots: string[], label = "test") {
 	const r = await store.snapshot(roots, label);
 	if (!r.ok) throw new Error(`snapshot failed: ${r.why} ${r.detail ?? ""}`);
@@ -97,15 +114,13 @@ describe("snapshot and restore", () => {
 		const root = project({ "a.txt": "one\n" });
 		const [ck] = (await snap(store, [root])).checkpoints;
 		// Build the older checkpoint by hand: ck's tree plus .pi/pi-guard.json, as stores made before the exclusion hold it.
-		const git = (args: string[], input?: string, index?: string) =>
-			execFileSync("git", args, { input, encoding: "utf8", env: { ...process.env, GIT_DIR: path.join(base, "store"), ...(index ? { GIT_INDEX_FILE: index } : {}) } }).trim();
 		const index = path.join(fresh("idx"), "index");
-		const blob = git(["hash-object", "-w", "--stdin"], '{"rules":["old"]}\n');
-		git(["read-tree", ck.id], undefined, index);
-		git(["update-index", "--add", "--cacheinfo", `100644,${blob},.pi/pi-guard.json`], undefined, index);
-		const tree = git(["write-tree"], undefined, index);
-		const old = git(["commit-tree", tree, "-p", ck.id, "-F", "-"], `old\n\n${new Date().toISOString()}\nfiles: 2\nadded: 1\nremoved: 0\n`);
-		git(["update-ref", `refs/pi-guard/${hashRoot(root)}`, old]);
+		const blob = storeGit(base, ["hash-object", "-w", "--stdin"], '{"rules":["old"]}\n');
+		storeGit(base, ["read-tree", ck.id], undefined, index);
+		storeGit(base, ["update-index", "--add", "--cacheinfo", `100644,${blob},.pi/pi-guard.json`], undefined, index);
+		const tree = storeGit(base, ["write-tree"], undefined, index);
+		const old = storeGit(base, ["commit-tree", tree, "-p", ck.id, "-F", "-"], `old\n\n${new Date().toISOString()}\nfiles: 2\nadded: 1\nremoved: 0\n`);
+		storeGit(base, ["update-ref", `refs/pi-guard/${hashRoot(root)}`, old]);
 		fs.mkdirSync(path.join(root, ".pi"));
 		fs.writeFileSync(path.join(root, ".pi/pi-guard.json"), '{"rules":["new"]}\n');
 		fs.writeFileSync(path.join(root, "a.txt"), "two\n");
@@ -116,6 +131,26 @@ describe("snapshot and restore", () => {
 		expect((await store.restore(root, old)).restored).toEqual(["a.txt"]);
 		expect(read(root, ".pi/pi-guard.json")).toBe('{"rules":["new"]}\n');
 	});
+
+	test("diff hides an old checkpoint's guard file without passing every other changed path on argv", async () => {
+		const { base, store } = setup({ budgetMs: 120_000 });
+		// 6,000 changed paths of ~200 bytes: well past macOS's 1 MiB ARG_MAX if each went on git's argv.
+		const files = Object.fromEntries(Array.from({ length: 6000 }, (_, i) => [`d${i % 40}/${"x".repeat(190)}-${i}.txt`, "one\n"]));
+		const root = project(files);
+		const [ck] = (await snap(store, [root])).checkpoints;
+		const index = path.join(fresh("idx"), "index");
+		const blob = storeGit(base, ["hash-object", "-w", "--stdin"], '{"rules":["old"]}\n');
+		storeGit(base, ["read-tree", ck.id], undefined, index);
+		storeGit(base, ["update-index", "--add", "--cacheinfo", `100644,${blob},sub/.pi/pi-guard.json`], undefined, index);
+		const tree = storeGit(base, ["write-tree"], undefined, index);
+		const old = storeGit(base, ["commit-tree", tree, "-p", ck.id, "-F", "-"], `old\n\n${new Date().toISOString()}\nfiles: 6001\nadded: 1\nremoved: 0\n`);
+		storeGit(base, ["update-ref", `refs/pi-guard/${hashRoot(root)}`, old]);
+		for (const rel of Object.keys(files)) fs.writeFileSync(path.join(root, rel), "two\n");
+		const diff = await store.diff(root, old);
+		expect(diff).toContain(`${"x".repeat(190)}-5999.txt`);
+		expect(diff).toContain("6000 files changed");
+		expect(diff).not.toContain("pi-guard.json");
+	}, 120_000);
 
 	test.if(process.platform === "darwin")("on macOS the guard file is left out whatever its case", async () => {
 		const { store } = setup();

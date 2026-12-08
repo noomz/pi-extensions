@@ -235,12 +235,14 @@ export class CheckpointStore {
 		await this.requireKept(r, id);
 		const hash = hashRoot(r);
 		const rev = ["diff", "-R", "--no-color", "--no-ext-diff", "--no-renames"];
-		// Older checkpoints can hold pi-guard's rules file; a restore leaves it, so the diff does too (pathspecs are literal).
+		// Older checkpoints can hold pi-guard's rules file; a restore leaves it, so the diff does too. One exclude pathspec
+		// (magic, so literal pathspecs are off for this call) drops it, instead of every other path on argv.
 		const names = (await this.git(r, hash, [...rev, "--name-only", "-z", id])).out.split("\0").filter(Boolean);
 		const kept = names.filter((rel) => !isGuardFile(rel));
 		if (!kept.length) return "";
+		const exclude = kept.length < names.length ? ["--", `:(exclude,glob${CASE_FOLD ? ",icase" : ""})**/.pi/pi-guard.json`] : [];
 		// -R swaps the prefixes: --- now/ is the files now, +++ rollback/ is what the rollback writes.
-		return (await this.git(r, hash, [...rev, "--src-prefix=rollback/", "--dst-prefix=now/", "--stat", "--patch", id, ...(kept.length < names.length ? ["--", ...kept] : [])])).out;
+		return (await this.git(r, hash, [...rev, "--src-prefix=rollback/", "--dst-prefix=now/", "--stat", "--patch", id, ...exclude], { magicPathspecs: true })).out;
 	}
 
 	/** Restore the files the checkpoint holds, or one path of them. Takes a pre-rollback checkpoint first. */
@@ -486,7 +488,7 @@ export class CheckpointStore {
 	}
 
 	/** Run git against the store, with no user config, hooks or fsmonitor. */
-	private git(root: string | undefined, hash: string | undefined, args: string[], o: { input?: string; ok?: number[] } = {}): Promise<Run> {
+	private git(root: string | undefined, hash: string | undefined, args: string[], o: { input?: string; ok?: number[]; magicPathspecs?: true } = {}): Promise<Run> {
 		const env: Record<string, string> = {};
 		for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !k.startsWith("GIT_")) env[k] = v;
 		Object.assign(env, {
@@ -509,6 +511,7 @@ export class CheckpointStore {
 			env.GIT_INDEX_FILE = path.join(this.base, "indexes", hash);
 			config.push("-c", `core.excludesFile=${path.join(this.base, "indexes", `${hash}.exclude`)}`);
 		}
+		if (o.magicPathspecs) env.GIT_LITERAL_PATHSPECS = "0";
 		return new Promise((resolve, reject) => {
 			const child = spawn("git", [...config, ...args], { cwd: root ?? this.base, env, stdio: ["pipe", "pipe", "pipe"] });
 			const out: Buffer[] = [];

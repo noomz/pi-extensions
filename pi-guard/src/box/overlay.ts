@@ -60,29 +60,48 @@ export function snapshotHashes(root: string, rels: string[]): Map<string, string
 }
 
 type GetXattr = (file: string, name: string) => string | undefined;
-let getXattr: GetXattr | undefined;
+let ffiXattr: GetXattr | undefined;
 
 /**
- * lgetxattr through getfattr (attr package), for Node, which has no bun:ffi. One spawn per file and name: the apply walk
- * asks only for dirs (opaque) and empty files (whiteout), so the count stays small, and a batched dump would need its
- * value encoding parsed. -h reads a link itself, as lgetxattr does. Any failure for one file (no such attribute, no
- * xattr support) reads as missing, as lgetxattr's -1 does. Throws when bin cannot run, so the bwrap self-test fails closed.
+ * Every user.overlay.* xattr under upper, read by one getfattr (attr package) run, for Node, which has no bun:ffi. -P and
+ * -h read links themselves and never walk through them, as lgetxattr does. Only user.* is read: bwrap mounts the overlay
+ * in a user namespace, where trusted.* cannot be set. Values come hex-encoded (-e hex), so any bytes decode exactly.
+ * Any failure (getfattr missing, a timeout, an unreadable dir in the upper) throws: the apply becomes a wall and the
+ * bwrap self-test fails closed, instead of an xattr reading as absent.
  */
-export function getfattrReader(bin = "getfattr"): GetXattr {
-	if (spawnSync(bin, ["--version"], { stdio: "ignore" }).error)
-		throw new Error("overlay: neither bun:ffi nor getfattr is available to read overlay xattrs");
-	return (file, name) => {
-		const r = spawnSync(bin, ["--absolute-names", "--only-values", "-h", "-n", name, "--", file], { stdio: ["ignore", "pipe", "ignore"] });
-		if (r.error) throw new Error(`overlay: getfattr failed: ${r.error.message}`);
-		return r.status === 0 ? r.stdout.toString("utf8") : undefined;
-	};
+export function getfattrDump(upper: string, bin = "getfattr", timeoutMs = 30_000): GetXattr {
+	const r = spawnSync(bin, ["-R", "-P", "-h", "--absolute-names", "-d", "-e", "hex", "-m", "^user\\.overlay\\.", "--", upper], {
+		stdio: ["ignore", "pipe", "pipe"],
+		timeout: timeoutMs,
+		maxBuffer: 64 << 20,
+	});
+	if ((r.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") throw new Error("overlay: neither bun:ffi nor getfattr is available to read overlay xattrs");
+	if (r.error) throw new Error(`overlay: getfattr failed: ${r.error.message}`);
+	if (r.status !== 0) throw new Error(`overlay: getfattr failed (${r.signal ?? `exit ${r.status}`}): ${r.stderr.toString("utf8").trim().slice(0, 300)}`);
+	const attrs = new Map<string, string>();
+	let file: string | undefined;
+	// getfattr writes names byte by byte with \ooo escapes (\012 for a newline, \134 for a backslash).
+	const bytes = (s: string) => Buffer.from(s.replace(/\\([0-7]{3})/gu, (_, o: string) => String.fromCharCode(Number.parseInt(o, 8))), "latin1");
+	for (const line of r.stdout.toString("latin1").split("\n")) {
+		if (!line) continue;
+		const m = /^([^=]+)=0x([0-9a-fA-F]*)$/u.exec(line);
+		if (line.startsWith("# file: ")) {
+			// A name that is not valid UTF-8 would decode to U+FFFD and could stand for another file: refuse it.
+			const b = bytes(line.slice(8));
+			const name = b.toString("utf8");
+			if (!Buffer.from(name, "utf8").equals(b)) throw new Error(`overlay: a file name in the upper is not valid UTF-8: ${name}`);
+			file = path.normalize(name);
+		} else if (m && file !== undefined) attrs.set(`${file}\0${bytes(m[1]).toString("utf8")}`, Buffer.from(m[2], "hex").toString("utf8"));
+		else throw new Error(`overlay: unexpected getfattr output: ${line.slice(0, 200)}`);
+	}
+	return (f, name) => attrs.get(`${f}\0${name}`);
 }
 
-/** Overlay xattr reader, made on first use and only on Linux, where overlayfs runs: bun:ffi lgetxattr under Bun, getfattr under Node. */
-async function xattrReader(): Promise<GetXattr> {
-	if (getXattr) return getXattr;
-	if (process.platform !== "linux") return (getXattr = () => undefined);
-	if (!process.versions.bun) return (getXattr = getfattrReader());
+/** Overlay xattr reader for one upper dir, only on Linux, where overlayfs runs: bun:ffi lgetxattr under Bun, one getfattr dump under Node. */
+async function xattrReader(upper: string): Promise<GetXattr> {
+	if (process.platform !== "linux") return () => undefined;
+	if (!process.versions.bun) return getfattrDump(upper);
+	if (ffiXattr) return ffiXattr;
 	const { dlopen, FFIType, ptr } = await import("bun:ffi");
 	let lib: ReturnType<typeof open> | undefined;
 	function open(name: string) {
@@ -97,18 +116,20 @@ async function xattrReader(): Promise<GetXattr> {
 	if (!lib) throw new Error("overlay: cannot load libc to read overlay xattrs");
 	const sym = lib.symbols;
 	const cstr = (s: string) => Buffer.from(`${s}\0`);
-	getXattr = (file, name) => {
+	const get = (file: string, name: string) => {
 		const buf = Buffer.alloc(64);
 		const f = cstr(file);
 		const n = cstr(name);
 		const len = Number(sym.lgetxattr(ptr(f), ptr(n), ptr(buf), buf.length));
 		return len < 0 ? undefined : buf.toString("utf8", 0, len);
 	};
-	return getXattr;
+	// Overlay xattrs come in the user. namespace when mounted in a user namespace (bwrap), trusted. otherwise.
+	ffiXattr = (file, name) => get(file, name) ?? (name.startsWith("user.") ? get(file, `trusted.${name.slice(5)}`) : undefined);
+	return ffiXattr;
 }
 
-/** Overlay xattrs come in the user. namespace when mounted in a user namespace (bwrap), trusted. otherwise. */
-const overlayAttr = (x: GetXattr, file: string, key: "opaque" | "whiteout") => x(file, `user.overlay.${key}`) ?? x(file, `trusted.overlay.${key}`);
+/** A reader asked for user.overlay.<key> answers for the namespace the overlay used (the bun:ffi reader also tries trusted.). */
+const overlayAttr = (x: GetXattr, file: string, key: "opaque" | "whiteout") => x(file, `user.overlay.${key}`);
 
 /** Exported for tests that drive one pass directly. */
 export class OverlayApply {
@@ -504,8 +525,8 @@ function readNoFollow(p: string): Buffer {
  * matches startedAt (rel → git blob id at run start, "" for absent) is left alone and listed in conflicts.
  */
 export async function applyOverlay(o: { root: string; upper: string }, policy: BoxPolicy, startedAt: Map<string, string>): Promise<ApplyResult> {
-	const a = new OverlayApply(o.root, policy, startedAt, await xattrReader());
-	if (!lstat(o.upper)?.isDirectory() || !lstat(o.root)?.isDirectory()) return a.res;
+	if (!lstat(o.upper)?.isDirectory() || !lstat(o.root)?.isDirectory()) return { applied: [], held: [], conflicts: [] };
+	const a = new OverlayApply(o.root, policy, startedAt, await xattrReader(o.upper));
 	a.dir(o.upper, o.root);
 	a.links();
 	return a.res;
