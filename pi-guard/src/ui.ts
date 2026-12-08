@@ -964,7 +964,9 @@ export class WallState {
 	hover?: string;
 	focus: number;
 	readonly buttons: (typeof WALL_BUTTONS)[number][];
-	constructor(focus: "once" | "always" = "once", readonly always = true) {
+	readonly always: boolean;
+	constructor(focus: "once" | "always" = "once", always = true) {
+		this.always = always;
 		this.buttons = WALL_BUTTONS.filter((b) => always || b.id !== "a");
 		this.focus = focus === "always" && always ? 1 : 0;
 	}
