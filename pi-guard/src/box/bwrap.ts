@@ -120,12 +120,19 @@ function errorIn(line: string): { errno: Errno; path: string } | undefined {
  * mode-000 bind) and hidden dirs read as empty (ENOENT), so those count only for hidden paths. Writes inside the roots never
  * fail: their walls come from applyOverlay.
  */
+/**
+ * Under --unshare-net the box has only its own loopback: a connect to a local port is refused and any other address is
+ * unreachable (probed on oma: Python "[Errno 111] Connection refused", node "connect ECONNREFUSED", bun "ECONNREFUSED:
+ * Unable to connect", Go "connect: connection refused"). Linux only: on macOS a refused connect means no listener.
+ */
+const UNSHARED_NETWORK = /Connection refused|ECONNREFUSED|ENETUNREACH/i;
+
 export function bwrapWalls(output: string, policy: BoxPolicy): Wall[] {
 	const seen = new Map<string, Wall>();
 	const add = (w: Wall) => seen.set(JSON.stringify(w), w);
 	const scopes = [...policy.roots, policy.home].filter(Boolean);
 	for (const line of output.split("\n")) {
-		if (NETWORK.test(line)) {
+		if (NETWORK.test(line) || UNSHARED_NETWORK.test(line)) {
 			add({ kind: "network" });
 			continue;
 		}

@@ -13,9 +13,14 @@ export const EXEC_DIRS = [".cargo/bin", ".bun/bin", ".local/bin", "go/bin", ".ru
 export const HIDDEN_DIRS = [
 	".ssh", ".pi", ".aws", ".gnupg", ".config/gh", ".config/gcloud", ".docker", ".kube", "Library/Keychains",
 	"Library/Application Support/Google/Chrome", "Library/Application Support/Firefox", "Library/Safari", ".mozilla",
-	".config/google-chrome", ".config/chromium",
+	".config/google-chrome", ".config/chromium", ".config/github-copilot",
 ];
-const HIDDEN_FILES = [".netrc", ".git-credentials"];
+/** Relative to home: credential files a basename pattern or scan would miss, and shell and REPL history. */
+const HIDDEN_FILES = [
+	".netrc", ".git-credentials",
+	".claude/.credentials.json", ".gemini/oauth_creds.json", ".codex/auth.json", ".local/share/opencode/auth.json",
+	".zsh_history", ".bash_history", ".local/share/fish/fish_history", ".python_history", ".node_repl_history",
+];
 const CREDENTIAL_ENV = [...credentialFiles, ...credentialDirs, "KUBECONFIG", "SSH_AUTH_SOCK"];
 const SECRET_ENV = /TOKEN|SECRET|PASSW|API_?KEY|CREDENTIAL|(^|_)AUTH(_|$)|AUTHKEY|AUTHORIZATION|OAUTH|SESSION/i;
 const SKIP_DIRS = new Set(["node_modules"]);
@@ -47,6 +52,20 @@ function scanSecrets(dir: string): string[] {
 	};
 	walk(dir);
 	scans.set(dir, found);
+	return found;
+}
+
+/** Secret files directly in dir (one level, no recursion): the home root, whose full walk would be the whole home. */
+function scanSecretsShallow(dir: string): string[] {
+	const key = `shallow:${dir}`;
+	const cached = scans.get(key);
+	if (cached) return cached;
+	let entries: fs.Dirent[] = [];
+	try {
+		entries = fs.readdirSync(dir, { withFileTypes: true });
+	} catch {}
+	const found = entries.filter((e) => !e.isDirectory() && SECRET_BASENAME.some((re) => re.test(e.name))).map((e) => path.join(dir, e.name));
+	scans.set(key, found);
 	return found;
 }
 
@@ -110,6 +129,7 @@ export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: stri
 		...gnupg,
 		...roots.flatMap(scanSecrets),
 		...[...secretParents, path.join(home, ".config")].flatMap(scanSecrets),
+		...scanSecretsShallow(home),
 	];
 	// A sandbox checks the resolved path, so an entry that is or passes through a symlink is hidden by its real path too.
 	const hidden = uniq(listed.flatMap((h) => [h, real(h)]));

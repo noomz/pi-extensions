@@ -306,7 +306,7 @@ export const SECRET_BASENAME = [
 	/^\.env(\.(?!example$|sample$|template$)[\w.-]+)?$/,
 	/^id_(rsa|dsa|ecdsa|ed25519)(?!.*\.pub$)/,
 	/\.(pem|key|p12|pfx|jks|keystore)$/,
-	/^credentials(\.json)?$/,
+	/^\.?credentials(\.json)?$/,
 	/^\.netrc$/,
 	/^\.pgpass$/,
 	/^\.npmrc$/,

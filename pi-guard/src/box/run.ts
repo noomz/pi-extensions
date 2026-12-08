@@ -15,7 +15,7 @@ import { applyOverlay } from "./overlay.ts";
 import { buildPolicy, forgetSecretScan, resetSecretScans } from "./policy.ts";
 import { type BoxedRun, type BoxState, goFile, STOPPED_EXIT, WAIT_S, waitedMarker, waitPrelude, writeGo } from "./state.ts";
 import type { BoxBackend, Wall } from "./types.ts";
-import { denialEvidence, wallTarget } from "./walls.ts";
+import { denialEvidence, networkDenied, wallTarget } from "./walls.ts";
 
 export interface BoxDeps {
 	backend: BoxBackend | undefined;
@@ -166,6 +166,39 @@ function textOf(content: unknown): string {
 	return content.map((b) => (b && typeof b === "object" && (b as { type?: string }).type === "text" ? String((b as { text?: string }).text ?? "") : "")).join("\n");
 }
 
+/** At most this much of a saved full output is read for walls: its head and its tail, half each. */
+const FULL_OUTPUT_MAX = 16 * 1024 * 1024;
+
+/** The first and last bytes of file, max in all, or undefined when it can't be read. */
+function readCapped(file: string, max: number): string | undefined {
+	let fd: number | undefined;
+	try {
+		fd = fs.openSync(file, "r");
+		const size = fs.fstatSync(fd).size;
+		if (size <= max) return fs.readFileSync(fd, "utf8");
+		const half = Math.floor(max / 2);
+		const head = Buffer.alloc(half);
+		const tail = Buffer.alloc(max - half);
+		fs.readSync(fd, head, 0, half, 0);
+		fs.readSync(fd, tail, 0, tail.length, size - tail.length);
+		return `${head.toString("utf8")}\n${tail.toString("utf8")}`;
+	} catch {
+		return undefined;
+	} finally {
+		if (fd !== undefined) fs.closeSync(fd);
+	}
+}
+
+/**
+ * The run's output beyond what the model sees: pi's bash tool truncates the text to its last lines, but keeps the
+ * output in structuredContent.output (up to 1 MB, head and tail) and the whole of it in full_output_path when cut.
+ */
+function fullOutputOf(event: { structuredContent?: unknown }): string | undefined {
+	const sc = event.structuredContent as { output?: unknown; full_output_path?: unknown } | undefined;
+	const saved = typeof sc?.full_output_path === "string" ? readCapped(sc.full_output_path, FULL_OUTPUT_MAX) : undefined;
+	return saved ?? (typeof sc?.output === "string" ? sc.output : undefined);
+}
+
 /**
  * Spec §6, §14 at tool_result: check the wrapper ran as set, restore the original command, apply the overlay under the
  * store and root lock, collect walls (output, held changes, conflicts), record them, clean up and return the log entry.
@@ -206,12 +239,21 @@ export async function finishBox(
 				}
 			}
 		} else resetSecretScans();
-		const seen = (backend?.walls(output, run.policy) ?? []).map((w) => (w.kind === "path" && !path.isAbsolute(w.path) ? { ...w, path: path.resolve(run.cwd, w.path) } : w));
+		// Walls are read from the full output and the visible text together, so the same wall may be read twice.
+		const full = fullOutputOf(event);
+		const read = (backend?.walls(full === undefined ? output : `${full}\n${output}`, run.policy) ?? []).map((w) => (w.kind === "path" && !path.isAbsolute(w.path) ? { ...w, path: path.resolve(run.cwd, w.path) } : w));
+		const seen = [...new Map(read.map((w) => [JSON.stringify(w), w])).values()];
 		// Spec §14: a wall read from output text may become a wall card only when the sandbox log recorded it (macOS).
 		const candidates = run.watch ? seen.flatMap((w) => (w.kind === "path" && wallTarget(w, run.policy, run.env) ? [w.path] : [])) : [];
-		const recorded = new Set(run.watch && candidates.length ? denialEvidence(await run.watch.collect().catch(() => []), candidates, run.startedAt, Date.now()) : []);
+		// A failed run may have hit the network wall with output no pattern knows: the log's network-outbound records tell.
+		// A run that exited 0 with no candidate is not held for the log's last records.
+		const failed = exitCodeOf(event, output) !== 0;
+		const denials = run.watch && (candidates.length || failed) ? await run.watch.collect().catch(() => []) : [];
+		const end = Date.now();
 		run.watch?.stop();
+		const recorded = new Set(candidates.length ? denialEvidence(denials, candidates, run.startedAt, end) : []);
 		for (const [i, w] of seen.entries()) if (w.kind === "path" && recorded.has(w.path)) seen[i] = { ...w, evidence: "sandbox-log" };
+		if (failed && !seen.some((w) => w.kind === "network") && networkDenied(denials, run.startedAt, end)) seen.push({ kind: "network" });
 		const conflictWalls: Wall[] = conflicts.map((c) => ({ kind: "other", text: `changed outside the sandbox during the run, not applied: ${c}` }));
 		walls.push(...seen, ...held, ...conflictWalls);
 		const notLanded = [...held, ...conflictWalls].filter((w) => w.kind === "other");

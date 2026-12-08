@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { gitControlPaths } from "../src/code-bearing.ts";
 import { BUILD_CACHE_DIRS, buildPolicy, EXEC_DIRS, forgetSecretScan, HIDDEN_DIRS } from "../src/box/policy.ts";
-import type { Env } from "../src/effects.ts";
+import { type Env, isSecretPath, SECRET_BASENAME } from "../src/effects.ts";
 
 const top = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "box-policy-")));
 afterAll(() => fs.rmSync(top, { recursive: true, force: true }));
@@ -173,5 +173,42 @@ describe("buildPolicy", () => {
 	test("the exported tables are relative to home", () => {
 		for (const t of [BUILD_CACHE_DIRS, EXEC_DIRS, HIDDEN_DIRS]) expect(t.every((d) => !d.startsWith("/"))).toBe(true);
 		expect(HIDDEN_DIRS).toContain(".config/gh");
+	});
+});
+
+describe("final review: secrets in home", () => {
+	test("secret names in the home root are hidden, other home files are not", () => {
+		const f = fixture();
+		for (const n of [".npmrc", ".pypirc", ".pgpass"]) write(path.join(f.home, n), "TOKEN");
+		write(path.join(f.home, "notes.txt"));
+		const q = buildPolicy(f.env, { caches: false, processEnv: {} });
+		for (const n of [".npmrc", ".pypirc", ".pgpass"]) expect(q.hidden).toContain(path.join(f.home, n));
+		expect(q.hidden).not.toContain(path.join(f.home, "notes.txt"));
+	});
+	test("a secret name written to the home root after a scan shows up once the scan is forgotten", () => {
+		const f = fixture();
+		buildPolicy(f.env, { caches: false, processEnv: {} });
+		const late = path.join(f.home, ".npmrc");
+		write(late, "TOKEN");
+		forgetSecretScan(late);
+		expect(buildPolicy(f.env, { caches: false, processEnv: {} }).hidden).toContain(late);
+	});
+	test("agent credential files are hidden; .credentials.json is a secret name", () => {
+		const f = fixture();
+		const files = [".claude/.credentials.json", ".gemini/oauth_creds.json", ".codex/auth.json", ".local/share/opencode/auth.json"];
+		for (const r of files) write(path.join(f.home, r), "{}");
+		const q = buildPolicy(f.env, { caches: false, processEnv: {} });
+		for (const r of files) expect(q.hidden).toContain(path.join(f.home, r));
+		expect(q.hidden).toContain(path.join(f.home, ".config/github-copilot"));
+		// The rest of ~/.claude (settings, skills) stays readable.
+		expect(q.hidden).not.toContain(path.join(f.home, ".claude"));
+		for (const n of [".credentials.json", ".credentials", "credentials.json"]) expect([n, SECRET_BASENAME.some((re) => re.test(n))]).toEqual([n, true]);
+		expect(isSecretPath("/h/.claude/.credentials.json")).toBe(true);
+		expect(isSecretPath("/h/.claude/settings.json")).toBe(false);
+	});
+	test("shell and REPL history files are hidden", () => {
+		const f = fixture();
+		const q = buildPolicy(f.env, { caches: false, processEnv: {} });
+		for (const r of [".zsh_history", ".bash_history", ".local/share/fish/fish_history", ".python_history", ".node_repl_history"]) expect(q.hidden).toContain(path.join(f.home, r));
 	});
 });

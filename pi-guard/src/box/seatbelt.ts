@@ -7,7 +7,7 @@ import type { BoxBackend, BoxPolicy, Denial, DenialWatch, Wall, WrapOptions, Wra
 
 const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
 /** Helpers that act outside the box through launchd or Apple events (spec §8). */
-const EXEC_DENIED = ["/usr/bin/open", "/usr/bin/osascript", "/bin/launchctl"];
+const EXEC_DENIED = ["/usr/bin/open", "/usr/bin/osascript", "/bin/launchctl", "/usr/bin/security"];
 /**
  * Devices a plain shell writes to. A probe showed `> /dev/stderr`, `tee /dev/stdout`, process substitution (/dev/fd/N)
  * and /dev/tty all fail under (deny file-write*) with only /dev/null allowed. /dev/fd only reopens fds the process already has.
@@ -140,6 +140,9 @@ export function seatbeltProfile(policy: BoxPolicy): string {
 		"; Exact grants. file-write-create is named too: a rule for a narrower operation beats file-write*.",
 		...rule("allow file-write*", lit(policy.allowExact)),
 		...rule("allow file-write-create", lit(policy.allowExact)),
+		"; Secrets and hidden paths are never written either: checkpoints exclude them, so a change could not be undone.",
+		...rule("deny file-write*", secrets.deny.map((d) => (secrets.allow.length ? `(require-all (regex ${str(d)}) ${secrets.allow.map((a) => `(require-not (regex ${str(a)}))`).join(" ")})` : `(regex ${str(d)})`))),
+		...rule("deny file-write*", sub(policy.hidden)),
 		...rule("deny file-read*", rx(secrets.deny)),
 		...rule("allow file-read*", rx(secrets.allow)),
 		...rule("deny file-read*", sub(policy.hidden)),
@@ -151,7 +154,12 @@ export function seatbeltProfile(policy: BoxPolicy): string {
 /** A word bash reads back as s. */
 export const q = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`);
 
-export const NETWORK = /connect: Operation not permitted|\/dev\/(tcp|udp)\/|Failed to connect to|Couldn't connect to server|Could not resolve host|Network is unreachable|Temporary failure in name resolution/;
+/**
+ * Output lines that mean the box refused a connection, on both backends. Language runtimes word it their own way
+ * (probed on macOS 27.2.1): node "connect EPERM 127.0.0.1:5432", bun "EPERM: Was there a typo in the url or port?",
+ * Python "[Errno 1] Operation not permitted" with no path after it, Go "connect: operation not permitted".
+ */
+export const NETWORK = /connect: Operation not permitted|connect EPERM|EPERM: Was there a typo in the url or port|\[Errno 1\] Operation not permitted\s*$|\/dev\/(tcp|udp)\/|Failed to connect to|Couldn't connect to server|Could not connect to server|Could not resolve host|Network is unreachable|Temporary failure in name resolution/i;
 /** "could not lock config file /x" (git) and the like: leading words before a path. */
 const PHRASE = /^(?:[a-z]+ )+?((?:[/.~'"]).*)$/;
 const unquote = (s: string) => s.replace(/^(['"])(.*)\1$/, "$2");
@@ -211,6 +219,8 @@ function logTime(s: unknown): number | undefined {
 	return Number.isNaN(t) ? undefined : t;
 }
 
+const keptDenial = (d: Denial) => d.op.startsWith("file-write") || d.op === "network-outbound";
+
 /** Denials in `log stream|show --style ndjson` output from the Sandbox sender: "Sandbox: name(pid) deny(n) op path". Other lines are skipped. */
 export function sandboxDenials(ndjson: string): Denial[] {
 	const out: Denial[] = [];
@@ -223,7 +233,8 @@ export function sandboxDenials(ndjson: string): Denial[] {
 		}
 		const r = rec as { eventMessage?: unknown; timestamp?: unknown } | null;
 		if (typeof r?.eventMessage !== "string") continue;
-		const m = /^Sandbox: (.+)\((\d+)\) deny\(\d+\) (\S+) (\/.*)$/s.exec(r.eventMessage);
+		// The target is a path, or for network-outbound an address such as "remote:*:5432".
+		const m = /^Sandbox: (.+)\((\d+)\) deny\(\d+\) (\S+) (\S.*)$/s.exec(r.eventMessage);
 		if (m) out.push({ process: m[1], pid: Number(m[2]), op: m[3], path: m[4], time: logTime(r.timestamp) });
 	}
 	return out;
@@ -232,7 +243,7 @@ export function sandboxDenials(ndjson: string): Denial[] {
 /**
  * Spec §14: a per-run watch of the sandbox's denial records (`log stream`; `log show` does not return them on macOS
  * 27.2.1). Resolves once the stream reports it is filtering, or undefined when it can't start within readyMs.
- * Only write-denial lines are kept.
+ * Only write and network-outbound denial lines are kept.
  */
 export function watchSandboxLog(readyMs = READY_MS): Promise<DenialWatch | undefined> {
 	return new Promise((resolve) => {
@@ -259,7 +270,7 @@ export function watchSandboxLog(readyMs = READY_MS): Promise<DenialWatch | undef
 			async collect() {
 				if (!dead) await new Promise((r) => setTimeout(r, SETTLE_MS));
 				stop();
-				return sandboxDenials(kept + partial).filter((d) => d.op.startsWith("file-write"));
+				return sandboxDenials(kept + partial).filter(keptDenial);
 			},
 		};
 		const isReady = (text: string) => {
@@ -280,7 +291,7 @@ export function watchSandboxLog(readyMs = READY_MS): Promise<DenialWatch | undef
 		child.stdout?.on("data", (d: Buffer) => {
 			const lines = (partial + d.toString("utf8")).split("\n");
 			partial = lines.pop() ?? "";
-			for (const l of lines) if (l.includes("deny(") && l.includes("file-write")) kept += `${l}\n`;
+			for (const l of lines) if (l.includes("deny(") && (l.includes("file-write") || l.includes("network-outbound"))) kept += `${l}\n`;
 			isReady(d.toString("utf8"));
 		});
 		child.stderr?.on("data", (d: Buffer) => isReady(d.toString("utf8")));

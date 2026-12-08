@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { buildPolicy } from "../src/box/policy.ts";
 import { createSeatbeltBackend, seatbeltProfile, seatbeltRegex } from "../src/box/seatbelt.ts";
+import { networkDenied } from "../src/box/walls.ts";
 import type { BoxPolicy } from "../src/box/types.ts";
 import type { Env } from "../src/effects.ts";
 import { SECRET_BASENAME } from "../src/effects.ts";
@@ -165,6 +166,20 @@ describe("seatbelt walls", () => {
 		expect(w).toContainEqual({ kind: "network" });
 		expect(w.some((x) => x.kind === "other" && x.text.includes("/usr/bin/open"))).toBe(true);
 		expect(b.walls("all good\n", p)).toEqual([]);
+	});
+	test("network errors from language runtimes are network walls, in any case", () => {
+		for (const line of [
+			"Error: connect EPERM 127.0.0.1:5432 - Local (0.0.0.0:0)",
+			"TypeError: EPERM: Was there a typo in the url or port?",
+			"PermissionError: [Errno 1] Operation not permitted",
+			"dial tcp 127.0.0.1:5432: connect: operation not permitted",
+			"psql: CONNECT: OPERATION NOT PERMITTED",
+		])
+			expect([line, b.walls(line, p)]).toEqual([line, [{ kind: "network" }]]);
+	});
+	test("a Python permission error on a path stays a path wall; a refused connection is no wall on macOS", () => {
+		expect(b.walls("PermissionError: [Errno 1] Operation not permitted: '/w/.git/hooks/pre-commit'", p)).toEqual([{ kind: "path", path: "/w/.git/hooks/pre-commit", op: "write" }]);
+		expect(b.walls('psql: error: connection to server at "127.0.0.1", port 5432 failed: Connection refused', p)).toEqual([]);
 	});
 });
 
@@ -331,6 +346,7 @@ describe.if(process.platform === "darwin")("seatbelt real runs", () => {
 		expect((await run(f, "cat .env", p)).code).not.toBe(0);
 		const r = await run(f, "echo K=2 > .env.local && cat .env.local", p);
 		expect(r.out).toBe("");
+		expect(fs.existsSync(path.join(f.root, ".env.local"))).toBe(false);
 		expect((await run(f, "echo x > .env.example && cat .env.example", p)).out).toBe("x\n");
 		const names = ["id_rsa", "id_rsa.pub", "x.pem", "credentials.json", "secrets.yml", "service-account-a.json", "notes.txt", ".env.sample", "auth.json"];
 		for (const n of names) write(path.join(f.root, "deep/dir", n), "v");
@@ -339,6 +355,50 @@ describe.if(process.platform === "darwin")("seatbelt real runs", () => {
 			expect([n, r.code === 0]).toEqual([n, !SECRET_BASENAME.some((re) => re.test(n))]);
 		}
 	});
+	test("(p) a boxed run cannot truncate, append to or delete .env (checkpoints exclude it), but may write .env.example", async () => {
+		const ctl = fixture();
+		expect((await run(ctl, ": > .env && cat .env")).out).toBe("");
+		for (const c of [": > .env", "echo y >> .env", "rm .env", "mv .env gone", "echo K=1 > .env.prod"]) {
+			const r = await run(f, c, p);
+			expect([c, r.code === 0]).toEqual([c, false]);
+		}
+		expect(fs.readFileSync(path.join(f.root, ".env"), "utf8")).toBe("K=v");
+		expect(fs.existsSync(path.join(f.root, ".env.prod"))).toBe(false);
+		expect((await run(f, "echo x > .env.sample && cat .env.sample && rm .env.sample", p)).out).toBe("x\n");
+	});
+	test("(q) an agent's credential file under home is unreadable, ~/.claude settings are not", async () => {
+		const g = fixture((_root, home) => {
+			write(path.join(home, ".claude/.credentials.json"), '{"t":"fake"}');
+			write(path.join(home, ".claude/settings.json"), "{}");
+		});
+		const q = g.policy();
+		expect((await run(g, "cat $HOME/.claude/.credentials.json")).out).toBe('{"t":"fake"}');
+		const r = await run(g, "cat $HOME/.claude/.credentials.json", q);
+		expect([r.code === 0, r.out]).toEqual([false, ""]);
+		expect((await run(g, "cat $HOME/.claude/settings.json", q)).out).toBe("{}");
+	});
+	test("(r) /usr/bin/security cannot run", async () => {
+		expect((await run(f, "/usr/bin/security list-keychains")).code).toBe(0);
+		const r = await run(f, "/usr/bin/security list-keychains", p);
+		expect([r.code === 0, r.all]).toEqual([false, expect.stringContaining("Operation not permitted")]);
+	});
+	test("(s) a Python connect to a local listener fails with a network wall and a network-outbound denial in the sandbox log", async () => {
+		const server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+		const py = `python3 -c "import socket; socket.create_connection(('127.0.0.1', ${server.port}), timeout=3); print('connected')"`;
+		try {
+			expect((await run(f, py)).out).toBe("connected\n");
+			const start = Date.now();
+			const watch = await f.backend.watch?.();
+			expect(watch).toBeDefined();
+			const r = await run(f, py, p);
+			const denials = (await watch?.collect()) ?? [];
+			expect(r.code).not.toBe(0);
+			expect(f.backend.walls(r.all, p)).toContainEqual({ kind: "network" });
+			expect(networkDenied(denials, start, Date.now())).toBe(true);
+		} finally {
+			server.stop(true);
+		}
+	}, 20_000);
 	test("selfTest passes", async () => {
 		const probe = path.join(f.root, ".probe");
 		fs.mkdirSync(probe, { recursive: true });

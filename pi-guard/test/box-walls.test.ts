@@ -10,7 +10,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { createSeatbeltBackend, runBash, sandboxDenials } from "../src/box/seatbelt.ts";
 import type { BoxBackend, BoxPolicy, Denial, Wall } from "../src/box/types.ts";
-import { denialEvidence, pathKind, verifyWall, wallFocus } from "../src/box/walls.ts";
+import { denialEvidence, networkDenied, pathKind, verifyWall, wallFocus } from "../src/box/walls.ts";
 import { CheckpointStore } from "../src/checkpoint/store.ts";
 import { KEY_SETTLE_MS } from "../src/ui.ts";
 
@@ -111,6 +111,25 @@ describe("sandboxDenials (macOS sandbox log)", () => {
 			{ process: "bash", pid: 51353, op: "file-write-data", path: "/Users/x/proj/My Makefile", time: T2 },
 			{ process: "logd_helper", pid: 53515, op: "file-read-data", path: "/Applications/X.app", time: undefined },
 		]);
+	});
+});
+
+describe("network denials (macOS sandbox log)", () => {
+	const line = (msg: string, ts: string) => JSON.stringify({ eventMessage: msg, timestamp: ts });
+	const NET = [line("Sandbox: python3.12(8910) deny(1) network-outbound remote:*:45321", "2026-12-08 14:48:42.737275+0700"), line("Sandbox: node(9321) deny(1) network-outbound /private/tmp/s.sock", "2026-12-08 14:48:43.153311+0700")].join("\n");
+	const t = Date.parse("2026-12-08T14:48:42.737+07:00");
+	test("a network-outbound record parses with its address as the target", () => {
+		expect(sandboxDenials(NET)).toEqual([
+			{ process: "python3.12", pid: 8910, op: "network-outbound", path: "remote:*:45321", time: t },
+			{ process: "node", pid: 9321, op: "network-outbound", path: "/private/tmp/s.sock", time: Date.parse("2026-12-08T14:48:43.153+07:00") },
+		]);
+	});
+	test("networkDenied: only a network-outbound record inside the window counts", () => {
+		const d = sandboxDenials(NET);
+		expect(networkDenied(d, t - 1, t + 1)).toBe(true);
+		expect(networkDenied(d, t + 5000, t + 6000)).toBe(false);
+		expect(networkDenied(sandboxDenials(SAMPLE), 0, Date.now())).toBe(false);
+		expect(networkDenied([{ process: "x", pid: 1, op: "network-outbound", path: "remote:*:1" }], 0, Date.now())).toBe(false);
 	});
 });
 
@@ -485,6 +504,38 @@ describe("wall cards", () => {
 		}
 	});
 
+	test("in place: a network-outbound denial in a failed run's window is a network wall; the same command next gets today's card", async () => {
+		await start();
+		denials = (s) => [{ process: "python3", pid: 9, op: "network-outbound", path: "remote:*:5432", time: s }];
+		try {
+			const cmd = `${PY}\n# net denied`;
+			const c = call(cmd, "nw1");
+			await toolCall(c);
+			const r = await toolResult({ ...result(c, "psql: could not reach the server"), structuredContent: { output: "psql: could not reach the server", exit_code: 2 }, isError: true } as never);
+			expect(r?.content?.at(-1)?.text).toContain("pi-guard sandbox blocked: network access");
+			expect(watches.at(-1)?.stopped).toBe(true);
+			const ctx = mkCtx({ keys: ["n"] });
+			await toolCall(call(cmd, "nw2"), ctx);
+			const card = text(ctx.rendered[0]);
+			expect(card.includes("The sandboxed run tried to")).toBe(false);
+			expect(card).toContain("Blocked in the sandbox: ");
+		} finally {
+			denials = undefined;
+		}
+	});
+	test("in place: a run that exited 0 with no path wall gets no network wall, and its watch is stopped", async () => {
+		await start();
+		denials = (s) => [{ process: "python3", pid: 9, op: "network-outbound", path: "remote:*:5432", time: s }];
+		try {
+			const c = call(`${PY}\n# net ok`, "nw3");
+			await toolCall(c);
+			const r = await toolResult(result(c, "done"));
+			expect(r?.content).toBeUndefined();
+			expect(watches.at(-1)?.stopped).toBe(true);
+		} finally {
+			denials = undefined;
+		}
+	});
 	test("the watch is stopped when pi ends a boxed call without a result", async () => {
 		await start();
 		denials = () => [];

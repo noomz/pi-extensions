@@ -211,6 +211,21 @@ describe("bwrap walls", () => {
 		expect(w).toContainEqual({ kind: "network" });
 		expect(b.walls("all good\n", p)).toEqual([]);
 	});
+	test("under --unshare-net a refused or unreachable connect is a network wall (wording probed on oma)", () => {
+		for (const line of [
+			"ConnectionRefusedError: [Errno 111] Connection refused",
+			"OSError: [Errno 101] Network is unreachable",
+			"Error: connect ECONNREFUSED 127.0.0.1:45321",
+			"Error: connect ENETUNREACH 1.1.1.1:80 - Local (0.0.0.0:0)",
+			"TypeError: ECONNREFUSED: Unable to connect. Is the computer able to access the url?",
+			"TypeError: ENETUNREACH: Was there a typo in the url or port?",
+			"curl: (7) Failed to connect to 127.0.0.1:45321 after 0 ms: Could not connect to server",
+			"bash: line 1: /dev/tcp/127.0.0.1/45321: Connection refused",
+			"dial tcp 127.0.0.1:45321: connect: connection refused",
+			"dial tcp 1.1.1.1:80: connect: network is unreachable",
+		])
+			expect([line, b.walls(line, p)]).toEqual([line, [{ kind: "network" }]]);
+	});
 });
 
 /** A temp home holding a git project with one commit, never the real ~. */
@@ -329,6 +344,20 @@ describe.if(linux)("bwrap real runs", () => {
 			expect(r.code).not.toBe(0);
 			expect(r.out).not.toContain("pong");
 			expect(f.backend.walls(r.all, p)).toContainEqual({ kind: "network" });
+		} finally {
+			server.stop(true);
+		}
+	});
+	test("(d2) a Python and a node connect to a local listener fail with a network wall", async () => {
+		const server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+		try {
+			const py = `python3 -c "import socket; socket.create_connection(('127.0.0.1', ${server.port}), timeout=3); print('connected')"`;
+			const node = `node -e "require('net').connect(${server.port}, '127.0.0.1', () => { console.log('connected'); process.exit(0) }).on('error', (e) => { console.error(String(e)); process.exit(1) })"`;
+			for (const c of [py, node]) {
+				expect([c, (await run(f, c)).out]).toEqual([c, "connected\n"]);
+				const r = await run(f, c, p);
+				expect([c, r.code === 0, f.backend.walls(r.all, p)]).toEqual([c, false, expect.arrayContaining([{ kind: "network" }])]);
+			}
 		} finally {
 			server.stop(true);
 		}

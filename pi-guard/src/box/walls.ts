@@ -95,6 +95,11 @@ export function denialEvidence(denials: Denial[], candidates: string[], start: n
 	return candidates.filter((c) => seen.has(canon(c)));
 }
 
+/** Spec §6: the kernel refused an outbound connection inside the run's window [start, end], by any process. */
+export function networkDenied(denials: Denial[], start: number, end: number): boolean {
+	return denials.some((d) => d.op === "network-outbound" && d.time !== undefined && d.time >= start && d.time <= end);
+}
+
 /** Spec §13: after 3 allows and no denies for a kind in a project, the card's focus starts on Always. */
 export function wallFocus(h: { allows: number; denies: number }): "once" | "always" {
 	return h.allows >= 3 && h.denies === 0 ? "always" : "once";

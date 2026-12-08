@@ -515,6 +515,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		} else if ((event.toolName === "edit" || event.toolName === "write") && typeof input.path === "string") {
 			const p = resolveToolPath(input.path, ctx.cwd, home);
 			if (p) forgetSecretScan(p);
+		} else if (event.toolName === "bash") {
+			// An unboxed bash call may have written any file, a new secret included: the next policy scans again.
+			resetSecretScans();
 		}
 		await box.finished(event.toolCallId);
 		if (!ran.delete(event.toolCallId)) return out;

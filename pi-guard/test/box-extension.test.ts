@@ -581,6 +581,37 @@ describe("boxing", () => {
 			fs.rmSync(secret, { force: true });
 		}
 	});
+	test("walls are read from pi's full output (structuredContent.output, full_output_path), not only the truncated text", async () => {
+		await start();
+		const a = path.join(root, "walled-a.txt");
+		const c1 = call(`${PY}\n# full output 1`, "fo1");
+		await toolCall(c1);
+		const r1 = await toolResult({ ...result(c1, "[Showing lines 9000-9001 of 9001]"), structuredContent: { output: `touch: ${a}: Operation not permitted\nmore`, truncated: false, exit_code: 1 } } as never);
+		expect(r1?.content?.at(-1)?.text).toContain(`pi-guard sandbox blocked: write ${a}`);
+		const b = path.join(root, "walled-b.txt");
+		const saved = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "pi-bash-")), "out.log");
+		fs.writeFileSync(saved, `start\ntouch: ${b}: Operation not permitted\nend\n`);
+		const c2 = call(`${PY}\n# full output 2`, "fo2");
+		await toolCall(c2);
+		const r2 = await toolResult({ ...result(c2, "end"), structuredContent: { output: "start\n[... 900 bytes omitted ...]\nend", truncated: true, full_output_path: saved, exit_code: 1 } } as never);
+		expect(r2?.content?.at(-1)?.text).toContain(`pi-guard sandbox blocked: write ${b}`);
+		fs.rmSync(path.dirname(saved), { recursive: true, force: true });
+	});
+	test("an unboxed bash call may have written a secret file: the next policy scans again", async () => {
+		await start();
+		await toolCall(call(PY, "ub1"));
+		const secret = path.join(root, ".env.ub");
+		fs.writeFileSync(secret, "K=v\n");
+		try {
+			await toolCall(call(PY, "ub2"));
+			expect(policies.at(-1)?.hidden).not.toContain(secret);
+			await toolResult(result(call("printf 'K=v' > .env.ub", "ub3")));
+			await toolCall(call(PY, "ub4"));
+			expect(policies.at(-1)?.hidden).toContain(secret);
+		} finally {
+			fs.rmSync(secret, { force: true });
+		}
+	});
 	test("an aborted waiting run is dropped: a later end of the earlier call takes no checkpoint and writes no go-file", async () => {
 		await start();
 		for (const f of fs.readdirSync(boxDir)) fs.rmSync(path.join(boxDir, f), { recursive: true, force: true });
