@@ -2,33 +2,109 @@
  * The check after a boxed run (in place): Seatbelt matches a folder rename by the folder's name only, so a run can move
  * a folder out of a root, change a protected file in it, and move it back. Each root is compared with the run's baseline
  * checkpoint, and any protected file that changed is put back. Protected files checkpoints do not hold are kept
- * before the run (keepUnstored) and compared by stamp.
+ * before the run (keepUnstored) and compared by stamp. Folders the run made unreadable are opened again first, so
+ * nothing it changed hides from the check.
  */
 import fs from "node:fs";
 import path from "node:path";
-import { type CheckpointStore, hashRoot } from "../checkpoint/store.ts";
+import { type CheckpointStore, hashRoot, type SnapResult } from "../checkpoint/store.ts";
 import { protectedPathspecs, protectedRel } from "../code-bearing.ts";
 import type { BoxPolicy, Wall } from "./types.ts";
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+/** Nested unreadable folders show up one level per try. */
+const REOPEN_TRIES = 20;
 
 /** Root to root-relative path to stamp: the protected files the checkpoints do not hold, as they were before the run. */
 export type Kept = Map<string, Map<string, string>>;
 
-/** Changes when the file's content, mode or identity does: a write or a chmod sets ctime, and only utimes-free ones keep it. */
+const lstat = (p: string) => fs.lstatSync(p, { throwIfNoEntry: false });
+/** Changes when the file's content, mode or identity does (a write or a chmod sets ctime). "?" when it cannot be read. */
 const stamp = (p: string) => {
-	const s = fs.lstatSync(p, { throwIfNoEntry: false });
-	return s && !s.isDirectory() ? `${s.ino}:${s.size}:${s.mode}:${s.ctimeMs}` : undefined;
+	try {
+		const s = lstat(p);
+		return s && !s.isDirectory() ? `${s.ino}:${s.size}:${s.mode}:${s.ctimeMs}` : undefined;
+	} catch {
+		return "?";
+	}
 };
 const keptAt = (dir: string, root: string, rel: string) => path.join(dir, hashRoot(root), rel);
-const unstoredProtected = async (store: CheckpointStore, root: string) => (await store.unstored(root, protectedPathspecs())).filter(protectedRel);
+
+/** Gives the owner rwx back on a real dir (not a link) the run locked. */
+function openDir(p: string): boolean {
+	const s = lstat(p);
+	if (!s?.isDirectory()) return false;
+	if ((s.mode & 0o700) !== 0o700) fs.chmodSync(p, (s.mode & 0o7777) | 0o700);
+	return true;
+}
+
+/** Opens every real dir from root down to abs, inside root only. */
+function reopen(root: string, abs: string): void {
+	const rel = path.relative(root, abs);
+	if (rel.startsWith("..") || path.isAbsolute(rel)) return;
+	let at = root;
+	if (!openDir(at)) return;
+	for (const part of rel ? rel.split("/") : []) {
+		at = path.join(at, part);
+		if (!openDir(at)) return;
+	}
+}
+
+/** Removes p whole, opening dirs the run locked on the way. */
+function remove(p: string): void {
+	try {
+		fs.rmSync(p, { recursive: true, force: true });
+	} catch {
+		const open = (d: string) => {
+			if (!openDir(d)) return;
+			for (const n of fs.readdirSync(d)) open(path.join(d, n));
+		};
+		open(p);
+		fs.rmSync(p, { recursive: true, force: true });
+	}
+}
 
 /** Copies a file or symlink, cloning on APFS (no extra space), into a fresh path. */
 function copy(from: string, to: string): void {
 	fs.mkdirSync(path.dirname(to), { recursive: true, mode: 0o700 });
-	fs.rmSync(to, { recursive: true, force: true });
+	remove(to);
 	if (fs.lstatSync(from).isSymbolicLink()) fs.symlinkSync(fs.readlinkSync(from), to);
 	else fs.copyFileSync(from, to, fs.constants.COPYFILE_FICLONE);
+}
+
+/**
+ * Makes every folder from root down to dirRel a real, open dir, removing a link or file the run left in the way, so a
+ * restore cannot write through a link out of the root. A kept file never sat under a link: git does not list files behind one.
+ */
+function realDirs(root: string, dirRel: string): void {
+	openDir(root);
+	let at = root;
+	for (const part of dirRel === "." ? [] : dirRel.split("/")) {
+		at = path.join(at, part);
+		if (openDir(at)) continue;
+		if (lstat(at)) remove(at);
+		fs.mkdirSync(at, { mode: 0o755 });
+	}
+}
+
+/** The protected files of root checkpoints do not hold, opening the folders git could not read. */
+async function unstoredProtected(store: CheckpointStore, root: string): Promise<string[]> {
+	for (let i = 0; ; i++) {
+		const { files, unreadable } = await store.unstored(root, protectedPathspecs());
+		if (!unreadable.length) return files.filter(protectedRel);
+		if (i === REOPEN_TRIES) throw new Error(`folders stay unreadable: ${unreadable.join(", ")}`);
+		for (const d of unreadable) reopen(root, d);
+	}
+}
+
+/** A snapshot of root that saw every folder: the ones git could not open are opened and the snapshot taken again. */
+async function snapshotOpen(store: CheckpointStore, root: string, label: string): Promise<SnapResult> {
+	for (let i = 0; ; i++) {
+		const snap = await store.snapshot([root], label);
+		if (!snap.ok || !snap.unreadable.length) return snap;
+		if (i === REOPEN_TRIES) throw new Error(`folders stay unreadable: ${snap.unreadable.join(", ")}`);
+		for (const d of snap.unreadable) reopen(root, d);
+	}
 }
 
 /**
@@ -42,7 +118,7 @@ export async function keepUnstored(store: CheckpointStore, roots: string[], dir:
 		for (const rel of await unstoredProtected(store, root)) {
 			const abs = path.join(root, rel);
 			const s = stamp(abs);
-			if (s === undefined) continue;
+			if (s === undefined || s === "?") continue;
 			copy(abs, keptAt(dir, root, rel));
 			files.set(rel, s);
 		}
@@ -52,31 +128,18 @@ export async function keepUnstored(store: CheckpointStore, roots: string[], dir:
 }
 
 /**
- * Makes every folder from root down to dirRel a real dir, removing a link or file the run left in the way, so a restore
- * cannot write through a link out of the root. A kept file never sat under a link: git does not list files behind one.
- */
-function realDirs(root: string, dirRel: string): void {
-	let at = root;
-	for (const part of dirRel === "." ? [] : dirRel.split("/")) {
-		at = path.join(at, part);
-		const s = fs.lstatSync(at, { throwIfNoEntry: false });
-		if (s?.isDirectory()) continue;
-		if (s) fs.rmSync(at, { force: true });
-		fs.mkdirSync(at, { mode: 0o755 });
-	}
-}
-
-/**
- * The kept files of root that changed or went missing are restored from their copies, first and whatever else fails:
- * no checkpoint holds them. Then a protected file that checkpoints do not hold and that appeared is moved to dir.planted.
+ * The kept files of root that changed or went missing are restored from their copies: no checkpoint holds them. Then a
+ * protected file checkpoints do not hold that appeared is moved to dir.planted. Each file on its own: one that fails
+ * becomes a wall and the rest go on.
  */
 async function checkUnstored(store: CheckpointStore, root: string, before: Map<string, string>, dir: string, allowExact: string[]): Promise<Wall[]> {
 	const walls: Wall[] = [];
 	const wall = (abs: string, how: string) => walls.push({ kind: "other", text: `changed a protected file by moving its folder: ${abs} (${how})` });
 	for (const [rel, was] of before) {
 		const abs = path.join(root, rel);
-		if (allowExact.includes(abs) || stamp(abs) === was) continue;
+		if (allowExact.includes(abs)) continue;
 		try {
+			if (stamp(abs) === was) continue;
 			realDirs(root, path.dirname(rel));
 			copy(keptAt(dir, root, rel), abs);
 			wall(abs, "undone");
@@ -95,9 +158,23 @@ async function checkUnstored(store: CheckpointStore, root: string, before: Map<s
 		const abs = path.join(root, rel);
 		if (before.has(rel) || allowExact.includes(abs) || stamp(abs) === undefined) continue;
 		const aside = keptAt(`${dir}.planted`, root, rel);
-		copy(abs, aside);
-		fs.rmSync(abs, { force: true });
-		wall(abs, `moved to ${aside}`);
+		try {
+			try {
+				copy(abs, aside);
+			} catch {
+				fs.chmodSync(abs, 0o600);
+				copy(abs, aside);
+			}
+			remove(abs);
+			wall(abs, `moved to ${aside}`);
+		} catch (e) {
+			try {
+				remove(abs);
+				wall(abs, `removed; no copy kept: ${message(e)}`);
+			} catch (e2) {
+				wall(abs, `could not remove: ${message(e2)}`);
+			}
+		}
 	}
 	return walls;
 }
@@ -115,10 +192,23 @@ export async function checkProtected(
 	for (const root of run.policy.roots) {
 		const baseline = run.baseline.get(root);
 		if (!baseline) continue;
-		const kept = run.kept?.get(root);
-		if (kept && run.keepDir) walls.push(...(await checkUnstored(store, root, kept, run.keepDir, run.policy.allowExact)));
+		// First, so the folders the run locked are open for the kept files too.
+		let snap: SnapResult | Error;
 		try {
-			const snap = await store.snapshot([root], `after ${run.original.slice(0, 40)}`);
+			snap = await snapshotOpen(store, root, `after ${run.original.slice(0, 40)}`);
+		} catch (e) {
+			snap = e instanceof Error ? e : new Error(String(e));
+		}
+		const kept = run.kept?.get(root);
+		if (kept && run.keepDir) {
+			try {
+				walls.push(...(await checkUnstored(store, root, kept, run.keepDir, run.policy.allowExact)));
+			} catch (e) {
+				walls.push({ kind: "other", text: `could not check the protected files checkpoints skip in ${root} (${message(e)})` });
+			}
+		}
+		try {
+			if (snap instanceof Error) throw snap;
 			if (!snap.ok) throw new Error(snap.why);
 			const now = snap.checkpoints.find((c) => c.root === root)?.id ?? (await store.list(root))[0]?.id;
 			if (!now) throw new Error("no checkpoint");
@@ -129,9 +219,13 @@ export async function checkProtected(
 				if (before.get(rel) === after.get(rel) || !protectedRel(rel) || kept?.has(rel)) continue;
 				const abs = path.join(root, rel);
 				if (run.policy.allowExact.includes(abs)) continue;
-				if (before.has(rel)) await store.restore(root, baseline, abs);
-				else if (fs.lstatSync(abs, { throwIfNoEntry: false })?.isDirectory() === false) fs.rmSync(abs);
-				walls.push({ kind: "other", text: `changed a protected file by moving its folder: ${abs} (undone)` });
+				try {
+					if (before.has(rel)) await store.restore(root, baseline, abs);
+					else if (lstat(abs)?.isDirectory() === false) remove(abs);
+					walls.push({ kind: "other", text: `changed a protected file by moving its folder: ${abs} (undone)` });
+				} catch (e) {
+					walls.push({ kind: "other", text: `changed a protected file by moving its folder: ${abs} (could not undo: ${message(e)}; run /guard rollback)` });
+				}
 			}
 		} catch (e) {
 			const why = message(e);

@@ -34,6 +34,8 @@ export type SnapResult =
 	| {
 			ok: true;
 			checkpoints: Checkpoint[];
+			/** Dirs git could not open, absolute: their files are as at the last snapshot, whatever is in them now. */
+			unreadable: string[];
 			/** Root-relative paths of nested git repos. Their files are not stored (at most a gitlink), so a rollback cannot restore them. */
 			nested: string[];
 			ms: number;
@@ -144,6 +146,10 @@ function canonical(root: string): string {
 
 class GitError extends Error {}
 
+/** Dirs git said it could not open (permissions), absolute. */
+const unreadableIn = (root: string, ...errs: string[]) =>
+	[...new Set(errs.flatMap((e) => [...e.matchAll(/could not open directory '([^']*)'/g)].map((m) => path.join(root, m[1]))))];
+
 class SnapStop extends Error {
 	readonly why: SnapFailure;
 	readonly detail: string | undefined;
@@ -197,8 +203,8 @@ export class CheckpointStore {
 		const ms = () => Math.round(performance.now() - t0);
 		try {
 			// The budget starts once the lock is held: time spent waiting for another process does not count.
-			const { checkpoints, nested } = await this.locked(["store"], () => this.snapshotLocked(roots, label, this.max.budgetMs, performance.now()));
-			return { ok: true, checkpoints, nested, ms: ms() };
+			const { checkpoints, nested, unreadable } = await this.locked(["store"], () => this.snapshotLocked(roots, label, this.max.budgetMs, performance.now()));
+			return { ok: true, checkpoints, nested, unreadable, ms: ms() };
 		} catch (err) {
 			if (err instanceof LockTimeout) return { ok: false, why: "locked", ms: ms(), detail: err.message };
 			if (err instanceof SnapStop) return { ok: false, why: err.why, ms: ms(), ...(err.detail ? { detail: err.detail } : {}) };
@@ -290,12 +296,12 @@ export class CheckpointStore {
 	 * Files under root its checkpoints do not hold (ignored, over the size cap) that match pathspecs (git magic allowed),
 	 * root-relative. pi-guard's own rules file is left out. Meant for right after a snapshot of root.
 	 */
-	async unstored(root: string, pathspecs: string[]): Promise<string[]> {
+	async unstored(root: string, pathspecs: string[]): Promise<{ files: string[]; unreadable: string[] }> {
 		const r = canonical(root);
 		const hash = hashRoot(r);
 		return this.locked(["store", hash], async () => {
 			const res = await this.git(r, hash, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", ...pathspecs], { magicPathspecs: true });
-			return res.out.split("\0").filter((rel) => rel && !rel.endsWith("/") && !isGuardFile(rel));
+			return { files: res.out.split("\0").filter((rel) => rel && !rel.endsWith("/") && !isGuardFile(rel)), unreadable: unreadableIn(r, res.err) };
 		});
 	}
 
@@ -319,7 +325,7 @@ export class CheckpointStore {
 		return withStoreLock(this.base, keys, fn, this.max.lockTimeoutMs);
 	}
 
-	private async snapshotLocked(roots: string[], label: string, budgetMs: number, t0: number): Promise<{ checkpoints: Checkpoint[]; nested: string[] }> {
+	private async snapshotLocked(roots: string[], label: string, budgetMs: number, t0: number): Promise<{ checkpoints: Checkpoint[]; nested: string[]; unreadable: string[] }> {
 		const canon = [...new Set(roots.map(canonical))];
 		for (const r of canon) if (r === path.parse(r).root || r === this.home || this.home.startsWith(r + path.sep)) throw new SnapStop("too-broad", r);
 		for (const r of canon) if (!fs.statSync(r, { throwIfNoEntry: false })?.isDirectory()) throw new SnapStop("git-failed", `not a directory: ${r}`);
@@ -328,9 +334,11 @@ export class CheckpointStore {
 		const overBudget = () => performance.now() - t0 > budgetMs;
 		const staged: Staged[] = [];
 		const nested = new Set<string>();
+		const unreadable: string[] = [];
 		for (const r of canon) {
 			const s = await this.stage(r, overBudget);
 			for (const n of s.nested) nested.add(n);
+			unreadable.push(...s.unreadable);
 			if (s.staged) staged.push(s.staged);
 			else this.touchProject(r, hashRoot(r), s.nested);
 		}
@@ -345,7 +353,7 @@ export class CheckpointStore {
 			await this.dropOldest(s.hash, this.max.maxSnapshots);
 			out.push({ id, root: s.root, label: first, at: stamp, files: s.files, added: s.added, removed: s.removed });
 		}
-		return { checkpoints: out, nested: [...nested] };
+		return { checkpoints: out, nested: [...nested], unreadable };
 	}
 
 	/** A killed git can leave its lock files behind. Under the exclusive store lock none of them is live. */
@@ -360,13 +368,14 @@ export class CheckpointStore {
 	}
 
 	/** Bring one root's index up to date and compute its tree. `staged` is undefined when nothing changed. */
-	private async stage(root: string, overBudget: () => boolean): Promise<{ staged: Staged | undefined; nested: string[] }> {
+	private async stage(root: string, overBudget: () => boolean): Promise<{ staged: Staged | undefined; nested: string[]; unreadable: string[] }> {
 		const hash = hashRoot(root);
 		const excludes = path.join(this.base, "indexes", `${hash}.exclude`);
 		fs.mkdirSync(path.join(this.base, "indexes"), { recursive: true });
 		const ignore = readIfSmall(path.join(root, ".gitignore"));
 		fs.writeFileSync(excludes, ignore);
-		const listed = (await this.git(root, hash, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"])).out.split("\0").filter(Boolean);
+		const ls = await this.git(root, hash, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
+		const listed = ls.out.split("\0").filter(Boolean);
 		// Files not stored: over the size cap, or pi-guard's own project file, which it rewrites on rule hits.
 		const unstored: string[] = [];
 		const nested = new Set<string>();
@@ -394,7 +403,8 @@ export class CheckpointStore {
 			await this.git(root, hash, ["rm", "-q", "-f", "--cached", "--ignore-unmatch", "--pathspec-from-file=-", "--pathspec-file-nul"], { input: unstored.join("\0") });
 		}
 		// Exit 1 is a file git could not index, such as a nested repo with no commit; those are reported in `nested`.
-		await this.git(root, hash, ["add", "-A", "--ignore-errors"], { ok: [0, 1] });
+		const add = await this.git(root, hash, ["add", "-A", "--ignore-errors"], { ok: [0, 1] });
+		const unreadable = unreadableIn(root, ls.err, add.err);
 		if (overBudget()) throw new SnapStop("too-slow", "add");
 		const tree = (await this.git(root, hash, ["write-tree"])).out.trim();
 		// A committed nested repo is stored as a gitlink (mode 160000) with none of its files.
@@ -405,7 +415,7 @@ export class CheckpointStore {
 		const parent = head.code === 0 ? head.out.trim() : undefined;
 		const parentTree = parent ? (await this.git(root, hash, ["rev-parse", `${parent}^{tree}`])).out.trim() : EMPTY_TREE;
 		const nestedHere = [...nested].sort();
-		if (tree === parentTree) return { staged: undefined, nested: nestedHere };
+		if (tree === parentTree) return { staged: undefined, nested: nestedHere, unreadable };
 		const stat = (await this.git(root, hash, ["diff-tree", "-r", "--numstat", "--no-renames", parentTree, tree])).out.split("\n").filter(Boolean);
 		let added = 0;
 		let removed = 0;
@@ -415,7 +425,7 @@ export class CheckpointStore {
 			removed += Number(d) || 0;
 		}
 		if (overBudget()) throw new SnapStop("too-slow", "diff");
-		return { staged: { root, hash, tree, parent, files: stat.length, added, removed, nestedHere }, nested: nestedHere };
+		return { staged: { root, hash, tree, parent, files: stat.length, added, removed, nestedHere }, nested: nestedHere, unreadable };
 	}
 
 	/** Make the commits past the newest `keep` (default: all but the newest) unreachable, without rewriting any commit. */

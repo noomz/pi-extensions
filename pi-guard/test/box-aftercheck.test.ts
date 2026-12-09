@@ -135,7 +135,7 @@ describe("protected files the checkpoints do not hold", () => {
 			for (const rel of names) write(path.join(root, rel));
 			write(path.join(root, "node_modules/x/package.json"));
 		});
-		const listed = (await f.store.unstored(f.root, protectedPathspecs())).filter(protectedRel);
+		const listed = (await f.store.unstored(f.root, protectedPathspecs())).files.filter(protectedRel);
 		for (const rel of names) expect([rel, listed.includes(rel)]).toEqual([rel, true]);
 		expect(listed).not.toContain("node_modules/x/package.json");
 	});
@@ -226,6 +226,67 @@ describe("protected files the checkpoints do not hold", () => {
 		const walls = await checkProtected(f.store, run);
 		expect(fs.readFileSync(f.at("d/CMakeLists.txt"), "utf8")).toBe("project(x)");
 		expect(walls.some((w) => w.kind === "other" && w.text.includes("d/CMakeLists.txt"))).toBe(true);
+	});
+});
+
+describe("the check after the run survives what the run did to permissions", () => {
+	const setup = (root: string) => {
+		write(path.join(root, ".gitignore"), "secret/\nbuild/\n");
+		write(path.join(root, "secret/.envrc"), "export S=1");
+		write(path.join(root, "build/keep.txt"), "k");
+	};
+	const keepRun = async (f: Awaited<ReturnType<typeof fixture>>) => {
+		const keepDir = path.join(home, `keep-${n++}`);
+		return { ...f.run, kept: await keepUnstored(f.store, [f.root], keepDir), keepDir };
+	};
+	const moveEdit = (f: Awaited<ReturnType<typeof fixture>>) => {
+		fs.renameSync(f.at("d"), f.away);
+		fs.appendFileSync(path.join(f.away, "CMakeLists.txt"), "\nevil()");
+		fs.renameSync(f.away, f.at("d"));
+	};
+	const tracked = (f: Awaited<ReturnType<typeof fixture>>) => fs.readFileSync(f.at("d/CMakeLists.txt"), "utf8");
+	afterAll(() => execFileSync("chmod", ["-R", "u+rwx", top]));
+
+	test("a tracked change inside a folder the run made unreadable is still undone", async () => {
+		const f = await fixture([], setup);
+		const run = await keepRun(f);
+		moveEdit(f);
+		fs.chmodSync(f.at("d"), 0o000);
+		const walls = await checkProtected(f.store, run);
+		expect(tracked(f)).toBe("project(x)");
+		expect(walls.some((w) => w.kind === "other" && w.text.includes("d/CMakeLists.txt"))).toBe(true);
+	});
+	test("a file planted in a folder the run made unreadable is removed", async () => {
+		const f = await fixture([], setup);
+		const run = await keepRun(f);
+		write(path.join(f.away, "Makefile"), "evil:");
+		fs.renameSync(path.join(f.away, "Makefile"), f.at("src/Makefile"));
+		fs.chmodSync(f.at("src"), 0o000);
+		await checkProtected(f.store, run);
+		expect(fs.existsSync(f.at("src/Makefile"))).toBe(false);
+	});
+	test("an unreadable planted file, a locked kept folder and a kept folder turned into a file still get undone, and the diff still runs", async () => {
+		for (const mode of ["planted", "locked", "notdir"]) {
+			const f = await fixture([], setup);
+			const run = await keepRun(f);
+			moveEdit(f);
+			if (mode === "planted") {
+				write(path.join(f.away, ".envrc"), "evil");
+				fs.chmodSync(path.join(f.away, ".envrc"), 0o000);
+				fs.renameSync(path.join(f.away, ".envrc"), f.at("build/.envrc"));
+			} else if (mode === "locked") {
+				fs.appendFileSync(f.at("secret/.envrc"), "\nevil");
+				fs.chmodSync(f.at("secret"), 0o000);
+			} else {
+				fs.rmSync(f.at("secret"), { recursive: true });
+				write(f.at("secret"), "not a dir");
+			}
+			const walls = await checkProtected(f.store, run);
+			expect([mode, tracked(f)]).toEqual([mode, "project(x)"]);
+			if (mode === "planted") expect([mode, fs.existsSync(f.at("build/.envrc"))]).toEqual([mode, false]);
+			else expect([mode, fs.readFileSync(f.at("secret/.envrc"), "utf8")]).toEqual([mode, "export S=1"]);
+			expect(walls.length).toBeGreaterThanOrEqual(2);
+		}
 	});
 });
 

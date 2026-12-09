@@ -214,7 +214,7 @@ describe("boxing", () => {
 
 	test("nested repos (not undoable) show a card", async () => {
 		await start();
-		const snap = spyOn(store, "snapshot").mockResolvedValueOnce({ ok: true, checkpoints: [], nested: ["vendor/x"], ms: 5 });
+		const snap = spyOn(store, "snapshot").mockResolvedValueOnce({ ok: true, checkpoints: [], nested: ["vendor/x"], unreadable: [], ms: 5 });
 		try {
 			const ctx = mkCtx();
 			const c = call(PY, "nr1");
