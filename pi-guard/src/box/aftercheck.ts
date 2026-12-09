@@ -161,7 +161,9 @@ async function checkUnstored(store: CheckpointStore, root: string, before: Map<s
 		try {
 			try {
 				copy(abs, aside);
-			} catch {
+			} catch (e) {
+				// chmod follows links: only a plain file the run locked gets its read bit back.
+				if (!lstat(abs)?.isFile()) throw e;
 				fs.chmodSync(abs, 0o600);
 				copy(abs, aside);
 			}
