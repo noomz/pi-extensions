@@ -31,6 +31,7 @@ const env = { root, home, cdpath: false };
 const basePolicy = (o: Partial<BoxPolicy> = {}): BoxPolicy => ({
 	home,
 	roots: [root],
+	project: [root],
 	writable: [root],
 	readOnly: [path.join(root, "package.json")],
 	allowExact: [],

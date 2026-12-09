@@ -18,6 +18,8 @@ export interface BoxPolicy {
 	home: string;
 	/** Writable project roots (env.root and its live worktrees), physical. Code-bearing names under them (protectedRel) are read-only by rule. */
 	roots: string[];
+	/** The folder pi started in and its live worktrees, physical: secret patterns apply there even when a run's roots are repos inside it. */
+	project: string[];
 	/** Roots, scratch (/tmp, $TMPDIR) and, when allowed, build caches. */
 	writable: string[];
 	/** Paths that must not change; some may not exist yet, so backends must deny creating them: git control paths, a worktree's .git file, exec dirs. */

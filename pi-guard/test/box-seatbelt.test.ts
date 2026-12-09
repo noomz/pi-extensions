@@ -21,7 +21,7 @@ const write = (file: string, text = "x") => {
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" });
 
 const empty: BoxPolicy = {
-	home: "/h", roots: [], writable: [], readOnly: [], allowExact: [], hidden: [], hiddenPatterns: [], ipcHidden: [], stripEnv: [], network: "none",
+	home: "/h", roots: [], project: [], writable: [], readOnly: [], allowExact: [], hidden: [], hiddenPatterns: [], ipcHidden: [], stripEnv: [], network: "none",
 };
 
 /** A temp home holding a git project with one commit, never the real ~. */
@@ -524,6 +524,30 @@ describe.if(process.platform === "darwin")("seatbelt real runs", () => {
 		expect(r.ok).toBe(false);
 		expect(r.detail.startsWith("the sandbox rules could not compile")).toBe(true);
 		expect(r.detail).not.toContain("cannot write in the project");
+	});
+	test("a root with no .git of its own cannot get one (git init, any case)", async () => {
+		for (const shape of ["plain", "subfolder"]) {
+			const g = fixture();
+			const root = shape === "plain" ? path.join(g.home, "plain") : path.join(g.root, "pkg");
+			write(path.join(root, "a.txt"));
+			const q = buildPolicy({ root, home: g.home, cdpath: false }, { caches: false, processEnv: {} });
+			for (const c of ["git init -q .", "mkdir .git", "mkdir .GIT", "mkdir -p .git/hooks"]) {
+				const r = await run({ ...g, root }, c, q);
+				expect([shape, c, r.code === 0]).toEqual([shape, c, false]);
+			}
+			expect(fs.readdirSync(root).map((n) => n.toLowerCase())).not.toContain(".git");
+		}
+	});
+	test("a run boxed to a nested repo still cannot read the project's secrets", async () => {
+		const proj = path.join(top, `outside-${runs++}`, "proj");
+		write(path.join(proj, ".env"), "SECRET=1");
+		write(path.join(proj, "nested/a.txt"));
+		git(path.join(proj, "nested"), "init", "-q", ".");
+		const env: Env = { root: proj, home: f.home, cdpath: false };
+		const q = buildPolicy(env, { caches: false, processEnv: {}, roots: [path.join(proj, "nested")] });
+		expect(q.hidden).toContain(path.join(proj, ".env"));
+		const r = await run({ ...f, root: path.join(proj, "nested") }, "cat ../.env; cat $(dirname $PWD)/.env", q);
+		expect(r.out).not.toContain("SECRET=1");
 	});
 	test("selfTest passes", async () => {
 		const probe = path.join(f.root, ".probe");

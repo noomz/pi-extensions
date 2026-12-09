@@ -79,10 +79,13 @@ export function resetSecretScans(): void {
 	scans.clear();
 }
 
-/** A linked worktree's .git file: rewriting it points git at another repo's config and hooks. */
-function worktreePointer(root: string): string[] {
+/**
+ * The root's own .git when it is not a dir: a linked worktree's .git file (rewriting it points git at another repo's
+ * config and hooks), or no .git at all (a git init there would give git a config and hooks the box wrote).
+ */
+function rootGitEntry(root: string): string[] {
 	const p = path.join(root, ".git");
-	return fs.lstatSync(p, { throwIfNoEntry: false })?.isFile() ? [p] : [];
+	return fs.lstatSync(p, { throwIfNoEntry: false })?.isDirectory() ? [] : [p];
 }
 
 /** Spec §8, §12, §14: what a boxed command may touch, from the guard's view of the session. */
@@ -90,7 +93,8 @@ export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: stri
 	const penv = opts.processEnv ?? process.env;
 	const home = real(env.home);
 	// A run's own roots (runRoots), or the folder pi started in with its live worktrees.
-	const roots = uniq(opts.roots?.map(real) ?? [real(env.root), ...liveRoots(env).map(real)]);
+	const project = uniq([real(env.root), ...liveRoots(env).map(real)]);
+	const roots = uniq(opts.roots?.map(real) ?? project);
 	const underHome = (rels: string[]) => rels.map((r) => real(path.join(home, r)));
 	const scratch = scratchRoots(env);
 	const caches = opts.caches ? underHome(BUILD_CACHE_DIRS) : [];
@@ -98,7 +102,7 @@ export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: stri
 
 	// A relative $PATH entry resolves against the cwd, which may be any root. A root itself cannot be read-only.
 	const relativePath = (env.pathDirs ?? []).filter((d) => !path.isAbsolute(d)).flatMap((d) => roots.map((r) => path.resolve(r, d))).filter((d) => !roots.includes(d));
-	const readOnly = uniq([...roots.flatMap((r) => [...gitControlPaths(r, env).map(real), ...worktreePointer(r)]), ...exec, ...relativePath]);
+	const readOnly = uniq([...roots.flatMap((r) => [...gitControlPaths(r, env).map(real), ...rootGitEntry(r)]), ...exec, ...relativePath]);
 
 	const configured = [...credentialFiles, ...credentialDirs, "KUBECONFIG"].flatMap((k) =>
 		(penv[k]?.split(k === "KUBECONFIG" ? path.delimiter : "\n") ?? []).map((v) => expandHome(v, env.home)).filter((v): v is string => !!v).map((v) => real(path.resolve(env.root, v))));
@@ -108,7 +112,8 @@ export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: stri
 		...[...HIDDEN_DIRS, ...HIDDEN_FILES].map((r) => path.join(home, r)),
 		...configured,
 		...gnupg,
-		...roots.flatMap(scanSecrets),
+		// The whole project, not only the run's roots: a run boxed to a nested repo can still read ../.env.
+		...uniq([...roots, ...project]).flatMap(scanSecrets),
 		...[...secretParents, path.join(home, ".config")].flatMap(scanSecrets),
 		...scanSecretsShallow(home),
 	];
@@ -123,6 +128,7 @@ export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: stri
 	return {
 		home,
 		roots,
+		project,
 		writable: uniq([...roots, ...scratch, ...caches]),
 		readOnly,
 		readOnlyDirs: uniq([...exec, ...relativePath, ...roots.flatMap((r) => {

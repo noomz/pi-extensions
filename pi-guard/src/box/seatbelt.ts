@@ -125,9 +125,9 @@ export function protectedRegex(roots: string[]): { names: string[]; dirs: string
 	return { names, dirs, exempt: roots.map((r) => `^${reLit(r)}(/.*)?/node_modules/`) };
 }
 
-/** Where secret basename patterns apply: the roots, home and every writable dir, without dirs another one covers. System files such as /etc/ssl/cert.pem stay readable. */
+/** Where secret basename patterns apply: the roots, the project, home and every writable dir, without dirs another one covers. System files such as /etc/ssl/cert.pem stay readable. */
 function secretDirs(policy: BoxPolicy): string[] {
-	const dirs = [...new Set([...policy.roots, policy.home, ...policy.writable].filter(Boolean))];
+	const dirs = [...new Set([...policy.roots, ...policy.project, policy.home, ...policy.writable].filter(Boolean))];
 	return dirs.filter((d) => !dirs.some((o) => o !== d && under(d, o)));
 }
 
