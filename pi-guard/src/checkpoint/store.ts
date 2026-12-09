@@ -286,6 +286,19 @@ export class CheckpointStore {
 		return out;
 	}
 
+	/**
+	 * Files under root its checkpoints do not hold (ignored, over the size cap) that match pathspecs (git magic allowed),
+	 * root-relative. pi-guard's own rules file is left out. Meant for right after a snapshot of root.
+	 */
+	async unstored(root: string, pathspecs: string[]): Promise<string[]> {
+		const r = canonical(root);
+		const hash = hashRoot(r);
+		return this.locked(["store", hash], async () => {
+			const res = await this.git(r, hash, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", ...pathspecs], { magicPathspecs: true });
+			return res.out.split("\0").filter((rel) => rel && !rel.endsWith("/") && !isGuardFile(rel));
+		});
+	}
+
 	/** Enforce the store size cap and delete dropped objects. Runs off the hot path; never throws. */
 	async prune(): Promise<void> {
 		try {

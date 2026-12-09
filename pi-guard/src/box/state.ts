@@ -6,6 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Checkpoint } from "../checkpoint/store.ts";
 import type { Env } from "../effects.ts";
+import type { Kept } from "./aftercheck.ts";
 import type { BoxPolicy, DenialWatch, Wall, Wrapped } from "./types.ts";
 
 export interface BoxedRun {
@@ -27,6 +28,9 @@ export interface BoxedRun {
 	cwd: string;
 	/** Root to the checkpoint id holding its files as they were when the run was released: the overlay apply's baseline. */
 	baseline: Map<string, string>;
+	/** Protected files checkpoints do not hold, stamped at the baseline and copied under keepDir (see aftercheck.ts). */
+	kept: Kept;
+	keepDir: string;
 	/** The kernel denial watch for this run (macOS), started before the wrapper can act; stopped by wrappedRun.cleanup. */
 	watch?: DenialWatch;
 	/** When the run's window starts, for matching denial records (ms since the epoch). */

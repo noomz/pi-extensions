@@ -35,6 +35,17 @@ export function protectedRel(rel: string): boolean {
 	return codeBearingName(rel) && !rel.split("/").includes("node_modules");
 }
 
+/** Git pathspecs (glob, any case) matching at least every protectedRel file; callers filter the result with protectedRel. */
+export function protectedPathspecs(): string[] {
+	const any = (p: string) => `:(glob,icase)**/${p}`;
+	return [
+		...[...codeBearingFilenames].map(any),
+		...["*.cmake", "*.gemspec", "*.config.*", "tsconfig*.json", "jsconfig*.json", ".babelrc*", ".eslintrc*", "babel.config.*", ".prettierrc.*", ".github/copilot-instructions.md"].map(any),
+		...[...settingsDirectories].filter((d) => d !== ".git").map((d) => any(`${d}/**`)),
+		":(exclude,glob)**/node_modules/**",
+	];
+}
+
 export interface CodeBearingSnapshot {
 	files: Map<string, boolean>;
 	dirs?: string[] | null;

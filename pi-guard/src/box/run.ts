@@ -11,7 +11,7 @@ import type { BoxResultEntry } from "../log.ts";
 import { withStoreLock } from "../checkpoint/lock.ts";
 import { type Checkpoint, type CheckpointStore, hashRoot } from "../checkpoint/store.ts";
 import { boxable, cardedAfterBox, followsBox, jevPassed } from "./boxable.ts";
-import { checkProtected } from "./aftercheck.ts";
+import { checkProtected, type Kept, keepUnstored } from "./aftercheck.ts";
 import { applyOverlay } from "./overlay.ts";
 import { buildPolicy, forgetSecretScan, resetSecretScans } from "./policy.ts";
 import { type BoxedRun, type BoxState, goFile, STOPPED_EXIT, WAIT_S, waitedMarker, waitPrelude, writeGo } from "./state.ts";
@@ -55,10 +55,13 @@ type Fail = { ok: false; why: string };
 const fail = (why: string): Fail => ({ ok: false, why });
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-type Snap = { ok: true; checkpoints: Checkpoint[]; baseline: Map<string, string> } | Fail;
+type Snap = { ok: true; checkpoints: Checkpoint[]; baseline: Map<string, string>; kept: Kept } | Fail;
 
-/** Spec §7: a checkpoint of every root, and each root's newest checkpoint as the run's baseline. Fails closed. */
-async function checkpoint(deps: BoxDeps, roots: string[], label: string): Promise<Snap> {
+/**
+ * Spec §7: a checkpoint of every root, and each root's newest checkpoint as the run's baseline, plus a copy in keepDir
+ * of the protected files checkpoints do not hold (for the check after the run). Fails closed.
+ */
+async function checkpoint(deps: BoxDeps, roots: string[], label: string, keepDir: string): Promise<Snap> {
 	try {
 		return await withStoreLock(deps.lockBase, ["store"], async (): Promise<Snap> => {
 			const snap = await deps.store.snapshot(roots, label);
@@ -70,7 +73,7 @@ async function checkpoint(deps: BoxDeps, roots: string[], label: string): Promis
 				if (!id) return fail(`no checkpoint holds ${r}`);
 				baseline.set(r, id);
 			}
-			return { ok: true, checkpoints: snap.checkpoints, baseline };
+			return { ok: true, checkpoints: snap.checkpoints, baseline, kept: await keepUnstored(deps.store, roots, keepDir) };
 		});
 	} catch (e) {
 		return fail(message(e));
@@ -94,13 +97,17 @@ export async function startBox(
 	if (!(await state.ready)) return fail("the sandbox self-test failed");
 	const policy = buildPolicy(a.env, { caches: jevPassed(a.d), allowExact: [...new Set(a.allowExact ?? [])], processEnv: process.env, roots: a.roots });
 	const before = new Set([...state.inflight].filter((id) => id !== a.toolCallId));
+	const runId = runIdOf(a.toolCallId);
+	const keepDir = path.join(deps.boxDir, `${runId}.keep`);
 	let snap: Snap | undefined;
 	if (before.size === 0) {
-		snap = await checkpoint(deps, policy.roots, a.command);
-		if (!snap.ok) return snap;
+		snap = await checkpoint(deps, policy.roots, a.command, keepDir);
+		if (!snap.ok) {
+			fs.rmSync(keepDir, { recursive: true, force: true });
+			return snap;
+		}
 	}
 	for (const r of policy.roots) state.boxedRoots.add(r);
-	const runId = runIdOf(a.toolCallId);
 	let w: BoxedRun["wrappedRun"];
 	try {
 		w = backend.wrap(a.command, a.cwd, policy, { shell: "/bin/bash", runId });
@@ -111,7 +118,10 @@ export async function startBox(
 	// Spec §14: watch the kernel's denial records from before the wrapper can act. No watch: the walls get no evidence.
 	const startedAt = Date.now();
 	const watch = w.mode === "in-place" && backend.watch ? await backend.watch().catch(() => undefined) : undefined;
-	const wrappedRun = { ...w, cleanup: () => (watch?.stop(), w.cleanup(), fs.rmSync(go, { force: true }), fs.rmSync(`${go}.tmp`, { force: true })) };
+	const wrappedRun = {
+		...w,
+		cleanup: () => (watch?.stop(), w.cleanup(), fs.rmSync(go, { force: true }), fs.rmSync(`${go}.tmp`, { force: true }), fs.rmSync(keepDir, { recursive: true, force: true })),
+	};
 	const run: BoxedRun = {
 		original: a.command,
 		wrapped: before.size ? waitPrelude(go, WAIT_S, waitedMarker(runId)) + w.command : w.command,
@@ -124,16 +134,19 @@ export async function startBox(
 		runId,
 		cwd: a.cwd,
 		baseline: snap?.ok ? snap.baseline : new Map(),
+		kept: snap?.ok ? snap.kept : new Map(),
+		keepDir,
 		watch,
 		startedAt,
 	};
 	if (before.size) {
 		state.waitFor(a.toolCallId, before, async () => {
-			const s = await checkpoint(deps, policy.roots, a.command);
+			const s = await checkpoint(deps, policy.roots, a.command, keepDir);
 			try {
 				if (s.ok) {
 					run.checkpoints = s.checkpoints;
 					run.baseline = s.baseline;
+					run.kept = s.kept;
 					writeGo(go, "go");
 				} else {
 					run.aborted = `pi-guard sandbox: ${s.why}; the command did not run`;
