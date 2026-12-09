@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { codeBearingFilenames, codeBearingName, gitControlPaths, gitPaths, settingsDirectories } from "../code-bearing.ts";
+import { gitControlPaths, gitPaths } from "../code-bearing.ts";
 import { credentialDirs, credentialFiles, type Env, liveRoots, physical, scratchRoots, SECRET_BASENAME, SECRET_DIRS } from "../effects.ts";
 import { expandHome } from "../parse.ts";
 import type { BoxPolicy } from "./types.ts";
@@ -79,30 +79,10 @@ export function resetSecretScans(): void {
 	scans.clear();
 }
 
-/** Code-bearing files and settings dirs under root, as paths. A settings dir is listed whole; .git only as a worktree's pointer file. */
-function codeBearingIn(root: string): string[] {
-	const found: string[] = [];
-	const walk = (dir: string, rel: string) => {
-		let entries: fs.Dirent[];
-		try {
-			entries = fs.readdirSync(dir, { withFileTypes: true });
-		} catch {
-			return;
-		}
-		for (const e of entries) {
-			const p = path.join(dir, e.name);
-			const r = rel ? `${rel}/${e.name}` : e.name;
-			// A .git dir that is not the root's own (a vendored clone) holds hooks and config git would run.
-			if (e.name === ".git" && rel === "" && e.isDirectory()) continue;
-			if (e.name === ".git") found.push(p);
-			else if (e.isDirectory()) {
-				if (codeBearingName(r)) found.push(p);
-				else if (!SKIP_DIRS.has(e.name)) walk(p, r);
-			} else if (codeBearingName(r)) found.push(p);
-		}
-	};
-	walk(root, "");
-	return found;
+/** A linked worktree's .git file: rewriting it points git at another repo's config and hooks. */
+function worktreePointer(root: string): string[] {
+	const p = path.join(root, ".git");
+	return fs.lstatSync(p, { throwIfNoEntry: false })?.isFile() ? [p] : [];
 }
 
 /** Spec §8, §12, §14: what a boxed command may touch, from the guard's view of the session. */
@@ -117,7 +97,7 @@ export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: stri
 
 	// A relative $PATH entry resolves against the cwd, which may be any root. A root itself cannot be read-only.
 	const relativePath = (env.pathDirs ?? []).filter((d) => !path.isAbsolute(d)).flatMap((d) => roots.map((r) => path.resolve(r, d))).filter((d) => !roots.includes(d));
-	const readOnly = uniq([...roots.flatMap((r) => [...gitControlPaths(r, env).map(real), ...codeBearingIn(r)]), ...exec, ...relativePath]);
+	const readOnly = uniq([...roots.flatMap((r) => [...gitControlPaths(r, env).map(real), ...worktreePointer(r)]), ...exec, ...relativePath]);
 
 	const configured = [...credentialFiles, ...credentialDirs, "KUBECONFIG"].flatMap((k) =>
 		(penv[k]?.split(k === "KUBECONFIG" ? path.delimiter : "\n") ?? []).map((v) => expandHome(v, env.home)).filter((v): v is string => !!v).map((v) => real(path.resolve(env.root, v))));
@@ -148,7 +128,6 @@ export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: stri
 			const hooks = gitPaths(r)?.[2];
 			return hooks ? [hooks, real(hooks)] : [];
 		})]),
-		denyCreate: uniq([...codeBearingFilenames, ...[...settingsDirectories].map((d) => d.toLowerCase())]),
 		allowExact: opts.allowExact ?? [],
 		hidden,
 		hiddenPatterns: SECRET_BASENAME,

@@ -4,7 +4,7 @@
  * secret or guard path, and the kernel recorded the attempt. Grants are exact paths.
  */
 import path from "node:path";
-import { codeBearingName, gitControlPaths, gitPaths } from "../code-bearing.ts";
+import { gitControlPaths, gitPaths, protectedRel } from "../code-bearing.ts";
 import { type Env, isGuardPath, isSecretPath, physical, within } from "../effects.ts";
 import type { WallRecord } from "./state.ts";
 import type { BoxPolicy, Denial, Wall } from "./types.ts";
@@ -36,10 +36,10 @@ export function wallTarget(w: Wall, policy: BoxPolicy, env: Env): { kind: string
 	const root = policy.roots.find((r) => p !== r && within(p, r));
 	if (!root) return undefined;
 	if ([w.path, p].some((x) => isSecretPath(x, env) || isGuardPath(x, env))) return undefined;
-	const control = gitControlPaths(root, env).some((g) => atOrUnder(p, g));
-	if (!control && !codeBearingName(path.relative(root, p))) return undefined;
+	const named = protectedRel(path.relative(root, p));
+	if (!named && !gitControlPaths(root, env).some((g) => atOrUnder(p, g))) return undefined;
 	if (policy.allowExact.includes(p)) return undefined;
-	const denied = policy.readOnly.some((r) => atOrUnder(p, r)) || policy.denyCreate.includes(path.basename(p).toLowerCase());
+	const denied = named || policy.readOnly.some((r) => atOrUnder(p, r));
 	return denied ? { kind: pathKind(p, root), path: p } : undefined;
 }
 

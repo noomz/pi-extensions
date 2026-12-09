@@ -21,7 +21,7 @@ const write = (file: string, text = "x") => {
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" });
 
 const empty: BoxPolicy = {
-	home: "/h", roots: [], writable: [], readOnly: [], denyCreate: [], allowExact: [], hidden: [], hiddenPatterns: [], ipcHidden: [], stripEnv: [], network: "none",
+	home: "/h", roots: [], writable: [], readOnly: [], allowExact: [], hidden: [], hiddenPatterns: [], ipcHidden: [], stripEnv: [], network: "none",
 };
 
 /** A temp home holding a git project with one commit, never the real ~. */
@@ -67,7 +67,6 @@ describe("seatbeltProfile", () => {
 		roots: ['/w/a"b\\c'],
 		writable: ['/w/a"b\\c', "/private/tmp"],
 		readOnly: ['/w/a"b\\c/.git/hooks', '/w/a"b\\c/package.json'],
-		denyCreate: ["makefile", ".husky"],
 		allowExact: ['/w/a"b\\c/Makefile'],
 		hidden: ["/h/.ssh"],
 		hiddenPatterns: SECRET_BASENAME,
@@ -180,7 +179,7 @@ describe("seatbelt wrap", () => {
 
 describe("seatbelt walls", () => {
 	const b = createSeatbeltBackend({ profileDir: path.join(top, "walls") });
-	const p: BoxPolicy = { ...empty, roots: ["/w"], writable: ["/w"], readOnly: ["/w/.git/hooks"], denyCreate: ["makefile"], hidden: ["/h/.ssh"], hiddenPatterns: SECRET_BASENAME };
+	const p: BoxPolicy = { ...empty, roots: ["/w"], writable: ["/w"], readOnly: ["/w/.git/hooks"], hidden: ["/h/.ssh"], hiddenPatterns: SECRET_BASENAME };
 	test("reads path, create, read and network walls from tool output", () => {
 		const out = [
 			"touch: /h/evil: Operation not permitted",
@@ -583,7 +582,7 @@ describe.if(process.platform === "darwin")("seatbelt real runs", () => {
 		expect(r.detail).toContain("hidden");
 	});
 	test("selfTest fails for a policy with no walls", async () => {
-		const open: BoxPolicy = { ...p, writable: ["/"], hidden: [], hiddenPatterns: [], readOnly: [], denyCreate: [] };
+		const open: BoxPolicy = { ...p, writable: ["/"], hidden: [], hiddenPatterns: [], readOnly: [] };
 		const probe = path.join(f.root, ".probe2");
 		fs.mkdirSync(probe, { recursive: true });
 		expect((await f.backend.selfTest(open, probe)).ok).toBe(false);

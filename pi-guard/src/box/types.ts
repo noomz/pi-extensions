@@ -16,17 +16,15 @@ export interface BoxCtx {
 export interface BoxPolicy {
 	/** The user's home, physical. Secret basename patterns apply under it and under the roots. */
 	home: string;
-	/** Writable project roots (env.root and its live worktrees), physical. */
+	/** Writable project roots (env.root and its live worktrees), physical. Code-bearing names under them (protectedRel) are read-only by rule. */
 	roots: string[];
 	/** Roots, scratch (/tmp, $TMPDIR) and, when allowed, build caches. */
 	writable: string[];
-	/** Paths that must not change; some may not exist yet, so backends must deny creating them: git control paths, code-bearing files and settings dirs in the roots, exec dirs. */
+	/** Paths that must not change; some may not exist yet, so backends must deny creating them: git control paths, a worktree's .git file, exec dirs. */
 	readOnly: string[];
 	/** The readOnly entries that are dirs (exec dirs, $PATH dirs, hooks dirs). A backend may create a missing one empty to protect it; never a file-type entry. */
 	readOnlyDirs?: string[];
-	/** Lowercase basenames that may not be created inside roots. */
-	denyCreate: string[];
-	/** Exact paths granted writable, overriding readOnly and denyCreate for that path only. */
+	/** Exact paths granted writable, overriding readOnly and protected names for that path only. */
 	allowExact: string[];
 	/** Dirs and files that read as empty or not found. */
 	hidden: string[];

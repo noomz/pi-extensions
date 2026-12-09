@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { gitControlPaths } from "../src/code-bearing.ts";
+import { gitControlPaths, protectedRel } from "../src/code-bearing.ts";
 import { BUILD_CACHE_DIRS, buildPolicy, EXEC_DIRS, forgetSecretScan, HIDDEN_DIRS } from "../src/box/policy.ts";
 import { type Env, isSecretPath, SECRET_BASENAME } from "../src/effects.ts";
 
@@ -60,7 +60,8 @@ describe("buildPolicy review fixes", () => {
 		write(path.join(f.root, "vendor/x/.git/HEAD"), "ref: refs/heads/m");
 		write(path.join(f.root, ".git/modules/sub/HEAD"), "ref: refs/heads/m");
 		const q = buildPolicy(f.env, { caches: false, processEnv: {} });
-		expect(q.readOnly).toContain(path.join(f.root, "vendor/x/.git"));
+		expect(q.readOnly).not.toContain(path.join(f.root, "vendor/x/.git"));
+		expect(protectedRel("vendor/x/.git")).toBe(true);
 		for (const n of ["hooks", "config", "config.worktree"]) expect(q.readOnly).toContain(path.join(f.root, ".git/modules/sub", n));
 		expect(q.readOnly).not.toContain(path.join(f.root, ".git"));
 	});
@@ -124,8 +125,9 @@ describe("buildPolicy", () => {
 		expect(p.writable).not.toContain(path.join(f.home, ".cache"));
 		expect(withCaches.writable).toContain(path.join(f.home, ".cache"));
 	});
-	test("readOnly has code-bearing files, git control paths and exec dirs, not .git or sources", () => {
-		for (const x of [path.join(f.root, "package.json"), path.join(f.root, "Makefile"), path.join(f.root, ".git/hooks"), path.join(f.root, ".git/config"), path.join(f.root, ".git/extra.cfg"), path.join(f.home, ".cargo/bin")])
+	test("readOnly has git control paths, exec dirs and a worktree's .git file, no code-bearing files", () => {
+		for (const x of [path.join(f.root, "package.json"), path.join(f.root, "Makefile")]) expect(p.readOnly).not.toContain(x);
+		for (const x of [path.join(f.root, ".git/hooks"), path.join(f.root, ".git/config"), path.join(f.root, ".git/extra.cfg"), path.join(f.home, ".cargo/bin")])
 			expect(p.readOnly).toContain(x);
 		expect(p.readOnly).not.toContain(path.join(f.root, ".git"));
 		expect(p.readOnly).not.toContain(path.join(f.root, "src/a.ts"));
@@ -155,19 +157,22 @@ describe("buildPolicy", () => {
 		expect(q.ipcHidden).toEqual(expect.arrayContaining(["/run", "/var/run", "/run/user/1", "/tmp/ssh-x"]));
 		expect(q.network).toBe("none");
 	});
-	test("allowExact is exact and leaves denyCreate alone", () => {
+	test("allowExact is exact", () => {
 		const exact = path.join(f.root, "Makefile");
 		const q = buildPolicy(f.env, { caches: false, allowExact: [exact], processEnv: {} });
 		expect(q.allowExact).toEqual([exact]);
-		expect(q.denyCreate).toEqual(p.denyCreate);
-		expect(q.denyCreate).toContain("makefile");
-		expect(q.denyCreate.every((n) => n === n.toLowerCase())).toBe(true);
+	});
+	test("buildPolicy does not walk the tree for code-bearing files", () => {
+		const g = fixture();
+		for (let i = 0; i < 2000; i++) write(path.join(g.root, `d${i % 40}/e${i}/package.json`), "{}");
+		const q = buildPolicy(g.env, { caches: false, processEnv: {} });
+		expect(q.readOnly.length).toBeLessThan(100);
 	});
 	test("policy paths with spaces and quotes round-trip", () => {
 		const odd = fixture("proj 'x' é");
 		const q = buildPolicy(odd.env, { caches: false, processEnv: {} });
 		expect(q.roots).toContain(odd.root);
-		expect(q.readOnly).toContain(path.join(odd.root, "Makefile"));
+		expect(q.readOnly).toContain(path.join(odd.root, ".git/hooks"));
 		expect(q.hidden).toContain(path.join(odd.root, ".env"));
 	});
 	test("the exported tables are relative to home", () => {

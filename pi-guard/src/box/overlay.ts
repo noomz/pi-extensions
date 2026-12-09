@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { codeBearingName } from "../code-bearing.ts";
+import { codeBearingName, protectedRel } from "../code-bearing.ts";
 import type { BoxPolicy, Wall } from "./types.ts";
 
 /**
@@ -144,15 +144,19 @@ export class OverlayApply {
 	exact(p: string) {
 		return this.policy.allowExact.includes(p);
 	}
+	/** A read-only literal, or an existing file with a protected name. */
 	readOnly(p: string) {
-		return !this.exact(p) && this.policy.readOnly.some((r) => atOrUnder(p, r));
+		return !this.exact(p) && (this.policy.readOnly.some((r) => atOrUnder(p, r)) || (this.named(p) && lstat(p) !== undefined));
+	}
+	named(p: string) {
+		return under(p, this.root) && protectedRel(this.rel(p));
 	}
 	/** A read-only path, existing or not, lies strictly under p: replacing or removing p would move it. */
 	aboveReadOnly(p: string) {
 		return this.policy.readOnly.some((r) => under(r, p));
 	}
 	deniedName(p: string) {
-		return !this.exact(p) && this.policy.denyCreate.includes(path.basename(p).toLowerCase());
+		return !this.exact(p) && this.named(p);
 	}
 	rel(p: string) {
 		return path.relative(this.root, p);
@@ -520,7 +524,7 @@ function readNoFollow(p: string): Buffer {
 
 /**
  * Applies the changes in o.upper to o.root. A whiteout deletes; an opaque dir replaces; a change at a read-only path, a
- * new file or dir named in denyCreate, a new dir above a read-only path, and the removal or replacement of a real tree
+ * new file or dir with a protected name, a new dir above a read-only path, and the removal or replacement of a real tree
  * holding a read-only, hidden, git-control or code-bearing path are held as walls. A path whose real blob id no longer
  * matches startedAt (rel → git blob id at run start, "" for absent) is left alone and listed in conflicts.
  */

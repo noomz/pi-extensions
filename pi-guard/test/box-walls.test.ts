@@ -33,7 +33,6 @@ const basePolicy = (o: Partial<BoxPolicy> = {}): BoxPolicy => ({
 	roots: [root],
 	writable: [root],
 	readOnly: [path.join(root, "package.json")],
-	denyCreate: ["makefile", "package.json"],
 	allowExact: [],
 	hidden: [],
 	hiddenPatterns: [],
@@ -65,11 +64,14 @@ describe("verifyWall", () => {
 			{ kind: "path", path: path.join(root, "src/a.ts"), op: "write" },
 			{ kind: "path", path: path.join(root, ".pi/pi-guard.json"), op: "write" },
 		];
-		const policy = basePolicy({ readOnly: [path.join(root, "package.json"), path.join(root, "src/a.ts"), path.join(root, ".env"), path.join(root, ".pi")], denyCreate: ["makefile", ".zshrc", ".env", "pi-guard.json"] });
+		const policy = basePolicy({ readOnly: [path.join(root, "package.json"), path.join(root, "src/a.ts"), path.join(root, ".env"), path.join(root, ".pi")] });
 		for (const w of cases) expect([w, verifyWall(ev(w), policy, env)]).toEqual([w, undefined]);
 	});
-	test("a code-bearing path the policy does not deny is not a wall", () => {
-		expect(verifyWall(ev({ kind: "path", path: MAKEFILE, op: "create" }), basePolicy({ denyCreate: [] }), env)).toBeUndefined();
+	test("a write to a protected name is a grantable wall without a readOnly entry; node_modules and granted paths are not", () => {
+		const policy = basePolicy({ readOnly: [] });
+		expect(verifyWall(ev({ kind: "path", path: MAKEFILE, op: "write" }), policy, env)).toEqual({ kind: "makefile", path: MAKEFILE });
+		expect(verifyWall(ev({ kind: "path", path: path.join(root, "node_modules/x/package.json"), op: "create" }), policy, env)).toBeUndefined();
+		expect(verifyWall(ev({ kind: "path", path: MAKEFILE, op: "create" }), basePolicy({ allowExact: [MAKEFILE] }), env)).toBeUndefined();
 	});
 	test("a git control path under a read-only hooks dir verifies as .git/hooks", () => {
 		const repo = fs.mkdtempSync(path.join(home, "repo-"));
@@ -156,7 +158,7 @@ describe.if(process.platform === "darwin" && fs.existsSync("/usr/bin/sandbox-exe
 	test("a boxed touch Makefile (a child process) is recorded by the per-run log stream and verifies", async () => {
 		const proj = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-walls-real-")));
 		const b = createSeatbeltBackend({ profileDir: path.join(home, "sb-real") });
-		const pol = basePolicy({ roots: [proj], writable: [proj], readOnly: [], denyCreate: ["makefile"] });
+		const pol = basePolicy({ roots: [proj], writable: [proj], readOnly: [] });
 		const start = Date.now();
 		const watch = await b.watch?.();
 		expect(watch).toBeDefined();

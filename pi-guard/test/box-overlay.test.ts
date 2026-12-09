@@ -59,6 +59,18 @@ describe("snapshotHashes", () => {
 });
 
 describe("applyOverlay", () => {
+	test("a protected name is held without a readOnly entry; node_modules is applied", async () => {
+		const f = fixture();
+		write(f.up("sub/CMakeLists.txt"), "evil");
+		write(f.up("config/Makefile"), "evil:");
+		write(f.up("node_modules/x/package.json"), "{}");
+		const r = await applyOverlay({ root: f.root, upper: f.upper }, { ...f.policy, readOnly: [] }, f.startedAt);
+		expect(r.held).toContainEqual({ kind: "path", path: f.real("sub/CMakeLists.txt"), op: "create" });
+		expect(r.held).toContainEqual({ kind: "path", path: f.real("config/Makefile"), op: "write" });
+		expect(fs.existsSync(f.real("sub/CMakeLists.txt"))).toBe(false);
+		expect(fs.readFileSync(f.real("config/Makefile"), "utf8")).toBe("all:");
+		expect(fs.readFileSync(f.real("node_modules/x/package.json"), "utf8")).toBe("{}");
+	});
 	test("applies edits, holds a new Makefile and a hooks change, and reports a file changed on the real side", async () => {
 		const f = fixture();
 		write(f.up("src/a.ts"), "edited");

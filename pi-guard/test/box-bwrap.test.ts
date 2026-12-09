@@ -27,7 +27,7 @@ const write = (file: string, text = "x") => {
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" }).toString();
 
 const empty: BoxPolicy = {
-	home: "/h", roots: [], writable: [], readOnly: [], denyCreate: [], allowExact: [], hidden: [], hiddenPatterns: [], ipcHidden: [], stripEnv: [], network: "none",
+	home: "/h", roots: [], writable: [], readOnly: [], allowExact: [], hidden: [], hiddenPatterns: [], ipcHidden: [], stripEnv: [], network: "none",
 };
 
 describe("bwrapArgs", () => {
@@ -188,7 +188,7 @@ describe("seccomp filter", () => {
 
 describe("bwrap walls", () => {
 	const b = createBwrapBackend({ workDir: path.join(top, "walls") });
-	const p: BoxPolicy = { ...empty, roots: ["/w"], writable: ["/w"], readOnly: ["/w/.git/hooks"], denyCreate: ["makefile"], hidden: ["/h/.ssh", "/w/.env"], hiddenPatterns: SECRET_BASENAME };
+	const p: BoxPolicy = { ...empty, roots: ["/w"], writable: ["/w"], readOnly: ["/w/.git/hooks"], hidden: ["/h/.ssh", "/w/.env"], hiddenPatterns: SECRET_BASENAME };
 	test("reads read-only-fs, hidden-read and network walls from tool output", () => {
 		const out = [
 			"touch: cannot touch '/h/evil': Read-only file system",

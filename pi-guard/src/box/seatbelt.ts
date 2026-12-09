@@ -224,7 +224,8 @@ function classify(p: string, policy: BoxPolicy): Wall {
 	const base = path.basename(p);
 	if (cands.some((c) => policy.hidden.some((h) => atOrUnder(c, h)) || (inRoot(c) && policy.hiddenPatterns.some((re) => re.test(base)))))
 		return { kind: "path", path: p, op: "read" };
-	if (policy.denyCreate.includes(base.toLowerCase()) && !cands.some((c) => policy.readOnly.some((r) => atOrUnder(c, r)))) return { kind: "path", path: p, op: "create" };
+	const named = (c: string) => policy.roots.some((r) => under(c, r) && protectedRel(c.slice(r.length + 1)));
+	if (cands.some(named) && !cands.some((c) => fs.existsSync(c))) return { kind: "path", path: p, op: "create" };
 	return { kind: "path", path: p, op: "write" };
 }
 
