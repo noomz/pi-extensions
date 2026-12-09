@@ -86,10 +86,11 @@ function worktreePointer(root: string): string[] {
 }
 
 /** Spec §8, §12, §14: what a boxed command may touch, from the guard's view of the session. */
-export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: string[]; processEnv?: NodeJS.ProcessEnv }): BoxPolicy {
+export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: string[]; processEnv?: NodeJS.ProcessEnv; roots?: string[] }): BoxPolicy {
 	const penv = opts.processEnv ?? process.env;
 	const home = real(env.home);
-	const roots = uniq([real(env.root), ...liveRoots(env).map(real)]);
+	// A run's own roots (runRoots), or the folder pi started in with its live worktrees.
+	const roots = uniq(opts.roots?.map(real) ?? [real(env.root), ...liveRoots(env).map(real)]);
 	const underHome = (rels: string[]) => rels.map((r) => real(path.join(home, r)));
 	const scratch = scratchRoots(env);
 	const caches = opts.caches ? underHome(BUILD_CACHE_DIRS) : [];

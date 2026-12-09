@@ -8,7 +8,7 @@ import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Component, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { analyse, type ClassifyFn, type Decision, DEFAULT_THRESHOLDS, decide, decidePaused, GATED_TOOLS, prepare, type Thresholds } from "../src/decide.ts";
-import { type Env, inProject, pathDirsOf, physical, worktreesOf } from "../src/effects.ts";
+import { type Env, inProject, pathDirsOf, physical, within, worktreesOf } from "../src/effects.ts";
 import { hasBinaryPatch, pushSummary, readGitDiff, readGitInfo, reviewTarget } from "../src/git-review.ts";
 import { observationOf, TraceMonitor } from "../src/monitor.ts";
 import { defaultWhat, type OfferPlan, planOffers, type Where } from "../src/offers.ts";
@@ -17,6 +17,7 @@ import { LOG_TYPE, type LogEntry, logEntries, logEntry, statsText, type UserChoi
 import { parseCommand, resolveIn, resolveToolPath } from "../src/parse.ts";
 import { originOwnerOf, untrustedSource } from "../src/provenance.ts";
 import { buildPolicy, forgetSecretScan, resetSecretScans } from "../src/box/policy.ts";
+import { runRoots } from "../src/box/roots.ts";
 import { type BoxDeps, describeWalls, finishBox, planBox, reboxable, startBox } from "../src/box/run.ts";
 import { pickBackend } from "../src/box/select.ts";
 import { BoxState, sweepBox, type WallRecord } from "../src/box/state.ts";
@@ -600,13 +601,11 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		return "boxed";
 	}
 
-	/** The project root the box-write grants are kept under: the policy's first root. */
-	const grantRoot = (e: Env) => physical(e.root) ?? e.root;
-
-	/** Starts a boxed run with the project's grants (plus extra exact paths) writable. "boxed", or why it could not start. */
+	/** Starts a boxed run, boxed to the repos the command touches, with their grants (plus extra exact paths) writable. "boxed", or why it could not start. */
 	async function boxRun(toolCallId: string, input: Record<string, unknown>, d: Decision, log: GateLog, ctx: ExtensionContext, st: RuleStore, e: Env, o: { follows: boolean; tag: string; extra?: string[] }): Promise<"boxed" | string> {
 		const command = String(input.command);
-		const r = await startBox(boxDeps, { d, command, cwd: ctx.cwd, env: e, toolCallId, follows: o.follows, allowExact: [...st.boxGrants(grantRoot(e)), ...(o.extra ?? [])] });
+		const roots = runRoots(e, prepare({ tool: "bash", input }, { env: e, cwd: ctx.cwd }).parsed?.commands);
+		const r = await startBox(boxDeps, { d, command, cwd: ctx.cwd, env: e, toolCallId, follows: o.follows, allowExact: [...roots.flatMap((root) => st.boxGrants(root)), ...(o.extra ?? [])], roots });
 		if (!r.ok) return r.why;
 		input.command = r.run.wrapped;
 		box.boxed.set(toolCallId, r.run);
@@ -651,7 +650,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		for (const k of kinds) st.recordWallAnswer(rec.root, k, allowed);
 		if (!allowed) return "blocked by user";
 		const paths = targets.map((t) => t.path);
-		if (choice === "always") for (const p of paths) st.grantBoxWrite(rec.root, p);
+		// Saved under the run root holding the path (the innermost), where the next run into that repo reads its grants.
+		const owner = (p: string) => rec.policy.roots.filter((r) => within(p, r)).sort((a, b) => b.length - a.length)[0] ?? rec.root;
+		if (choice === "always") for (const p of paths) st.grantBoxWrite(owner(p), p);
 		// finishBox records the command again if the new run hits a wall.
 		box.needsOutside.delete(command);
 		const r = await boxRun(toolCallId, input, d, log, ctx, st, e, { follows: d.decision === "allow", extra: paths, tag: choice === "always" ? "you · box always" : "you · box once" });
@@ -899,7 +900,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			if (rollback) {
 				try {
 					const { runRollback } = await import("../src/checkpoint/command.ts");
-					const roots = [...new Set([ctx.cwd, ...(e.worktrees ?? [])].flatMap((r) => physical(r) ?? []))];
+					const roots = [...new Set([ctx.cwd, ...(e.worktrees ?? []), ...box.boxedRoots].flatMap((r) => physical(r) ?? []))];
 					await runRollback(checkpoints, roots, rollback[1] ?? "", {
 						hasUI: ctx.hasUI,
 						notify: (m, level) => ctx.ui.notify(m, level),

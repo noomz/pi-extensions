@@ -85,19 +85,20 @@ const runIdOf = (toolCallId: string) => `${toolCallId.replace(/[^\w.-]/g, "_").s
  */
 export async function startBox(
 	deps: BoxDeps,
-	a: { d: Decision; command: string; cwd: string; env: Env; toolCallId: string; follows: boolean; allowExact?: string[] },
+	a: { d: Decision; command: string; cwd: string; env: Env; toolCallId: string; follows: boolean; allowExact?: string[]; roots: string[] },
 ): Promise<{ ok: true; run: BoxedRun } | Fail> {
 	const { backend, state } = deps;
 	if (!backend) return fail("no sandbox on this system");
 	if (!state.enabled) return fail("the sandbox is off for this session");
 	if (!(await state.ready)) return fail("the sandbox self-test failed");
-	const policy = buildPolicy(a.env, { caches: jevPassed(a.d), allowExact: [...new Set(a.allowExact ?? [])], processEnv: process.env });
+	const policy = buildPolicy(a.env, { caches: jevPassed(a.d), allowExact: [...new Set(a.allowExact ?? [])], processEnv: process.env, roots: a.roots });
 	const before = new Set([...state.inflight].filter((id) => id !== a.toolCallId));
 	let snap: Snap | undefined;
 	if (before.size === 0) {
 		snap = await checkpoint(deps, policy.roots, a.command);
 		if (!snap.ok) return snap;
 	}
+	for (const r of policy.roots) state.boxedRoots.add(r);
 	const runId = runIdOf(a.toolCallId);
 	let w: BoxedRun["wrappedRun"];
 	try {

@@ -67,6 +67,8 @@ export class BoxState {
 	boxed = new Map<string, BoxedRun>();
 	/** By original command text: these hit a wall, so the next identical call gets a card. */
 	needsOutside = new Map<string, WallRecord>();
+	/** Every root a run was boxed to this session: /guard rollback offers their checkpoints. */
+	boxedRoots = new Set<string>();
 	/** Gated calls pi-guard let through whose result has not arrived. */
 	inflight = new Set<string>();
 	/** Why boxing is off this session, for the status line. */
@@ -82,6 +84,7 @@ export class BoxState {
 		for (const run of this.boxed.values()) run.watch?.stop();
 		this.boxed.clear();
 		this.needsOutside.clear();
+		this.boxedRoots.clear();
 		this.inflight.clear();
 		this.waiting.clear();
 		this.note = undefined;
