@@ -11,6 +11,7 @@ import type { BoxResultEntry } from "../log.ts";
 import { withStoreLock } from "../checkpoint/lock.ts";
 import { type Checkpoint, type CheckpointStore, hashRoot } from "../checkpoint/store.ts";
 import { boxable, cardedAfterBox, followsBox, jevPassed } from "./boxable.ts";
+import { checkProtected } from "./aftercheck.ts";
 import { applyOverlay } from "./overlay.ts";
 import { buildPolicy, forgetSecretScan, resetSecretScans } from "./policy.ts";
 import { type BoxedRun, type BoxState, goFile, STOPPED_EXIT, WAIT_S, waitedMarker, waitPrelude, writeGo } from "./state.ts";
@@ -239,7 +240,10 @@ export async function finishBox(
 					held.push({ kind: "other", text: `could not apply the sandbox's changes to ${ov.root}: ${message(e)}` });
 				}
 			}
-		} else resetSecretScans();
+		} else {
+			resetSecretScans();
+			held.push(...(await checkProtected(deps.store, run)));
+		}
 		// Walls are read from the full output and the visible text together, so the same wall may be read twice.
 		const full = fullOutputOf(event);
 		const read = (backend?.walls(full === undefined ? output : `${full}\n${output}`, run.policy) ?? []).map((w) => (w.kind === "path" && !path.isAbsolute(w.path) ? { ...w, path: path.resolve(run.cwd, w.path) } : w));
