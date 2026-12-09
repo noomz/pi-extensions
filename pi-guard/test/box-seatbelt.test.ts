@@ -84,9 +84,9 @@ describe("seatbeltProfile", () => {
 		for (const r of ["(allow default)", "(deny network-outbound (remote ip))", "(deny network-outbound (remote unix-socket))", "(deny file-write*)"]) expect(sb).toContain(r);
 		expect(sb).toContain('(literal "/usr/bin/open")');
 	});
-	test("an allowExact literal appears after the denyCreate regex", () => {
-		const deny = sb.indexOf("(deny file-write-create");
-		const allow = sb.indexOf('(allow file-write-create\n  (literal "/w/a\\"b\\\\c/Makefile")');
+	test("an allowExact literal appears after the protected name rules", () => {
+		const deny = sb.indexOf("(require-any (regex");
+		const allow = sb.indexOf('(allow file-write*\n  (literal "/w/a\\"b\\\\c/Makefile")');
 		expect(deny).toBeGreaterThan(-1);
 		expect(allow).toBeGreaterThan(deny);
 	});
@@ -438,6 +438,94 @@ describe.if(process.platform === "darwin")("seatbelt real runs", () => {
 			server.stop(true);
 		}
 	}, 20_000);
+	test("profile size does not grow with the tree or the number of roots", async () => {
+		const small = fixture();
+		const big = fixture((root) => {
+			for (let i = 0; i < 200; i++) {
+				const d = path.join(root, `m${i}`);
+				for (const n of ["CMakeLists.txt", "x.cmake", "package.json", "Makefile", "tsconfig.json", "a.config.js"]) write(path.join(d, n));
+				for (let j = 0; j < 24; j++) write(path.join(d, `c${j}/t.cmake`));
+				fs.mkdirSync(path.join(d, ".git/hooks"), { recursive: true });
+			}
+		});
+		const a = seatbeltProfile(small.policy());
+		const b = seatbeltProfile(big.policy());
+		expect(b.length).toBeLessThan(a.length + 2048);
+		const many = { ...small.policy() };
+		const extra = Array.from({ length: 40 }, (_, i) => path.join(top, `wt-${i}-a-long-worktree-branch-name`));
+		many.roots = [...many.roots, ...extra];
+		many.writable = [...many.writable, ...extra];
+		for (const pol of [b, seatbeltProfile(many)]) {
+			const file = path.join(top, `size-${runs++}.sb`);
+			fs.writeFileSync(file, pol);
+			const r = Bun.spawnSync(["/usr/bin/sandbox-exec", "-f", file, "/usr/bin/true"], { stderr: "pipe" });
+			expect([r.exitCode, r.stderr.toString()]).toEqual([0, ""]);
+		}
+	});
+	test("protected names are denied in the root, other files are not", async () => {
+		const r = await run(f, 'echo x >> package.json; echo "a=$?"; echo x >> src/a.ts; echo "b=$?"; mkdir -p d && echo x > d/CMakeLists.txt; echo "c=$?"; echo x > d/PACKAGE.JSON; echo "e=$?"; mkdir -p d/.vscode; echo "g=$?"', p);
+		const got = Object.fromEntries([...r.out.matchAll(/^(\w)=(\d+)$/gm)].map((m) => [m[1], Number(m[2])]));
+		expect(got.a).not.toBe(0);
+		expect(got.b).toBe(0);
+		expect(got.c).not.toBe(0);
+		expect(got.e).not.toBe(0);
+		expect(got.g).not.toBe(0);
+	});
+	test("node_modules and the root .git stay writable", async () => {
+		const g = fixture();
+		const r = await run(g, "mkdir -p node_modules/m/.vscode && echo {} > node_modules/m/package.json && touch node_modules/m/.vscode/x && git add node_modules && git -c user.name=t -c user.email=t@t commit -qm t", g.policy());
+		expect([r.code, r.all.replace(/^git: error: couldn't create cache file .*\n/gm, "")]).toEqual([0, ""]);
+	});
+	test("a nested .git is read-only", async () => {
+		const g = fixture((root) => write(path.join(root, "vendor/lib/.git/config"), "[core]\n"));
+		const r = await run(g, "echo x >> vendor/lib/.git/config", g.policy());
+		expect(r.code).not.toBe(0);
+		expect(fs.readFileSync(path.join(g.root, "vendor/lib/.git/config"), "utf8")).toBe("[core]\n");
+	});
+	test("/tmp keeps working for repos and build files", async () => {
+		const r = await run(f, 'd=$(mktemp -d /private/tmp/sbt.XXXXXX) && cd "$d" && git init -q && echo {} > package.json && touch CMakeLists.txt && git add -A && cd / && rm -rf "$d"', p);
+		expect([r.code, r.all]).toEqual([0, ""]);
+	});
+	test("a secret moved to scratch stays unreadable, and a folder moved there too", async () => {
+		const g = fixture((root) => write(path.join(root, "sub/.env"), "K=w"));
+		const q = g.policy();
+		const r = await run(g, 'mkdir -p /private/tmp/sbq$ && cp .env /private/tmp/sbq$/.env; cat /private/tmp/sbq$/.env; mv sub /private/tmp/sbq$/s && cat /private/tmp/sbq$/s/.env; mv /private/tmp/sbq$/s sub; rm -rf /private/tmp/sbq$', q);
+		expect(r.out).not.toContain("K=v");
+		expect(r.out).not.toContain("K=w");
+		expect(fs.readFileSync(path.join(g.root, "sub/.env"), "utf8")).toBe("K=w");
+	});
+	test("a linked-worktree root keeps its .git file read-only and git works", async () => {
+		const g = fixture();
+		const wt = path.join(path.dirname(g.root), "wt");
+		git(g.root, "worktree", "add", "-q", wt);
+		const env: Env = { root: wt, home: g.home, cdpath: false };
+		const q = buildPolicy(env, { caches: false, processEnv: {} });
+		const proc = (c: string) => run({ ...g, root: wt }, c, q);
+		expect((await proc("git status --short")).code).toBe(0);
+		expect((await proc("echo x >> .git")).code).not.toBe(0);
+		expect((await proc("echo x > package.json")).code).not.toBe(0);
+	});
+	test("a root reached through /tmp is matched by its real path", async () => {
+		const d = fs.mkdtempSync("/tmp/sbt-link-");
+		try {
+			write(path.join(d, "package.json"), "{}");
+			git(d, "init", "-q", ".");
+			const env: Env = { root: d, home: f.home, cdpath: false };
+			const q = buildPolicy(env, { caches: false, processEnv: {} });
+			const r = await run({ ...f, root: d }, "echo x >> package.json; echo x >> /tmp/$(basename $PWD)/package.json", q);
+			expect(fs.readFileSync(path.join(d, "package.json"), "utf8")).toBe("{}");
+			expect(r.code).not.toBe(0);
+		} finally {
+			fs.rmSync(d, { recursive: true, force: true });
+		}
+	});
+	test("self-test names a compile failure once", async () => {
+		const q = { ...p, readOnly: [...p.readOnly, ...Array.from({ length: 12_000 }, (_, i) => `/opt/none/${i}/a-long-enough-path-name`)] };
+		const r = await f.backend.selfTest(q, f.root);
+		expect(r.ok).toBe(false);
+		expect(r.detail.startsWith("the sandbox rules could not compile")).toBe(true);
+		expect(r.detail).not.toContain("cannot write in the project");
+	});
 	test("selfTest passes", async () => {
 		const probe = path.join(f.root, ".probe");
 		fs.mkdirSync(probe, { recursive: true });

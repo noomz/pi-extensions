@@ -3,7 +3,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { codeBearingFilenames, settingsDirectories } from "../code-bearing.ts";
+import { codeBearingFilenames, protectedRel, settingsDirectories } from "../code-bearing.ts";
 import type { BoxBackend, BoxPolicy, Denial, DenialWatch, Wall, WrapOptions, Wrapped } from "./types.ts";
 
 const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
@@ -125,16 +125,21 @@ export function protectedRegex(roots: string[]): { names: string[]; dirs: string
 	return { names, dirs, exempt: roots.map((r) => `^${reLit(r)}(/.*)?/node_modules/`) };
 }
 
-/** Where secret basename patterns apply: the roots and home, without dirs another one covers. System files such as /etc/ssl/cert.pem stay readable. */
+/** Where secret basename patterns apply: the roots, home and every writable dir, without dirs another one covers. System files such as /etc/ssl/cert.pem stay readable. */
 function secretDirs(policy: BoxPolicy): string[] {
-	const dirs = [...new Set([...policy.roots, policy.home].filter(Boolean))];
+	const dirs = [...new Set([...policy.roots, policy.home, ...policy.writable].filter(Boolean))];
 	return dirs.filter((d) => !dirs.some((o) => o !== d && under(d, o)));
 }
 
-/** Dirs strictly inside a writable dir that hold a read-only path: renaming or replacing one would move the path. */
-function readOnlyAncestors(policy: BoxPolicy): string[] {
+/** The readOnly entries the protected name regexes do not cover: they stay literal lines. */
+function readOnlyLiterals(policy: BoxPolicy): string[] {
+	return policy.readOnly.filter((p) => !policy.roots.some((r) => under(p, r) && protectedRel(p.slice(r.length + 1))));
+}
+
+/** Dirs strictly inside a writable dir that hold a read-only literal: renaming or replacing one would move the path. */
+function readOnlyAncestors(policy: BoxPolicy, literals: string[]): string[] {
 	const out = new Set<string>();
-	for (const ro of policy.readOnly)
+	for (const ro of literals)
 		for (const w of policy.writable) {
 			if (!under(ro, w)) continue;
 			for (let a = path.dirname(ro); under(a, w); a = path.dirname(a)) if (!policy.writable.includes(a)) out.add(a);
@@ -149,10 +154,16 @@ export function seatbeltProfile(policy: BoxPolicy): string {
 	const lit = (ps: string[]) => ps.map((p) => `(literal ${str(p)})`);
 	const sub = (ps: string[]) => ps.map((p) => `(subpath ${str(p)})`);
 	const rx = (rs: string[]) => rs.map((r) => `(regex ${str(r)})`);
-	const secrets = seatbeltRegex(policy.hiddenPatterns, secretDirs(policy));
+	const perDir = secretDirs(policy).map((d) => seatbeltRegex(policy.hiddenPatterns, [d]));
+	const secrets = { deny: perDir.flatMap((s) => s.deny), allow: perDir.flatMap((s) => s.allow) };
+	const secretRe = (rs: string[]) => rs.map((r) => new RegExp(r));
+	const [secretDeny, secretAllow] = [secretRe(secrets.deny), secretRe(secrets.allow)];
+	// A hidden file the secret regexes already cover needs no line of its own.
+	const hidden = policy.hidden.filter((h) => !secretDeny.some((re) => re.test(h)) || secretAllow.some((re) => re.test(h)));
 	// One regex per name: sandbox-exec fails with "Error reading string" on one long alternation (probed).
-	// A regex that starts with a group fails to compile ("unterminated ("), so one per root as well (probed).
-	const creates = policy.roots.flatMap((r) => policy.denyCreate.map((n) => `^${reLit(r)}(/.*)?/${reFold(n)}$`));
+	const prot = protectedRegex(policy.roots);
+	const literals = readOnlyLiterals(policy);
+	const inRoots = `(require-any ${sub(policy.roots).join(" ")})`;
 	return [
 		"(version 1)",
 		"(allow default)",
@@ -161,19 +172,21 @@ export function seatbeltProfile(policy: BoxPolicy): string {
 		"(deny network-outbound (remote unix-socket))",
 		"(deny file-write*)",
 		...rule("allow file-write*", [...sub(policy.writable), ...DEVICES]),
+		"; Code-bearing names and settings dirs under a root, in any case; node_modules is exempt.",
+		...(policy.roots.length ? [`(deny file-write*\n  (require-all ${inRoots}\n    (require-any ${rx(prot.names).join(" ")})))`] : []),
+		...rule("deny file-write*", rx(prot.dirs)),
+		...rule("allow file-write*", rx(prot.exempt)),
 		"; Read-only paths, existing or not, and the dirs above them inside a writable dir (no rename or replace).",
-		...rule("deny file-write*", [...sub(policy.readOnly), ...lit(readOnlyAncestors(policy))]),
-		"; Code-bearing names may not be created under a root, as files or dirs, in any case.",
-		...rule("deny file-write-create", rx(creates)),
-		"; Exact grants. file-write-create is named too: a rule for a narrower operation beats file-write*.",
+		...rule("deny file-write*", [...sub(literals), ...lit(readOnlyAncestors(policy, literals))]),
+		"; Exact grants.",
 		...rule("allow file-write*", lit(policy.allowExact)),
-		...rule("allow file-write-create", lit(policy.allowExact)),
 		"; Secrets and hidden paths are never written either: checkpoints exclude them, so a change could not be undone.",
-		...rule("deny file-write*", secrets.deny.map((d) => (secrets.allow.length ? `(require-all (regex ${str(d)}) ${secrets.allow.map((a) => `(require-not (regex ${str(a)}))`).join(" ")})` : `(regex ${str(d)})`))),
-		...rule("deny file-write*", sub(policy.hidden)),
+		// Each deny is paired with its own dir's allows only, so the rule grows with the dirs, not their square.
+		...rule("deny file-write*", perDir.flatMap((s) => s.deny.map((d) => (s.allow.length ? `(require-all (regex ${str(d)}) ${s.allow.map((a) => `(require-not (regex ${str(a)}))`).join(" ")})` : `(regex ${str(d)})`)))),
+		...rule("deny file-write*", sub(hidden)),
 		...rule("deny file-read*", rx(secrets.deny)),
 		...rule("allow file-read*", rx(secrets.allow)),
-		...rule("deny file-read*", sub(policy.hidden)),
+		...rule("deny file-read*", sub(hidden)),
 		...rule("deny process-exec", lit(EXEC_DENIED)),
 		"",
 	].join("\n");
@@ -425,6 +438,8 @@ export function createSeatbeltBackend(opts: { profileDir?: string } = {}): BoxBa
 			w = wrap(lines.join("\n"), probeDir, policy, { shell: "/bin/bash", runId: id });
 			const r = await runBash(w.command, probeDir, SELFTEST_MS);
 			if (r.timedOut) return { ok: false, detail: `probe did not finish in ${SELFTEST_MS} ms` };
+			const compile = r.out.split("\n").find((l) => /profile compilation failed|exceeds maximum/.test(l));
+			if (compile) return { ok: false, detail: `the sandbox rules could not compile (${compile.trim()})` };
 			const got = Object.fromEntries([...r.out.matchAll(/^([abcd])=(\d+)$/gm)].map((m) => [m[1], Number(m[2])]));
 			const fails: string[] = [];
 			if (got.a !== 0 || !fs.existsSync(inside)) fails.push("cannot write in the project");
