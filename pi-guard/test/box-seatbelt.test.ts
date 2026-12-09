@@ -106,7 +106,7 @@ describe("seatbeltProfile", () => {
 describe("protectedRegex", () => {
 	const yes = ["package.json", "a/b/CMakeLists.txt", "x.cmake", ".cmake", "build/CMakeFiles/t.dir/DependInfo.cmake", "vite.config.mts", "a.config.js", "tsconfig.base.json", "jsconfig.json",
 		".eslintrc.cjs", ".babelrc", "babel.config.json", ".prettierrc.mjs", "x.gemspec", ".github/copilot-instructions.md", ".vscode/settings.json", ".vscode", "sub/.husky/pre-commit",
-		"sub/.git", "sub/.git/hooks/pre-commit", "sub/.GIT/config", "MAKEFILE", "d/PACKAGE.JSON", ".Claude/x"];
+		"sub/.git", "sub/.git/hooks/pre-commit", "sub/.GIT/config", "MAKEFILE", "d/PACKAGE.JSON", ".Claude/x", "sub/\u{17f}etup.py", ".hu\u{17f}ky/x"];
 	const no = ["node_modules/x/package.json", "a/node_modules/.vscode/x", ".git", ".git/config", ".git/hooks/pre-commit", ".GIT/config", "src/a.ts", "notes/package.json.bak",
 		"README.md", "config.js", "a.config.json", "copilot-instructions.md", ".prettierrc.json"];
 
@@ -121,7 +121,9 @@ describe("protectedRegex", () => {
 		const any = (rs: string[], p: string) => rs.some((s) => new RegExp(s).test(p));
 		// The profile gates names by (subpath root); dirs and exempt carry their root.
 		const sb = (p: string) => roots.some((r) => p.startsWith(`${r}/`)) && (any(names, p) || any(dirs, p)) && !any(exempt, p);
-		for (const root of roots) for (const rel of [...yes, ...no]) expect([rel, sb(`${root}/${rel}`)]).toEqual([rel, protectedRel(rel)]);
+		// Non-ASCII spellings (long s) are folded by the file system before Seatbelt sees them, not by these regexes.
+		const ascii = [...yes, ...no].filter((rel) => /^[\x20-\x7e]*$/.test(rel));
+		for (const root of roots) for (const rel of ascii) expect([rel, sb(`${root}/${rel}`)]).toEqual([rel, protectedRel(rel)]);
 		expect(sb("/other/package.json")).toBe(false);
 		expect(sb("/rx/package.json")).toBe(false);
 	});

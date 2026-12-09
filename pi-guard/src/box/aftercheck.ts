@@ -51,24 +51,53 @@ export async function keepUnstored(store: CheckpointStore, roots: string[], dir:
 	return kept;
 }
 
-/** The kept files of root that changed, went missing or appeared: restored from the copy, or a new one moved aside to dir.planted. */
+/**
+ * Makes every folder from root down to dirRel a real dir, removing a link or file the run left in the way, so a restore
+ * cannot write through a link out of the root. A kept file never sat under a link: git does not list files behind one.
+ */
+function realDirs(root: string, dirRel: string): void {
+	let at = root;
+	for (const part of dirRel === "." ? [] : dirRel.split("/")) {
+		at = path.join(at, part);
+		const s = fs.lstatSync(at, { throwIfNoEntry: false });
+		if (s?.isDirectory()) continue;
+		if (s) fs.rmSync(at, { force: true });
+		fs.mkdirSync(at, { mode: 0o755 });
+	}
+}
+
+/**
+ * The kept files of root that changed or went missing are restored from their copies, first and whatever else fails:
+ * no checkpoint holds them. Then a protected file that checkpoints do not hold and that appeared is moved to dir.planted.
+ */
 async function checkUnstored(store: CheckpointStore, root: string, before: Map<string, string>, dir: string, allowExact: string[]): Promise<Wall[]> {
 	const walls: Wall[] = [];
-	const now = new Set(await unstoredProtected(store, root));
-	for (const rel of new Set([...before.keys(), ...now])) {
+	const wall = (abs: string, how: string) => walls.push({ kind: "other", text: `changed a protected file by moving its folder: ${abs} (${how})` });
+	for (const [rel, was] of before) {
 		const abs = path.join(root, rel);
-		if (allowExact.includes(abs)) continue;
-		const was = before.get(rel);
-		if (was !== undefined) {
-			if (stamp(abs) === was) continue;
+		if (allowExact.includes(abs) || stamp(abs) === was) continue;
+		try {
+			realDirs(root, path.dirname(rel));
 			copy(keptAt(dir, root, rel), abs);
-			walls.push({ kind: "other", text: `changed a protected file by moving its folder: ${abs} (undone)` });
-		} else if (stamp(abs) !== undefined) {
-			const aside = keptAt(`${dir}.planted`, root, rel);
-			copy(abs, aside);
-			fs.rmSync(abs, { force: true });
-			walls.push({ kind: "other", text: `changed a protected file by moving its folder: ${abs} (moved to ${aside})` });
+			wall(abs, "undone");
+		} catch (e) {
+			wall(abs, `could not undo: ${message(e)}; its copy is ${keptAt(dir, root, rel)}`);
 		}
+	}
+	let now: string[];
+	try {
+		now = await unstoredProtected(store, root);
+	} catch (e) {
+		walls.push({ kind: "other", text: `could not list the protected files checkpoints skip in ${root} after the run (${message(e)})` });
+		return walls;
+	}
+	for (const rel of now) {
+		const abs = path.join(root, rel);
+		if (before.has(rel) || allowExact.includes(abs) || stamp(abs) === undefined) continue;
+		const aside = keptAt(`${dir}.planted`, root, rel);
+		copy(abs, aside);
+		fs.rmSync(abs, { force: true });
+		wall(abs, `moved to ${aside}`);
 	}
 	return walls;
 }
@@ -86,17 +115,18 @@ export async function checkProtected(
 	for (const root of run.policy.roots) {
 		const baseline = run.baseline.get(root);
 		if (!baseline) continue;
+		const kept = run.kept?.get(root);
+		if (kept && run.keepDir) walls.push(...(await checkUnstored(store, root, kept, run.keepDir, run.policy.allowExact)));
 		try {
 			const snap = await store.snapshot([root], `after ${run.original.slice(0, 40)}`);
 			if (!snap.ok) throw new Error(snap.why);
 			const now = snap.checkpoints.find((c) => c.root === root)?.id ?? (await store.list(root))[0]?.id;
 			if (!now) throw new Error("no checkpoint");
-			const kept = run.kept?.get(root);
-			if (kept && run.keepDir) walls.push(...(await checkUnstored(store, root, kept, run.keepDir, run.policy.allowExact)));
 			if (now === baseline) continue;
 			const [before, after] = await Promise.all([store.filesAt(root, baseline), store.filesAt(root, now)]);
 			for (const rel of new Set([...before.keys(), ...after.keys()])) {
-				if (before.get(rel) === after.get(rel) || !protectedRel(rel)) continue;
+				// A kept file was checked above; a .gitignore change can make it look added here.
+				if (before.get(rel) === after.get(rel) || !protectedRel(rel) || kept?.has(rel)) continue;
 				const abs = path.join(root, rel);
 				if (run.policy.allowExact.includes(abs)) continue;
 				if (before.has(rel)) await store.restore(root, baseline, abs);

@@ -30,9 +30,10 @@ export function codeBearingName(file: string): boolean {
  * root's own .git dir (its control paths are listed literally, so git keeps working). A nested repo's .git is protected.
  */
 export function protectedRel(rel: string): boolean {
-	const lower = rel.toLowerCase();
-	if (lower === ".git" || lower.startsWith(".git/")) return false;
-	return codeBearingName(rel) && !rel.split("/").includes("node_modules");
+	// APFS ignores case the Unicode way: "ſetup.py" (long s) opens setup.py. NFKC plus upper-then-lower folds at least as much.
+	const folded = rel.normalize("NFKC").toUpperCase().toLowerCase();
+	if (folded === ".git" || folded.startsWith(".git/")) return false;
+	return codeBearingName(folded) && !rel.split("/").includes("node_modules");
 }
 
 /** Git pathspecs (glob, any case) matching at least every protectedRel file; callers filter the result with protectedRel. */
@@ -42,6 +43,8 @@ export function protectedPathspecs(): string[] {
 		...[...codeBearingFilenames].map(any),
 		...["*.cmake", "*.gemspec", "*.config.*", "tsconfig*.json", "jsconfig*.json", ".babelrc*", ".eslintrc*", "babel.config.*", ".prettierrc.*", ".github/copilot-instructions.md"].map(any),
 		...[...settingsDirectories].filter((d) => d !== ".git").map((d) => any(`${d}/**`)),
+		// Git matches bytes: "ſetup.py" opens setup.py on APFS but no icase pattern lists it. Every non-ASCII name goes to protectedRel.
+		":(glob)**/*[![:print:]]*",
 		":(exclude,glob)**/node_modules/**",
 	];
 }

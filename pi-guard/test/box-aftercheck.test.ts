@@ -174,6 +174,49 @@ describe("protected files the checkpoints do not hold", () => {
 		const moved = walls[0].kind === "other" ? /\(moved to (.+)\)$/.exec(walls[0].text)?.[1] : undefined;
 		expect(moved && fs.readFileSync(moved, "utf8")).toBe("evil()");
 	});
+	test("a restore never writes through a folder the run swapped for a link", async () => {
+		const f = await fixture([], ignored);
+		const run = await keep(f);
+		const victim = path.join(top, `victim-${n++}`);
+		write(path.join(victim, ".envrc"), "victim");
+		fs.renameSync(f.at("sub"), f.away);
+		fs.symlinkSync(victim, f.at("sub"));
+		const walls = await checkProtected(f.store, run);
+		expect(fs.readFileSync(path.join(victim, ".envrc"), "utf8")).toBe("victim");
+		expect(walls.some((w) => w.kind === "other" && w.text.includes("sub/.envrc"))).toBe(true);
+	});
+	test("a failed snapshot still restores the kept files", async () => {
+		const f = await fixture([], ignored);
+		const run = await keep(f);
+		fs.appendFileSync(f.at("sub/.envrc"), "\nevil");
+		const stub = Object.create(f.store) as CheckpointStore;
+		stub.snapshot = async () => ({ ok: false, why: "too-many-files", ms: 1 });
+		stub.restore = async () => ({ restored: [], checkpoint: (await f.store.list(f.root))[0] });
+		const walls = await checkProtected(stub, run);
+		expect(fs.readFileSync(f.at("sub/.envrc"), "utf8")).toBe("export B=1");
+		expect(walls.some((w) => w.kind === "other" && w.text.includes("sub/.envrc"))).toBe(true);
+	});
+	test("a run that edits .gitignore leaves the ignored protected files where they are", async () => {
+		const f = await fixture([], ignored);
+		const run = await keep(f);
+		write(f.at(".gitignore"), "other\n");
+		await checkProtected(f.store, run);
+		expect(fs.readFileSync(f.at(".envrc"), "utf8")).toBe("export A=1");
+		expect(fs.readFileSync(f.at("sub/.envrc"), "utf8")).toBe("export B=1");
+	});
+	test("a planted long-s setup.py is caught, ignored or not", async () => {
+		const ls = String.fromCodePoint(0x17f);
+		const f = await fixture([], ignored);
+		const run = await keep(f);
+		for (const d of ["sub", "build"]) {
+			write(path.join(f.away, `${ls}etup.py`), "evil");
+			fs.renameSync(path.join(f.away, `${ls}etup.py`), f.at(`${d}/${ls}etup.py`));
+		}
+		const walls = await checkProtected(f.store, run);
+		expect(fs.readdirSync(f.at("sub"))).not.toContain(`${ls}etup.py`);
+		expect(fs.readdirSync(f.at("build"))).not.toContain(`${ls}etup.py`);
+		expect(walls.length).toBe(2);
+	});
 	test("a protected file over the checkpoint size cap is kept and restored", async () => {
 		const f = await fixture([], undefined, { maxFileMb: 0.000001 });
 		const run = await keep(f);

@@ -112,6 +112,7 @@ export async function startBox(
 	try {
 		w = backend.wrap(a.command, a.cwd, policy, { shell: "/bin/bash", runId });
 	} catch (e) {
+		fs.rmSync(keepDir, { recursive: true, force: true });
 		return fail(`the sandbox could not wrap the command: ${message(e)}`);
 	}
 	const go = goFile(deps.boxDir, runId);
