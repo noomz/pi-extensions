@@ -3,6 +3,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { codeBearingFilenames, settingsDirectories } from "../code-bearing.ts";
 import type { BoxBackend, BoxPolicy, Denial, DenialWatch, Wall, WrapOptions, Wrapped } from "./types.ts";
 
 const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
@@ -95,6 +96,33 @@ export function seatbeltRegex(patterns: RegExp[], dirs: string[]): { deny: strin
 		allow.push(...full(`${before}(${alts.map((a) => a.slice(0, -1)).join("|")})${")".repeat(open)}$`));
 	}
 	return { deny, allow };
+}
+
+/** (a|b) with each alternative folded for case. */
+const foldAlt = (...alts: string[]) => `(${alts.map(reFold).join("|")})`;
+
+/**
+ * protectedRel as Seatbelt regexes. names match a protected basename (or .github/copilot-instructions.md) anywhere, so the
+ * profile gates them with (subpath root): one set for all roots keeps the profile small (per-root sets stop compiling at
+ * about 10 roots, probed). dirs match a settings dir or a nested .git below a root, so they carry the root. exempt matches
+ * node_modules below a root, which the profile allows again after the denies.
+ */
+export function protectedRegex(roots: string[]): { names: string[]; dirs: string[]; exempt: string[] } {
+	const names = [
+		...[...codeBearingFilenames].map((n) => `/${reFold(n)}$`),
+		`/[^/]*\\.${foldAlt("gemspec", "cmake")}$`,
+		`/[^/]*\\.${reFold("config")}\\.${foldAlt("c", "m")}?${foldAlt("j", "t")}${reFold("s")}$`,
+		`/${foldAlt("ts", "js")}${reFold("config")}[^/]*${reFold(".json")}$`,
+		`/\\.${foldAlt("babelrc", "eslintrc")}[^/]*$`,
+		`/${reFold("babel.config.")}[^/]*$`,
+		`/${reFold(".prettierrc.")}${foldAlt("c", "m")}?${reFold("js")}$`,
+		`/${reFold(".github/copilot-instructions.md")}$`,
+	];
+	const dirs = roots.flatMap((r) => [
+		...[...settingsDirectories].filter((d) => d !== ".git").map((d) => `^${reLit(r)}(/.*)?/${reFold(d)}(/.*)?$`),
+		`^${reLit(r)}/.+/${reFold(".git")}(/.*)?$`,
+	]);
+	return { names, dirs, exempt: roots.map((r) => `^${reLit(r)}(/.*)?/node_modules/`) };
 }
 
 /** Where secret basename patterns apply: the roots and home, without dirs another one covers. System files such as /etc/ssl/cert.pem stay readable. */

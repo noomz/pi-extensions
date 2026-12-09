@@ -4,7 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { buildPolicy } from "../src/box/policy.ts";
-import { createSeatbeltBackend, seatbeltProfile, seatbeltRegex } from "../src/box/seatbelt.ts";
+import { createSeatbeltBackend, protectedRegex, seatbeltProfile, seatbeltRegex } from "../src/box/seatbelt.ts";
+import { protectedRel } from "../src/code-bearing.ts";
 import { networkDenied } from "../src/box/walls.ts";
 import type { BoxPolicy } from "../src/box/types.ts";
 import type { Env } from "../src/effects.ts";
@@ -100,6 +101,44 @@ describe("seatbeltProfile", () => {
 		const js = (n: string) => SECRET_BASENAME.some((re) => re.test(path.basename(n)));
 		const sbx = (n: string) => deny.some((s) => new RegExp(s).test(`/r/${n}`)) && !allow.some((s) => new RegExp(s).test(`/r/${n}`));
 		for (const n of names) expect([n, sbx(n)]).toEqual([n, js(n)]);
+	});
+});
+
+describe("protectedRegex", () => {
+	const yes = ["package.json", "a/b/CMakeLists.txt", "x.cmake", ".cmake", "build/CMakeFiles/t.dir/DependInfo.cmake", "vite.config.mts", "a.config.js", "tsconfig.base.json", "jsconfig.json",
+		".eslintrc.cjs", ".babelrc", "babel.config.json", ".prettierrc.mjs", "x.gemspec", ".github/copilot-instructions.md", ".vscode/settings.json", ".vscode", "sub/.husky/pre-commit",
+		"sub/.git", "sub/.git/hooks/pre-commit", "sub/.GIT/config", "MAKEFILE", "d/PACKAGE.JSON", ".Claude/x"];
+	const no = ["node_modules/x/package.json", "a/node_modules/.vscode/x", ".git", ".git/config", ".git/hooks/pre-commit", ".GIT/config", "src/a.ts", "notes/package.json.bak",
+		"README.md", "config.js", "a.config.json", "copilot-instructions.md", ".prettierrc.json"];
+
+	test("protectedRel agrees with codeBearingName except node_modules and the root .git", () => {
+		for (const rel of yes) expect([rel, protectedRel(rel)]).toEqual([rel, true]);
+		for (const rel of no) expect([rel, protectedRel(rel)]).toEqual([rel, false]);
+	});
+
+	test("protectedRegex matches exactly what protectedRel accepts", () => {
+		const roots = ["/r", "/s/t"];
+		const { names, dirs, exempt } = protectedRegex(roots);
+		const any = (rs: string[], p: string) => rs.some((s) => new RegExp(s).test(p));
+		// The profile gates names by (subpath root); dirs and exempt carry their root.
+		const sb = (p: string) => roots.some((r) => p.startsWith(`${r}/`)) && (any(names, p) || any(dirs, p)) && !any(exempt, p);
+		for (const root of roots) for (const rel of [...yes, ...no]) expect([rel, sb(`${root}/${rel}`)]).toEqual([rel, protectedRel(rel)]);
+		expect(sb("/other/package.json")).toBe(false);
+		expect(sb("/rx/package.json")).toBe(false);
+	});
+
+	test("the regex count does not grow with names per root", () => {
+		const one = protectedRegex(["/r"]);
+		const many = protectedRegex(Array.from({ length: 50 }, (_, i) => `/r${i}`));
+		expect(many.names.length).toBe(one.names.length);
+	});
+
+	test("protectedRegex output compiles under sandbox-exec", () => {
+		const { names, dirs, exempt } = protectedRegex(["/r1", "/r2", "/r3"]);
+		const rx = (rs: string[]) => rs.map((s) => `(regex "${s.replace(/[\\"]/g, (c) => `\\${c}`)}")`).join(" ");
+		const file = path.join(top, "protected.sb");
+		fs.writeFileSync(file, `(version 1)(allow default)(deny file-write* (require-all (require-any (subpath "/r1")) (require-any ${rx(names)})))(deny file-write* ${rx(dirs)})(allow file-write* ${rx(exempt)})`);
+		expect(Bun.spawnSync(["/usr/bin/sandbox-exec", "-f", file, "/usr/bin/true"]).exitCode).toBe(0);
 	});
 });
 

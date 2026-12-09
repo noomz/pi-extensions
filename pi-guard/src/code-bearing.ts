@@ -25,6 +25,16 @@ export function codeBearingName(file: string): boolean {
 	return codeBearingFilenames.has(basename) || /\.(?:gemspec|cmake|config\.[mc]?[jt]s)$/.test(basename) || parts.some((part) => settingsDirectories.has(part));
 }
 
+/**
+ * A protected path in a box root, given root-relative with "/": a code-bearing name outside node_modules, and not the
+ * root's own .git dir (its control paths are listed literally, so git keeps working). A nested repo's .git is protected.
+ */
+export function protectedRel(rel: string): boolean {
+	const lower = rel.toLowerCase();
+	if (lower === ".git" || lower.startsWith(".git/")) return false;
+	return codeBearingName(rel) && !rel.split("/").includes("node_modules");
+}
+
 export interface CodeBearingSnapshot {
 	files: Map<string, boolean>;
 	dirs?: string[] | null;
