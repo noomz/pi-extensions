@@ -250,6 +250,7 @@ With `"sandbox": "on"` in `~/.pi/agent/pi-guard.json`, a bash call that would en
 - pi's `shellCommandPrefix` runs outside the wrapper: pi's bash tool puts it in front of the command it gets, and extensions cannot read it.
 - Another extension's later `tool_call` hook can replace the wrapper. pi-guard only detects that at `tool_result` (logged as `tampered`, with a warning).
 - The check after the run runs once, when the command ends. A background process the run left behind stays boxed but can still move a folder and change a protected file after the check.
+- A repo holding a folder git cannot read (locked by you, or owned by another user) is not boxed: the checkpoint could not tell a run's changes there from yours, so those calls get a card.
 - A run can rename the root itself and back; nothing inside it is checked then. This was possible before this change too. (A git repo the run moves into a root is moved aside by the check after the run; a root that holds a nested repo, ignored or not, is never boxed.)
 - Hard links: `ln Makefile /tmp/h; echo x >> /tmp/h` writes a protected file through a name the box allows, on the same volume.
 - A boxed build that generates new code-bearing files in the repo (`*.cmake`, `*.config.js`) hits a wall.

@@ -334,6 +334,23 @@ describe("the check after the run survives what the run did to permissions", () 
 });
 
 describe("finishBox", () => {
+	test("a folder the user locked makes the run refuse, and the box changes nothing in it", async () => {
+		const f = await fixture([], (root) => write(path.join(root, "locked/Makefile"), "all:"));
+		fs.chmodSync(f.at("locked"), 0o000);
+		try {
+			const state = new BoxState();
+			state.enabled = true;
+			state.ready = Promise.resolve(true);
+			const backend: BoxBackend = { name: "fake", available: () => true, wrap: (c) => ({ command: c, cleanup: () => {}, mode: "in-place" }), walls: () => [], selfTest: async () => ({ ok: true, detail: "" }) };
+			const r = await startBox({ backend, store: f.store, lockBase: base, boxDir: path.join(home, "box-locked"), state }, { d: { decision: "ask", stage: "rules" } as unknown as Decision, command: "true", cwd: f.root, env: f.env, toolCallId: "l1", follows: false, roots: [f.root] });
+			expect(r.ok).toBe(false);
+			if (!r.ok) expect(r.why).toContain("cannot read");
+			expect(fs.statSync(f.at("locked")).mode & 0o777).toBe(0);
+		} finally {
+			fs.chmodSync(f.at("locked"), 0o755);
+		}
+		expect(fs.readFileSync(f.at("locked/Makefile"), "utf8")).toBe("all:");
+	});
 	test("a boxed run that changes an ignored .envrc by moving its folder gets it undone, and the kept copies are removed", async () => {
 		const f = await fixture([], (root) => {
 			write(path.join(root, ".gitignore"), ".envrc\n");

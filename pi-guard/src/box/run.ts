@@ -67,6 +67,8 @@ async function checkpoint(deps: BoxDeps, roots: string[], label: string, keepDir
 			const snap = await deps.store.snapshot(roots, label);
 			if (!snap.ok) return fail(`checkpoint ${snap.why}${snap.detail ? ` (${snap.detail})` : ""}`);
 			if (snap.nested.length) return fail(`nested git repos a rollback cannot restore: ${snap.nested.join(", ")}`);
+			// Their files are not in the checkpoint, so the check after the run could not tell the run's changes from them.
+			if (snap.unreadable.length) return fail(`folders the checkpoint cannot read: ${snap.unreadable.join(", ")}`);
 			const baseline = new Map<string, string>();
 			for (const r of roots) {
 				const id = snap.checkpoints.find((c) => c.root === r)?.id ?? (await deps.store.list(r))[0]?.id;

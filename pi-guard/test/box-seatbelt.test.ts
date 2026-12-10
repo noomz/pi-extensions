@@ -551,6 +551,16 @@ describe.if(process.platform === "darwin")("seatbelt real runs", () => {
 		const r = await run({ ...f, root: path.join(proj, "nested") }, "cat ../.env; cat $(dirname $PWD)/.env", q);
 		expect(r.out).not.toContain("SECRET=1");
 	});
+	test("git admin files that point git elsewhere stay read-only (commondir, gitdir, worktrees)", async () => {
+		const g = fixture();
+		git(g.root, "worktree", "add", "-q", path.join(path.dirname(g.root), "wt-admin"));
+		const q = g.policy();
+		for (const c of ["echo /tmp/evil > .git/commondir", "echo /tmp/evil > .git/gitdir", "echo /tmp/evil > .git/worktrees/wt-admin/commondir", "echo x > .git/worktrees/wt-admin/config.worktree"]) {
+			const r = await run(g, c, q);
+			expect([c, r.code === 0]).toEqual([c, false]);
+		}
+		expect(fs.existsSync(path.join(g.root, ".git/commondir"))).toBe(false);
+	});
 	test("selfTest passes", async () => {
 		const probe = path.join(f.root, ".probe");
 		fs.mkdirSync(probe, { recursive: true });

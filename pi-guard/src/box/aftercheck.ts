@@ -149,7 +149,10 @@ export async function keepUnstored(store: CheckpointStore, roots: string[], dir:
 	const kept: Kept = new Map();
 	for (const root of roots) {
 		const files = new Map<string, string>();
-		const listed = await unstoredProtected(store, root);
+		// Before the run nothing is opened: a folder the user locked stays locked, and the run is refused instead.
+		const raw = await store.unstored(root, protectedPathspecs());
+		if (raw.unreadable.length) throw new Error(`folders the check cannot read: ${raw.unreadable.join(", ")}`);
+		const listed = { files: raw.files.filter(protectedRel), nested: raw.nested };
 		// Its files are not listed, so the check after the run could not see them change: refused, as checkpoints refuse tracked ones.
 		if (listed.nested.length) throw new Error(`nested git repos a rollback cannot restore: ${listed.nested.join(", ")}`);
 		for (const rel of listed.files) {

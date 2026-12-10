@@ -79,8 +79,14 @@ export function gitControlPaths(root: string, env: Env): string[] {
 	if (!found) return [];
 	const [gitDir, commonDir, hooksDir] = found;
 	const out = new Set([hooksDir, path.join(commonDir, "config"), path.join(gitDir, "config.worktree")]);
-	// A linked worktree's admin dir: rewriting commondir or gitdir points it at another repo's config.
-	if (gitDir !== commonDir) for (const n of ["commondir", "gitdir"]) out.add(path.join(gitDir, n));
+	// commondir or gitdir in a git dir points git at another repo's config, so they are read-only even where git has none:
+	// in this git dir, and in the admin dir of every worktree of the repo (each one's config.worktree too).
+	for (const n of ["commondir", "gitdir"]) out.add(path.join(gitDir, n));
+	let admins: string[] = [];
+	try {
+		admins = fs.readdirSync(path.join(commonDir, "worktrees"));
+	} catch {}
+	for (const a of admins) for (const n of ["commondir", "gitdir", "config.worktree"]) out.add(path.join(commonDir, "worktrees", a, n));
 	// Planting modules/<name> for a declared but uninitialised submodule could be reused by a later submodule update.
 	out.add(path.join(commonDir, "modules"));
 	// Missing targets count: a boxed command must not create a hooks dir or include file that git then runs.
