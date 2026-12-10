@@ -12,7 +12,7 @@ import { withStoreLock } from "../checkpoint/lock.ts";
 import { type Checkpoint, type CheckpointStore, hashRoot } from "../checkpoint/store.ts";
 import { boxable, cardedAfterBox, followsBox, jevPassed } from "./boxable.ts";
 import { checkProtected, type Kept, keepUnstored } from "./aftercheck.ts";
-import { closeWalk, pendingWalk, walk } from "./links.ts";
+import { closeWalk, pendingWalk, settle, type Walk, walkRoots } from "./links.ts";
 import { protectedPresent, restoreMissing } from "./missing.ts";
 import { applyOverlay } from "./overlay.ts";
 import { buildPolicy, forgetSecretScan, resetSecretScans } from "./policy.ts";
@@ -57,7 +57,7 @@ type Fail = { ok: false; why: string };
 const fail = (why: string): Fail => ({ ok: false, why });
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-type Snap = { ok: true; checkpoints: Checkpoint[]; baseline: Map<string, string>; kept: Kept; present: Map<string, string[]> } | Fail;
+type Snap = { ok: true; checkpoints: Checkpoint[]; baseline: Map<string, string>; kept: Kept; present: Map<string, string[]>; onDisk: Map<string, string[]> } | Fail;
 
 /**
  * Spec §7: a checkpoint of every root, and each root's newest checkpoint as the run's baseline, plus a copy in keepDir
@@ -79,7 +79,10 @@ async function checkpoint(deps: BoxDeps, roots: string[], label: string, keepDir
 				baseline.set(r, id);
 				present.set(r, await protectedPresent(deps.store, r, id));
 			}
-			return { ok: true, checkpoints: snap.checkpoints, baseline, present, kept: await keepUnstored(deps.store, roots, keepDir) };
+			// Every protected path on disk now, ignored ones too: one that is there after the run and not now is moved aside.
+			const disk = walkRoots(roots, []);
+			if (disk.unreadable.length) return fail(`folders pi-guard cannot read: ${disk.unreadable.join(", ")}`);
+			return { ok: true, checkpoints: snap.checkpoints, baseline, present, onDisk: disk.protectedPaths, kept: await keepUnstored(deps.store, roots, keepDir) };
 		});
 	} catch (e) {
 		return fail(message(e));
@@ -94,10 +97,16 @@ function walkPlaces(policy: BoxPolicy): string[] {
 
 const walkFile = (boxDir: string, runId: string) => path.join(boxDir, `${runId}.walk`);
 
-/** Records (or updates) the run's walk on disk: its links to check and, once its checkpoint exists, its files to restore. */
-function recordWalk(boxDir: string, run: BoxedRun): void {
+/** The run's settle record: its links to check and, once its checkpoint exists, its files to restore and its paths before. */
+function walkOf(run: BoxedRun): Walk {
 	const restore = [...run.baseline].map(([root, id]) => ({ root, id, rels: run.present.get(root) ?? [] }));
-	pendingWalk(boxDir, run.runId, { roots: run.policy.roots, places: walkPlaces(run.policy), restore });
+	const before = [...run.onDisk].map(([root, rels]) => ({ root, rels }));
+	return { roots: run.policy.roots, places: walkPlaces(run.policy), restore, before };
+}
+
+/** Records (or updates) the run's settle record on disk, for the next session start if pi dies before the run ends. */
+function recordWalk(boxDir: string, run: BoxedRun): void {
+	pendingWalk(boxDir, run.runId, walkOf(run));
 }
 
 /**
@@ -107,22 +116,10 @@ function recordWalk(boxDir: string, run: BoxedRun): void {
  * later ones through the walk's record, which then stays.
  */
 async function afterRun(run: BoxedRun, deps: BoxDeps): Promise<Wall[]> {
-	const r = walk({ roots: run.policy.roots, places: walkPlaces(run.policy) });
-	const walls: Wall[] = r.links.map((l) => {
-		const f = r.failed.find((x) => x.link === l);
-		return { kind: "other", text: f ? `linked ${l} outside the project, and it could not be removed: ${f.why}` : `linked ${l} outside the project (removed)` };
-	});
-	for (const d of r.unreadable) walls.push({ kind: "other", text: `could not check ${d} for links outside the project` });
-	const stuck = [...r.stuckRoots];
-	for (const [root, id] of run.baseline) {
-		const res = await restoreMissing(deps.store, root, id, run.present.get(root) ?? []).catch((e) => ({ restored: [], failed: [{ rel: ".", why: message(e) }] }));
-		for (const rel of res.restored) walls.push({ kind: "other", text: `took ${path.join(root, rel)} out of the project (restored)` });
-		for (const f of res.failed) walls.push({ kind: "other", text: `took ${path.join(root, f.rel)} out of the project, and it could not be restored: ${f.why}` });
-		if (res.failed.length) stuck.push(root);
-	}
-	for (const root of stuck) deps.state.unchecked.add(root);
-	closeWalk(walkFile(deps.boxDir, run.runId), [...new Set(stuck)]);
-	return walls;
+	const r = await settle(walkOf(run), { restore: (root, id, rels) => restoreMissing(deps.store, root, id, rels), aside: path.join(deps.boxDir, `${run.runId}.planted`) });
+	for (const root of r.stuckRoots) deps.state.unchecked.add(root);
+	closeWalk(walkFile(deps.boxDir, run.runId), r.stuckRoots);
+	return r.walls.map((text): Wall => ({ kind: "other", text }));
 }
 
 const runIdOf = (toolCallId: string) => `${toolCallId.replace(/[^\w.-]/g, "_").slice(0, 64)}-${randomBytes(4).toString("hex")}`;
@@ -189,6 +186,7 @@ export async function startBox(
 		kept: snap?.ok ? snap.kept : new Map(),
 		keepDir,
 		present: snap?.ok ? snap.present : new Map(),
+		onDisk: snap?.ok ? snap.onDisk : new Map(),
 		watch,
 		startedAt,
 	};
@@ -201,6 +199,7 @@ export async function startBox(
 					run.baseline = s.baseline;
 					run.kept = s.kept;
 					run.present = s.present;
+					run.onDisk = s.onDisk;
 					if (policy.scratch && w.mode === "in-place") recordWalk(deps.boxDir, run);
 					writeGo(go, "go");
 				} else {

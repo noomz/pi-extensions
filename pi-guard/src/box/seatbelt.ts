@@ -11,11 +11,10 @@ const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
 /**
  * The Mach services a boxed run may reach, and the tool that needed each: what kitty, herdr, AeroSpace, collie,
  * pi-ask-user and everyday tools looked up under the box (logged 2026-12-10), minus those that act for the caller
- * (LaunchServices, coreservicesd, Spotlight's mds, distributed notifications). Everything else is denied.
+ * (LaunchServices, coreservicesd, Spotlight's mds, distributed notifications, and cfprefsd, which writes preference files
+ * outside the box: review 12). The workflows give the same results without them (measured). Everything else is denied.
  */
 export const MACH_ALLOWED: readonly (readonly [name: string, usedBy: string])[] = [
-	["com.apple.cfprefsd.agent", "swift-package, codesign, rustup"],
-	["com.apple.cfprefsd.daemon", "swift-package, codesign, rustup"],
 	["com.apple.SystemConfiguration.configd", "rustup, cargo, curl"],
 	["com.apple.system.notification_center", "git, make, bun, python3"],
 	["com.apple.system.opendirectoryd.libinfo", "swift-package, xcode-select"],

@@ -749,12 +749,23 @@ describe("seatbelt with a scratch volume", () => {
 		expect(r.out).not.toContain("rc 0");
 		expect(fs.existsSync(path.join(g.root, "cloned/Makefile"))).toBe(false);
 	});
+	test("no preference writes outside the box through cfprefsd (review 12)", async () => {
+		const domain = `com.pgtest.${process.pid}`;
+		const plist = path.join(os.homedir(), "Library/Preferences", `${domain}.plist`);
+		try {
+			await run(g, `/usr/bin/defaults write ${domain} k v`, p, { HOME: os.homedir() });
+			expect(fs.existsSync(plist)).toBe(false);
+		} finally {
+			Bun.spawnSync(["/usr/bin/defaults", "delete", domain]);
+			fs.rmSync(plist, { force: true });
+		}
+	});
 	test("Mach: only the allowlist; the services that acted for a run are not on it (reviews 9-11)", () => {
 		const sb = seatbeltProfile(p);
 		expect(sb).toContain("(deny mach-lookup)");
 		for (const [name] of MACH_ALLOWED) expect(sb).toContain(`(global-name "${name}")`);
 		const allowed = MACH_ALLOWED.map(([n]) => n).join(" ");
-		for (const bad of ["launchservicesd", "coreservicesd", "lsd.", "xpc.smd", "windowserver", "DiskArbitration", "diskimages", "securityd", "metadata.mds", "distributed_notifications"]) expect([bad, allowed.includes(bad)]).toEqual([bad, false]);
+		for (const bad of ["launchservicesd", "coreservicesd", "lsd.", "xpc.smd", "windowserver", "DiskArbitration", "diskimages", "securityd", "metadata.mds", "distributed_notifications", "cfprefsd"]) expect([bad, allowed.includes(bad)]).toEqual([bad, false]);
 	});
 	test("mounts are denied", () => {
 		const sb = seatbeltProfile(p);

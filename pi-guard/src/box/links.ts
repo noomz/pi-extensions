@@ -7,6 +7,7 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { protectedRel } from "../code-bearing.ts";
 
 /** Hops followed in a chain of links, as the kernel's own limit (MAXSYMLINKS). */
 const MAX_HOPS = 32;
@@ -54,6 +55,12 @@ function reopen(dir: string): boolean {
  * other links or "..", or dangling; and dirs the walk could not read even after opening them.
  */
 export function scratchLinks(roots: string[], places: string[]): { links: string[]; unreadable: string[] } {
+	const { links, unreadable } = walkRoots(roots, places);
+	return { links, unreadable };
+}
+
+/** One walk of the roots: scratchLinks' links and unreadable dirs, and each root's protected paths (protectedRel), root-relative. A protected dir is listed, not entered. */
+export function walkRoots(roots: string[], places: string[]): { links: string[]; unreadable: string[]; protectedPaths: Map<string, string[]> } {
 	const spots = [...new Set(places.flatMap((p) => [p, realish(p)]))];
 	const into = (p: string) => spots.some((m) => p === m || p.startsWith(`${m}/`));
 	const leadsInto = (link: string) => {
@@ -77,7 +84,10 @@ export function scratchLinks(roots: string[], places: string[]): { links: string
 	};
 	const links: string[] = [];
 	const unreadable: string[] = [];
+	const protectedPaths = new Map<string, string[]>();
 	for (const root of roots) {
+		const prot: string[] = [];
+		protectedPaths.set(root, prot);
 		const stack = [root];
 		while (stack.length) {
 			const dir = stack.pop() as string;
@@ -93,13 +103,15 @@ export function scratchLinks(roots: string[], places: string[]): { links: string
 			}
 			for (const e of entries) {
 				const p = path.join(dir, e.name);
+				const isProt = protectedRel(path.relative(root, p));
+				if (isProt) prot.push(path.relative(root, p));
 				if (e.isSymbolicLink()) {
 					if (leadsInto(p)) links.push(p);
-				} else if (e.isDirectory()) stack.push(p);
+				} else if (e.isDirectory() && !isProt) stack.push(p);
 			}
 		}
 	}
-	return { links, unreadable };
+	return { links, unreadable, protectedPaths };
 }
 
 /** Removes each link, unlocking it and its folder first when the run locked them. Returns the links it could not remove, with why. */
@@ -126,9 +138,11 @@ export interface Walk {
 	places: string[];
 	/** Protected files each root's baseline held, to restore if gone (missing.ts); absent until the run's checkpoint. */
 	restore?: { root: string; id: string; rels: string[] }[];
+	/** Protected paths on disk in each root before the run; one that is there after and was not is moved aside. */
+	before?: { root: string; rels: string[] }[];
 }
 
-/** Restores the gone ones of rels in root from checkpoint id; returns the ones it could not. */
+/** Restores the gone ones of rels in root from checkpoint id; returns what it restored and what it could not. */
 export type Restore = (root: string, id: string, rels: string[]) => Promise<{ restored: string[]; failed: { rel: string; why: string }[] }>;
 
 const WALK = ".walk";
@@ -142,12 +156,60 @@ export function pendingWalk(boxDir: string, runId: string, w: Walk): string {
 	return file;
 }
 
-/** One walk: links found and removed, and whether anything was left (a folder it could not read, a link it could not remove). */
-export function walk(w: Walk): { links: string[]; failed: { link: string; why: string }[]; unreadable: string[]; stuckRoots: string[] } {
-	const { links, unreadable } = scratchLinks(w.roots, w.places);
-	const failed = removeLinks(links);
-	const stuck = [...unreadable, ...failed.map((f) => f.link)];
-	return { links, failed, unreadable, stuckRoots: w.roots.filter((r) => stuck.some((p) => p === r || p.startsWith(`${r}/`))) };
+/** Moves p to dest, across volumes too, never through a link: p itself is moved, whatever it is. */
+function moveAside(p: string, dest: string): void {
+	fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
+	try {
+		fs.renameSync(p, dest);
+	} catch (e) {
+		if ((e as NodeJS.ErrnoException).code !== "EXDEV") throw e;
+		fs.cpSync(p, dest, { recursive: true, verbatimSymlinks: true });
+		fs.rmSync(p, { recursive: true, force: true });
+	}
+}
+
+/**
+ * Settles the roots after a run (spec 2026-12-10 §7, §9): removes links into the places the box writes outside them,
+ * moves aside protected paths that were not there before the run (to aside, which the box cannot read), and restores
+ * protected files the baseline held and the roots lost. Returns what it did as wall texts, and the roots it could not
+ * settle: a folder it could not read, a link it could not remove, a path it could not move or restore.
+ */
+export async function settle(w: Walk, opts: { restore: Restore; aside: string }): Promise<{ walls: string[]; stuckRoots: string[] }> {
+	const r = walkRoots(w.roots, w.places);
+	const walls: string[] = [];
+	const stuck: string[] = [...r.unreadable];
+	for (const f of removeLinks(r.links)) stuck.push(f.link);
+	for (const l of r.links) {
+		const f = stuck.includes(l);
+		walls.push(f ? `linked ${l} outside the project, and it could not be removed` : `linked ${l} outside the project (removed)`);
+	}
+	for (const d of r.unreadable) walls.push(`could not check ${d} for links and protected files`);
+	for (const b of w.before ?? []) {
+		const before = new Set(b.rels);
+		const moved: string[] = [];
+		for (const rel of (r.protectedPaths.get(b.root) ?? []).filter((x) => !before.has(x)).sort()) {
+			if (moved.some((m) => rel.startsWith(`${m}/`))) continue;
+			const p = path.join(b.root, rel);
+			const dest = path.join(opts.aside, b.root.replace(/[/\\]/g, "_"), rel);
+			try {
+				moveAside(p, dest);
+				moved.push(rel);
+				walls.push(`added ${p}, which was not there before the run (moved to ${dest})`);
+			} catch (e) {
+				stuck.push(p);
+				walls.push(`added ${p}, and it could not be moved aside: ${e instanceof Error ? e.message : String(e)}`);
+			}
+		}
+	}
+	for (const x of w.restore ?? []) {
+		const res = await opts.restore(x.root, x.id, x.rels).catch((e) => ({ restored: [] as string[], failed: [{ rel: ".", why: String(e) }] }));
+		for (const rel of res.restored) walls.push(`took ${path.join(x.root, rel)} out of the project (restored)`);
+		for (const f of res.failed) {
+			stuck.push(path.join(x.root, f.rel));
+			walls.push(`took ${path.join(x.root, f.rel)} out of the project, and it could not be restored: ${f.why}`);
+		}
+	}
+	return { walls, stuckRoots: w.roots.filter((root) => stuck.some((p) => p === root || p.startsWith(`${root}/`))) };
 }
 
 /** Ends a recorded walk: the record goes once its walk left nothing behind; otherwise it stays, and its roots stay refused. */
@@ -155,14 +217,13 @@ export function closeWalk(file: string, stuckRoots: string[]): void {
 	if (!stuckRoots.length) fs.rmSync(file, { force: true });
 }
 
-/** Session start: finishes every walk a dead session left. The roots of a walk that cannot finish stay refused, session after session. */
-export async function finishPendingWalks(boxDir: string, restore: Restore): Promise<{ removed: string[]; restored: string[]; stuckRoots: string[] }> {
+/** Session start: settles every walk a dead session left. The roots of one that cannot settle stay refused, session after session. */
+export async function finishPendingWalks(boxDir: string, restore: Restore): Promise<{ walls: string[]; stuckRoots: string[] }> {
 	let names: string[] = [];
 	try {
 		names = fs.readdirSync(boxDir).filter((n) => n.endsWith(WALK));
 	} catch {}
-	const removed: string[] = [];
-	const restored: string[] = [];
+	const walls: string[] = [];
 	const stuckRoots: string[] = [];
 	for (const n of names) {
 		const file = path.join(boxDir, n);
@@ -172,16 +233,10 @@ export async function finishPendingWalks(boxDir: string, restore: Restore): Prom
 		} catch {
 			continue;
 		}
-		const r = walk(w);
-		removed.push(...r.links.filter((l) => !r.failed.some((f) => f.link === l)));
-		const stuck = [...r.stuckRoots];
-		for (const x of w.restore ?? []) {
-			const res = await restore(x.root, x.id, x.rels).catch((e) => ({ restored: [], failed: [{ rel: "", why: String(e) }] }));
-			restored.push(...res.restored.map((rel) => path.join(x.root, rel)));
-			if (res.failed.length) stuck.push(x.root);
-		}
-		stuckRoots.push(...stuck);
-		closeWalk(file, [...new Set(stuck)]);
+		const r = await settle(w, { restore, aside: path.join(boxDir, `${n.slice(0, -WALK.length)}.planted`) });
+		walls.push(...r.walls);
+		stuckRoots.push(...r.stuckRoots);
+		closeWalk(file, r.stuckRoots);
 	}
-	return { removed, restored, stuckRoots: [...new Set(stuckRoots)] };
+	return { walls, stuckRoots: [...new Set(stuckRoots)] };
 }

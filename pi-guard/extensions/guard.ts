@@ -238,8 +238,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		const r = await finishPendingWalks(boxDir, (root, id, rels) => restoreMissing(checkpoints, root, id, rels));
 		for (const root of r.stuckRoots) box.unchecked.add(root);
 		if (!ctx.hasUI) return;
-		if (r.removed.length) ctx.ui.notify(`pi-guard: removed links an earlier sandboxed run left outside the project: ${r.removed.join(", ")}`, "warning");
-		if (r.restored.length) ctx.ui.notify(`pi-guard: restored protected files an earlier sandboxed run took out of the project: ${r.restored.join(", ")}`, "warning");
+		if (r.walls.length) ctx.ui.notify(`pi-guard: an earlier sandboxed run did not finish; settled what it left: ${r.walls.join("; ")}`, "warning");
 		if (r.stuckRoots.length) ctx.ui.notify(`pi-guard: an earlier sandboxed run left ${r.stuckRoots.join(", ")} in a state pi-guard cannot check; calls there get a card until it is fixed.`, "warning");
 	}
 

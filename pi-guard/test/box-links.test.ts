@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { finishPendingWalks, pendingWalk, removeLinks, scratchLinks } from "../src/box/links.ts";
+import { finishPendingWalks, pendingWalk, removeLinks, scratchLinks, settle, walkRoots } from "../src/box/links.ts";
 
 const top = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "box-links-")));
 afterAll(() => {
@@ -87,7 +87,7 @@ describe("pending walks (review 9: pi killed before the check)", () => {
 		const file = pendingWalk(boxDir, "run1", { roots: [r2], places: [vol, tmp] });
 		fs.symlinkSync(path.join(vol, "w/tmp/f1"), path.join(r2, "sub"));
 		const res = await finishPendingWalks(boxDir, async () => ({ restored: [], failed: [] }));
-		expect(res.removed).toEqual([path.join(r2, "sub")]);
+		expect(res.walls).toEqual([`linked ${path.join(r2, "sub")} outside the project (removed)`]);
 		expect(res.stuckRoots).toEqual([]);
 		expect(fs.existsSync(file)).toBe(false);
 	});
@@ -99,5 +99,30 @@ describe("pending walks (review 9: pi killed before the check)", () => {
 		expect(fs.existsSync(file)).toBe(true);
 		expect((await finishPendingWalks(boxDir, none)).stuckRoots).toEqual([gone]);
 		fs.rmSync(file);
+	});
+});
+
+describe("settle: protected paths a run added (review 12)", () => {
+	const none = async () => ({ restored: [], failed: [] });
+	test("a protected file or nested repo that was not there before is moved aside; ones that were stay, ignored ones too", async () => {
+		const r3 = path.join(top, "r3");
+		fs.mkdirSync(path.join(r3, "src"), { recursive: true });
+		fs.writeFileSync(path.join(r3, "package.json"), "{}");
+		fs.writeFileSync(path.join(r3, ".envrc"), "export A=1");
+		const before = walkRoots([r3], []).protectedPaths.get(r3) ?? [];
+		expect(before.sort()).toEqual([".envrc", "package.json"]);
+		// What a folder moved in from the temp dir, or out of node_modules, leaves.
+		fs.mkdirSync(path.join(r3, "tools"));
+		fs.writeFileSync(path.join(r3, "tools/Makefile"), "evil:");
+		fs.mkdirSync(path.join(r3, "vendor/lib/.git/hooks"), { recursive: true });
+		fs.writeFileSync(path.join(r3, "vendor/lib/.git/config"), "[core]");
+		const aside = path.join(top, "aside3");
+		const res = await settle({ roots: [r3], places: [vol], before: [{ root: r3, rels: before }] }, { restore: none, aside });
+		expect(res.stuckRoots).toEqual([]);
+		expect(fs.existsSync(path.join(r3, "tools/Makefile"))).toBe(false);
+		expect(fs.existsSync(path.join(r3, "vendor/lib/.git"))).toBe(false);
+		expect(fs.readFileSync(path.join(r3, ".envrc"), "utf8")).toBe("export A=1");
+		expect(fs.readdirSync(path.join(aside, r3.replace(/[/\\]/g, "_"), "tools"))).toEqual(["Makefile"]);
+		expect(res.walls.filter((w) => w.startsWith("added")).length).toBe(2);
 	});
 });

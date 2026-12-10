@@ -377,7 +377,7 @@ describe("finishBox", () => {
 		const backend: BoxBackend = { name: "fake", available: () => true, wrap: (c) => ({ command: c, cleanup: () => {}, mode: "in-place" }), walls: () => [], selfTest: async () => ({ ok: true, detail: "" }) };
 		const run: BoxedRun = {
 			original: "make", wrapped: "FAKE make", root: f.root, checkpoints: [], policy: f.run.policy, env: f.env,
-			wrappedRun: { command: "FAKE make", cleanup: () => {}, mode: "in-place" }, follows: false, runId: "r1", cwd: f.root, baseline: f.run.baseline, kept: new Map(), keepDir: path.join(home, "keep-fb"), present: new Map(), startedAt: Date.now(),
+			wrappedRun: { command: "FAKE make", cleanup: () => {}, mode: "in-place" }, follows: false, runId: "r1", cwd: f.root, baseline: f.run.baseline, kept: new Map(), keepDir: path.join(home, "keep-fb"), present: new Map(), onDisk: new Map(), startedAt: Date.now(),
 		};
 		fs.renameSync(f.at("d"), f.away);
 		fs.appendFileSync(path.join(f.away, "CMakeLists.txt"), "\nevil()");

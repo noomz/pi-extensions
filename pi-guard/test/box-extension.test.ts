@@ -796,6 +796,20 @@ describe("the seatbelt box's scratch volume", () => {
 		fs.rmSync(path.join(root, "pkgdir"), { recursive: true, force: true });
 	});
 
+	test("a protected file the run added is moved aside after it, with a wall (review 12)", async () => {
+		attach = async () => scratch;
+		await start();
+		const c = call(PY, "sv9");
+		expect(await toolCall(c, mkCtx())).toBeUndefined();
+		// What a boxed mv of a folder in from the temp dir leaves.
+		fs.mkdirSync(path.join(root, "planted"), { recursive: true });
+		fs.writeFileSync(path.join(root, "planted/Makefile"), "evil:");
+		const r = await toolResult(result(c));
+		expect(fs.existsSync(path.join(root, "planted/Makefile"))).toBe(false);
+		expect(JSON.stringify(r?.content)).toContain("planted/Makefile");
+		fs.rmSync(path.join(root, "planted"), { recursive: true, force: true });
+	});
+
 	test("a write to the volume's tmp dir is a scratch write: no card", async () => {
 		attach = async () => scratch;
 		await start();
