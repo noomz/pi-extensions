@@ -129,7 +129,7 @@ describe("settle: protected paths a run added (review 12)", () => {
 
 describe("settle: a folder swap and a case-only rename (review 13)", () => {
 	const none = async () => ({ restored: [], failed: [] });
-	test("a protected path that now holds another file (a folder swap) is moved aside", async () => {
+	test("a protected path that now holds another file (a folder swap): each file goes back where it was", async () => {
 		const r4 = path.join(top, "r4");
 		fs.mkdirSync(path.join(r4, "a"), { recursive: true });
 		fs.mkdirSync(path.join(r4, "b"), { recursive: true });
@@ -139,8 +139,10 @@ describe("settle: a folder swap and a case-only rename (review 13)", () => {
 		fs.renameSync(path.join(r4, "a"), path.join(r4, "a_old"));
 		fs.renameSync(path.join(r4, "b"), path.join(r4, "a"));
 		const res = await settle({ roots: [r4], places: [vol], before: [{ root: r4, rels: before }] }, { restore: none, aside: path.join(top, "aside4") });
-		expect(fs.existsSync(path.join(r4, "a/Makefile"))).toBe(false);
+		expect(fs.readFileSync(path.join(r4, "a/Makefile"), "utf8")).toBe("all: ok");
+		expect(fs.readFileSync(path.join(r4, "b/Makefile"), "utf8")).toBe("all: evil");
 		expect(res.walls.some((w) => w.includes("a/Makefile"))).toBe(true);
+		expect(res.stuckRoots).toEqual([]);
 	});
 	test("a case-only rename moves nothing: the same files under the same folded names", async () => {
 		const r5 = path.join(top, "r5");
@@ -170,7 +172,8 @@ describe("settle fails closed (review 14)", () => {
 			if (lock === "444") fs.chmodSync(path.join(r6, "f"), 0o444);
 			else Bun.spawnSync(["/bin/chmod", "+a", "everyone deny search", path.join(r6, "f")]);
 			const res = await settle({ roots: [r6], places: [vol], before: [{ root: r6, rels: before }] }, { restore: none, aside: path.join(top, `aside6-${lock}`) });
-			expect([lock, fs.existsSync(path.join(r6, "d/CMakeLists.txt")), fs.existsSync(path.join(r6, "e/CMakeLists.txt"))]).toEqual([lock, false, false]);
+			const read = (d: string) => fs.readFileSync(path.join(r6, d, "CMakeLists.txt"), "utf8");
+			expect([lock, read("d"), read("e")]).toEqual([lock, "project(d)", "project(e)"]);
 			expect(res.stuckRoots).toEqual([]);
 		}
 	});
@@ -199,5 +202,54 @@ describe("the walk before a run never opens the user's folders", () => {
 		} finally {
 			fs.chmodSync(path.join(r8, "build"), 0o755);
 		}
+	});
+});
+
+describe("settle: files gone without a copy, links out of the root (review 15)", () => {
+	const none = async () => ({ restored: [], failed: [] });
+	const mk = (name: string) => {
+		const r = path.join(top, name);
+		fs.mkdirSync(path.join(r, "pkg"), { recursive: true });
+		fs.writeFileSync(path.join(r, "pkg/.envrc"), "export SAFE=1");
+		return r;
+	};
+	test("an ignored protected file moved within the root goes back where it was", async () => {
+		const r = mk("r9");
+		const before = walkRoots([r], []).protectedPaths.get(r) ?? [];
+		fs.renameSync(path.join(r, "pkg"), path.join(r, "pkg2"));
+		const res = await settle({ roots: [r], places: [vol], before: [{ root: r, rels: before }] }, { restore: none, aside: path.join(top, "aside9") });
+		expect(fs.readFileSync(path.join(r, "pkg/.envrc"), "utf8")).toBe("export SAFE=1");
+		expect(res.stuckRoots).toEqual([]);
+	});
+	test("an ignored protected file gone from the root, with no copy anywhere, refuses the root with a wall", async () => {
+		const r = mk("r10");
+		const before = walkRoots([r], []).protectedPaths.get(r) ?? [];
+		fs.renameSync(path.join(r, "pkg"), path.join(top, "r10-away"));
+		const res = await settle({ roots: [r], places: [vol], before: [{ root: r, rels: before }] }, { restore: none, aside: path.join(top, "aside10") });
+		expect(res.stuckRoots).toEqual([r]);
+		expect(res.walls.some((w) => w.includes("pkg/.envrc"))).toBe(true);
+	});
+	test("a new link to a folder outside the root, or dangling outside it, is moved aside", async () => {
+		const r = mk("r11");
+		const outside = path.join(top, "r11-outside");
+		fs.mkdirSync(outside);
+		fs.writeFileSync(path.join(outside, "package.json"), "{}");
+		const before = walkRoots([r], []).protectedPaths.get(r) ?? [];
+		fs.symlinkSync(outside, path.join(r, "ext"));
+		fs.symlinkSync(path.join(top, "r11-nothing-yet"), path.join(r, "later"));
+		const res = await settle({ roots: [r], places: [vol], before: [{ root: r, rels: before }] }, { restore: none, aside: path.join(top, "aside11") });
+		for (const l of ["ext", "later"]) expect([l, fs.lstatSync(path.join(r, l), { throwIfNoEntry: false }) === undefined]).toEqual([l, true]);
+		expect(res.stuckRoots).toEqual([]);
+	});
+	test("a planted file with uchg set is still moved aside", async () => {
+		const r = mk("r12");
+		const before = walkRoots([r], []).protectedPaths.get(r) ?? [];
+		fs.mkdirSync(path.join(r, "t"));
+		fs.writeFileSync(path.join(r, "t/Makefile"), "evil:");
+		Bun.spawnSync(["/usr/bin/chflags", "uchg", path.join(r, "t/Makefile")]);
+		const res = await settle({ roots: [r], places: [vol], before: [{ root: r, rels: before }] }, { restore: none, aside: path.join(top, "aside12") });
+		expect(fs.existsSync(path.join(r, "t/Makefile"))).toBe(false);
+		expect(res.stuckRoots).toEqual([]);
+		Bun.spawnSync(["/usr/bin/chflags", "-R", "nouchg", path.join(top, "aside12")]);
 	});
 });

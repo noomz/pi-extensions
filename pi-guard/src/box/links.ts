@@ -60,16 +60,31 @@ export function scratchLinks(roots: string[], places: string[]): { links: string
 }
 
 /**
- * A link outside node_modules to a folder inside one: npm workspaces read it as a package, so it makes a dependency's
- * package.json a protected file in the root (review 14). Stamped like a protected path, so a new one is moved aside.
+ * A link outside node_modules that makes a folder from elsewhere appear in the root: one leading to a folder outside the
+ * root (another repo, a package cache), dangling outside it, or leading into a node_modules folder (npm workspaces read
+ * it as a package). Its files would be protected paths no stamp saw (reviews 14, 15), so the link itself is stamped like
+ * one and a new one is moved aside.
  */
-function packageLink(rel: string, p: string, e: fs.Dirent): boolean {
+function outLink(root: string, rel: string, p: string, e: fs.Dirent): boolean {
 	if (!e.isSymbolicLink() || rel.split("/").includes("node_modules")) return false;
+	const inRoot = (t: string) => t === root || t.startsWith(`${root}/`);
 	try {
 		const target = fs.realpathSync.native(p);
-		return target.split("/").includes("node_modules") && fs.statSync(target).isDirectory();
+		if (!fs.statSync(target).isDirectory()) return false;
+		return !inRoot(target) || target.split("/").includes("node_modules");
 	} catch {
-		return false;
+		// Dangling: where it would lead once something makes the target.
+		let cur = p;
+		for (let i = 0; i < MAX_HOPS; i++) {
+			let t: string;
+			try {
+				t = fs.readlinkSync(cur);
+			} catch {
+				break;
+			}
+			cur = path.isAbsolute(t) ? t : `${path.dirname(cur)}/${t}`;
+		}
+		return !inRoot(realish(cur));
 	}
 }
 
@@ -148,7 +163,7 @@ export function walkRoots(roots: string[], places: string[], opts: { unlock?: bo
 			}
 			for (const { p, e, ino } of found) {
 				const rel = path.relative(root, p);
-				const isProt = protectedRel(rel) || packageLink(rel, p, e);
+				const isProt = protectedRel(rel) || outLink(root, rel, p, e);
 				if (isProt) prot.push([rel, ino]);
 				if (e.isSymbolicLink()) {
 					if (leadsInto(p)) links.push(p);
@@ -201,9 +216,19 @@ export function pendingWalk(boxDir: string, runId: string, w: Walk): string {
 	return file;
 }
 
-/** Moves p to dest, across volumes too, never through a link: p itself is moved, whatever it is. */
+/** Moves p to dest, across volumes too, never through a link: p itself is moved, whatever it is. Unlocks p and its folder first if the run locked them. */
 function moveAside(p: string, dest: string): void {
 	fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
+	try {
+		fs.renameSync(p, dest);
+	} catch {
+		unlock(path.dirname(p));
+		unlock(p);
+		moveAcross(p, dest);
+	}
+}
+
+function moveAcross(p: string, dest: string): void {
 	try {
 		fs.renameSync(p, dest);
 	} catch (e) {
@@ -229,25 +254,50 @@ export async function settle(w: Walk, opts: { restore: Restore; aside: string })
 		walls.push(f ? `linked ${l} outside the project, and it could not be removed` : `linked ${l} outside the project (removed)`);
 	}
 	for (const d of r.unreadable) walls.push(`could not check ${d} for links and protected files`);
+	// Names as APFS matches them, case-folded and NFC: a case-only rename is the same file under the same name.
+	const key = (rel: string) => rel.normalize("NFC").toLowerCase();
+	const gone: { root: string; rel: string }[] = [];
 	for (const b of w.before ?? []) {
-		// Names as APFS matches them, case-folded and NFC: a case-only rename is the same file under the same name.
-		const key = (rel: string) => rel.normalize("NFC").toLowerCase();
 		const before = new Map(b.rels.map(([rel, ino]) => [key(rel), ino]));
+		const now = r.protectedPaths.get(b.root) ?? [];
+		const nowIno = new Map(now.map(([rel, ino]) => [key(rel), ino]));
+		// Stamped before and not the same file now: moved, swapped or removed. By inode, to find a moved one.
+		const missing = new Map(b.rels.filter(([rel, ino]) => nowIno.get(key(rel)) !== ino).map(([rel, ino]) => [ino, rel]));
+		const changed = now.filter(([rel, ino]) => before.get(key(rel)) !== ino).sort(([a], [b]) => (a < b ? -1 : 1));
+		const asideOf = (rel: string) => path.join(opts.aside, b.root.replace(/[/\\]/g, "_"), rel);
 		const moved: string[] = [];
-		const changed = (r.protectedPaths.get(b.root) ?? []).filter(([rel, ino]) => before.get(key(rel)) !== ino).map(([rel]) => rel);
-		for (const rel of changed.sort()) {
+		// Phase 1: every changed path leaves the root. One that is a file the root had before under another name (the run
+		// moved or swapped it) waits in a stage dir; the rest go aside. Any path a staged file belongs at is then free.
+		const staged: { from: string; home: string; at: string }[] = [];
+		for (const [rel, ino] of changed) {
 			if (moved.some((m) => rel.startsWith(`${m}/`))) continue;
 			const p = path.join(b.root, rel);
-			const dest = path.join(opts.aside, b.root.replace(/[/\\]/g, "_"), rel);
+			const home = missing.get(ino);
+			const dest = home === undefined ? asideOf(rel) : path.join(opts.aside, "stage", String(staged.length), path.basename(rel));
 			try {
 				moveAside(p, dest);
 				moved.push(rel);
-				walls.push(`put ${p} in the project, which was not there before the run (moved to ${dest})`);
+				if (home === undefined) walls.push(`put ${p} in the project, which was not there before the run (moved to ${dest})`);
+				else staged.push({ from: p, home, at: dest });
 			} catch (e) {
 				stuck.push(p);
 				walls.push(`put ${p} in the project, and it could not be moved aside: ${e instanceof Error ? e.message : String(e)}`);
 			}
 		}
+		// Phase 2: each staged file goes back where it was, unless a link now stands on the way.
+		for (const s of staged) {
+			const home = path.join(b.root, s.home);
+			if (!linkOnPath(b.root, s.home) && !fs.lstatSync(home, { throwIfNoEntry: false })) {
+				try {
+					moveAside(s.at, home);
+					missing.delete([...missing].find(([, rel]) => rel === s.home)?.[0] ?? -1);
+					walls.push(`moved ${home} to ${s.from} (moved back)`);
+					continue;
+				} catch {}
+			}
+			walls.push(`moved ${home} to ${s.from}, and it could not go back (kept at ${s.at})`);
+		}
+		for (const rel of missing.values()) gone.push({ root: b.root, rel });
 	}
 	for (const x of w.restore ?? []) {
 		const res = await opts.restore(x.root, x.id, x.rels).catch((e) => ({ restored: [] as string[], failed: [{ rel: ".", why: String(e) }] }));
@@ -257,7 +307,24 @@ export async function settle(w: Walk, opts: { restore: Restore; aside: string })
 			walls.push(`took ${path.join(x.root, f.rel)} out of the project, and it could not be restored: ${f.why}`);
 		}
 	}
+	// Gone after the restore too: a protected file no checkpoint held (git-ignored) that left the root. No copy was kept.
+	for (const g of gone) {
+		const p = path.join(g.root, g.rel);
+		if (fs.lstatSync(p, { throwIfNoEntry: false })) continue;
+		stuck.push(p);
+		walls.push(`took ${p} out of the project, and no copy was kept to restore it`);
+	}
 	return { walls, stuckRoots: w.roots.filter((root) => stuck.some((p) => p === root || p.startsWith(`${root}/`))) };
+}
+
+/** A link stands on rel's path below root: moving a file back there would go through it. */
+function linkOnPath(root: string, rel: string): boolean {
+	let dir = root;
+	for (const part of rel.split("/").slice(0, -1)) {
+		dir = path.join(dir, part);
+		if (fs.lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink()) return true;
+	}
+	return false;
 }
 
 /** settle(), failing closed: if it throws, every root of the walk is stuck and the walk's record stays. */
