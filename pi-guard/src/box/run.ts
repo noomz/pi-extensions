@@ -13,6 +13,7 @@ import { type Checkpoint, type CheckpointStore, hashRoot } from "../checkpoint/s
 import { boxable, cardedAfterBox, followsBox, jevPassed } from "./boxable.ts";
 import { checkProtected, type Kept, keepUnstored } from "./aftercheck.ts";
 import { closeWalk, pendingWalk, walk } from "./links.ts";
+import { protectedPresent, restoreMissing } from "./missing.ts";
 import { applyOverlay } from "./overlay.ts";
 import { buildPolicy, forgetSecretScan, resetSecretScans } from "./policy.ts";
 import { type BoxedRun, type BoxState, goFile, STOPPED_EXIT, WAIT_S, waitedMarker, waitPrelude, writeGo } from "./state.ts";
@@ -56,7 +57,7 @@ type Fail = { ok: false; why: string };
 const fail = (why: string): Fail => ({ ok: false, why });
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-type Snap = { ok: true; checkpoints: Checkpoint[]; baseline: Map<string, string>; kept: Kept } | Fail;
+type Snap = { ok: true; checkpoints: Checkpoint[]; baseline: Map<string, string>; kept: Kept; present: Map<string, string[]> } | Fail;
 
 /**
  * Spec §7: a checkpoint of every root, and each root's newest checkpoint as the run's baseline, plus a copy in keepDir
@@ -71,12 +72,14 @@ async function checkpoint(deps: BoxDeps, roots: string[], label: string, keepDir
 			// Their files are not in the checkpoint, so the check after the run could not tell the run's changes from them.
 			if (snap.unreadable.length) return fail(`folders the checkpoint cannot read: ${snap.unreadable.join(", ")}`);
 			const baseline = new Map<string, string>();
+			const present = new Map<string, string[]>();
 			for (const r of roots) {
 				const id = snap.checkpoints.find((c) => c.root === r)?.id ?? (await deps.store.list(r))[0]?.id;
 				if (!id) return fail(`no checkpoint holds ${r}`);
 				baseline.set(r, id);
+				present.set(r, await protectedPresent(deps.store, r, id));
 			}
-			return { ok: true, checkpoints: snap.checkpoints, baseline, kept: await keepUnstored(deps.store, roots, keepDir) };
+			return { ok: true, checkpoints: snap.checkpoints, baseline, present, kept: await keepUnstored(deps.store, roots, keepDir) };
 		});
 	} catch (e) {
 		return fail(message(e));
@@ -91,20 +94,34 @@ function walkPlaces(policy: BoxPolicy): string[] {
 
 const walkFile = (boxDir: string, runId: string) => path.join(boxDir, `${runId}.walk`);
 
+/** Records (or updates) the run's walk on disk: its links to check and, once its checkpoint exists, its files to restore. */
+function recordWalk(boxDir: string, run: BoxedRun): void {
+	const restore = [...run.baseline].map(([root, id]) => ({ root, id, rels: run.present.get(root) ?? [] }));
+	pendingWalk(boxDir, run.runId, { roots: run.policy.roots, places: walkPlaces(run.policy), restore });
+}
+
 /**
- * Spec 2026-12-10 §7: links the run left in its roots that lead to a place the box writes outside them are removed. A
- * root the walk could not fully read, or a link it could not remove, keeps that root out of the box (fail closed): for
- * this session, and for later ones through the walk's record, which then stays.
+ * Spec 2026-12-10 §7, §9: links the run left in its roots that lead to a place the box writes outside them are removed,
+ * then protected files the baseline held and the root lost are restored. A root the walk could not fully read, or that
+ * kept a link or lost a file that could not be put back, stays out of the box (fail closed): for this session, and for
+ * later ones through the walk's record, which then stays.
  */
-function dropScratchLinks(run: BoxedRun, state: BoxState, boxDir: string): Wall[] {
+async function afterRun(run: BoxedRun, deps: BoxDeps): Promise<Wall[]> {
 	const r = walk({ roots: run.policy.roots, places: walkPlaces(run.policy) });
 	const walls: Wall[] = r.links.map((l) => {
 		const f = r.failed.find((x) => x.link === l);
 		return { kind: "other", text: f ? `linked ${l} outside the project, and it could not be removed: ${f.why}` : `linked ${l} outside the project (removed)` };
 	});
 	for (const d of r.unreadable) walls.push({ kind: "other", text: `could not check ${d} for links outside the project` });
-	for (const root of r.stuckRoots) state.unchecked.add(root);
-	closeWalk(walkFile(boxDir, run.runId), r.stuckRoots);
+	const stuck = [...r.stuckRoots];
+	for (const [root, id] of run.baseline) {
+		const res = await restoreMissing(deps.store, root, id, run.present.get(root) ?? []).catch((e) => ({ restored: [], failed: [{ rel: ".", why: message(e) }] }));
+		for (const rel of res.restored) walls.push({ kind: "other", text: `took ${path.join(root, rel)} out of the project (restored)` });
+		for (const f of res.failed) walls.push({ kind: "other", text: `took ${path.join(root, f.rel)} out of the project, and it could not be restored: ${f.why}` });
+		if (res.failed.length) stuck.push(root);
+	}
+	for (const root of stuck) deps.state.unchecked.add(root);
+	closeWalk(walkFile(deps.boxDir, run.runId), [...new Set(stuck)]);
 	return walls;
 }
 
@@ -171,6 +188,7 @@ export async function startBox(
 		baseline: snap?.ok ? snap.baseline : new Map(),
 		kept: snap?.ok ? snap.kept : new Map(),
 		keepDir,
+		present: snap?.ok ? snap.present : new Map(),
 		watch,
 		startedAt,
 	};
@@ -182,6 +200,8 @@ export async function startBox(
 					run.checkpoints = s.checkpoints;
 					run.baseline = s.baseline;
 					run.kept = s.kept;
+					run.present = s.present;
+					if (policy.scratch && w.mode === "in-place") recordWalk(deps.boxDir, run);
 					writeGo(go, "go");
 				} else {
 					run.aborted = `pi-guard sandbox: ${s.why}; the command did not run`;
@@ -194,7 +214,7 @@ export async function startBox(
 		});
 	}
 	// Before the command runs: if pi dies before finishBox, the next session start finishes this walk (links.ts).
-	if (policy.scratch && w.mode === "in-place") pendingWalk(deps.boxDir, runId, { roots: policy.roots, places: walkPlaces(policy) });
+	if (policy.scratch && w.mode === "in-place") recordWalk(deps.boxDir, run);
 	return { ok: true, run };
 }
 
@@ -274,7 +294,7 @@ export async function finishBox(
 	try {
 		// Every in-place run with a scratch volume is walked, whatever its output says: a run could print another run's
 		// "waited" marker to look as if it never ran (review 9). First: the check below opens folders the run locked.
-		if (run.wrappedRun.mode === "in-place" && run.policy.scratch) held.push(...dropScratchLinks(run, state, deps.boxDir));
+		if (run.wrappedRun.mode === "in-place" && run.policy.scratch) held.push(...(await afterRun(run, deps)));
 		if (run.aborted) walls.push({ kind: "other", text: run.aborted.replace(/^pi-guard sandbox: /, "") });
 		else if (output.includes(waitedMarker(run.runId)) && exitCodeOf(event, output) === STOPPED_EXIT) walls.push({ kind: "other", text: "waited for earlier calls" });
 		else if (run.wrappedRun.mode === "overlay") {

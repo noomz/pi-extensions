@@ -779,9 +779,30 @@ describe("the seatbelt box's scratch volume", () => {
 		expect(next.input.command).toBe(PY);
 	});
 
+	test("a protected file the run took out of the repo is restored after it, with a wall (review 9)", async () => {
+		attach = async () => scratch;
+		await start();
+		fs.mkdirSync(path.join(root, "pkgdir"), { recursive: true });
+		fs.writeFileSync(path.join(root, "pkgdir/.npmrc"), "ignore-scripts=true\n");
+		const c = call(PY, "sv8");
+		expect(await toolCall(c, mkCtx())).toBeUndefined();
+		// What a boxed mv to the system temp dir does: the folder leaves the root.
+		const away = fs.mkdtempSync(path.join(os.tmpdir(), "pkg-away-"));
+		fs.renameSync(path.join(root, "pkgdir"), path.join(away, "pkgdir"));
+		const r = await toolResult(result(c));
+		expect(fs.readFileSync(path.join(root, "pkgdir/.npmrc"), "utf8")).toBe("ignore-scripts=true\n");
+		expect(JSON.stringify(r?.content)).toContain("pkgdir/.npmrc");
+		fs.rmSync(away, { recursive: true, force: true });
+		fs.rmSync(path.join(root, "pkgdir"), { recursive: true, force: true });
+	});
+
 	test("a write to the volume's tmp dir is a scratch write: no card", async () => {
 		attach = async () => scratch;
 		await start();
+		// A boxed call waits for the box to be ready, so the volume is attached before the write is judged.
+		const b = call(PY, "sv4a");
+		expect(await toolCall(b, mkCtx())).toBeUndefined();
+		await toolResult(result(b));
 		const ctx = mkCtx();
 		const c = { toolName: "write", toolCallId: "sv4", input: { path: path.join(scratch.tmp, "notes.txt"), content: "x" } };
 		expect(await handlers.get("tool_call")?.(c, ctx)).toBeUndefined();

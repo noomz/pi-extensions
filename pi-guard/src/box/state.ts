@@ -32,6 +32,8 @@ export interface BoxedRun {
 	/** Protected files checkpoints do not hold, stamped at the baseline and copied under keepDir (see aftercheck.ts). */
 	kept: Kept;
 	keepDir: string;
+	/** Root to the protected files its baseline checkpoint holds: restored after the run if gone (missing.ts). */
+	present: Map<string, string[]>;
 	/** The kernel denial watch for this run (macOS), started before the wrapper can act; stopped by wrappedRun.cleanup. */
 	watch?: DenialWatch;
 	/** When the run's window starts, for matching denial records (ms since the epoch). */

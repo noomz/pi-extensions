@@ -23,6 +23,7 @@ import { pickBackend } from "../src/box/select.ts";
 import { BoxState, sweepBox, type WallRecord } from "../src/box/state.ts";
 import { answerKinds, verifiedTargets, wallKinds, type WallTarget } from "../src/box/walls.ts";
 import { finishPendingWalks } from "../src/box/links.ts";
+import { restoreMissing } from "../src/box/missing.ts";
 import { ensureScratch, type Scratch } from "../src/box/scratch.ts";
 import type { BoxBackend } from "../src/box/types.ts";
 import { CheckpointStore } from "../src/checkpoint/store.ts";
@@ -233,11 +234,12 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	const boxDeps: BoxDeps = { backend: undefined, store: checkpoints, lockBase: checkpointBase, boxDir, state: box };
 
 	/** Spec 2026-12-10 §7: walks a session that died left behind (links.ts). A root one cannot finish stays out of the box. */
-	function finishWalks(ctx: ExtensionContext): void {
-		const r = finishPendingWalks(boxDir);
+	async function finishWalks(ctx: ExtensionContext): Promise<void> {
+		const r = await finishPendingWalks(boxDir, (root, id, rels) => restoreMissing(checkpoints, root, id, rels));
 		for (const root of r.stuckRoots) box.unchecked.add(root);
 		if (!ctx.hasUI) return;
 		if (r.removed.length) ctx.ui.notify(`pi-guard: removed links an earlier sandboxed run left outside the project: ${r.removed.join(", ")}`, "warning");
+		if (r.restored.length) ctx.ui.notify(`pi-guard: restored protected files an earlier sandboxed run took out of the project: ${r.restored.join(", ")}`, "warning");
 		if (r.stuckRoots.length) ctx.ui.notify(`pi-guard: an earlier sandboxed run left ${r.stuckRoots.join(", ")} in a state pi-guard cannot check; calls there get a card until it is fixed.`, "warning");
 	}
 
@@ -519,8 +521,10 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			if (!backend) box.note = "box off: no sandbox on this system";
 			else {
 				box.enabled = true;
-				if (backend.name === "seatbelt") finishWalks(ctx);
-				box.ready = backend.name === "seatbelt" ? attachScratch(ctx).then((ok) => ok && selfTest(ctx, backend, setup(ctx).env)) : selfTest(ctx, backend, e);
+				// The walks a dead session left and the volume do not depend on each other.
+				box.ready = backend.name === "seatbelt"
+					? Promise.all([finishWalks(ctx), attachScratch(ctx)]).then(([, ok]) => ok && selfTest(ctx, backend, setup(ctx).env))
+					: selfTest(ctx, backend, e);
 			}
 		}
 		refreshStatus(ctx);

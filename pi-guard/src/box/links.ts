@@ -28,7 +28,7 @@ function realish(p: string): string {
  * Undoes what a run as this user can do to lock p: the user immutable and append flags, ACLs, and the owner's rwx bits
  * (for a dir). System flags need root, which the box does not have. A link is unlocked itself, never what it points at.
  */
-function unlock(p: string): void {
+export function unlock(p: string): void {
 	const st = fs.lstatSync(p, { throwIfNoEntry: false });
 	if (!st) return;
 	const link = st.isSymbolicLink();
@@ -124,7 +124,12 @@ export function removeLinks(links: string[]): { link: string; why: string }[] {
 export interface Walk {
 	roots: string[];
 	places: string[];
+	/** Protected files each root's baseline held, to restore if gone (missing.ts); absent until the run's checkpoint. */
+	restore?: { root: string; id: string; rels: string[] }[];
 }
+
+/** Restores the gone ones of rels in root from checkpoint id; returns the ones it could not. */
+export type Restore = (root: string, id: string, rels: string[]) => Promise<{ restored: string[]; failed: { rel: string; why: string }[] }>;
 
 const WALK = ".walk";
 
@@ -151,12 +156,13 @@ export function closeWalk(file: string, stuckRoots: string[]): void {
 }
 
 /** Session start: finishes every walk a dead session left. The roots of a walk that cannot finish stay refused, session after session. */
-export function finishPendingWalks(boxDir: string): { removed: string[]; stuckRoots: string[] } {
+export async function finishPendingWalks(boxDir: string, restore: Restore): Promise<{ removed: string[]; restored: string[]; stuckRoots: string[] }> {
 	let names: string[] = [];
 	try {
 		names = fs.readdirSync(boxDir).filter((n) => n.endsWith(WALK));
 	} catch {}
 	const removed: string[] = [];
+	const restored: string[] = [];
 	const stuckRoots: string[] = [];
 	for (const n of names) {
 		const file = path.join(boxDir, n);
@@ -168,8 +174,14 @@ export function finishPendingWalks(boxDir: string): { removed: string[]; stuckRo
 		}
 		const r = walk(w);
 		removed.push(...r.links.filter((l) => !r.failed.some((f) => f.link === l)));
-		stuckRoots.push(...r.stuckRoots);
-		closeWalk(file, r.stuckRoots);
+		const stuck = [...r.stuckRoots];
+		for (const x of w.restore ?? []) {
+			const res = await restore(x.root, x.id, x.rels).catch((e) => ({ restored: [], failed: [{ rel: "", why: String(e) }] }));
+			restored.push(...res.restored.map((rel) => path.join(x.root, rel)));
+			if (res.failed.length) stuck.push(x.root);
+		}
+		stuckRoots.push(...stuck);
+		closeWalk(file, [...new Set(stuck)]);
 	}
-	return { removed, stuckRoots: [...new Set(stuckRoots)] };
+	return { removed, restored, stuckRoots: [...new Set(stuckRoots)] };
 }

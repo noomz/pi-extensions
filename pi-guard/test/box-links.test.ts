@@ -81,22 +81,23 @@ describe("removeLinks", () => {
 
 describe("pending walks (review 9: pi killed before the check)", () => {
 	const boxDir = path.join(top, "boxdir");
-	test("a walk recorded before a run and never finished is done at the next session start", () => {
+	test("a walk recorded before a run and never finished is done at the next session start", async () => {
 		const r2 = path.join(top, "r2");
 		fs.mkdirSync(r2);
 		const file = pendingWalk(boxDir, "run1", { roots: [r2], places: [vol, tmp] });
 		fs.symlinkSync(path.join(vol, "w/tmp/f1"), path.join(r2, "sub"));
-		const res = finishPendingWalks(boxDir);
+		const res = await finishPendingWalks(boxDir, async () => ({ restored: [], failed: [] }));
 		expect(res.removed).toEqual([path.join(r2, "sub")]);
 		expect(res.stuckRoots).toEqual([]);
 		expect(fs.existsSync(file)).toBe(false);
 	});
-	test("a root the walk cannot finish stays recorded, so every session refuses it until it is fixed", () => {
+	test("a root the walk cannot finish stays recorded, so every session refuses it until it is fixed", async () => {
 		const gone = path.join(top, "gone-root");
 		const file = pendingWalk(boxDir, "run2", { roots: [gone], places: [vol] });
-		expect(finishPendingWalks(boxDir).stuckRoots).toEqual([gone]);
+		const none = async () => ({ restored: [], failed: [] });
+		expect((await finishPendingWalks(boxDir, none)).stuckRoots).toEqual([gone]);
 		expect(fs.existsSync(file)).toBe(true);
-		expect(finishPendingWalks(boxDir).stuckRoots).toEqual([gone]);
+		expect((await finishPendingWalks(boxDir, none)).stuckRoots).toEqual([gone]);
 		fs.rmSync(file);
 	});
 });
