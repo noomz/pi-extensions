@@ -63,6 +63,8 @@ type Snap = { ok: true; checkpoints: Checkpoint[]; baseline: Map<string, string>
  * files it holds and every protected path on disk (for settle() after the run). Fails closed.
  */
 async function checkpoint(deps: BoxDeps, roots: string[], label: string): Promise<Snap> {
+	// A read-only box (no roots) has nothing to undo.
+	if (!roots.length) return { ok: true, checkpoints: [], baseline: new Map(), present: new Map(), onDisk: new Map() };
 	try {
 		return await withStoreLock(deps.lockBase, ["store"], async (): Promise<Snap> => {
 			const snap = await deps.store.snapshot(roots, label);

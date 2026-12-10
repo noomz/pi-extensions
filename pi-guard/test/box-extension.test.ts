@@ -861,7 +861,7 @@ describe("a folder of repos", () => {
 	const at = () => mkCtx({ cwd: umb });
 	const r = path.join(umb, "r");
 
-	test("a run that writes no repo gets a read-only box: no checkpoint, and nothing follows it", async () => {
+	test("a run that writes no repo gets a read-only box with no checkpoint, and what follows is boxed", async () => {
 		await start(undefined, at());
 		const snap = spyOn(store, "snapshot");
 		try {
@@ -869,18 +869,19 @@ describe("a folder of repos", () => {
 			expect(await toolCall(c, at())).toBeUndefined();
 			expect(c.input.command).toStartWith("FAKEBOX ");
 			expect(policies.at(-1)?.roots).toEqual([]);
-			expect(snap.mock.calls.every(([roots]) => roots.length === 0)).toBe(true);
+			expect(snap).not.toHaveBeenCalled();
 			expect(logOf("z1")[0].box).toMatchObject({ roots: [] });
 			await toolResult(result(c), at());
+			// It could write the system temp dir and caches that later calls read (review 20).
 			const bt = call("bun test", "z2");
 			expect(await toolCall(bt, at())).toBeUndefined();
-			expect(bt.input.command).toBe("bun test");
+			expect(bt.input.command).toStartWith("FAKEBOX ");
 		} finally {
 			snap.mockRestore();
 		}
 	});
 
-	test("resume after a read-only box: nothing follows it", async () => {
+	test("resume after a read-only box keeps box what follows", async () => {
 		await start(undefined, at());
 		const c = call(PY, "z3");
 		await toolCall(c, at());
@@ -888,7 +889,7 @@ describe("a folder of repos", () => {
 		await start(undefined, at(), true);
 		const bt = call("bun test", "z4");
 		expect(await toolCall(bt, at())).toBeUndefined();
-		expect(bt.input.command).toBe("bun test");
+		expect(bt.input.command).toStartWith("FAKEBOX ");
 	});
 
 	test("a run into a repo below is boxed to it, and what follows is boxed", async () => {
