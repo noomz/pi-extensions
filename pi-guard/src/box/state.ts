@@ -7,6 +7,7 @@ import path from "node:path";
 import type { Checkpoint } from "../checkpoint/store.ts";
 import type { Env } from "../effects.ts";
 import type { Kept } from "./aftercheck.ts";
+import type { Scratch } from "./scratch.ts";
 import type { BoxPolicy, DenialWatch, Wall, Wrapped } from "./types.ts";
 
 export interface BoxedRun {
@@ -62,6 +63,8 @@ const sq = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
 export class BoxState {
 	/** The self-test result for this session. */
 	ready: Promise<boolean> = Promise.resolve(false);
+	/** macOS: the scratch volume this session attached or found (scratch.ts); set before ready resolves true. */
+	scratch?: Scratch;
 	/** The config said sandbox "on" at session start. Fixed for the session, so a reload cannot drop the follow rules. */
 	configured = false;
 	/** /guard box on|off; on at session start when the config says sandbox "on". */
@@ -81,6 +84,7 @@ export class BoxState {
 
 	reset(): void {
 		this.ready = Promise.resolve(false);
+		this.scratch = undefined;
 		this.configured = false;
 		this.enabled = false;
 		this.tainted = false;

@@ -8,7 +8,7 @@ import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Component, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { analyse, type ClassifyFn, type Decision, DEFAULT_THRESHOLDS, decide, decidePaused, GATED_TOOLS, prepare, type Thresholds } from "../src/decide.ts";
-import { type Env, inProject, pathDirsOf, physical, within, worktreesOf } from "../src/effects.ts";
+import { type Env, inProject, pathDirsOf, physical, scratchRoots, within, worktreesOf } from "../src/effects.ts";
 import { hasBinaryPatch, pushSummary, readGitDiff, readGitInfo, reviewTarget } from "../src/git-review.ts";
 import { observationOf, TraceMonitor } from "../src/monitor.ts";
 import { defaultWhat, type OfferPlan, planOffers, type Where } from "../src/offers.ts";
@@ -22,6 +22,7 @@ import { type BoxDeps, describeWalls, finishBox, planBox, reboxable, startBox } 
 import { pickBackend } from "../src/box/select.ts";
 import { BoxState, sweepBox, type WallRecord } from "../src/box/state.ts";
 import { answerKinds, verifiedTargets, wallKinds, type WallTarget } from "../src/box/walls.ts";
+import { ensureScratch, type Scratch } from "../src/box/scratch.ts";
 import type { BoxBackend } from "../src/box/types.ts";
 import { CheckpointStore } from "../src/checkpoint/store.ts";
 
@@ -197,6 +198,8 @@ export interface GuardOptions {
 	box?: BoxBackend;
 	/** The checkpoint store. Default: ~/.pi/agent/pi-guard/checkpoints under home. */
 	checkpoints?: CheckpointStore;
+	/** The Seatbelt box's scratch volume. Default: ensureScratch with the image under ~/.pi/agent/pi-guard, mounted at ~/.pi-guard-scratch. */
+	scratch?: () => Promise<Scratch>;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -228,13 +231,27 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	const checkpoints = opts.checkpoints ?? new CheckpointStore(checkpointBase, { home });
 	const boxDeps: BoxDeps = { backend: undefined, store: checkpoints, lockBase: checkpointBase, boxDir, state: box };
 
+	/** Spec 2026-12-10 §5: the Seatbelt box needs its scratch volume; without it boxing is off this session. */
+	async function attachScratch(ctx: ExtensionContext): Promise<boolean> {
+		try {
+			box.scratch = await (opts.scratch ?? (() => ensureScratch({ image: path.join(home, ".pi", "agent", "pi-guard", "scratch.sparseimage"), mount: path.join(home, ".pi-guard-scratch"), sizeGb: 20 })))();
+			return true;
+		} catch (err) {
+			box.enabled = false;
+			box.note = "box off: no scratch volume";
+			if (ctx.hasUI) ctx.ui.notify(`pi-guard: the sandbox's scratch volume could not be attached (${err instanceof Error ? err.message : String(err)}). Calls that would run in the sandbox get a card this session.`, "warning");
+			refreshStatus(ctx);
+			return false;
+		}
+	}
+
 	/** Spec §8: prove the walls hold before the first boxed run. Runs in a temp probe dir; on failure boxing stays off this session. */
 	async function selfTest(ctx: ExtensionContext, backend: BoxBackend, e: Env): Promise<boolean> {
 		let probe: string | undefined;
 		let res: { ok: boolean; detail: string };
 		try {
 			probe = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-probe-")));
-			const policy = buildPolicy(e, { caches: false, processEnv: process.env });
+			const policy = buildPolicy(e, { caches: false, processEnv: process.env, scratch: box.scratch });
 			res = await backend.selfTest({ ...policy, writable: [...policy.writable, probe] }, probe);
 		} catch (err) {
 			res = { ok: false, detail: String(err) };
@@ -316,6 +333,11 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		if (lastPath !== process.env.PATH) {
 			env.pathDirs = pathDirsOf(process.env.PATH, home);
 			lastPath = process.env.PATH;
+		}
+		// The volume's tmp and cache dirs are scratch to the taint logic, as /tmp is: a boxed run may leave files there.
+		if (box.scratch) {
+			env.scratch = undefined;
+			env.scratch = [...new Set([...scratchRoots(env), box.scratch.tmp, box.scratch.cache])];
 		}
 		env.gnupgHome = process.env.GNUPGHOME;
 		env.xdgConfigHome = process.env.XDG_CONFIG_HOME;
@@ -487,7 +509,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			if (!backend) box.note = "box off: no sandbox on this system";
 			else {
 				box.enabled = true;
-				box.ready = selfTest(ctx, backend, e);
+				box.ready = backend.name === "seatbelt" ? attachScratch(ctx).then((ok) => ok && selfTest(ctx, backend, setup(ctx).env)) : selfTest(ctx, backend, e);
 			}
 		}
 		refreshStatus(ctx);

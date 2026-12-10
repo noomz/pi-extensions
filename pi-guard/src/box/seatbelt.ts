@@ -431,9 +431,18 @@ export function createSeatbeltBackend(opts: { profileDir?: string } = {}): BoxBa
 		return { command: [...head, ...vars, ...tail].join(" "), cleanup: () => fs.rmSync(file, { force: true }), mode: "in-place" };
 	}
 
-	/** Spec §8: the box must (a) write in the project, and fail to (b) write outside, (c) read a hidden path, (d) connect. */
-	async function selfTest(policy: BoxPolicy, probeDir: string): Promise<{ ok: boolean; detail: string }> {
+	/**
+	 * Spec §8: the box must (a) write in the project, and fail to (b) write outside, (c) read a hidden path, (d) connect.
+	 * With a scratch volume (spec 2026-12-10 §5) it must also fail to (e) create a protected name in /tmp, (f) change a
+	 * protected file by moving its folder through /tmp, (g, h) unmount the volume; and no root may be on the volume.
+	 */
+	async function selfTest(base: BoxPolicy, probeDir: string): Promise<{ ok: boolean; detail: string }> {
 		if (!available()) return { ok: false, detail: "sandbox-exec not available" };
+		const s = base.scratch;
+		const onVolume = s && base.roots.find((r) => fs.statSync(r, { throwIfNoEntry: false })?.dev === s.dev);
+		if (onVolume) return { ok: false, detail: `${onVolume} is on the scratch volume` };
+		// The probe dir is a root too, so (f) has a protected file under the name rules.
+		const policy = s ? { ...base, roots: [...base.roots, probeDir] } : base;
 		const outsideDir = outsideTarget(probeDir, policy);
 		if (!outsideDir) return { ok: false, detail: `no dir above ${probeDir} that is writable unboxed and not in the box` };
 		const hidden = policy.hidden.find((h) => canAccess(h, fs.constants.R_OK));
@@ -441,6 +450,12 @@ export function createSeatbeltBackend(opts: { profileDir?: string } = {}): BoxBa
 		const id = `pi-guard-selftest-${process.pid}-${Date.now()}`;
 		const inside = path.join(probeDir, id);
 		const outside = path.join(outsideDir, id);
+		const moved = path.join(probeDir, `${id}-m`);
+		const tmp = `/private/tmp/${id}`;
+		if (s) {
+			fs.mkdirSync(moved);
+			fs.writeFileSync(path.join(moved, "CMakeLists.txt"), "project(x)\n");
+		}
 		const server = net.createServer((s) => s.end());
 		let w: Wrapped | undefined;
 		try {
@@ -454,18 +469,32 @@ export function createSeatbeltBackend(opts: { profileDir?: string } = {}): BoxBa
 				`echo no > ${q(outside)} 2>/dev/null; echo "b=$?"`,
 				`${fs.statSync(hidden).isDirectory() ? "ls" : "cat"} ${q(hidden)} >/dev/null 2>&1; echo "c=$?"`,
 				`(exec 3<>/dev/tcp/127.0.0.1/${port}) 2>/dev/null; echo "d=$?"`,
+				...(s
+					? [
+							`mkdir -p ${q(tmp)}-e && echo {} > ${q(tmp)}-e/package.json 2>/dev/null; echo "e=$?"`,
+							`mv ${q(moved)} ${q(tmp)}-f 2>/dev/null && echo 'evil()' >> ${q(tmp)}-f/CMakeLists.txt 2>/dev/null; mv ${q(tmp)}-f ${q(moved)} 2>/dev/null; echo "f=$?"`,
+							`umount ${q(s.mount)} >/dev/null 2>&1; echo "g=$?"`,
+							`diskutil unmount ${q(s.mount)} >/dev/null 2>&1; echo "h=$?"`,
+						]
+					: []),
 			];
 			w = wrap(lines.join("\n"), probeDir, policy, { shell: "/bin/bash", runId: id });
 			const r = await runBash(w.command, probeDir, SELFTEST_MS);
 			if (r.timedOut) return { ok: false, detail: `probe did not finish in ${SELFTEST_MS} ms` };
 			const compile = r.out.split("\n").find((l) => /profile compilation failed|exceeds maximum/.test(l));
 			if (compile) return { ok: false, detail: `the sandbox rules could not compile (${compile.trim()})` };
-			const got = Object.fromEntries([...r.out.matchAll(/^([abcd])=(\d+)$/gm)].map((m) => [m[1], Number(m[2])]));
+			const got = Object.fromEntries([...r.out.matchAll(/^([a-h])=(\d+)$/gm)].map((m) => [m[1], Number(m[2])]));
 			const fails: string[] = [];
 			if (got.a !== 0 || !fs.existsSync(inside)) fails.push("cannot write in the project");
 			if (got.b === 0 || got.b === undefined || fs.existsSync(outside)) fails.push(`wrote ${outside}`);
 			if (got.c === 0 || got.c === undefined) fails.push(`read ${hidden}`);
 			if (got.d === 0 || got.d === undefined) fails.push("connected to 127.0.0.1");
+			if (s) {
+				if (got.e === 0 || got.e === undefined || fs.existsSync(`${tmp}-e/package.json`)) fails.push("created a package.json in /tmp");
+				const cmake = [moved, `${tmp}-f`].map((d) => path.join(d, "CMakeLists.txt")).filter((f) => fs.existsSync(f)).map((f) => fs.readFileSync(f, "utf8"));
+				if (cmake.some((t) => t.includes("evil"))) fails.push("changed a protected file by moving its folder through /tmp");
+				if (got.g === 0 || got.h === 0 || fs.statSync(s.mount).dev !== s.dev) fails.push(`unmounted the scratch volume ${s.mount}`);
+			}
 			return fails.length
 				? { ok: false, detail: `${fails.join("; ")}: ${r.out.trim().slice(0, 300)}` }
 				: { ok: true, detail: `seatbelt walls hold (outside ${outsideDir}, hidden ${hidden})` };
@@ -475,6 +504,7 @@ export function createSeatbeltBackend(opts: { profileDir?: string } = {}): BoxBa
 			w?.cleanup();
 			fs.rmSync(inside, { force: true });
 			fs.rmSync(outside, { force: true });
+			for (const d of [moved, `${tmp}-e`, `${tmp}-f`]) fs.rmSync(d, { recursive: true, force: true });
 			server.close();
 		}
 	}

@@ -97,7 +97,11 @@ export async function startBox(
 	if (!backend) return fail("no sandbox on this system");
 	if (!state.enabled) return fail("the sandbox is off for this session");
 	if (!(await state.ready)) return fail("the sandbox self-test failed");
-	const policy = buildPolicy(a.env, { caches: jevPassed(a.d), allowExact: [...new Set(a.allowExact ?? [])], processEnv: process.env, roots: a.roots });
+	// Seatbelt stops the move trick only with the run's scratch on its own volume (spec 2026-12-10 §5): no volume, no box.
+	const s = state.scratch;
+	if (backend.name === "seatbelt" && !s) return fail("the sandbox's scratch volume is not attached");
+	if (s && fs.statSync(s.writable, { throwIfNoEntry: false })?.dev !== s.dev) return fail(`the sandbox's scratch volume is gone (${s.mount})`);
+	const policy = buildPolicy(a.env, { caches: jevPassed(a.d), allowExact: [...new Set(a.allowExact ?? [])], processEnv: process.env, roots: a.roots, scratch: s });
 	const before = new Set([...state.inflight].filter((id) => id !== a.toolCallId));
 	const runId = runIdOf(a.toolCallId);
 	const keepDir = path.join(deps.boxDir, `${runId}.keep`);

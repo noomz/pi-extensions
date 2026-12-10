@@ -132,7 +132,8 @@ export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: stri
 		roots,
 		project,
 		writable: uniq([...roots, ...scratch, ...caches]),
-		shared: opts.scratch ? scratch : [],
+		// env.scratch may list the volume's dirs (for the taint logic); they get no name rules.
+		shared: opts.scratch ? scratch.filter((d) => d !== opts.scratch?.mount && !d.startsWith(`${opts.scratch?.mount}/`)) : [],
 		...(opts.scratch ? { scratch: opts.scratch } : {}),
 		readOnly,
 		readOnlyDirs: uniq([...exec, ...relativePath, ...roots.flatMap((r) => {

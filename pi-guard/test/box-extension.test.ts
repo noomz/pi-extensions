@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { Scratch } from "../src/box/scratch.ts";
 import type { BoxBackend, BoxPolicy, Wall } from "../src/box/types.ts";
 import { CheckpointStore } from "../src/checkpoint/store.ts";
 import { KEY_SETTLE_MS } from "../src/ui.ts";
@@ -719,5 +720,63 @@ describe("boxing", () => {
 		const ctx = mkCtx();
 		await commands.get("guard")?.handler("box", ctx);
 		expect(ctx.notes.map((n) => n.m).join("\n")).toContain(`checkpoint ${tip.slice(0, 12)}`);
+	});
+});
+
+// Last in the file: a second guard takes over the handlers, with a backend named seatbelt so the scratch volume applies.
+describe("the seatbelt box's scratch volume", () => {
+	const vol = path.join(home, "vol");
+	const scratch: Scratch = { mount: vol, dev: fs.statSync(home).dev, writable: path.join(vol, "w"), tmp: path.join(vol, "w/tmp"), cache: path.join(vol, "w/cache"), bin: path.join(vol, "bin") };
+	let attach: () => Promise<Scratch> = async () => scratch;
+	beforeAll(async () => {
+		for (const d of [scratch.tmp, scratch.cache, scratch.bin]) fs.mkdirSync(d, { recursive: true });
+		const mod = await import("../extensions/guard.ts");
+		mod.createGuard(pi as never, { home, now: () => clock, defer, box: { ...fake, name: "seatbelt" }, checkpoints: store, scratch: () => attach() });
+	});
+
+	test("a run gets the volume in its policy; the volume's dirs are scratch but not shared", async () => {
+		attach = async () => scratch;
+		await start();
+		const c = call(PY, "sv1");
+		expect(await toolCall(c, mkCtx())).toBeUndefined();
+		const p = policies.at(-1) as BoxPolicy;
+		expect(p.scratch).toEqual(scratch);
+		expect(p.writable).toEqual(expect.arrayContaining([scratch.tmp, scratch.cache]));
+		expect(p.shared.some((d) => d.startsWith(vol))).toBe(false);
+		await toolResult(result(c));
+	});
+
+	test("a write to the volume's tmp dir is a scratch write: no card", async () => {
+		attach = async () => scratch;
+		await start();
+		const ctx = mkCtx();
+		const c = { toolName: "write", toolCallId: "sv4", input: { path: path.join(scratch.tmp, "notes.txt"), content: "x" } };
+		expect(await handlers.get("tool_call")?.(c, ctx)).toBeUndefined();
+		expect(ctx.rendered.length).toBe(0);
+	});
+
+	test("no volume: boxing is off with a warning, and the call gets a card", async () => {
+		attach = async () => {
+			throw new Error("hdiutil attach failed: no space");
+		};
+		const ctx = await start();
+		const c = call(PY, "sv2");
+		const r = await toolCall(c, ctx);
+		expect(r?.block).toBe(true);
+		expect(ctx.notes.some((n) => n.m.includes("scratch volume could not be attached") && n.m.includes("no space"))).toBe(true);
+		expect(ctx.status.get("pi-guard") ?? [...ctx.status.values()].join(" ")).toContain("no scratch volume");
+	});
+
+	test("a volume gone since the session started: the call gets a card, not an unboxed run", async () => {
+		attach = async () => scratch;
+		await start();
+		fs.renameSync(scratch.writable, `${scratch.writable}.away`);
+		try {
+			const c = call(PY, "sv3");
+			expect((await toolCall(c, mkCtx()))?.block).toBe(true);
+			expect(c.input.command).toBe(PY);
+		} finally {
+			fs.renameSync(`${scratch.writable}.away`, scratch.writable);
+		}
 	});
 });

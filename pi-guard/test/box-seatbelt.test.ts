@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -7,7 +7,7 @@ import { buildPolicy } from "../src/box/policy.ts";
 import { createSeatbeltBackend, protectedRegex, q, seatbeltProfile, seatbeltRegex } from "../src/box/seatbelt.ts";
 import { protectedRel } from "../src/code-bearing.ts";
 import { networkDenied } from "../src/box/walls.ts";
-import { MKTEMP, type Scratch } from "../src/box/scratch.ts";
+import { ensureScratch, MKTEMP, type Scratch } from "../src/box/scratch.ts";
 import type { BoxPolicy } from "../src/box/types.ts";
 import type { Env } from "../src/effects.ts";
 import { SECRET_BASENAME } from "../src/effects.ts";
@@ -696,6 +696,11 @@ describe("seatbelt with a scratch volume", () => {
 		const r = await run(g, "go env GOCACHE", p, { PATH: `${path.dirname(Bun.which("go") as string)}:/usr/bin:/bin` });
 		expect(r.out.trim()).toBe(path.join(scratch.cache, "go-build"));
 	});
+	test("the self-test fails when a root is on the volume", async () => {
+		const here = { ...scratch, dev: fs.statSync(vol).dev };
+		const r = await g.backend.selfTest({ ...p, scratch: here, roots: [vol] }, vol);
+		expect(r).toEqual({ ok: false, detail: `${vol} is on the scratch volume` });
+	});
 	test("mounts and DiskArbitration are denied", () => {
 		const sb = seatbeltProfile(p);
 		for (const s of ["(deny file-mount)", "(deny file-unmount)", "com.apple.DiskArbitration.diskarbitrationd"]) expect(sb).toContain(s);
@@ -710,5 +715,39 @@ describe("seatbelt with a scratch volume", () => {
 		const file = path.join(top, "many.sb");
 		fs.writeFileSync(file, sb);
 		expect(Bun.spawnSync(["/usr/bin/sandbox-exec", "-f", file, "/usr/bin/true"]).exitCode).toBe(0);
+	});
+});
+
+describe.if(process.platform === "darwin")("seatbelt self-test on a real scratch volume", () => {
+	const mount = path.join(os.homedir(), `.pg-test-${process.pid}`);
+	const image = path.join(top, "scratch.sparseimage");
+	let real: Scratch;
+	const g = fixture();
+	beforeAll(async () => {
+		real = await ensureScratch({ image, mount, sizeGb: 1 });
+	});
+	afterAll(() => {
+		Bun.spawnSync(["hdiutil", "detach", "-force", "-quiet", mount]);
+		fs.rmSync(mount, { recursive: true, force: true });
+	});
+	const probe = () => fs.realpathSync(fs.mkdtempSync(path.join(top, "probe-")));
+	const policy = (o: Partial<BoxPolicy> = {}) => {
+		const q = buildPolicy({ ...g.env, scratch: ["/private/tmp"] }, { caches: false, processEnv: {}, scratch: real });
+		return { ...q, ...o };
+	};
+
+	test("passes: no protected name in /tmp, no move trick, no unmount", async () => {
+		const d = probe();
+		const q = policy();
+		expect(await g.backend.selfTest({ ...q, writable: [...q.writable, d] }, d)).toMatchObject({ ok: true });
+		expect(fs.statSync(mount).dev).toBe(real.dev);
+	});
+	test("fails when /tmp has no name rules", async () => {
+		const d = probe();
+		const q = policy({ shared: [] });
+		const r = await g.backend.selfTest({ ...q, writable: [...q.writable, d] }, d);
+		expect(r.ok).toBe(false);
+		expect(r.detail).toContain("created a package.json in /tmp");
+		expect(r.detail).toContain("moving its folder through /tmp");
 	});
 });
