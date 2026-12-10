@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { buildPolicy } from "../src/box/policy.ts";
-import { createSeatbeltBackend, protectedRegex, q, seatbeltProfile, seatbeltRegex } from "../src/box/seatbelt.ts";
+import { createSeatbeltBackend, MACH_ALLOWED, protectedRegex, q, seatbeltProfile, seatbeltRegex } from "../src/box/seatbelt.ts";
 import { protectedRel } from "../src/code-bearing.ts";
 import { networkDenied } from "../src/box/walls.ts";
 import { ensureScratch, MKTEMP, type Scratch } from "../src/box/scratch.ts";
@@ -749,21 +749,16 @@ describe("seatbelt with a scratch volume", () => {
 		expect(r.out).not.toContain("rc 0");
 		expect(fs.existsSync(path.join(g.root, "cloned/Makefile"))).toBe(false);
 	});
-	test("no Mach services but Apple's: an unboxed app's port would run commands for the run (review 10, F2)", () => {
-		expect(seatbeltProfile(p)).toContain('(deny mach-lookup (require-not (global-name-regex #"^com\\.apple\\.")))');
-	});
-	test("no launchd agents through smd, no synthetic input through WindowServer (review 11)", () => {
+	test("Mach: only the allowlist; the services that acted for a run are not on it (reviews 9-11)", () => {
 		const sb = seatbeltProfile(p);
-		expect(sb).toContain('(global-name "com.apple.xpc.smd")');
-		expect(sb).toContain('(global-name-regex #"^com\\.apple\\.windowserver")');
+		expect(sb).toContain("(deny mach-lookup)");
+		for (const [name] of MACH_ALLOWED) expect(sb).toContain(`(global-name "${name}")`);
+		const allowed = MACH_ALLOWED.map(([n]) => n).join(" ");
+		for (const bad of ["launchservicesd", "coreservicesd", "lsd.", "xpc.smd", "windowserver", "DiskArbitration", "diskimages", "securityd", "metadata.mds", "distributed_notifications"]) expect([bad, allowed.includes(bad)]).toEqual([bad, false]);
 	});
-	test("LaunchServices and Apple Events are out of reach (review 9: an app opened through them runs unboxed)", () => {
+	test("mounts are denied", () => {
 		const sb = seatbeltProfile(p);
-		expect(sb).toContain('(global-name-regex #"^com\\.apple\\.(lsd|coreservices|CoreServices)\\.")');
-	});
-	test("mounts and DiskArbitration are denied", () => {
-		const sb = seatbeltProfile(p);
-		for (const s of ["(deny file-mount)", "(deny file-unmount)", "com.apple.DiskArbitration.diskarbitrationd"]) expect(sb).toContain(s);
+		for (const s of ["(deny file-mount)", "(deny file-unmount)"]) expect(sb).toContain(s);
 	});
 	test("the scratch rules add a fixed amount, and 160 roots still compile", () => {
 		// Measured on pi-ask-user: 21,519 bytes without the volume, 26,648 with it (one more secret dir set, /tmp's folder rules).

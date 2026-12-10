@@ -8,6 +8,26 @@ import { scratchEnv } from "./scratch.ts";
 import type { BoxBackend, BoxPolicy, Denial, DenialWatch, Wall, WrapOptions, Wrapped } from "./types.ts";
 
 const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
+/**
+ * The Mach services a boxed run may reach, and the tool that needed each: what kitty, herdr, AeroSpace, collie,
+ * pi-ask-user and everyday tools looked up under the box (logged 2026-12-10), minus those that act for the caller
+ * (LaunchServices, coreservicesd, Spotlight's mds, distributed notifications). Everything else is denied.
+ */
+export const MACH_ALLOWED: readonly (readonly [name: string, usedBy: string])[] = [
+	["com.apple.cfprefsd.agent", "swift-package, codesign, rustup"],
+	["com.apple.cfprefsd.daemon", "swift-package, codesign, rustup"],
+	["com.apple.SystemConfiguration.configd", "rustup, cargo, curl"],
+	["com.apple.system.notification_center", "git, make, bun, python3"],
+	["com.apple.system.opendirectoryd.libinfo", "swift-package, xcode-select"],
+	["com.apple.system.opendirectoryd.membership", "make, clang, xcrun"],
+	["com.apple.logd", "bun, make, clang, ld"],
+	["com.apple.diagnosticd", "make, clang, ld"],
+	["com.apple.analyticsd", "ld, codesign"],
+	["com.apple.FSEvents", "clang-stat-cache"],
+	["com.apple.security.syspolicy", "codesign"],
+	["com.apple.security.syspolicy.exec", "swift-package"],
+];
+
 /** Helpers that act outside the box through launchd or Apple events (spec §8). */
 const EXEC_DENIED = ["/usr/bin/open", "/usr/bin/osascript", "/bin/launchctl", "/usr/bin/security"];
 /**
@@ -213,22 +233,17 @@ export function seatbeltProfile(policy: BoxPolicy): string {
 		"; No signals outside the run's own sandbox: a run could kill pi before the check after it (review 9).",
 		"(deny signal)",
 		"(allow signal (target same-sandbox))",
-		"; No LaunchServices or Apple Events (com.apple.coreservices.appleevents): an app opened through them runs outside the box (review 9).",
-		// LSOpenCFURLRef's own lookup does not show in the sandbox log; denying the whole family stops it (probed: -10661).
-		'(deny mach-lookup (global-name-regex #"^com\\.apple\\.(lsd|coreservices|CoreServices)\\."))',
 		"; No folder clones: clonefile(2) of a folder makes its files where only the folder is checked, so it could plant",
 		"; protected names in a root or copy a hidden dir somewhere readable (review 10). A file clone stays: cargo copies",
 		"; with one and gives up on EPERM, and its source and target get the usual rules (probed).",
 		"(deny file-clone (vnode-type DIRECTORY))",
-		"; No Mach services but Apple's: an unboxed app's port (Hammerspoon's hs.ipc) would run commands for the run (review 10).",
-		'(deny mach-lookup (require-not (global-name-regex #"^com\\.apple\\.")))',
-		"; No launchd agents through smd (SMAppService.register ran an agent unboxed), and no WindowServer: the box inherits the",
-		"; terminal's Accessibility access, and CGEventPost could type into it (review 11, probed).",
-		'(deny mach-lookup (global-name "com.apple.xpc.smd") (global-name-regex #"^com\\.apple\\.windowserver"))',
+		"; Mach services: only MACH_ALLOWED. Each service a run can reach may act for it outside the box: LaunchServices,",
+		"; smd, WindowServer, DiskArbitration and other apps' ports all did (reviews 9-11, probed).",
+		"(deny mach-lookup)",
+		...rule("allow mach-lookup", MACH_ALLOWED.map(([name]) => `(global-name ${str(name)})`)),
 		"; No mounts: a run could unmount the scratch volume, or mount an image over a folder in a root (probed).",
 		"(deny file-mount)",
 		"(deny file-unmount)",
-		'(deny mach-lookup (global-name "com.apple.DiskArbitration.diskarbitrationd") (global-name-regex #"^com\\.apple\\.diskimages"))',
 		"",
 	].join("\n");
 }
