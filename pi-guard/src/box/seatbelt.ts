@@ -485,7 +485,9 @@ export function createSeatbeltBackend(opts: { profileDir?: string; shells?: stri
 	 * change a protected file by moving its folder through it, (g, h) unmount the volume; and no root may be on the volume.
 	 */
 	/** The first shell that runs a heredoc in the box under policy from any cwd; none: /bin/bash (heredocs only in a writable cwd). */
-	async function pickShell(policy: BoxPolicy, probeDir: string, id: string): Promise<BoxShell> {
+	async function pickShell(base: BoxPolicy, probeDir: string, id: string): Promise<BoxShell> {
+		// The candidate may be a user-writable binary: it gets the probe dir and the scratch places, not the project (review 22).
+		const policy: BoxPolicy = { ...base, roots: [probeDir], writable: [...base.writable.filter((w) => !base.roots.some((r) => atOrUnder(w, r))), probeDir] };
 		for (const [i, sh] of (opts.shells ?? SHELLS).entries()) {
 			if (!canAccess(sh, fs.constants.X_OK)) continue;
 			// From an unwritable cwd: bash 3.2 falls back to the cwd when /var/tmp and /tmp are not writable.
@@ -544,7 +546,8 @@ export function createSeatbeltBackend(opts: { profileDir?: string; shells?: stri
 					: []),
 			];
 			const shell = await pickShell(policy, probeDir, id);
-			w = wrap(lines.join("\n"), probeDir, policy, { shell: shell.path, runId: id });
+			// The walls are the kernel's, whatever the shell: the wall probe runs the SIP-protected /bin/bash.
+			w = wrap(lines.join("\n"), probeDir, policy, { shell: "/bin/bash", runId: id });
 			const r = await runBash(w.command, probeDir, SELFTEST_MS);
 			if (r.timedOut) return { ok: false, detail: `probe did not finish in ${SELFTEST_MS} ms` };
 			const compile = r.out.split("\n").find((l) => /profile compilation failed|exceeds maximum/.test(l));

@@ -830,6 +830,21 @@ describe.if(process.platform === "darwin")("seatbelt self-test on a real scratch
 	test("macOS bash 3.2 cannot run a heredoc in the box: the self-test says so", async () => {
 		expect(await shellOf(["/bin/bash"])).toMatchObject({ ok: true, shell: { path: "/bin/bash", heredoc: false } });
 	});
+	test("the shell probe can write only its probe dir, not the project (review 22)", async () => {
+		const evil = path.join(top, "evil-shell");
+		fs.writeFileSync(evil, `#!/bin/sh\necho x > ${q(path.join(g.root, "pwned"))} 2>/dev/null\necho pi-guard-heredoc-ok\n`, { mode: 0o755 });
+		// Without the system temp dir writable: this fixture lives under it.
+		const d = probe();
+		const pol = buildPolicy({ ...g.env, scratch: ["/private/tmp"] }, { caches: false, processEnv: {}, scratch: real });
+		await createSeatbeltBackend({ profileDir: g.profileDir, shells: [evil, "/bin/bash"] }).selfTest({ ...pol, writable: [...pol.writable, d] }, d);
+		expect(fs.existsSync(path.join(g.root, "pwned"))).toBe(false);
+		// Control: with the project writable, the same shell does write it.
+		const ctl = createSeatbeltBackend({ profileDir: g.profileDir }).wrap(`${q(evil)} -c x`, g.root, pol, { shell: "/bin/bash", runId: `ctl${process.pid}` });
+		Bun.spawnSync(["/bin/bash", "-c", ctl.command], { cwd: g.root });
+		ctl.cleanup();
+		expect(fs.existsSync(path.join(g.root, "pwned"))).toBe(true);
+		fs.rmSync(path.join(g.root, "pwned"));
+	});
 	test("a missing shell is skipped", async () => {
 		expect((await shellOf([path.join(top, "no-such-bash"), "/bin/bash"])).shell?.path).toBe("/bin/bash");
 	});
