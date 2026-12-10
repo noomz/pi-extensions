@@ -257,6 +257,8 @@ export async function settle(w: Walk, opts: { restore: Restore; aside: string })
 	// Names as APFS matches them, case-folded and NFC: a case-only rename is the same file under the same name.
 	const key = (rel: string) => rel.normalize("NFC").toLowerCase();
 	const gone: { root: string; rel: string }[] = [];
+	// One stage numbering for the whole call: two roots of one run must never share a stage path.
+	let stageN = 0;
 	for (const b of w.before ?? []) {
 		const before = new Map(b.rels.map(([rel, ino]) => [key(rel), ino]));
 		const now = r.protectedPaths.get(b.root) ?? [];
@@ -272,8 +274,10 @@ export async function settle(w: Walk, opts: { restore: Restore; aside: string })
 		for (const [rel, ino] of changed) {
 			if (moved.some((m) => rel.startsWith(`${m}/`))) continue;
 			const p = path.join(b.root, rel);
+			// A link removeLinks already took out above.
+			if (!fs.lstatSync(p, { throwIfNoEntry: false })) continue;
 			const home = missing.get(ino);
-			const dest = home === undefined ? asideOf(rel) : path.join(opts.aside, "stage", String(staged.length), path.basename(rel));
+			const dest = home === undefined ? asideOf(rel) : path.join(opts.aside, "stage", String(stageN++), path.basename(rel));
 			try {
 				moveAside(p, dest);
 				moved.push(rel);
@@ -295,6 +299,7 @@ export async function settle(w: Walk, opts: { restore: Restore; aside: string })
 					continue;
 				} catch {}
 			}
+			stuck.push(home);
 			walls.push(`moved ${home} to ${s.from}, and it could not go back (kept at ${s.at})`);
 		}
 		for (const rel of missing.values()) gone.push({ root: b.root, rel });
@@ -310,7 +315,8 @@ export async function settle(w: Walk, opts: { restore: Restore; aside: string })
 	// Gone after the restore too: a protected file no checkpoint held (git-ignored) that left the root. No copy was kept.
 	for (const g of gone) {
 		const p = path.join(g.root, g.rel);
-		if (fs.lstatSync(p, { throwIfNoEntry: false })) continue;
+		// A link on the way would show another file at p: the root's own file is still gone.
+		if (fs.lstatSync(p, { throwIfNoEntry: false }) && !linkOnPath(g.root, g.rel)) continue;
 		stuck.push(p);
 		walls.push(`took ${p} out of the project, and no copy was kept to restore it`);
 	}

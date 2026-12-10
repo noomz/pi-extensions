@@ -253,3 +253,60 @@ describe("settle: files gone without a copy, links out of the root (review 15)",
 		Bun.spawnSync(["/usr/bin/chflags", "-R", "nouchg", path.join(top, "aside12")]);
 	});
 });
+
+describe("settle move-back edge cases (review 16)", () => {
+	const none = async () => ({ restored: [], failed: [] });
+	const mk = (name: string) => {
+		const r = path.join(top, name);
+		for (const d of ["ign", "other"]) {
+			fs.mkdirSync(path.join(r, d), { recursive: true });
+			fs.writeFileSync(path.join(r, d, ".envrc"), `export ${d.toUpperCase()}=1`);
+		}
+		return r;
+	};
+	test("a link put where a lost file's folder was does not hide the loss", async () => {
+		const r = mk("r13");
+		const before = walkRoots([r], []).protectedPaths.get(r) ?? [];
+		fs.renameSync(path.join(r, "ign"), path.join(top, "r13-away"));
+		fs.symlinkSync("other", path.join(r, "ign"));
+		const res = await settle({ roots: [r], places: [vol], before: [{ root: r, rels: before }] }, { restore: none, aside: path.join(top, "aside13") });
+		expect(res.stuckRoots).toEqual([r]);
+	});
+	test("a file that cannot go back refuses the root", async () => {
+		const r = mk("r14");
+		const before = walkRoots([r], []).protectedPaths.get(r) ?? [];
+		fs.renameSync(path.join(r, "ign"), path.join(r, "ign2"));
+		fs.symlinkSync("other", path.join(r, "ign"));
+		const res = await settle({ roots: [r], places: [vol], before: [{ root: r, rels: before }] }, { restore: none, aside: path.join(top, "aside14") });
+		expect(res.stuckRoots).toEqual([r]);
+		expect(res.walls.some((w) => w.includes("could not go back"))).toBe(true);
+	});
+	test("two roots of one run never overwrite each other's staged files", async () => {
+		const a = mk("r15a");
+		const b = path.join(top, "r15b");
+		for (const d of ["b1", "b2"]) {
+			fs.mkdirSync(path.join(b, d), { recursive: true });
+			fs.writeFileSync(path.join(b, d, ".envrc"), `export ${d}=1`);
+		}
+		const befA = walkRoots([a], []).protectedPaths.get(a) ?? [];
+		const befB = walkRoots([b], []).protectedPaths.get(b) ?? [];
+		fs.renameSync(path.join(a, "ign"), path.join(a, "ign2"));
+		fs.symlinkSync("other", path.join(a, "ign"));
+		fs.renameSync(path.join(b, "b1"), path.join(b, "x"));
+		fs.renameSync(path.join(b, "b2"), path.join(b, "b1"));
+		fs.renameSync(path.join(b, "x"), path.join(b, "b2"));
+		const aside = path.join(top, "aside15");
+		const res = await settle({ roots: [a, b], places: [vol], before: [{ root: a, rels: befA }, { root: b, rels: befB }] }, { restore: none, aside });
+		const kept = res.walls.find((w) => w.includes("could not go back"))?.match(/kept at (.+)\)$/)?.[1];
+		expect(kept && fs.readFileSync(kept, "utf8")).toBe("export IGN=1");
+		expect(fs.readFileSync(path.join(b, "b1/.envrc"), "utf8")).toBe("export b1=1");
+	});
+	test("a link into the volume is removed and does not refuse the root", async () => {
+		const r = mk("r16");
+		const before = walkRoots([r], []).protectedPaths.get(r) ?? [];
+		fs.symlinkSync(path.join(vol, "w/tmp/f1"), path.join(r, "sl"));
+		const res = await settle({ roots: [r], places: [vol], before: [{ root: r, rels: before }] }, { restore: none, aside: path.join(top, "aside16") });
+		expect(fs.lstatSync(path.join(r, "sl"), { throwIfNoEntry: false })).toBeUndefined();
+		expect(res.stuckRoots).toEqual([]);
+	});
+});
