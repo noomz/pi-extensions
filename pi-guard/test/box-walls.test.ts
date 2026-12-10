@@ -7,7 +7,7 @@ import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createSeatbeltBackend, runBash, sandboxDenials } from "../src/box/seatbelt.ts";
 import type { BoxBackend, BoxPolicy, Denial, Wall } from "../src/box/types.ts";
 import { denialEvidence, networkDenied, pathKind, verifyWall, wallFocus } from "../src/box/walls.ts";
@@ -18,6 +18,8 @@ const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-wal
 const root = path.join(home, "proj");
 fs.mkdirSync(path.join(root, "src"), { recursive: true });
 fs.writeFileSync(path.join(root, "a.txt"), "a\n");
+// A repo: a run in a folder that is in no repo writes nothing (runRoots).
+execFileSync("git", ["init", "-q", "."], { cwd: root });
 const boxDir = path.join(home, ".pi", "agent", "pi-guard", "box");
 const configFile = path.join(home, ".pi", "agent", "pi-guard.json");
 const rulesFile = path.join(home, ".pi", "agent", "pi-guard", "rules.json");

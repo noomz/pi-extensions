@@ -25,7 +25,16 @@ for (const r of ["a", "b"]) {
 fs.mkdirSync(path.join(u, "plain"), { recursive: true });
 const envOf = (root: string): Env => ({ root, home, cdpath: false });
 const cmds = (command: string, env: Env) => parseCommand(command, env.root, env).commands;
-const roots = (command: string, root = u) => runRoots(envOf(root), cmds(command, envOf(root)));
+const ran = (command: string, root = u) => runRoots(envOf(root), cmds(command, envOf(root)));
+const roots = (command: string, root = u) => {
+	const r = ran(command, root);
+	if (!r.ok) throw new Error(`refused: ${r.why}`);
+	return r.roots;
+};
+const refusal = (command: string, root = u) => {
+	const r = ran(command, root);
+	return r.ok ? undefined : r.why;
+};
 
 describe("runRoots", () => {
 	test("a command in a sub-repo is boxed to that repo", () => {
@@ -34,17 +43,37 @@ describe("runRoots", () => {
 	test("a copy across two repos from inside one roots both", () => {
 		expect(roots("cd a && cp x ../b/y")).toEqual([path.join(u, "a"), path.join(u, "b")]);
 	});
-	test("a cwd in no repo falls back to the folder pi started in", () => {
-		const r = roots("cp a/x b/y");
-		expect(r).toContain(u);
-		expect(r).toContain(path.join(u, "b"));
-		expect(roots("cd plain && make")).toEqual([u]);
+	test("a cwd in no repo adds no root: a run from the umbrella is boxed to the repos it writes", () => {
+		// writeTargets counts a cp source as written too.
+		expect(roots("cp a/x b/y")).toEqual([path.join(u, "a"), path.join(u, "b")]);
+		expect(roots("touch a/x b/y")).toEqual([path.join(u, "a"), path.join(u, "b")]);
 	});
-	test("an unknown cwd falls back to the folder pi started in", () => {
-		expect(roots('for d in */; do (cd "$d" && make); done')).toEqual([u]);
+	test("a run in no repo that writes no repo path has no roots", () => {
+		expect(roots("cd plain && make")).toEqual([]);
+		expect(roots("ls")).toEqual([]);
+	});
+	test("a write to a path in no repo is refused", () => {
+		expect(refusal("touch x")).toContain(path.join(u, "x"));
+		expect(refusal("cd plain && touch y")).toContain(path.join(u, "plain/y"));
+		expect(refusal("touch a/x y")).toContain("in no git repo");
+	});
+	test("an unknown cwd is refused when the folder pi started in is not a repo", () => {
+		expect(refusal('for d in */; do (cd "$d" && make); done')).toContain("cannot tell");
+	});
+	test("an unknown cwd falls back to the repo pi started in", () => {
+		const a = path.join(u, "a");
+		expect(roots('for d in */; do (cd "$d" && make); done', a)).toEqual([a]);
+	});
+	test("an unparsed call is refused at the umbrella and kept at a repo", () => {
+		expect(runRoots(envOf(u), undefined).ok).toBe(false);
+		expect(runRoots(envOf(path.join(u, "a")), undefined)).toEqual({ ok: true, roots: [path.join(u, "a")] });
 	});
 	test("pi started in a repo keeps that repo", () => {
 		expect(roots("make", path.join(u, "a"))).toEqual([path.join(u, "a")]);
+	});
+	test("pi started in a repo keeps it for a run outside it", () => {
+		const a = path.join(u, "a");
+		expect(roots("cd /private/tmp && touch box-roots-y", a)).toEqual([a]);
 	});
 	test("a write target outside the folder adds no root", () => {
 		expect(roots("cd a && echo x > /private/tmp/box-roots-x")).toEqual([path.join(u, "a")]);

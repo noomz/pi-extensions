@@ -640,7 +640,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	/** Starts a boxed run, boxed to the repos the command touches, with their grants (plus extra exact paths) writable. "boxed", or why it could not start. */
 	async function boxRun(toolCallId: string, input: Record<string, unknown>, d: Decision, log: GateLog, ctx: ExtensionContext, st: RuleStore, e: Env, o: { follows: boolean; tag: string; extra?: string[] }): Promise<"boxed" | string> {
 		const command = String(input.command);
-		const roots = runRoots(e, prepare({ tool: "bash", input }, { env: e, cwd: ctx.cwd }).parsed?.commands);
+		const rr = runRoots(e, prepare({ tool: "bash", input }, { env: e, cwd: ctx.cwd }).parsed?.commands);
+		if (!rr.ok) return rr.why;
+		const { roots } = rr;
 		const r = await startBox(boxDeps, { d, command, cwd: ctx.cwd, env: e, toolCallId, follows: o.follows, allowExact: [...roots.flatMap((root) => st.boxGrants(root)), ...(o.extra ?? [])], roots });
 		if (!r.ok) return r.why;
 		input.command = r.run.wrapped;
