@@ -759,24 +759,24 @@ describe("the seatbelt box's scratch volume", () => {
 		expect(JSON.stringify(r?.content)).toContain("linked-d");
 	});
 
-	test("a folder the link check cannot read: later runs in that repo get a card (fail closed)", async () => {
+	test("a repo the link check cannot read: later runs in it get a card (fail closed)", async () => {
 		attach = async () => scratch;
 		await start();
 		const c = call(PY, "sv6");
 		expect(await toolCall(c, mkCtx())).toBeUndefined();
-		const locked = path.join(root, "locked-dir");
-		fs.mkdirSync(locked);
-		fs.chmodSync(locked, 0o000);
+		// The run's root is gone when the check walks it: nothing can open that.
+		const away = `${root}.away`;
+		fs.renameSync(root, away);
+		let r: Awaited<ReturnType<typeof toolResult>>;
 		try {
-			const r = await toolResult(result(c));
-			expect(JSON.stringify(r?.content)).toContain("locked-dir");
-			const next = call(PY, "sv7");
-			expect((await toolCall(next, mkCtx()))?.block).toBe(true);
-			expect(next.input.command).toBe(PY);
+			r = await toolResult(result(c));
 		} finally {
-			fs.chmodSync(locked, 0o755);
-			fs.rmSync(locked, { recursive: true, force: true });
+			fs.renameSync(away, root);
 		}
+		expect(JSON.stringify(r?.content)).toContain("could not check");
+		const next = call(PY, "sv7");
+		expect((await toolCall(next, mkCtx()))?.block).toBe(true);
+		expect(next.input.command).toBe(PY);
 	});
 
 	test("a write to the volume's tmp dir is a scratch write: no card", async () => {

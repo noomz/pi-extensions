@@ -12,7 +12,7 @@ import { withStoreLock } from "../checkpoint/lock.ts";
 import { type Checkpoint, type CheckpointStore, hashRoot } from "../checkpoint/store.ts";
 import { boxable, cardedAfterBox, followsBox, jevPassed } from "./boxable.ts";
 import { checkProtected, type Kept, keepUnstored } from "./aftercheck.ts";
-import { scratchLinks } from "./links.ts";
+import { removeLinks, scratchLinks } from "./links.ts";
 import { applyOverlay } from "./overlay.ts";
 import { buildPolicy, forgetSecretScan, resetSecretScans } from "./policy.ts";
 import { type BoxedRun, type BoxState, goFile, STOPPED_EXIT, WAIT_S, waitedMarker, waitPrelude, writeGo } from "./state.ts";
@@ -84,24 +84,22 @@ async function checkpoint(deps: BoxDeps, roots: string[], label: string, keepDir
 }
 
 /**
- * Review 7 F1: links the run left in its roots that lead into the scratch volume are removed. A root the walk could not
- * fully read, or a link it could not remove, keeps that root out of the box for the rest of the session (fail closed).
+ * Spec 2026-12-10 §7: links the run left in its roots that lead to a place the box writes outside them (/tmp, the temp
+ * dir, the scratch volume) are removed. A root the walk could not fully read, or a link it could not remove, keeps that
+ * root out of the box for the rest of the session (fail closed).
  */
 function dropScratchLinks(policy: BoxPolicy, state: BoxState): Wall[] {
 	if (!policy.scratch) return [];
-	const { links, unreadable } = scratchLinks(policy.roots, policy.scratch.mount);
-	const walls: Wall[] = [];
-	const stuck = [...unreadable];
-	for (const l of links) {
-		try {
-			fs.unlinkSync(l);
-			walls.push({ kind: "other", text: `linked ${l} into the sandbox's scratch volume (removed)` });
-		} catch (e) {
-			stuck.push(l);
-			walls.push({ kind: "other", text: `linked ${l} into the sandbox's scratch volume, and it could not be removed: ${message(e)}` });
-		}
-	}
-	for (const d of unreadable) walls.push({ kind: "other", text: `could not check ${d} for links into the sandbox's scratch volume` });
+	const inRoot = (w: string) => policy.roots.some((r) => w === r || w.startsWith(`${r}/`));
+	const places = [...policy.writable.filter((w) => !inRoot(w)), policy.scratch.mount];
+	const { links, unreadable } = scratchLinks(policy.roots, places);
+	const failed = removeLinks(links);
+	const walls: Wall[] = links.map((l) => {
+		const f = failed.find((x) => x.link === l);
+		return { kind: "other", text: f ? `linked ${l} outside the project, and it could not be removed: ${f.why}` : `linked ${l} outside the project (removed)` };
+	});
+	const stuck = [...unreadable, ...failed.map((f) => f.link)];
+	for (const d of unreadable) walls.push({ kind: "other", text: `could not check ${d} for links outside the project` });
 	for (const r of policy.roots) if (stuck.some((p) => p === r || p.startsWith(`${r}/`))) state.unchecked.add(r);
 	return walls;
 }

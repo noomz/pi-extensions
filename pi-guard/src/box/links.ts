@@ -1,20 +1,22 @@
 /**
- * Spec 2026-12-10, review 7 F1: a boxed run may make symlinks (builds do), and one inside a root that leads into the
- * scratch volume would let unboxed tools read files with protected names that no name rule ever saw. After each run
- * these links are found and removed. A folder the walk cannot read is reported so the caller fails closed.
+ * Spec 2026-12-10 §7, reviews 7 and 8: a boxed run may make symlinks (builds do), and one inside a root that leads to a
+ * place the box can write outside the roots (/tmp, the temp dir, the scratch volume) would let unboxed tools read files
+ * with protected names that no rule saw. After each run these links are found and removed. Folders the run locked are
+ * opened first: a run is refused before it starts when a root holds a folder it cannot read, so the run locked them.
  */
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
 /** Hops followed in a chain of links, as the kernel's own limit (MAXSYMLINKS). */
 const MAX_HOPS = 32;
 
-/** p with its deepest existing ancestor resolved: the real place a path names even when its end does not exist. */
+/** The kernel's resolution of p's deepest existing ancestor, joined with the rest: ".." after a link resolves past the link. */
 function realish(p: string): string {
 	const rest: string[] = [];
 	for (let a = p; ; a = path.dirname(a)) {
 		try {
-			return path.join(fs.realpathSync(a), ...rest.reverse());
+			return path.join(fs.realpathSync.native(a), ...rest.reverse());
 		} catch {
 			if (a === path.dirname(a)) return p;
 			rest.push(path.basename(a));
@@ -22,11 +24,43 @@ function realish(p: string): string {
 	}
 }
 
-/** Symlinks under roots that lead into mount (directly, relatively, through other links, or dangling), and dirs the walk could not read. */
-export function scratchLinks(roots: string[], mount: string): { links: string[]; unreadable: string[] } {
-	const places = [...new Set([mount, realish(mount)])];
-	const into = (p: string) => places.some((m) => p === m || p.startsWith(`${m}/`));
+/**
+ * Undoes what a run as this user can do to lock p: the user immutable and append flags, ACLs, and the owner's rwx bits
+ * (for a dir). System flags need root, which the box does not have. A link is unlocked itself, never what it points at.
+ */
+function unlock(p: string): void {
+	const st = fs.lstatSync(p, { throwIfNoEntry: false });
+	if (!st) return;
+	const link = st.isSymbolicLink();
+	spawnSync("/usr/bin/chflags", [...(link ? ["-h"] : []), "nouchg,nouappnd", p]);
+	spawnSync("/bin/chmod", [...(link ? ["-h"] : []), "-N", p]);
+	if (st.isDirectory()) fs.chmodSync(p, (st.mode & 0o7777) | 0o700);
+}
+
+/** A dir (not a link) the walk could not list: unlock it and say whether it can be listed now. */
+function reopen(dir: string): boolean {
+	try {
+		if (!fs.lstatSync(dir).isDirectory()) return false;
+		unlock(dir);
+		fs.readdirSync(dir);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Symlinks under roots that lead into one of places (the writable dirs outside the roots), directly, relatively, through
+ * other links or "..", or dangling; and dirs the walk could not read even after opening them.
+ */
+export function scratchLinks(roots: string[], places: string[]): { links: string[]; unreadable: string[] } {
+	const spots = [...new Set(places.flatMap((p) => [p, realish(p)]))];
+	const into = (p: string) => spots.some((m) => p === m || p.startsWith(`${m}/`));
 	const leadsInto = (link: string) => {
+		try {
+			if (into(fs.realpathSync.native(link))) return true;
+		} catch {}
+		// Dangling or looping: follow the chain hop by hop, never folding ".." by text.
 		let cur = link;
 		for (let i = 0; i < MAX_HOPS; i++) {
 			let target: string;
@@ -35,7 +69,7 @@ export function scratchLinks(roots: string[], mount: string): { links: string[];
 			} catch {
 				return false;
 			}
-			cur = path.resolve(path.dirname(cur), target);
+			cur = path.isAbsolute(target) ? target : `${path.dirname(cur)}/${target}`;
 			if (into(cur) || into(realish(cur))) return true;
 		}
 		// A chain this long is no build's: treat it as leading anywhere.
@@ -51,8 +85,11 @@ export function scratchLinks(roots: string[], mount: string): { links: string[];
 			try {
 				entries = fs.readdirSync(dir, { withFileTypes: true });
 			} catch {
-				unreadable.push(dir);
-				continue;
+				if (!reopen(dir)) {
+					unreadable.push(dir);
+					continue;
+				}
+				entries = fs.readdirSync(dir, { withFileTypes: true });
 			}
 			for (const e of entries) {
 				const p = path.join(dir, e.name);
@@ -63,4 +100,23 @@ export function scratchLinks(roots: string[], mount: string): { links: string[];
 		}
 	}
 	return { links, unreadable };
+}
+
+/** Removes each link, unlocking it and its folder first when the run locked them. Returns the links it could not remove, with why. */
+export function removeLinks(links: string[]): { link: string; why: string }[] {
+	const failed: { link: string; why: string }[] = [];
+	for (const l of links) {
+		try {
+			fs.unlinkSync(l);
+		} catch {
+			try {
+				unlock(path.dirname(l));
+				unlock(l);
+				fs.unlinkSync(l);
+			} catch (e) {
+				failed.push({ link: l, why: e instanceof Error ? e.message : String(e) });
+			}
+		}
+	}
+	return failed;
 }
