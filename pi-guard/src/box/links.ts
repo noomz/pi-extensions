@@ -59,8 +59,15 @@ export function scratchLinks(roots: string[], places: string[]): { links: string
 	return { links, unreadable };
 }
 
-/** One walk of the roots: scratchLinks' links and unreadable dirs, and each root's protected paths (protectedRel), root-relative. A protected dir is listed, not entered. */
-export function walkRoots(roots: string[], places: string[]): { links: string[]; unreadable: string[]; protectedPaths: Map<string, string[]> } {
+/** A protected path on disk: root-relative, and the inode it is. */
+export type Stamp = [rel: string, ino: number];
+
+/**
+ * One walk of the roots: scratchLinks' links and unreadable dirs, and each root's protected paths (protectedRel) with
+ * their inodes. A protected dir is listed, not entered: the box cannot write inside one, so its files change only when
+ * the dir itself is replaced, which changes its inode.
+ */
+export function walkRoots(roots: string[], places: string[]): { links: string[]; unreadable: string[]; protectedPaths: Map<string, Stamp[]> } {
 	const spots = [...new Set(places.flatMap((p) => [p, realish(p)]))];
 	const into = (p: string) => spots.some((m) => p === m || p.startsWith(`${m}/`));
 	const leadsInto = (link: string) => {
@@ -84,9 +91,9 @@ export function walkRoots(roots: string[], places: string[]): { links: string[];
 	};
 	const links: string[] = [];
 	const unreadable: string[] = [];
-	const protectedPaths = new Map<string, string[]>();
+	const protectedPaths = new Map<string, Stamp[]>();
 	for (const root of roots) {
-		const prot: string[] = [];
+		const prot: Stamp[] = [];
 		protectedPaths.set(root, prot);
 		const stack = [root];
 		while (stack.length) {
@@ -104,7 +111,7 @@ export function walkRoots(roots: string[], places: string[]): { links: string[];
 			for (const e of entries) {
 				const p = path.join(dir, e.name);
 				const isProt = protectedRel(path.relative(root, p));
-				if (isProt) prot.push(path.relative(root, p));
+				if (isProt) prot.push([path.relative(root, p), fs.lstatSync(p, { throwIfNoEntry: false })?.ino ?? -1]);
 				if (e.isSymbolicLink()) {
 					if (leadsInto(p)) links.push(p);
 				} else if (e.isDirectory() && !isProt) stack.push(p);
@@ -138,8 +145,8 @@ export interface Walk {
 	places: string[];
 	/** Protected files each root's baseline held, to restore if gone (missing.ts); absent until the run's checkpoint. */
 	restore?: { root: string; id: string; rels: string[] }[];
-	/** Protected paths on disk in each root before the run; one that is there after and was not is moved aside. */
-	before?: { root: string; rels: string[] }[];
+	/** Protected paths on disk in each root before the run; one that is there after and was not, or is another file now, is moved aside. */
+	before?: { root: string; rels: Stamp[] }[];
 }
 
 /** Restores the gone ones of rels in root from checkpoint id; returns what it restored and what it could not. */
@@ -185,19 +192,22 @@ export async function settle(w: Walk, opts: { restore: Restore; aside: string })
 	}
 	for (const d of r.unreadable) walls.push(`could not check ${d} for links and protected files`);
 	for (const b of w.before ?? []) {
-		const before = new Set(b.rels);
+		// Names as APFS matches them, case-folded and NFC: a case-only rename is the same file under the same name.
+		const key = (rel: string) => rel.normalize("NFC").toLowerCase();
+		const before = new Map(b.rels.map(([rel, ino]) => [key(rel), ino]));
 		const moved: string[] = [];
-		for (const rel of (r.protectedPaths.get(b.root) ?? []).filter((x) => !before.has(x)).sort()) {
+		const changed = (r.protectedPaths.get(b.root) ?? []).filter(([rel, ino]) => before.get(key(rel)) !== ino).map(([rel]) => rel);
+		for (const rel of changed.sort()) {
 			if (moved.some((m) => rel.startsWith(`${m}/`))) continue;
 			const p = path.join(b.root, rel);
 			const dest = path.join(opts.aside, b.root.replace(/[/\\]/g, "_"), rel);
 			try {
 				moveAside(p, dest);
 				moved.push(rel);
-				walls.push(`added ${p}, which was not there before the run (moved to ${dest})`);
+				walls.push(`put ${p} in the project, which was not there before the run (moved to ${dest})`);
 			} catch (e) {
 				stuck.push(p);
-				walls.push(`added ${p}, and it could not be moved aside: ${e instanceof Error ? e.message : String(e)}`);
+				walls.push(`put ${p} in the project, and it could not be moved aside: ${e instanceof Error ? e.message : String(e)}`);
 			}
 		}
 	}

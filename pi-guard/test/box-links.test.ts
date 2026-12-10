@@ -110,7 +110,7 @@ describe("settle: protected paths a run added (review 12)", () => {
 		fs.writeFileSync(path.join(r3, "package.json"), "{}");
 		fs.writeFileSync(path.join(r3, ".envrc"), "export A=1");
 		const before = walkRoots([r3], []).protectedPaths.get(r3) ?? [];
-		expect(before.sort()).toEqual([".envrc", "package.json"]);
+		expect(before.map(([rel]) => rel).sort()).toEqual([".envrc", "package.json"]);
 		// What a folder moved in from the temp dir, or out of node_modules, leaves.
 		fs.mkdirSync(path.join(r3, "tools"));
 		fs.writeFileSync(path.join(r3, "tools/Makefile"), "evil:");
@@ -123,6 +123,33 @@ describe("settle: protected paths a run added (review 12)", () => {
 		expect(fs.existsSync(path.join(r3, "vendor/lib/.git"))).toBe(false);
 		expect(fs.readFileSync(path.join(r3, ".envrc"), "utf8")).toBe("export A=1");
 		expect(fs.readdirSync(path.join(aside, r3.replace(/[/\\]/g, "_"), "tools"))).toEqual(["Makefile"]);
-		expect(res.walls.filter((w) => w.startsWith("added")).length).toBe(2);
+		expect(res.walls.filter((w) => w.startsWith("put ")).length).toBe(2);
+	});
+});
+
+describe("settle: a folder swap and a case-only rename (review 13)", () => {
+	const none = async () => ({ restored: [], failed: [] });
+	test("a protected path that now holds another file (a folder swap) is moved aside", async () => {
+		const r4 = path.join(top, "r4");
+		fs.mkdirSync(path.join(r4, "a"), { recursive: true });
+		fs.mkdirSync(path.join(r4, "b"), { recursive: true });
+		fs.writeFileSync(path.join(r4, "a/Makefile"), "all: ok");
+		fs.writeFileSync(path.join(r4, "b/Makefile"), "all: evil");
+		const before = walkRoots([r4], []).protectedPaths.get(r4) ?? [];
+		fs.renameSync(path.join(r4, "a"), path.join(r4, "a_old"));
+		fs.renameSync(path.join(r4, "b"), path.join(r4, "a"));
+		const res = await settle({ roots: [r4], places: [vol], before: [{ root: r4, rels: before }] }, { restore: none, aside: path.join(top, "aside4") });
+		expect(fs.existsSync(path.join(r4, "a/Makefile"))).toBe(false);
+		expect(res.walls.some((w) => w.includes("a/Makefile"))).toBe(true);
+	});
+	test("a case-only rename moves nothing: the same files under the same folded names", async () => {
+		const r5 = path.join(top, "r5");
+		fs.mkdirSync(path.join(r5, "Sub/.claude"), { recursive: true });
+		fs.writeFileSync(path.join(r5, "Sub/.claude/settings.local.json"), "{}");
+		const before = walkRoots([r5], []).protectedPaths.get(r5) ?? [];
+		fs.renameSync(path.join(r5, "Sub"), path.join(r5, "sub"));
+		const res = await settle({ roots: [r5], places: [vol], before: [{ root: r5, rels: before }] }, { restore: none, aside: path.join(top, "aside5") });
+		expect(res.walls).toEqual([]);
+		expect(fs.readFileSync(path.join(r5, "sub/.claude/settings.local.json"), "utf8")).toBe("{}");
 	});
 });

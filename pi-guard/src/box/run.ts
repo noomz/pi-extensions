@@ -12,7 +12,7 @@ import { withStoreLock } from "../checkpoint/lock.ts";
 import { type Checkpoint, type CheckpointStore, hashRoot } from "../checkpoint/store.ts";
 import { boxable, cardedAfterBox, followsBox, jevPassed } from "./boxable.ts";
 import { checkProtected, type Kept, keepUnstored } from "./aftercheck.ts";
-import { closeWalk, pendingWalk, settle, type Walk, walkRoots } from "./links.ts";
+import { closeWalk, pendingWalk, settle, type Stamp, type Walk, walkRoots } from "./links.ts";
 import { protectedPresent, restoreMissing } from "./missing.ts";
 import { applyOverlay } from "./overlay.ts";
 import { buildPolicy, forgetSecretScan, resetSecretScans } from "./policy.ts";
@@ -57,7 +57,7 @@ type Fail = { ok: false; why: string };
 const fail = (why: string): Fail => ({ ok: false, why });
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-type Snap = { ok: true; checkpoints: Checkpoint[]; baseline: Map<string, string>; kept: Kept; present: Map<string, string[]>; onDisk: Map<string, string[]> } | Fail;
+type Snap = { ok: true; checkpoints: Checkpoint[]; baseline: Map<string, string>; kept: Kept; present: Map<string, string[]>; onDisk: Map<string, Stamp[]> } | Fail;
 
 /**
  * Spec §7: a checkpoint of every root, and each root's newest checkpoint as the run's baseline, plus a copy in keepDir
