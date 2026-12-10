@@ -33,6 +33,7 @@ const basePolicy = (o: Partial<BoxPolicy> = {}): BoxPolicy => ({
 	roots: [root],
 	project: [root],
 	writable: [root],
+	shared: [],
 	readOnly: [path.join(root, "package.json")],
 	allowExact: [],
 	hidden: [],

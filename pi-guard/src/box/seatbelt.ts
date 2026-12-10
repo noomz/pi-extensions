@@ -102,12 +102,12 @@ export function seatbeltRegex(patterns: RegExp[], dirs: string[]): { deny: strin
 const foldAlt = (...alts: string[]) => `(${alts.map(reFold).join("|")})`;
 
 /**
- * protectedRel as Seatbelt regexes. names match a protected basename (or .github/copilot-instructions.md) anywhere, so the
- * profile gates them with (subpath root): one set for all roots keeps the profile small (per-root sets stop compiling at
- * about 10 roots, probed). dirs match a settings dir or a nested .git below a root, so they carry the root. exempt matches
- * node_modules below a root, which the profile allows again after the denies.
+ * protectedRel as Seatbelt regexes, plus node_modules. names match a protected basename (or .github/copilot-instructions.md)
+ * anywhere, so the profile gates them with (subpath root): one set for all roots keeps the profile small (per-root sets stop
+ * compiling at about 10 roots, probed). dirs match a settings dir or a nested .git below a root, or any .git below a shared
+ * dir, so they carry the dir. node_modules gets the rules too: a folder moved into it and back would skip them (probed).
  */
-export function protectedRegex(roots: string[]): { names: string[]; dirs: string[]; exempt: string[] } {
+export function protectedRegex(roots: string[], shared: string[] = []): { names: string[]; dirs: string[] } {
 	const names = [
 		...[...codeBearingFilenames].map((n) => `/${reFold(n)}$`),
 		`/[^/]*\\.${foldAlt("gemspec", "cmake")}$`,
@@ -118,16 +118,17 @@ export function protectedRegex(roots: string[]): { names: string[]; dirs: string
 		`/${reFold(".prettierrc.")}${foldAlt("c", "m")}?${reFold("js")}$`,
 		`/${reFold(".github/copilot-instructions.md")}$`,
 	];
-	const dirs = roots.flatMap((r) => [
-		...[...settingsDirectories].filter((d) => d !== ".git").map((d) => `^${reLit(r)}(/.*)?/${reFold(d)}(/.*)?$`),
-		`^${reLit(r)}/.+/${reFold(".git")}(/.*)?$`,
-	]);
-	return { names, dirs, exempt: roots.map((r) => `^${reLit(r)}(/.*)?/node_modules/`) };
+	const settings = (r: string) => [...settingsDirectories].filter((d) => d !== ".git").map((d) => `^${reLit(r)}(/.*)?/${reFold(d)}(/.*)?$`);
+	const dirs = [
+		...roots.flatMap((r) => [...settings(r), `^${reLit(r)}/.+/${reFold(".git")}(/.*)?$`]),
+		...shared.flatMap((s) => [...settings(s), `^${reLit(s)}(/.*)?/${reFold(".git")}(/.*)?$`]),
+	];
+	return { names, dirs };
 }
 
 /** Where secret basename patterns apply: the roots, the project, home and every writable dir, without dirs another one covers. System files such as /etc/ssl/cert.pem stay readable. */
 function secretDirs(policy: BoxPolicy): string[] {
-	const dirs = [...new Set([...policy.roots, ...policy.project, policy.home, ...policy.writable].filter(Boolean))];
+	const dirs = [...new Set([...policy.roots, ...policy.project, policy.home, ...policy.writable, policy.scratch?.writable ?? ""].filter(Boolean))];
 	return dirs.filter((d) => !dirs.some((o) => o !== d && under(d, o)));
 }
 
@@ -147,6 +148,14 @@ function readOnlyAncestors(policy: BoxPolicy, literals: string[]): string[] {
 	return [...out];
 }
 
+/**
+ * The scratch volume's w dir may not be created, removed or changed: unmounted, it would not exist, and a w made on the
+ * roots' volume would be a place without name rules (probed: mkdir fails, mv finds no target).
+ */
+function scratchRules(policy: BoxPolicy): string[] {
+	return policy.scratch ? [`(deny file-write* (literal ${str(policy.scratch.writable)}))`] : [];
+}
+
 const rule = (action: string, filters: string[]) => (filters.length ? [`(${action}\n  ${filters.join("\n  ")})`] : []);
 
 /** The Seatbelt profile for policy (spec §8, §14). Later rules win over earlier ones for the same operation. */
@@ -161,9 +170,10 @@ export function seatbeltProfile(policy: BoxPolicy): string {
 	// A hidden file the secret regexes already cover needs no line of its own.
 	const hidden = policy.hidden.filter((h) => !secretDeny.some((re) => re.test(h)) || secretAllow.some((re) => re.test(h)));
 	// One regex per name: sandbox-exec fails with "Error reading string" on one long alternation (probed).
-	const prot = protectedRegex(policy.roots);
+	const named = [...policy.roots, ...policy.shared];
+	const prot = protectedRegex(policy.roots, policy.shared);
 	const literals = readOnlyLiterals(policy);
-	const inRoots = `(require-any ${sub(policy.roots).join(" ")})`;
+	const inRoots = `(require-any ${sub(named).join(" ")})`;
 	return [
 		"(version 1)",
 		"(allow default)",
@@ -172,10 +182,10 @@ export function seatbeltProfile(policy: BoxPolicy): string {
 		"(deny network-outbound (remote unix-socket))",
 		"(deny file-write*)",
 		...rule("allow file-write*", [...sub(policy.writable), ...DEVICES]),
-		"; Code-bearing names and settings dirs under a root, in any case; node_modules is exempt.",
-		...(policy.roots.length ? [`(deny file-write*\n  (require-all ${inRoots}\n    (require-any ${rx(prot.names).join(" ")})))`] : []),
+		"; Code-bearing names and settings dirs under a root or a shared dir (/tmp), in any case.",
+		...(named.length ? [`(deny file-write*\n  (require-all ${inRoots}\n    (require-any ${rx(prot.names).join(" ")})))`] : []),
 		...rule("deny file-write*", rx(prot.dirs)),
-		...rule("allow file-write*", rx(prot.exempt)),
+		...scratchRules(policy),
 		"; Read-only paths, existing or not, and the dirs above them inside a writable dir (no rename or replace).",
 		...rule("deny file-write*", [...sub(literals), ...lit(readOnlyAncestors(policy, literals))]),
 		"; Exact grants.",
@@ -188,6 +198,10 @@ export function seatbeltProfile(policy: BoxPolicy): string {
 		...rule("allow file-read*", rx(secrets.allow)),
 		...rule("deny file-read*", sub(hidden)),
 		...rule("deny process-exec", lit(EXEC_DENIED)),
+		"; No mounts: a run could unmount the scratch volume, or mount an image over a folder in a root (probed).",
+		"(deny file-mount)",
+		"(deny file-unmount)",
+		'(deny mach-lookup (global-name "com.apple.DiskArbitration.diskarbitrationd") (global-name-regex #"^com\\.apple\\.diskimages"))',
 		"",
 	].join("\n");
 }

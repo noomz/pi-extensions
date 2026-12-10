@@ -4,9 +4,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { buildPolicy } from "../src/box/policy.ts";
-import { createSeatbeltBackend, protectedRegex, seatbeltProfile, seatbeltRegex } from "../src/box/seatbelt.ts";
+import { createSeatbeltBackend, protectedRegex, q, seatbeltProfile, seatbeltRegex } from "../src/box/seatbelt.ts";
 import { protectedRel } from "../src/code-bearing.ts";
 import { networkDenied } from "../src/box/walls.ts";
+import type { Scratch } from "../src/box/scratch.ts";
 import type { BoxPolicy } from "../src/box/types.ts";
 import type { Env } from "../src/effects.ts";
 import { SECRET_BASENAME } from "../src/effects.ts";
@@ -21,7 +22,7 @@ const write = (file: string, text = "x") => {
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" });
 
 const empty: BoxPolicy = {
-	home: "/h", roots: [], project: [], writable: [], readOnly: [], allowExact: [], hidden: [], hiddenPatterns: [], ipcHidden: [], stripEnv: [], network: "none",
+	home: "/h", roots: [], project: [], writable: [], readOnly: [], shared: [], allowExact: [], hidden: [], hiddenPatterns: [], ipcHidden: [], stripEnv: [], network: "none",
 };
 
 /** A temp home holding a git project with one commit, never the real ~. */
@@ -117,13 +118,15 @@ describe("protectedRegex", () => {
 
 	test("protectedRegex matches exactly what protectedRel accepts", () => {
 		const roots = ["/r", "/s/t"];
-		const { names, dirs, exempt } = protectedRegex(roots);
+		const { names, dirs } = protectedRegex(roots);
 		const any = (rs: string[], p: string) => rs.some((s) => new RegExp(s).test(p));
-		// The profile gates names by (subpath root); dirs and exempt carry their root.
-		const sb = (p: string) => roots.some((r) => p.startsWith(`${r}/`)) && (any(names, p) || any(dirs, p)) && !any(exempt, p);
+		// The profile gates names by (subpath root); dirs carry their root.
+		const sb = (p: string) => roots.some((r) => p.startsWith(`${r}/`)) && (any(names, p) || any(dirs, p));
+		// node_modules gets the rules too: a folder moved into it and back would skip them.
+		const inNodeModules = ["node_modules/x/package.json", "a/node_modules/.vscode/x"];
 		// Non-ASCII spellings (long s) are folded by the file system before Seatbelt sees them, not by these regexes.
 		const ascii = [...yes, ...no].filter((rel) => /^[\x20-\x7e]*$/.test(rel));
-		for (const root of roots) for (const rel of ascii) expect([rel, sb(`${root}/${rel}`)]).toEqual([rel, protectedRel(rel)]);
+		for (const root of roots) for (const rel of ascii) expect([rel, sb(`${root}/${rel}`)]).toEqual([rel, protectedRel(rel) || inNodeModules.includes(rel)]);
 		expect(sb("/other/package.json")).toBe(false);
 		expect(sb("/rx/package.json")).toBe(false);
 	});
@@ -134,11 +137,18 @@ describe("protectedRegex", () => {
 		expect(many.names.length).toBe(one.names.length);
 	});
 
+	test("a shared dir gets settings dirs and any .git, at any depth", () => {
+		const { dirs } = protectedRegex([], ["/private/tmp"]);
+		const any = (p: string) => dirs.some((s) => new RegExp(s).test(p));
+		for (const p of ["/private/tmp/.git", "/private/tmp/x/.git/config", "/private/tmp/x/.vscode/settings.json", "/private/tmp/x/.Claude"]) expect([p, any(p)]).toEqual([p, true]);
+		for (const p of ["/private/tmp/x/a.ts", "/private/tmpx/.git"]) expect([p, any(p)]).toEqual([p, false]);
+	});
+
 	test("protectedRegex output compiles under sandbox-exec", () => {
-		const { names, dirs, exempt } = protectedRegex(["/r1", "/r2", "/r3"]);
+		const { names, dirs } = protectedRegex(["/r1", "/r2", "/r3"], ["/private/tmp"]);
 		const rx = (rs: string[]) => rs.map((s) => `(regex "${s.replace(/[\\"]/g, (c) => `\\${c}`)}")`).join(" ");
 		const file = path.join(top, "protected.sb");
-		fs.writeFileSync(file, `(version 1)(allow default)(deny file-write* (require-all (require-any (subpath "/r1")) (require-any ${rx(names)})))(deny file-write* ${rx(dirs)})(allow file-write* ${rx(exempt)})`);
+		fs.writeFileSync(file, `(version 1)(allow default)(deny file-write* (require-all (require-any (subpath "/r1")) (require-any ${rx(names)})))(deny file-write* ${rx(dirs)})`);
 		expect(Bun.spawnSync(["/usr/bin/sandbox-exec", "-f", file, "/usr/bin/true"]).exitCode).toBe(0);
 	});
 });
@@ -472,10 +482,17 @@ describe.if(process.platform === "darwin")("seatbelt real runs", () => {
 		expect(got.e).not.toBe(0);
 		expect(got.g).not.toBe(0);
 	});
-	test("node_modules and the root .git stay writable", async () => {
+	test("node_modules gets the name rules, other files in it and the root .git stay writable", async () => {
 		const g = fixture();
-		const r = await run(g, "mkdir -p node_modules/m/.vscode && echo {} > node_modules/m/package.json && touch node_modules/m/.vscode/x && git add node_modules && git -c user.name=t -c user.email=t@t commit -qm t", g.policy());
-		expect([r.code, r.all.replace(/^git: error: couldn't create cache file .*\n/gm, "")]).toEqual([0, ""]);
+		const r = await run(g, "mkdir -p node_modules/m && echo x > node_modules/m/index.js && git add node_modules && git -c user.name=t -c user.email=t@t commit -qm t; echo \"c=$?\"; echo {} > node_modules/m/package.json; echo \"p=$?\"; mkdir node_modules/m/.vscode; echo \"v=$?\"", g.policy());
+		const got = Object.fromEntries([...r.out.matchAll(/^(\w)=(\d+)$/gm)].map((m) => [m[1], Number(m[2])]));
+		expect(got).toEqual({ c: 0, p: 1, v: 1 });
+	});
+	test("a folder moved into node_modules and back cannot change or plant a protected file", async () => {
+		const g = fixture((root) => write(path.join(root, "d/CMakeLists.txt"), "project(x)"));
+		await run(g, 'mkdir -p node_modules && mv d node_modules/d && echo "evil()" >> node_modules/d/CMakeLists.txt; mv node_modules/d d; mkdir -p node_modules/p && echo "all:" > node_modules/p/Makefile; mv node_modules/p sub', g.policy());
+		expect(fs.readFileSync(path.join(g.root, "d/CMakeLists.txt"), "utf8")).toBe("project(x)");
+		expect(fs.existsSync(path.join(g.root, "sub/Makefile"))).toBe(false);
 	});
 	test("a nested .git is read-only", async () => {
 		const g = fixture((root) => write(path.join(root, "vendor/lib/.git/config"), "[core]\n"));
@@ -622,5 +639,61 @@ describe.if(process.platform === "darwin")("seatbelt real runs", () => {
 		const probe = path.join(f.root, ".probe2");
 		fs.mkdirSync(probe, { recursive: true });
 		expect((await f.backend.selfTest(open, probe)).ok).toBe(false);
+	});
+});
+
+describe("seatbelt with a scratch volume", () => {
+	// A stand-in for the volume under the test's temp dir; /tmp alone is the shared dir, so the stand-in is not name-ruled.
+	const vol = path.join(top, "vol");
+	const scratch: Scratch = { mount: vol, dev: 0, writable: path.join(vol, "w"), tmp: path.join(vol, "w/tmp"), cache: path.join(vol, "w/cache"), bin: path.join(vol, "bin") };
+	for (const d of [scratch.tmp, scratch.cache, scratch.bin]) fs.mkdirSync(d, { recursive: true });
+	const g = fixture((root) => write(path.join(root, "d/CMakeLists.txt"), "project(x)"));
+	const env: Env = { ...g.env, scratch: ["/private/tmp"] };
+	const p = buildPolicy(env, { caches: true, processEnv: {}, scratch });
+	const code = async (c: string) => (await run(g, c, p)).code;
+
+	test("/tmp is shared and the volume's tmp and cache are writable; home caches are not", () => {
+		expect(p.shared).toEqual(["/private/tmp"]);
+		expect(p.writable).toEqual(expect.arrayContaining([scratch.tmp, scratch.cache]));
+		expect(p.writable.some((w) => w.endsWith("/Library/Caches") || w.endsWith("/.cache"))).toBe(false);
+		expect(p.scratch).toBe(scratch);
+	});
+	test("protected names cannot be created in /tmp, settings dirs and .git neither", async () => {
+		for (const c of ["mkdir -p /private/tmp/pgs$$ && echo {} > /private/tmp/pgs$$/package.json", "mkdir -p /private/tmp/pgs$$/.git", "mkdir -p /private/tmp/pgs$$/.vscode"])
+			expect([c, await code(c)]).not.toEqual([c, 0]);
+		await run(g, "rm -rf /private/tmp/pgs$$", p);
+	});
+	test("plain files in /tmp and anything in the volume's tmp stay writable", async () => {
+		expect(await code("echo x > /private/tmp/pgs-plain$$ && rm /private/tmp/pgs-plain$$")).toBe(0);
+		expect(await code(`cd ${q(scratch.tmp)} && mkdir -p r && cd r && git init -q && echo {} > package.json && cd .. && rm -rf r`)).toBe(0);
+	});
+	test("the move trick through /tmp leaves the protected file unchanged", async () => {
+		await run(g, 'mv d /private/tmp/pgm$$ && echo "evil()" >> /private/tmp/pgm$$/CMakeLists.txt; mv /private/tmp/pgm$$ d; rm -rf /private/tmp/pgm$$', p);
+		expect(fs.readFileSync(path.join(g.root, "d/CMakeLists.txt"), "utf8")).toBe("project(x)");
+	});
+	test("the volume's w dir cannot be removed or made again", async () => {
+		expect(await code(`mv ${q(scratch.writable)} ${q(scratch.writable)}.x`)).not.toBe(0);
+		fs.renameSync(scratch.writable, `${scratch.writable}.away`);
+		try {
+			expect(await code(`mkdir ${q(scratch.writable)}`)).not.toBe(0);
+			expect(fs.existsSync(scratch.writable)).toBe(false);
+		} finally {
+			fs.renameSync(`${scratch.writable}.away`, scratch.writable);
+		}
+	});
+	test("mounts and DiskArbitration are denied", () => {
+		const sb = seatbeltProfile(p);
+		for (const s of ["(deny file-mount)", "(deny file-unmount)", "com.apple.DiskArbitration.diskarbitrationd"]) expect(sb).toContain(s);
+	});
+	test("the scratch rules add a fixed amount, and 160 roots still compile", () => {
+		// Measured on pi-ask-user: 21,519 bytes without the volume, 26,648 with it (one more secret dir set, /tmp's folder rules).
+		expect(seatbeltProfile(p).length - seatbeltProfile({ ...p, shared: [], scratch: undefined }).length).toBeLessThan(6_000);
+		const roots = Array.from({ length: 160 }, (_, i) => path.join(g.home, `repo-${i}`));
+		const sb = seatbeltProfile({ ...p, roots, writable: [...roots, ...p.writable] });
+		const without = seatbeltProfile({ ...p, roots, writable: [...roots, ...p.writable], shared: [], scratch: undefined });
+		expect(sb.length - without.length).toBeLessThan(3_000);
+		const file = path.join(top, "many.sb");
+		fs.writeFileSync(file, sb);
+		expect(Bun.spawnSync(["/usr/bin/sandbox-exec", "-f", file, "/usr/bin/true"]).exitCode).toBe(0);
 	});
 });

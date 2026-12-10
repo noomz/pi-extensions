@@ -1,4 +1,5 @@
 import type { Env } from "../effects.ts";
+import type { Scratch } from "./scratch.ts";
 
 /** Why a call is not boxed. */
 export type BoxRefusal = "not-bash" | "not-ask" | "stage" | "remote" | "net" | "outside-root" | "needs-outside" | "off";
@@ -20,8 +21,15 @@ export interface BoxPolicy {
 	roots: string[];
 	/** The folder pi started in and its live worktrees, physical: secret patterns apply there even when a run's roots are repos inside it. */
 	project: string[];
-	/** Roots, scratch (/tmp, $TMPDIR) and, when allowed, build caches. */
+	/** Roots, scratch (/tmp, $TMPDIR) and either the scratch volume's tmp and cache dirs or, when allowed, build caches. */
 	writable: string[];
+	/**
+	 * Writable dirs outside the roots that get the roots' name rules: /tmp and $TMPDIR when a scratch volume is set, since
+	 * a folder moved there from a root stays on the same volume. Empty without one.
+	 */
+	shared: string[];
+	/** macOS: the volume the run's TMPDIR and caches live on (scratch.ts). Undefined on Linux and remote hosts. */
+	scratch?: Scratch;
 	/** Paths that must not change; some may not exist yet, so backends must deny creating them: git control paths, a worktree's .git file, exec dirs. */
 	readOnly: string[];
 	/** The readOnly entries that are dirs (exec dirs, $PATH dirs, hooks dirs). A backend may create a missing one empty to protect it; never a file-type entry. */

@@ -3,6 +3,7 @@ import path from "node:path";
 import { gitControlPaths, gitPaths } from "../code-bearing.ts";
 import { credentialDirs, credentialFiles, type Env, liveRoots, physical, scratchRoots, SECRET_BASENAME, SECRET_DIRS } from "../effects.ts";
 import { expandHome } from "../parse.ts";
+import type { Scratch } from "./scratch.ts";
 import type { BoxPolicy } from "./types.ts";
 
 /** Relative to home. */
@@ -89,7 +90,7 @@ function rootGitEntry(root: string): string[] {
 }
 
 /** Spec §8, §12, §14: what a boxed command may touch, from the guard's view of the session. */
-export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: string[]; processEnv?: NodeJS.ProcessEnv; roots?: string[] }): BoxPolicy {
+export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: string[]; processEnv?: NodeJS.ProcessEnv; roots?: string[]; scratch?: Scratch }): BoxPolicy {
 	const penv = opts.processEnv ?? process.env;
 	const home = real(env.home);
 	// A run's own roots (runRoots), or the folder pi started in with its live worktrees.
@@ -97,7 +98,8 @@ export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: stri
 	const roots = uniq(opts.roots?.map(real) ?? project);
 	const underHome = (rels: string[]) => rels.map((r) => real(path.join(home, r)));
 	const scratch = scratchRoots(env);
-	const caches = opts.caches ? underHome(BUILD_CACHE_DIRS) : [];
+	// With a scratch volume, caches live on it (SCRATCH_ENV): a home cache would be a place on the roots' volume without name rules.
+	const caches = opts.scratch ? [opts.scratch.tmp, opts.scratch.cache] : opts.caches ? underHome(BUILD_CACHE_DIRS) : [];
 	const exec = uniq([...underHome(EXEC_DIRS), ...(env.pathDirs ?? []).filter((d) => path.isAbsolute(d)).map(real)]);
 
 	// A relative $PATH entry resolves against the cwd, which may be any root. A root itself cannot be read-only.
@@ -130,6 +132,8 @@ export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: stri
 		roots,
 		project,
 		writable: uniq([...roots, ...scratch, ...caches]),
+		shared: opts.scratch ? scratch : [],
+		...(opts.scratch ? { scratch: opts.scratch } : {}),
 		readOnly,
 		readOnlyDirs: uniq([...exec, ...relativePath, ...roots.flatMap((r) => {
 			const hooks = gitPaths(r)?.[2];
