@@ -12,7 +12,7 @@ import { withStoreLock } from "../checkpoint/lock.ts";
 import { type Checkpoint, type CheckpointStore, hashRoot } from "../checkpoint/store.ts";
 import { boxable, cardedAfterBox, followsBox, jevPassed } from "./boxable.ts";
 import { checkProtected, type Kept, keepUnstored } from "./aftercheck.ts";
-import { closeWalk, pendingWalk, settle, type Stamp, type Walk, walkRoots } from "./links.ts";
+import { closeWalk, pendingWalk, settleOrStuck, type Stamp, type Walk, walkRoots } from "./links.ts";
 import { protectedPresent, restoreMissing } from "./missing.ts";
 import { applyOverlay } from "./overlay.ts";
 import { buildPolicy, forgetSecretScan, resetSecretScans } from "./policy.ts";
@@ -80,7 +80,7 @@ async function checkpoint(deps: BoxDeps, roots: string[], label: string, keepDir
 				present.set(r, await protectedPresent(deps.store, r, id));
 			}
 			// Every protected path on disk now, ignored ones too: one that is there after the run and not now is moved aside.
-			const disk = walkRoots(roots, []);
+			const disk = walkRoots(roots, [], { unlock: false });
 			if (disk.unreadable.length) return fail(`folders pi-guard cannot read: ${disk.unreadable.join(", ")}`);
 			return { ok: true, checkpoints: snap.checkpoints, baseline, present, onDisk: disk.protectedPaths, kept: await keepUnstored(deps.store, roots, keepDir) };
 		});
@@ -116,7 +116,7 @@ function recordWalk(boxDir: string, run: BoxedRun): void {
  * later ones through the walk's record, which then stays.
  */
 async function afterRun(run: BoxedRun, deps: BoxDeps): Promise<Wall[]> {
-	const r = await settle(walkOf(run), { restore: (root, id, rels) => restoreMissing(deps.store, root, id, rels), aside: path.join(deps.boxDir, `${run.runId}.planted`) });
+	const r = await settleOrStuck(walkOf(run), { restore: (root, id, rels) => restoreMissing(deps.store, root, id, rels), aside: path.join(deps.boxDir, `${run.runId}.planted`) });
 	for (const root of r.stuckRoots) deps.state.unchecked.add(root);
 	closeWalk(walkFile(deps.boxDir, run.runId), r.stuckRoots);
 	return r.walls.map((text): Wall => ({ kind: "other", text }));

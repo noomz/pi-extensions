@@ -59,6 +59,20 @@ export function scratchLinks(roots: string[], places: string[]): { links: string
 	return { links, unreadable };
 }
 
+/**
+ * A link outside node_modules to a folder inside one: npm workspaces read it as a package, so it makes a dependency's
+ * package.json a protected file in the root (review 14). Stamped like a protected path, so a new one is moved aside.
+ */
+function packageLink(rel: string, p: string, e: fs.Dirent): boolean {
+	if (!e.isSymbolicLink() || rel.split("/").includes("node_modules")) return false;
+	try {
+		const target = fs.realpathSync.native(p);
+		return target.split("/").includes("node_modules") && fs.statSync(target).isDirectory();
+	} catch {
+		return false;
+	}
+}
+
 /** A protected path on disk: root-relative, and the inode it is. */
 export type Stamp = [rel: string, ino: number];
 
@@ -67,7 +81,9 @@ export type Stamp = [rel: string, ino: number];
  * their inodes. A protected dir is listed, not entered: the box cannot write inside one, so its files change only when
  * the dir itself is replaced, which changes its inode.
  */
-export function walkRoots(roots: string[], places: string[]): { links: string[]; unreadable: string[]; protectedPaths: Map<string, Stamp[]> } {
+export function walkRoots(roots: string[], places: string[], opts: { unlock?: boolean } = {}): { links: string[]; unreadable: string[]; protectedPaths: Map<string, Stamp[]> } {
+	// After a run every lock is the run's, so the walk undoes it. Before one, a locked folder is the user's: never opened.
+	const open = opts.unlock ?? true;
 	const spots = [...new Set(places.flatMap((p) => [p, realish(p)]))];
 	const into = (p: string) => spots.some((m) => p === m || p.startsWith(`${m}/`));
 	const leadsInto = (link: string) => {
@@ -102,16 +118,38 @@ export function walkRoots(roots: string[], places: string[]): { links: string[];
 			try {
 				entries = fs.readdirSync(dir, { withFileTypes: true });
 			} catch {
-				if (!reopen(dir)) {
+				if (!open || !reopen(dir)) {
 					unreadable.push(dir);
 					continue;
 				}
 				entries = fs.readdirSync(dir, { withFileTypes: true });
 			}
-			for (const e of entries) {
-				const p = path.join(dir, e.name);
-				const isProt = protectedRel(path.relative(root, p));
-				if (isProt) prot.push([path.relative(root, p), fs.lstatSync(p, { throwIfNoEntry: false })?.ino ?? -1]);
+			// A dir that lists but cannot be searched (mode 444, a deny-search ACL) fails on its entries, not on readdir.
+			const visit = () => {
+				const found: { p: string; e: fs.Dirent; ino: number }[] = [];
+				for (const e of entries) {
+					const p = path.join(dir, e.name);
+					found.push({ p, e, ino: fs.lstatSync(p).ino });
+				}
+				return found;
+			};
+			let found: ReturnType<typeof visit>;
+			try {
+				found = visit();
+			} catch {
+				try {
+					if (!open) throw new Error("locked");
+					unlock(dir);
+					found = visit();
+				} catch {
+					unreadable.push(dir);
+					continue;
+				}
+			}
+			for (const { p, e, ino } of found) {
+				const rel = path.relative(root, p);
+				const isProt = protectedRel(rel) || packageLink(rel, p, e);
+				if (isProt) prot.push([rel, ino]);
 				if (e.isSymbolicLink()) {
 					if (leadsInto(p)) links.push(p);
 				} else if (e.isDirectory() && !isProt) stack.push(p);
@@ -222,6 +260,15 @@ export async function settle(w: Walk, opts: { restore: Restore; aside: string })
 	return { walls, stuckRoots: w.roots.filter((root) => stuck.some((p) => p === root || p.startsWith(`${root}/`))) };
 }
 
+/** settle(), failing closed: if it throws, every root of the walk is stuck and the walk's record stays. */
+export async function settleOrStuck(w: Walk, opts: { restore: Restore; aside: string }): Promise<{ walls: string[]; stuckRoots: string[] }> {
+	try {
+		return await settle(w, opts);
+	} catch (e) {
+		return { walls: [`could not check the project after the run: ${e instanceof Error ? e.message : String(e)}`], stuckRoots: [...w.roots] };
+	}
+}
+
 /** Ends a recorded walk: the record goes once its walk left nothing behind; otherwise it stays, and its roots stay refused. */
 export function closeWalk(file: string, stuckRoots: string[]): void {
 	if (!stuckRoots.length) fs.rmSync(file, { force: true });
@@ -243,7 +290,7 @@ export async function finishPendingWalks(boxDir: string, restore: Restore): Prom
 		} catch {
 			continue;
 		}
-		const r = await settle(w, { restore, aside: path.join(boxDir, `${n.slice(0, -WALK.length)}.planted`) });
+		const r = await settleOrStuck(w, { restore, aside: path.join(boxDir, `${n.slice(0, -WALK.length)}.planted`) });
 		walls.push(...r.walls);
 		stuckRoots.push(...r.stuckRoots);
 		closeWalk(file, r.stuckRoots);

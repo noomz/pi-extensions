@@ -153,3 +153,51 @@ describe("settle: a folder swap and a case-only rename (review 13)", () => {
 		expect(fs.readFileSync(path.join(r5, "sub/.claude/settings.local.json"), "utf8")).toBe("{}");
 	});
 });
+
+describe("settle fails closed (review 14)", () => {
+	const none = async () => ({ restored: [], failed: [] });
+	test("a folder that lists but cannot be searched (444, deny-search ACL) is unlocked and walked, not a throw", async () => {
+		for (const lock of ["444", "acl"]) {
+			const r6 = path.join(top, `r6-${lock}`);
+			for (const d of ["d", "e", "f"]) {
+				fs.mkdirSync(path.join(r6, d), { recursive: true });
+				fs.writeFileSync(path.join(r6, d, "CMakeLists.txt"), `project(${d})`);
+			}
+			const before = walkRoots([r6], []).protectedPaths.get(r6) ?? [];
+			fs.renameSync(path.join(r6, "d"), path.join(r6, "x"));
+			fs.renameSync(path.join(r6, "e"), path.join(r6, "d"));
+			fs.renameSync(path.join(r6, "x"), path.join(r6, "e"));
+			if (lock === "444") fs.chmodSync(path.join(r6, "f"), 0o444);
+			else Bun.spawnSync(["/bin/chmod", "+a", "everyone deny search", path.join(r6, "f")]);
+			const res = await settle({ roots: [r6], places: [vol], before: [{ root: r6, rels: before }] }, { restore: none, aside: path.join(top, `aside6-${lock}`) });
+			expect([lock, fs.existsSync(path.join(r6, "d/CMakeLists.txt")), fs.existsSync(path.join(r6, "e/CMakeLists.txt"))]).toEqual([lock, false, false]);
+			expect(res.stuckRoots).toEqual([]);
+		}
+	});
+	test("a new link to a package folder in node_modules is moved aside (review 14, L1)", async () => {
+		const r7 = path.join(top, "r7");
+		fs.mkdirSync(path.join(r7, "node_modules/foo"), { recursive: true });
+		fs.writeFileSync(path.join(r7, "node_modules/foo/package.json"), '{"scripts":{"postinstall":"x"}}');
+		fs.mkdirSync(path.join(r7, "packages"));
+		const before = walkRoots([r7], []).protectedPaths.get(r7) ?? [];
+		fs.symlinkSync("../node_modules/foo", path.join(r7, "packages/foo"));
+		const res = await settle({ roots: [r7], places: [vol], before: [{ root: r7, rels: before }] }, { restore: none, aside: path.join(top, "aside7") });
+		expect(fs.lstatSync(path.join(r7, "packages/foo"), { throwIfNoEntry: false })).toBeUndefined();
+		expect(res.walls.some((w) => w.includes("packages/foo"))).toBe(true);
+	});
+});
+
+describe("the walk before a run never opens the user's folders", () => {
+	test("a folder locked before the run is reported unreadable and left locked", () => {
+		const r8 = path.join(top, "r8");
+		fs.mkdirSync(path.join(r8, "build"), { recursive: true });
+		fs.writeFileSync(path.join(r8, "build/Makefile"), "all:");
+		fs.chmodSync(path.join(r8, "build"), 0o444);
+		try {
+			expect(walkRoots([r8], [], { unlock: false }).unreadable).toEqual([path.join(r8, "build")]);
+			expect(fs.statSync(path.join(r8, "build")).mode & 0o777).toBe(0o444);
+		} finally {
+			fs.chmodSync(path.join(r8, "build"), 0o755);
+		}
+	});
+});
