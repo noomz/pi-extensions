@@ -93,8 +93,8 @@ export type Stamp = [rel: string, ino: number];
 
 /**
  * One walk of the roots: scratchLinks' links and unreadable dirs, and each root's protected paths (protectedRel) with
- * their inodes. A protected dir is listed, not entered: the box cannot write inside one, so its files change only when
- * the dir itself is replaced, which changes its inode.
+ * their inodes. A settings dir is entered too, so a git-ignored file in it (.claude/settings.local.json) has its own
+ * stamp (review 17). A nested .git is stamped as one: a root holding a nested repo is never boxed.
  */
 export function walkRoots(roots: string[], places: string[], opts: { unlock?: boolean } = {}): { links: string[]; unreadable: string[]; protectedPaths: Map<string, Stamp[]> } {
 	// After a run every lock is the run's, so the walk undoes it. Before one, a locked folder is the user's: never opened.
@@ -167,7 +167,7 @@ export function walkRoots(roots: string[], places: string[], opts: { unlock?: bo
 				if (isProt) prot.push([rel, ino]);
 				if (e.isSymbolicLink()) {
 					if (leadsInto(p)) links.push(p);
-				} else if (e.isDirectory() && !isProt) stack.push(p);
+				} else if (e.isDirectory() && (!isProt || e.name.toLowerCase() !== ".git")) stack.push(p);
 			}
 		}
 	}

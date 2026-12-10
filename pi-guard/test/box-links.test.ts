@@ -310,3 +310,32 @@ describe("settle move-back edge cases (review 16)", () => {
 		expect(res.stuckRoots).toEqual([]);
 	});
 });
+
+describe("settle: ignored files inside protected folders (review 17)", () => {
+	test("an ignored file in a nested .vscode or .claude gone with its folder refuses the root; tracked ones come back", async () => {
+		const r = path.join(top, "r17");
+		fs.mkdirSync(path.join(r, "p/.vscode"), { recursive: true });
+		fs.mkdirSync(path.join(r, "p/.claude"), { recursive: true });
+		fs.writeFileSync(path.join(r, "p/.vscode/settings.json"), "{}");
+		fs.writeFileSync(path.join(r, "p/.vscode/launch.local.json"), "{}");
+		fs.writeFileSync(path.join(r, "p/.claude/settings.local.json"), "{}");
+		const before = walkRoots([r], []).protectedPaths.get(r) ?? [];
+		expect(before.map(([rel]) => rel)).toEqual(expect.arrayContaining(["p/.vscode/launch.local.json", "p/.claude/settings.local.json"]));
+		fs.renameSync(path.join(r, "p"), path.join(top, "r17-away"));
+		// A restore that puts back only the tracked file, as the checkpoint would.
+		const restore = async () => {
+			fs.mkdirSync(path.join(r, "p/.vscode"), { recursive: true });
+			fs.writeFileSync(path.join(r, "p/.vscode/settings.json"), "{}");
+			return { restored: ["p/.vscode/settings.json"], failed: [] };
+		};
+		const res = await settle({ roots: [r], places: [vol], before: [{ root: r, rels: before }], restore: [{ root: r, id: "x", rels: ["p/.vscode/settings.json"] }] }, { restore, aside: path.join(top, "aside17") });
+		expect(res.stuckRoots).toEqual([r]);
+		expect(res.walls.some((w) => w.includes("launch.local.json") && w.includes("no copy"))).toBe(true);
+	});
+	test("a nested .git is stamped as one, not entered", () => {
+		const r = path.join(top, "r18");
+		fs.mkdirSync(path.join(r, "vendor/lib/.git/objects"), { recursive: true });
+		fs.writeFileSync(path.join(r, "vendor/lib/.git/config"), "[core]");
+		expect((walkRoots([r], []).protectedPaths.get(r) ?? []).map(([rel]) => rel)).toEqual(["vendor/lib/.git"]);
+	});
+});
