@@ -206,6 +206,8 @@ export interface Walk {
 	restore?: { root: string; id: string; rels: string[] }[];
 	/** Protected paths on disk in each root before the run; one that is there after and was not, or is another file now, is moved aside. */
 	before?: { root: string; rels: Stamp[] }[];
+	/** The run's exact grants (BoxPolicy.allowExact): a granted path may change. Paths inside a granted dir are still checked. */
+	allowExact?: string[];
 }
 
 /** Restores the gone ones of rels in root from checkpoint id; returns what it restored and what it could not. */
@@ -270,8 +272,10 @@ export async function settle(w: Walk, opts: { restore: Restore; aside: string })
 		const now = r.protectedPaths.get(b.root) ?? [];
 		const nowSig = new Map(now.map(([rel, sig]) => [key(rel), sig]));
 		// Stamped before and not the same file now: moved, swapped, edited or removed. By stamp, to find a moved one.
-		const missing = new Map(b.rels.filter(([rel, sig]) => nowSig.get(key(rel)) !== sig).map(([rel, sig]) => [sig, rel]));
-		const changed = now.filter(([rel, sig]) => before.get(key(rel)) !== sig).sort(([a], [b]) => (a < b ? -1 : 1));
+		const granted = new Set((w.allowExact ?? []).map((g) => key(g)));
+		const free = (rel: string) => granted.has(key(path.join(b.root, rel)));
+		const missing = new Map(b.rels.filter(([rel, sig]) => !free(rel) && nowSig.get(key(rel)) !== sig).map(([rel, sig]) => [sig, rel]));
+		const changed = now.filter(([rel, sig]) => !free(rel) && before.get(key(rel)) !== sig).sort(([a], [b]) => (a < b ? -1 : 1));
 		const asideOf = (rel: string) => path.join(opts.aside, b.root.replace(/[/\\]/g, "_"), rel);
 		const moved: string[] = [];
 		// Phase 1: every changed path leaves the root. One that is a file the root had before under another name (the run

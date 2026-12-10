@@ -101,7 +101,7 @@ const walkFile = (boxDir: string, runId: string) => path.join(boxDir, `${runId}.
 function walkOf(run: BoxedRun): Walk {
 	const restore = [...run.baseline].map(([root, id]) => ({ root, id, rels: run.present.get(root) ?? [] }));
 	const before = [...run.onDisk].map(([root, rels]) => ({ root, rels }));
-	return { roots: run.policy.roots, places: walkPlaces(run.policy), restore, before };
+	return { roots: run.policy.roots, places: walkPlaces(run.policy), restore, before, allowExact: run.policy.allowExact };
 }
 
 /** Records (or updates) the run's settle record on disk, for the next session start if pi dies before the run ends. */
