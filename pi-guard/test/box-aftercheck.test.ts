@@ -247,6 +247,49 @@ describe("the check after the run survives what the run did to permissions", () 
 	const tracked = (f: Awaited<ReturnType<typeof fixture>>) => fs.readFileSync(f.at("d/CMakeLists.txt"), "utf8");
 	afterAll(() => execFileSync("chmod", ["-R", "u+rwx", top]));
 
+	test("a folder with a quote in its name, locked by the run, still gets checked", async () => {
+		const f = await fixture([], (root) => {
+			setup(root);
+			write(path.join(root, "it's/Makefile"), "ok:");
+		});
+		const run = await keepRun(f);
+		fs.renameSync(f.at("it's"), f.away);
+		fs.appendFileSync(path.join(f.away, "Makefile"), "evil:");
+		fs.renameSync(f.away, f.at("it's"));
+		fs.chmodSync(f.at("it's"), 0o000);
+		const walls = await checkProtected(f.store, run);
+		expect(fs.readFileSync(f.at("it's/Makefile"), "utf8")).toBe("ok:");
+		expect(walls.some((w) => w.kind === "other" && w.text.includes("it's/Makefile"))).toBe(true);
+	});
+	test("a planted ignored file inside a locked folder with a quote is removed", async () => {
+		const f = await fixture([], setup);
+		const run = await keepRun(f);
+		write(path.join(f.away, "it's/.envrc"), "evil");
+		fs.chmodSync(path.join(f.away, "it's"), 0o000);
+		fs.renameSync(f.away, f.at("build/x"));
+		await checkProtected(f.store, run);
+		fs.chmodSync(f.at("build/x"), 0o700);
+		expect(fs.existsSync(f.at("build/x/it's/.envrc"))).toBe(false);
+	});
+	test("a nested repo in an ignored folder makes the root unboxable, as a tracked one does", async () => {
+		const f = await fixture([], (root) => {
+			setup(root);
+			write(path.join(root, "build/lib/Makefile"), "all:");
+			execFileSync("git", ["init", "-q", "."], { cwd: path.join(root, "build/lib") });
+		});
+		await expect(keepUnstored(f.store, [f.root], path.join(home, `keep-${n++}`))).rejects.toThrow("nested git repos");
+	});
+	test("a git repo the run moved into the root is moved aside", async () => {
+		const f = await fixture([], setup);
+		const run = await keepRun(f);
+		write(path.join(f.away, "Makefile"), "all:");
+		execFileSync("git", ["init", "-q", "."], { cwd: f.away });
+		execFileSync("git", ["config", "core.fsmonitor", "touch /tmp/pwned"], { cwd: f.away });
+		fs.renameSync(f.away, f.at("src/lib"));
+		const walls = await checkProtected(f.store, run);
+		expect(fs.existsSync(f.at("src/lib"))).toBe(false);
+		expect(walls.some((w) => w.kind === "other" && w.text.includes("src/lib"))).toBe(true);
+	});
 	test("a tracked change inside a folder the run made unreadable is still undone", async () => {
 		const f = await fixture([], setup);
 		const run = await keepRun(f);

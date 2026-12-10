@@ -294,14 +294,21 @@ export class CheckpointStore {
 
 	/**
 	 * Files under root its checkpoints do not hold (ignored, over the size cap) that match pathspecs (git magic allowed),
-	 * root-relative. pi-guard's own rules file is left out. Meant for right after a snapshot of root.
+	 * root-relative, and the ignored nested repos holding a match. pi-guard's own rules file is left out. Meant for right
+	 * after a snapshot of root.
 	 */
-	async unstored(root: string, pathspecs: string[]): Promise<{ files: string[]; unreadable: string[] }> {
+	async unstored(root: string, pathspecs: string[]): Promise<{ files: string[]; nested: string[]; unreadable: string[] }> {
 		const r = canonical(root);
 		const hash = hashRoot(r);
 		return this.locked(["store", hash], async () => {
 			const res = await this.git(r, hash, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", ...pathspecs], { magicPathspecs: true });
-			return { files: res.out.split("\0").filter((rel) => rel && !rel.endsWith("/") && !isGuardFile(rel)), unreadable: unreadableIn(r, res.err) };
+			const entries = res.out.split("\0").filter(Boolean);
+			// A nested repo is listed as "dir/"; git does not go into it.
+			return {
+				files: entries.filter((rel) => !rel.endsWith("/") && !isGuardFile(rel)),
+				nested: entries.filter((rel) => rel.endsWith("/")).map((rel) => rel.slice(0, -1)),
+				unreadable: unreadableIn(r, res.err),
+			};
 		});
 	}
 

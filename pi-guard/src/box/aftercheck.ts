@@ -50,6 +50,46 @@ function reopen(root: string, abs: string): void {
 	}
 }
 
+/** Opens every locked real dir under root: the fallback when git's warnings do not name them (odd names). */
+function openTree(root: string): void {
+	const walk = (d: string) => {
+		if (!openDir(d)) return;
+		for (const n of fs.readdirSync(d)) walk(path.join(d, n));
+	};
+	walk(root);
+}
+
+/** Runs attempt until git can read every folder: the ones it names are opened, then the whole tree once if that stalls. */
+async function whileUnreadable<T extends { unreadable: string[] }>(root: string, attempt: () => Promise<T>): Promise<T> {
+	let last = "";
+	let walked = false;
+	for (let i = 0; ; i++) {
+		const r = await attempt();
+		if (!r.unreadable.length) return r;
+		const seen = r.unreadable.join("\n");
+		if (i === REOPEN_TRIES || (seen === last && walked)) throw new Error(`folders stay unreadable: ${r.unreadable.join(", ")}`);
+		if (seen === last) {
+			openTree(root);
+			walked = true;
+		} else for (const d of r.unreadable) reopen(root, d);
+		last = seen;
+	}
+}
+
+/** Moves a git repo the run put in root to dir.planted (the box never starts with one: checkpoints refuse nested repos). */
+function moveRepoAside(root: string, rel: string, dir: string | undefined): Wall {
+	const abs = path.join(root, rel);
+	if (!dir) return { kind: "other", text: `moved a git repo into the project: ${abs} (not undone)` };
+	const aside = keptAt(`${dir}.planted`, root, rel);
+	try {
+		fs.mkdirSync(path.dirname(aside), { recursive: true, mode: 0o700 });
+		fs.renameSync(abs, aside);
+		return { kind: "other", text: `moved a git repo into the project: ${abs} (moved to ${aside})` };
+	} catch (e) {
+		return { kind: "other", text: `moved a git repo into the project: ${abs} (could not move it aside: ${message(e)})` };
+	}
+}
+
 /** Removes p whole, opening dirs the run locked on the way. */
 function remove(p: string): void {
 	try {
@@ -87,24 +127,18 @@ function realDirs(root: string, dirRel: string): void {
 	}
 }
 
-/** The protected files of root checkpoints do not hold, opening the folders git could not read. */
-async function unstoredProtected(store: CheckpointStore, root: string): Promise<string[]> {
-	for (let i = 0; ; i++) {
-		const { files, unreadable } = await store.unstored(root, protectedPathspecs());
-		if (!unreadable.length) return files.filter(protectedRel);
-		if (i === REOPEN_TRIES) throw new Error(`folders stay unreadable: ${unreadable.join(", ")}`);
-		for (const d of unreadable) reopen(root, d);
-	}
+/** The protected files of root checkpoints do not hold, and its ignored nested repos, opening the folders git could not read. */
+async function unstoredProtected(store: CheckpointStore, root: string): Promise<{ files: string[]; nested: string[] }> {
+	const r = await whileUnreadable(root, () => store.unstored(root, protectedPathspecs()));
+	return { files: r.files.filter(protectedRel), nested: r.nested };
 }
 
 /** A snapshot of root that saw every folder: the ones git could not open are opened and the snapshot taken again. */
 async function snapshotOpen(store: CheckpointStore, root: string, label: string): Promise<SnapResult> {
-	for (let i = 0; ; i++) {
+	return whileUnreadable(root, async () => {
 		const snap = await store.snapshot([root], label);
-		if (!snap.ok || !snap.unreadable.length) return snap;
-		if (i === REOPEN_TRIES) throw new Error(`folders stay unreadable: ${snap.unreadable.join(", ")}`);
-		for (const d of snap.unreadable) reopen(root, d);
-	}
+		return snap.ok ? snap : { ...snap, unreadable: [] as string[] };
+	});
 }
 
 /**
@@ -115,7 +149,10 @@ export async function keepUnstored(store: CheckpointStore, roots: string[], dir:
 	const kept: Kept = new Map();
 	for (const root of roots) {
 		const files = new Map<string, string>();
-		for (const rel of await unstoredProtected(store, root)) {
+		const listed = await unstoredProtected(store, root);
+		// Its files are not listed, so the check after the run could not see them change: refused, as checkpoints refuse tracked ones.
+		if (listed.nested.length) throw new Error(`nested git repos a rollback cannot restore: ${listed.nested.join(", ")}`);
+		for (const rel of listed.files) {
 			const abs = path.join(root, rel);
 			const s = stamp(abs);
 			if (s === undefined || s === "?") continue;
@@ -147,14 +184,15 @@ async function checkUnstored(store: CheckpointStore, root: string, before: Map<s
 			wall(abs, `could not undo: ${message(e)}; its copy is ${keptAt(dir, root, rel)}`);
 		}
 	}
-	let now: string[];
+	let now: { files: string[]; nested: string[] };
 	try {
 		now = await unstoredProtected(store, root);
 	} catch (e) {
 		walls.push({ kind: "other", text: `could not list the protected files checkpoints skip in ${root} after the run (${message(e)})` });
 		return walls;
 	}
-	for (const rel of now) {
+	for (const rel of now.nested) walls.push(moveRepoAside(root, rel, dir));
+	for (const rel of now.files) {
 		const abs = path.join(root, rel);
 		if (before.has(rel) || allowExact.includes(abs) || stamp(abs) === undefined) continue;
 		const aside = keptAt(`${dir}.planted`, root, rel);
@@ -162,8 +200,9 @@ async function checkUnstored(store: CheckpointStore, root: string, before: Map<s
 			try {
 				copy(abs, aside);
 			} catch (e) {
-				// chmod follows links: only a plain file the run locked gets its read bit back.
-				if (!lstat(abs)?.isFile()) throw e;
+				// chmod follows links, and a hard link shares the user's file: only a plain, single-link file gets its read bit back.
+				const s = lstat(abs);
+				if (!s?.isFile() || s.nlink > 1) throw e;
 				fs.chmodSync(abs, 0o600);
 				copy(abs, aside);
 			}
@@ -212,6 +251,7 @@ export async function checkProtected(
 		try {
 			if (snap instanceof Error) throw snap;
 			if (!snap.ok) throw new Error(snap.why);
+			for (const rel of snap.nested) walls.push(moveRepoAside(root, rel, run.keepDir));
 			const now = snap.checkpoints.find((c) => c.root === root)?.id ?? (await store.list(root))[0]?.id;
 			if (!now) throw new Error("no checkpoint");
 			if (now === baseline) continue;
@@ -237,7 +277,12 @@ export async function checkProtected(
 			} catch {
 				undone = false;
 			}
-			walls.push({ kind: "other", text: `could not check protected files after the run (${why}); ${undone ? `the run's changes in ${root} were undone` : `${root} could not be restored: run /guard rollback`}` });
+			// A restore cannot rewrite files in folders git still cannot read, so it undid nothing there.
+			const locked = why.startsWith("folders stay unreadable");
+			walls.push({
+				kind: "other",
+				text: `could not check protected files after the run (${why}); ${undone && !locked ? `the run's changes in ${root} were undone` : `${root} may still hold the run's changes: unlock those folders and run /guard rollback`}`,
+			});
 		}
 	}
 	return walls;

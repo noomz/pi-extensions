@@ -45,6 +45,8 @@ export function protectedPathspecs(): string[] {
 		...[...settingsDirectories].filter((d) => d !== ".git").map((d) => any(`${d}/**`)),
 		// Git matches bytes: "ſetup.py" opens setup.py on APFS but no icase pattern lists it. Every non-ASCII name goes to protectedRel.
 		":(glob)**/*[![:print:]]*",
+		// Lists every ignored nested repo (as "dir/"), so a caller can refuse or move it.
+		":(glob)**/.git",
 		":(exclude,glob)**/node_modules/**",
 	];
 }
