@@ -11,7 +11,6 @@ import type { BoxResultEntry } from "../log.ts";
 import { withStoreLock } from "../checkpoint/lock.ts";
 import { type Checkpoint, type CheckpointStore, hashRoot } from "../checkpoint/store.ts";
 import { boxable, cardedAfterBox, followsBox, jevPassed } from "./boxable.ts";
-import { checkProtected, type Kept, keepUnstored } from "./aftercheck.ts";
 import { closeWalk, pendingWalk, settleOrStuck, type Stamp, type Walk, walkRoots } from "./links.ts";
 import { protectedPresent, restoreMissing } from "./missing.ts";
 import { applyOverlay } from "./overlay.ts";
@@ -57,13 +56,13 @@ type Fail = { ok: false; why: string };
 const fail = (why: string): Fail => ({ ok: false, why });
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-type Snap = { ok: true; checkpoints: Checkpoint[]; baseline: Map<string, string>; kept: Kept; present: Map<string, string[]>; onDisk: Map<string, Stamp[]> } | Fail;
+type Snap = { ok: true; checkpoints: Checkpoint[]; baseline: Map<string, string>; present: Map<string, string[]>; onDisk: Map<string, Stamp[]> } | Fail;
 
 /**
- * Spec §7: a checkpoint of every root, and each root's newest checkpoint as the run's baseline, plus a copy in keepDir
- * of the protected files checkpoints do not hold (for the check after the run). Fails closed.
+ * Spec §7: a checkpoint of every root, and each root's newest checkpoint as the run's baseline, with the protected
+ * files it holds and every protected path on disk (for settle() after the run). Fails closed.
  */
-async function checkpoint(deps: BoxDeps, roots: string[], label: string, keepDir: string): Promise<Snap> {
+async function checkpoint(deps: BoxDeps, roots: string[], label: string): Promise<Snap> {
 	try {
 		return await withStoreLock(deps.lockBase, ["store"], async (): Promise<Snap> => {
 			const snap = await deps.store.snapshot(roots, label);
@@ -82,7 +81,7 @@ async function checkpoint(deps: BoxDeps, roots: string[], label: string, keepDir
 			// Every protected path on disk now, ignored ones too: one that is there after the run and not now is moved aside.
 			const disk = walkRoots(roots, [], { unlock: false });
 			if (disk.unreadable.length) return fail(`folders pi-guard cannot read: ${disk.unreadable.join(", ")}`);
-			return { ok: true, checkpoints: snap.checkpoints, baseline, present, onDisk: disk.protectedPaths, kept: await keepUnstored(deps.store, roots, keepDir) };
+			return { ok: true, checkpoints: snap.checkpoints, baseline, present, onDisk: disk.protectedPaths };
 		});
 	} catch (e) {
 		return fail(message(e));
@@ -146,21 +145,16 @@ export async function startBox(
 	if (unchecked) return fail(`an earlier sandboxed run left ${unchecked} in a state the sandbox could not check`);
 	const before = new Set([...state.inflight].filter((id) => id !== a.toolCallId));
 	const runId = runIdOf(a.toolCallId);
-	const keepDir = path.join(deps.boxDir, `${runId}.keep`);
 	let snap: Snap | undefined;
 	if (before.size === 0) {
-		snap = await checkpoint(deps, policy.roots, a.command, keepDir);
-		if (!snap.ok) {
-			fs.rmSync(keepDir, { recursive: true, force: true });
-			return snap;
-		}
+		snap = await checkpoint(deps, policy.roots, a.command);
+		if (!snap.ok) return snap;
 	}
 	for (const r of policy.roots) state.boxedRoots.add(r);
 	let w: BoxedRun["wrappedRun"];
 	try {
 		w = backend.wrap(a.command, a.cwd, policy, { shell: "/bin/bash", runId });
 	} catch (e) {
-		fs.rmSync(keepDir, { recursive: true, force: true });
 		return fail(`the sandbox could not wrap the command: ${message(e)}`);
 	}
 	const go = goFile(deps.boxDir, runId);
@@ -169,7 +163,7 @@ export async function startBox(
 	const watch = w.mode === "in-place" && backend.watch ? await backend.watch().catch(() => undefined) : undefined;
 	const wrappedRun = {
 		...w,
-		cleanup: () => (watch?.stop(), w.cleanup(), fs.rmSync(go, { force: true }), fs.rmSync(`${go}.tmp`, { force: true }), fs.rmSync(keepDir, { recursive: true, force: true })),
+		cleanup: () => (watch?.stop(), w.cleanup(), fs.rmSync(go, { force: true }), fs.rmSync(`${go}.tmp`, { force: true })),
 	};
 	const run: BoxedRun = {
 		original: a.command,
@@ -183,8 +177,6 @@ export async function startBox(
 		runId,
 		cwd: a.cwd,
 		baseline: snap?.ok ? snap.baseline : new Map(),
-		kept: snap?.ok ? snap.kept : new Map(),
-		keepDir,
 		present: snap?.ok ? snap.present : new Map(),
 		onDisk: snap?.ok ? snap.onDisk : new Map(),
 		watch,
@@ -192,12 +184,11 @@ export async function startBox(
 	};
 	if (before.size) {
 		state.waitFor(a.toolCallId, before, async () => {
-			const s = await checkpoint(deps, policy.roots, a.command, keepDir);
+			const s = await checkpoint(deps, policy.roots, a.command);
 			try {
 				if (s.ok) {
 					run.checkpoints = s.checkpoints;
 					run.baseline = s.baseline;
-					run.kept = s.kept;
 					run.present = s.present;
 					run.onDisk = s.onDisk;
 					if (policy.scratch && w.mode === "in-place") recordWalk(deps.boxDir, run);
@@ -313,8 +304,8 @@ export async function finishBox(
 				}
 			}
 		} else {
+			// A secret file the run made must reach the next policy's hidden list.
 			resetSecretScans();
-			held.push(...(await checkProtected(deps.store, run)));
 		}
 		// Walls are read from the full output and the visible text together, so the same wall may be read twice.
 		const full = fullOutputOf(event);

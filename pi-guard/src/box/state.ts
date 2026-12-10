@@ -6,7 +6,6 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Checkpoint } from "../checkpoint/store.ts";
 import type { Env } from "../effects.ts";
-import type { Kept } from "./aftercheck.ts";
 import type { Stamp } from "./links.ts";
 import type { Scratch } from "./scratch.ts";
 import type { BoxPolicy, DenialWatch, Wall, Wrapped } from "./types.ts";
@@ -30,9 +29,6 @@ export interface BoxedRun {
 	cwd: string;
 	/** Root to the checkpoint id holding its files as they were when the run was released: the overlay apply's baseline. */
 	baseline: Map<string, string>;
-	/** Protected files checkpoints do not hold, stamped at the baseline and copied under keepDir (see aftercheck.ts). */
-	kept: Kept;
-	keepDir: string;
 	/** Root to the protected files its baseline checkpoint holds: restored after the run if gone (missing.ts). */
 	present: Map<string, string[]>;
 	/** Root to its protected paths on disk before the run, ignored ones too: a new one after the run is moved aside (links.ts). */
