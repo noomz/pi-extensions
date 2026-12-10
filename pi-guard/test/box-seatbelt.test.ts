@@ -752,6 +752,11 @@ describe("seatbelt with a scratch volume", () => {
 	test("no Mach services but Apple's: an unboxed app's port would run commands for the run (review 10, F2)", () => {
 		expect(seatbeltProfile(p)).toContain('(deny mach-lookup (require-not (global-name-regex #"^com\\.apple\\.")))');
 	});
+	test("no launchd agents through smd, no synthetic input through WindowServer (review 11)", () => {
+		const sb = seatbeltProfile(p);
+		expect(sb).toContain('(global-name "com.apple.xpc.smd")');
+		expect(sb).toContain('(global-name-regex #"^com\\.apple\\.windowserver")');
+	});
 	test("LaunchServices and Apple Events are out of reach (review 9: an app opened through them runs unboxed)", () => {
 		const sb = seatbeltProfile(p);
 		expect(sb).toContain('(global-name-regex #"^com\\.apple\\.(lsd|coreservices|CoreServices)\\.")');
