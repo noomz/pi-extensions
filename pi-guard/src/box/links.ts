@@ -88,8 +88,14 @@ function outLink(root: string, rel: string, p: string, e: fs.Dirent): boolean {
 	}
 }
 
-/** A protected path on disk: root-relative, and the inode it is. */
-export type Stamp = [rel: string, ino: number];
+/**
+ * A protected path on disk: root-relative, and what it is. A file: inode, size and change time. The box cannot set a
+ * change time, so an edit made while the file's folder was away still shows (review 18); renaming the folder above it
+ * leaves it as is (probed on APFS). A dir: its inode alone, since its files have their own stamps.
+ */
+export type Stamp = [rel: string, sig: string];
+
+const sigOf = (st: fs.Stats) => (st.isDirectory() ? `${st.ino}` : `${st.ino}:${st.size}:${st.ctimeMs}`);
 
 /**
  * One walk of the roots: scratchLinks' links and unreadable dirs, and each root's protected paths (protectedRel) with
@@ -141,10 +147,10 @@ export function walkRoots(roots: string[], places: string[], opts: { unlock?: bo
 			}
 			// A dir that lists but cannot be searched (mode 444, a deny-search ACL) fails on its entries, not on readdir.
 			const visit = () => {
-				const found: { p: string; e: fs.Dirent; ino: number }[] = [];
+				const found: { p: string; e: fs.Dirent; sig: string }[] = [];
 				for (const e of entries) {
 					const p = path.join(dir, e.name);
-					found.push({ p, e, ino: fs.lstatSync(p).ino });
+					found.push({ p, e, sig: sigOf(fs.lstatSync(p)) });
 				}
 				return found;
 			};
@@ -161,10 +167,10 @@ export function walkRoots(roots: string[], places: string[], opts: { unlock?: bo
 					continue;
 				}
 			}
-			for (const { p, e, ino } of found) {
+			for (const { p, e, sig } of found) {
 				const rel = path.relative(root, p);
 				const isProt = protectedRel(rel) || outLink(root, rel, p, e);
-				if (isProt) prot.push([rel, ino]);
+				if (isProt) prot.push([rel, sig]);
 				if (e.isSymbolicLink()) {
 					if (leadsInto(p)) links.push(p);
 				} else if (e.isDirectory() && (!isProt || e.name.toLowerCase() !== ".git")) stack.push(p);
@@ -260,23 +266,23 @@ export async function settle(w: Walk, opts: { restore: Restore; aside: string })
 	// One stage numbering for the whole call: two roots of one run must never share a stage path.
 	let stageN = 0;
 	for (const b of w.before ?? []) {
-		const before = new Map(b.rels.map(([rel, ino]) => [key(rel), ino]));
+		const before = new Map(b.rels.map(([rel, sig]) => [key(rel), sig]));
 		const now = r.protectedPaths.get(b.root) ?? [];
-		const nowIno = new Map(now.map(([rel, ino]) => [key(rel), ino]));
-		// Stamped before and not the same file now: moved, swapped or removed. By inode, to find a moved one.
-		const missing = new Map(b.rels.filter(([rel, ino]) => nowIno.get(key(rel)) !== ino).map(([rel, ino]) => [ino, rel]));
-		const changed = now.filter(([rel, ino]) => before.get(key(rel)) !== ino).sort(([a], [b]) => (a < b ? -1 : 1));
+		const nowSig = new Map(now.map(([rel, sig]) => [key(rel), sig]));
+		// Stamped before and not the same file now: moved, swapped, edited or removed. By stamp, to find a moved one.
+		const missing = new Map(b.rels.filter(([rel, sig]) => nowSig.get(key(rel)) !== sig).map(([rel, sig]) => [sig, rel]));
+		const changed = now.filter(([rel, sig]) => before.get(key(rel)) !== sig).sort(([a], [b]) => (a < b ? -1 : 1));
 		const asideOf = (rel: string) => path.join(opts.aside, b.root.replace(/[/\\]/g, "_"), rel);
 		const moved: string[] = [];
 		// Phase 1: every changed path leaves the root. One that is a file the root had before under another name (the run
 		// moved or swapped it) waits in a stage dir; the rest go aside. Any path a staged file belongs at is then free.
 		const staged: { from: string; home: string; at: string }[] = [];
-		for (const [rel, ino] of changed) {
+		for (const [rel, sig] of changed) {
 			if (moved.some((m) => rel.startsWith(`${m}/`))) continue;
 			const p = path.join(b.root, rel);
 			// A link removeLinks already took out above.
 			if (!fs.lstatSync(p, { throwIfNoEntry: false })) continue;
-			const home = missing.get(ino);
+			const home = missing.get(sig);
 			const dest = home === undefined ? asideOf(rel) : path.join(opts.aside, "stage", String(stageN++), path.basename(rel));
 			try {
 				moveAside(p, dest);
@@ -294,7 +300,7 @@ export async function settle(w: Walk, opts: { restore: Restore; aside: string })
 			if (!linkOnPath(b.root, s.home) && !fs.lstatSync(home, { throwIfNoEntry: false })) {
 				try {
 					moveAside(s.at, home);
-					missing.delete([...missing].find(([, rel]) => rel === s.home)?.[0] ?? -1);
+					for (const [sig, rel] of missing) if (rel === s.home) missing.delete(sig);
 					walls.push(`moved ${home} to ${s.from} (moved back)`);
 					continue;
 				} catch {}
