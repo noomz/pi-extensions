@@ -4,6 +4,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { codeBearingFilenames, protectedRel, settingsDirectories } from "../code-bearing.ts";
+import { scratchEnv } from "./scratch.ts";
 import type { BoxBackend, BoxPolicy, Denial, DenialWatch, Wall, WrapOptions, Wrapped } from "./types.ts";
 
 const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
@@ -422,8 +423,12 @@ export function createSeatbeltBackend(opts: { profileDir?: string } = {}): BoxBa
 		fs.writeFileSync(file, seatbeltProfile(policy), { mode: 0o600 });
 		fs.chmodSync(file, 0o600);
 		const script = o.prefix ? `${o.prefix}\n${command}` : command;
-		const argv = ["/usr/bin/env", ...policy.stripEnv.flatMap((n) => ["-u", n]), SANDBOX_EXEC, "-f", file, o.shell, "-c", script];
-		return { command: argv.map(q).join(" "), cleanup: () => fs.rmSync(file, { force: true }), mode: "in-place" };
+		// With a scratch volume: TMPDIR and caches on it, and its mktemp first on PATH (the wrapper's own PATH follows).
+		const s = policy.scratch;
+		const vars = s ? [...Object.entries(scratchEnv(s)).map(([k, v]) => q(`${k}=${v}`)), `${q(`PATH=${s.bin}:`)}"$PATH"`] : [];
+		const head = ["/usr/bin/env", ...policy.stripEnv.flatMap((n) => ["-u", n])].map(q);
+		const tail = [SANDBOX_EXEC, "-f", file, o.shell, "-c", script].map(q);
+		return { command: [...head, ...vars, ...tail].join(" "), cleanup: () => fs.rmSync(file, { force: true }), mode: "in-place" };
 	}
 
 	/** Spec §8: the box must (a) write in the project, and fail to (b) write outside, (c) read a hidden path, (d) connect. */

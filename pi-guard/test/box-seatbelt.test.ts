@@ -7,7 +7,7 @@ import { buildPolicy } from "../src/box/policy.ts";
 import { createSeatbeltBackend, protectedRegex, q, seatbeltProfile, seatbeltRegex } from "../src/box/seatbelt.ts";
 import { protectedRel } from "../src/code-bearing.ts";
 import { networkDenied } from "../src/box/walls.ts";
-import type { Scratch } from "../src/box/scratch.ts";
+import { MKTEMP, type Scratch } from "../src/box/scratch.ts";
 import type { BoxPolicy } from "../src/box/types.ts";
 import type { Env } from "../src/effects.ts";
 import { SECRET_BASENAME } from "../src/effects.ts";
@@ -647,6 +647,7 @@ describe("seatbelt with a scratch volume", () => {
 	const vol = path.join(top, "vol");
 	const scratch: Scratch = { mount: vol, dev: 0, writable: path.join(vol, "w"), tmp: path.join(vol, "w/tmp"), cache: path.join(vol, "w/cache"), bin: path.join(vol, "bin") };
 	for (const d of [scratch.tmp, scratch.cache, scratch.bin]) fs.mkdirSync(d, { recursive: true });
+	fs.writeFileSync(path.join(scratch.bin, "mktemp"), MKTEMP, { mode: 0o755 });
 	const g = fixture((root) => write(path.join(root, "d/CMakeLists.txt"), "project(x)"));
 	const env: Env = { ...g.env, scratch: ["/private/tmp"] };
 	const p = buildPolicy(env, { caches: true, processEnv: {}, scratch });
@@ -680,6 +681,20 @@ describe("seatbelt with a scratch volume", () => {
 		} finally {
 			fs.renameSync(`${scratch.writable}.away`, scratch.writable);
 		}
+	});
+	test("the run's TMPDIR and caches are on the volume, and mktemp -d goes there", async () => {
+		const r = await run(g, 'echo "t=$TMPDIR"; echo "g=$GOCACHE"; echo "d=$(mktemp -d)"; echo "a=$(mktemp /private/tmp/pga.XXXXXX)"', p);
+		const got = Object.fromEntries([...r.out.matchAll(/^(\w)=(.*)$/gm)].map((m) => [m[1], m[2]]));
+		expect(got.t).toBe(`${scratch.tmp}/`);
+		expect(got.g).toBe(path.join(scratch.cache, "go-build"));
+		expect(path.dirname(got.d)).toBe(scratch.tmp);
+		expect(path.dirname(got.a)).toBe("/private/tmp");
+		fs.rmSync(got.a, { force: true });
+		fs.rmSync(got.d, { recursive: true, force: true });
+	});
+	test.if(Bun.which("go") !== null)("go reads GOCACHE from the volume", async () => {
+		const r = await run(g, "go env GOCACHE", p, { PATH: `${path.dirname(Bun.which("go") as string)}:/usr/bin:/bin` });
+		expect(r.out.trim()).toBe(path.join(scratch.cache, "go-build"));
 	});
 	test("mounts and DiskArbitration are denied", () => {
 		const sb = seatbeltProfile(p);
