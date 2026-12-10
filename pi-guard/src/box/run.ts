@@ -12,10 +12,11 @@ import { withStoreLock } from "../checkpoint/lock.ts";
 import { type Checkpoint, type CheckpointStore, hashRoot } from "../checkpoint/store.ts";
 import { boxable, cardedAfterBox, followsBox, jevPassed } from "./boxable.ts";
 import { checkProtected, type Kept, keepUnstored } from "./aftercheck.ts";
+import { scratchLinks } from "./links.ts";
 import { applyOverlay } from "./overlay.ts";
 import { buildPolicy, forgetSecretScan, resetSecretScans } from "./policy.ts";
 import { type BoxedRun, type BoxState, goFile, STOPPED_EXIT, WAIT_S, waitedMarker, waitPrelude, writeGo } from "./state.ts";
-import type { BoxBackend, Wall } from "./types.ts";
+import type { BoxBackend, BoxPolicy, Wall } from "./types.ts";
 import { denialEvidence, networkDenied, wallTarget } from "./walls.ts";
 
 export interface BoxDeps {
@@ -82,6 +83,29 @@ async function checkpoint(deps: BoxDeps, roots: string[], label: string, keepDir
 	}
 }
 
+/**
+ * Review 7 F1: links the run left in its roots that lead into the scratch volume are removed. A root the walk could not
+ * fully read, or a link it could not remove, keeps that root out of the box for the rest of the session (fail closed).
+ */
+function dropScratchLinks(policy: BoxPolicy, state: BoxState): Wall[] {
+	if (!policy.scratch) return [];
+	const { links, unreadable } = scratchLinks(policy.roots, policy.scratch.mount);
+	const walls: Wall[] = [];
+	const stuck = [...unreadable];
+	for (const l of links) {
+		try {
+			fs.unlinkSync(l);
+			walls.push({ kind: "other", text: `linked ${l} into the sandbox's scratch volume (removed)` });
+		} catch (e) {
+			stuck.push(l);
+			walls.push({ kind: "other", text: `linked ${l} into the sandbox's scratch volume, and it could not be removed: ${message(e)}` });
+		}
+	}
+	for (const d of unreadable) walls.push({ kind: "other", text: `could not check ${d} for links into the sandbox's scratch volume` });
+	for (const r of policy.roots) if (stuck.some((p) => p === r || p.startsWith(`${r}/`))) state.unchecked.add(r);
+	return walls;
+}
+
 const runIdOf = (toolCallId: string) => `${toolCallId.replace(/[^\w.-]/g, "_").slice(0, 64)}-${randomBytes(4).toString("hex")}`;
 
 /**
@@ -102,6 +126,8 @@ export async function startBox(
 	if (backend.name === "seatbelt" && !s) return fail("the sandbox's scratch volume is not attached");
 	if (s && fs.statSync(s.writable, { throwIfNoEntry: false })?.dev !== s.dev) return fail(`the sandbox's scratch volume is gone (${s.mount})`);
 	const policy = buildPolicy(a.env, { caches: jevPassed(a.d), allowExact: [...new Set(a.allowExact ?? [])], processEnv: process.env, roots: a.roots, scratch: s });
+	const unchecked = policy.roots.find((r) => state.unchecked.has(r));
+	if (unchecked) return fail(`an earlier sandboxed run left ${unchecked} in a state the sandbox could not check`);
 	const before = new Set([...state.inflight].filter((id) => id !== a.toolCallId));
 	const runId = runIdOf(a.toolCallId);
 	const keepDir = path.join(deps.boxDir, `${runId}.keep`);
@@ -262,6 +288,8 @@ export async function finishBox(
 			}
 		} else {
 			resetSecretScans();
+			// First: the check below opens folders the run locked, which would hide them from this one.
+			held.push(...dropScratchLinks(run.policy, state));
 			held.push(...(await checkProtected(deps.store, run)));
 		}
 		// Walls are read from the full output and the visible text together, so the same wall may be read twice.

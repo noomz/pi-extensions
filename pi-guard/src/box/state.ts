@@ -65,6 +65,8 @@ export class BoxState {
 	ready: Promise<boolean> = Promise.resolve(false);
 	/** macOS: the scratch volume this session attached or found (scratch.ts); set before ready resolves true. */
 	scratch?: Scratch;
+	/** Roots the link check after a run could not fully read or clean (links.ts): never boxed again this session. */
+	readonly unchecked = new Set<string>();
 	/** The config said sandbox "on" at session start. Fixed for the session, so a reload cannot drop the follow rules. */
 	configured = false;
 	/** /guard box on|off; on at session start when the config says sandbox "on". */
@@ -85,6 +87,7 @@ export class BoxState {
 	reset(): void {
 		this.ready = Promise.resolve(false);
 		this.scratch = undefined;
+		this.unchecked.clear();
 		this.configured = false;
 		this.enabled = false;
 		this.tainted = false;

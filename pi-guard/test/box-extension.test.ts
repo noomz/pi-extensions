@@ -746,6 +746,39 @@ describe("the seatbelt box's scratch volume", () => {
 		await toolResult(result(c));
 	});
 
+	test("a link into the volume left in the repo is removed after the run and reported (review 7, F1)", async () => {
+		attach = async () => scratch;
+		await start();
+		const c = call(PY, "sv5");
+		expect(await toolCall(c, mkCtx())).toBeUndefined();
+		fs.mkdirSync(path.join(scratch.tmp, "f1"), { recursive: true });
+		const link = path.join(root, "linked-d");
+		fs.symlinkSync(path.join(scratch.tmp, "f1"), link);
+		const r = await toolResult(result(c));
+		expect(fs.lstatSync(link, { throwIfNoEntry: false })).toBeUndefined();
+		expect(JSON.stringify(r?.content)).toContain("linked-d");
+	});
+
+	test("a folder the link check cannot read: later runs in that repo get a card (fail closed)", async () => {
+		attach = async () => scratch;
+		await start();
+		const c = call(PY, "sv6");
+		expect(await toolCall(c, mkCtx())).toBeUndefined();
+		const locked = path.join(root, "locked-dir");
+		fs.mkdirSync(locked);
+		fs.chmodSync(locked, 0o000);
+		try {
+			const r = await toolResult(result(c));
+			expect(JSON.stringify(r?.content)).toContain("locked-dir");
+			const next = call(PY, "sv7");
+			expect((await toolCall(next, mkCtx()))?.block).toBe(true);
+			expect(next.input.command).toBe(PY);
+		} finally {
+			fs.chmodSync(locked, 0o755);
+			fs.rmSync(locked, { recursive: true, force: true });
+		}
+	});
+
 	test("a write to the volume's tmp dir is a scratch write: no card", async () => {
 		attach = async () => scratch;
 		await start();
