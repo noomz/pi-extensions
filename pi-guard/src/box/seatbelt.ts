@@ -120,9 +120,11 @@ export function protectedRegex(roots: string[], shared: string[] = []): { names:
 		`/${reFold(".github/copilot-instructions.md")}$`,
 	];
 	const settings = (r: string) => [...settingsDirectories].filter((d) => d !== ".git").map((d) => `^${reLit(r)}(/.*)?/${reFold(d)}(/.*)?$`);
+	// .github itself: copilot-instructions.md is the one protected name across two path parts, so renaming its folder would plant it.
+	const github = (r: string) => `^${reLit(r)}(/.*)?/${reFold(".github")}$`;
 	const dirs = [
-		...roots.flatMap((r) => [...settings(r), `^${reLit(r)}/.+/${reFold(".git")}(/.*)?$`]),
-		...shared.flatMap((s) => [...settings(s), `^${reLit(s)}(/.*)?/${reFold(".git")}(/.*)?$`]),
+		...roots.flatMap((r) => [...settings(r), github(r), `^${reLit(r)}/.+/${reFold(".git")}(/.*)?$`]),
+		...shared.flatMap((s) => [...settings(s), github(s), `^${reLit(s)}(/.*)?/${reFold(".git")}(/.*)?$`]),
 	];
 	return { names, dirs };
 }
@@ -146,6 +148,13 @@ function readOnlyAncestors(policy: BoxPolicy, literals: string[]): string[] {
 			if (!under(ro, w)) continue;
 			for (let a = path.dirname(ro); under(a, w); a = path.dirname(a)) if (!policy.writable.includes(a)) out.add(a);
 		}
+	return [...out];
+}
+
+/** The roots and shared dirs, and every dir above one that sits inside a writable dir: renaming any of them moves the rest. */
+function namedAndAbove(policy: BoxPolicy, named: string[]): string[] {
+	const out = new Set(named);
+	for (const n of named) for (const w of policy.writable) for (let a = path.dirname(n); under(a, w); a = path.dirname(a)) out.add(a);
 	return [...out];
 }
 
@@ -186,6 +195,8 @@ export function seatbeltProfile(policy: BoxPolicy): string {
 		"; Code-bearing names and settings dirs under a root or a shared dir (/tmp), in any case.",
 		...(named.length ? [`(deny file-write*\n  (require-all ${inRoots}\n    (require-any ${rx(prot.names).join(" ")})))`] : []),
 		...rule("deny file-write*", rx(prot.dirs)),
+		"; A root or shared dir is never renamed or replaced, nor a dir above one inside a writable dir.",
+		...rule("deny file-write*", lit(namedAndAbove(policy, named))),
 		...scratchRules(policy),
 		"; Read-only paths, existing or not, and the dirs above them inside a writable dir (no rename or replace).",
 		...rule("deny file-write*", [...sub(literals), ...lit(readOnlyAncestors(policy, literals))]),

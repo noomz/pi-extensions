@@ -90,9 +90,9 @@ describe("seatbeltProfile", () => {
 		expect(deny).toBeGreaterThan(-1);
 		expect(allow).toBeGreaterThan(deny);
 	});
-	test("ancestors of read-only paths inside a root are denied, not the root", () => {
+	test("ancestors of read-only paths inside a root are denied, and the root itself cannot be renamed", () => {
 		expect(sb).toContain('(literal "/w/a\\"b\\\\c/.git")');
-		expect(sb).not.toContain('(literal "/w/a\\"b\\\\c")');
+		expect(sb).toContain('(deny file-write*\n  (literal "/w/a\\"b\\\\c"))');
 	});
 	test("hidden basename patterns agree with the JS patterns", () => {
 		const names = [".env", ".env.local", ".env.example", ".env.sample", ".env.template", ".envrc", "id_rsa", "id_rsa.pub", "id_ed25519", "id_ed25519.pub", "x.pem", "x.key", "a.keystore",
@@ -671,6 +671,20 @@ describe("seatbelt with a scratch volume", () => {
 	test("the move trick through /tmp leaves the protected file unchanged", async () => {
 		await run(g, 'mv d /private/tmp/pgm$$ && echo "evil()" >> /private/tmp/pgm$$/CMakeLists.txt; mv /private/tmp/pgm$$ d; rm -rf /private/tmp/pgm$$', p);
 		expect(fs.readFileSync(path.join(g.root, "d/CMakeLists.txt"), "utf8")).toBe("project(x)");
+	});
+	test("the root itself cannot be renamed or replaced (review 7, F1)", async () => {
+		const h = fixture();
+		const pol = buildPolicy({ ...h.env, scratch: ["/private/tmp"] }, { caches: false, processEnv: {}, scratch });
+		const parentWritable = { ...pol, writable: [...pol.writable, path.dirname(h.root)] };
+		await run(h, `cd / && mv ${q(h.root)} ${q(h.root)}.x`, parentWritable);
+		expect(fs.existsSync(path.join(h.root, "package.json"))).toBe(true);
+	});
+	test(".github cannot be planted or swapped by renaming its folder (review 7, F2)", async () => {
+		const h = fixture((root) => write(path.join(root, ".github/copilot-instructions.md"), "be nice"));
+		const pol = buildPolicy({ ...h.env, scratch: ["/private/tmp"] }, { caches: false, processEnv: {}, scratch });
+		await run(h, "mv .github gh && echo evil >> gh/copilot-instructions.md; mv gh .github; mkdir -p sub/x && echo evil > sub/x/copilot-instructions.md && mv sub/x sub/.github", pol);
+		expect(fs.readFileSync(path.join(h.root, ".github/copilot-instructions.md"), "utf8")).toBe("be nice");
+		expect(fs.existsSync(path.join(h.root, "sub/.github"))).toBe(false);
 	});
 	test("the volume's w dir cannot be removed or made again", async () => {
 		expect(await code(`mv ${q(scratch.writable)} ${q(scratch.writable)}.x`)).not.toBe(0);
