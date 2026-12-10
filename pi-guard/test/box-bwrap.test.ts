@@ -90,6 +90,12 @@ describe("bwrapArgs", () => {
 		expect(at("--unsetenv", "GITHUB_TOKEN")).toBeGreaterThan(-1);
 		expect(a.slice(-9)).toEqual(["--unshare-net", "--unshare-pid", "--unshare-ipc", "--die-with-parent", "--new-session", "--seccomp", String(SECCOMP_FD), "--chdir", root]);
 	});
+	test("no roots: no overlay, the cwd stays read-only, and chdir still closes the list", () => {
+		const z = bwrapArgs({ ...p, roots: [], writable: ["/tmp", cache] }, root, [], { nullFile: path.join(run, "null"), hide: [run] });
+		expect(z).not.toContain("--overlay-src");
+		expect(z.findIndex((_, i) => z[i] === "--bind" && z[i + 1] === root)).toBe(-1);
+		expect(z.slice(-2)).toEqual(["--chdir", root]);
+	});
 	test("paths with spaces stay one argv item", () => {
 		expect(a).toContain(root);
 		expect(a).toContain(cache);

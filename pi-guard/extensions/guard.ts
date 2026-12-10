@@ -511,7 +511,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		const { store: st, monitor: mon, env: e } = setup(ctx);
 		replayBranch(ctx, st, mon, e);
 		// Box what follows lasts for the session: a resumed or forked branch that holds a boxed run stays tainted.
-		box.tainted = logEntries(ctx.sessionManager.getBranch()).some((x) => x.stage === "box");
+		// A read-only box (no roots) changed no project file, so nothing has to follow it.
+		box.tainted = logEntries(ctx.sessionManager.getBranch()).some((x) => x.stage === "box" && x.box?.roots?.length !== 0);
 		boxDeps.backend = undefined;
 		if (st.settings.sandbox === "on") {
 			box.configured = true;
@@ -647,8 +648,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		if (!r.ok) return r.why;
 		input.command = r.run.wrapped;
 		box.boxed.set(toolCallId, r.run);
-		box.tainted = true;
-		log.box = { backend: boxDeps.backend?.name ?? "none", checkpoints: r.run.checkpoints.map((c) => c.id), follows: o.follows, from: d.stage };
+		// A run boxed to no root can write no project file, so it changes no code a later call runs.
+		if (roots.length) box.tainted = true;
+		log.box = { backend: boxDeps.backend?.name ?? "none", checkpoints: r.run.checkpoints.map((c) => c.id), follows: o.follows, from: d.stage, roots };
 		tags.set(toolCallId, o.tag);
 		redraw.get(toolCallId)?.();
 		return "boxed";

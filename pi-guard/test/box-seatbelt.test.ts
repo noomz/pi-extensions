@@ -688,6 +688,18 @@ describe("seatbelt with a scratch volume", () => {
 		expect(fs.readFileSync(path.join(h.root, ".github/copilot-instructions.md"), "utf8")).toBe("be nice");
 		expect(fs.existsSync(path.join(h.root, "sub/.github"))).toBe(false);
 	});
+	test("no roots: the cwd and a repo below it are read-only, the volume's tmp is writable", async () => {
+		const h = fixture((root) => {
+			fs.mkdirSync(path.join(root, "inner"), { recursive: true });
+			git(path.join(root, "inner"), "init", "-q", ".");
+		});
+		const pol = buildPolicy({ ...h.env, scratch: ["/private/tmp"] }, { caches: true, processEnv: {}, scratch, roots: [] });
+		expect(pol.roots).toEqual([]);
+		for (const c of ["touch x", "mkdir d", "echo x > inner/y", "rm src/a.ts", "mv src s2"]) expect([c, (await run(h, c, pol)).code]).not.toEqual([c, 0]);
+		for (const n of ["x", "d", "inner/y", "s2"]) expect([n, fs.existsSync(path.join(h.root, n))]).toEqual([n, false]);
+		expect(fs.existsSync(path.join(h.root, "src/a.ts"))).toBe(true);
+		expect((await run(h, `echo ok > ${q(scratch.tmp)}/nr$$ && rm ${q(scratch.tmp)}/nr$$`, pol)).code).toBe(0);
+	});
 	test("the volume's w dir cannot be removed or made again", async () => {
 		expect(await code(`mv ${q(scratch.writable)} ${q(scratch.writable)}.x`)).not.toBe(0);
 		fs.renameSync(scratch.writable, `${scratch.writable}.away`);

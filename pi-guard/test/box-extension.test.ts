@@ -18,6 +18,11 @@ fs.mkdirSync(root, { recursive: true });
 fs.writeFileSync(path.join(root, "a.txt"), "a\n");
 // A repo: a run in a folder that is in no repo writes nothing (runRoots).
 execFileSync("git", ["init", "-q", "."], { cwd: root });
+/** A folder of repos with no git of its own, holding repo r. */
+const umb = path.join(home, "umb");
+fs.mkdirSync(path.join(umb, "r"), { recursive: true });
+fs.writeFileSync(path.join(umb, "r", "x"), "x\n");
+execFileSync("git", ["init", "-q", "."], { cwd: path.join(umb, "r") });
 const boxDir = path.join(home, ".pi", "agent", "pi-guard", "box");
 const configFile = path.join(home, ".pi", "agent", "pi-guard.json");
 const homedir = spyOn(os, "homedir").mockReturnValue(home);
@@ -84,7 +89,7 @@ interface Comp {
 	handleInput(d: string): void;
 }
 type Classify = () => Promise<unknown>;
-function mkCtx(o: { keys?: string[]; classify?: Classify } = {}) {
+function mkCtx(o: { keys?: string[]; classify?: Classify; cwd?: string } = {}) {
 	const rendered: string[][] = [];
 	const notes: { m: string; level?: string }[] = [];
 	const status = new Map<string, string | undefined>();
@@ -92,7 +97,7 @@ function mkCtx(o: { keys?: string[]; classify?: Classify } = {}) {
 		rendered,
 		notes,
 		status,
-		cwd: root,
+		cwd: o.cwd ?? root,
 		hasUI: true,
 		mode: "tui",
 		isProjectTrusted: () => true,
@@ -848,6 +853,70 @@ describe("the seatbelt box's scratch volume", () => {
 			expect(c.input.command).toBe(PY);
 		} finally {
 			fs.renameSync(`${scratch.writable}.away`, scratch.writable);
+		}
+	});
+});
+
+describe("a folder of repos", () => {
+	const at = () => mkCtx({ cwd: umb });
+	const r = path.join(umb, "r");
+
+	test("a run that writes no repo gets a read-only box: no checkpoint, and nothing follows it", async () => {
+		await start(undefined, at());
+		const snap = spyOn(store, "snapshot");
+		try {
+			const c = call(PY, "z1");
+			expect(await toolCall(c, at())).toBeUndefined();
+			expect(c.input.command).toStartWith("FAKEBOX ");
+			expect(policies.at(-1)?.roots).toEqual([]);
+			expect(snap.mock.calls.every(([roots]) => roots.length === 0)).toBe(true);
+			expect(logOf("z1")[0].box).toMatchObject({ roots: [] });
+			await toolResult(result(c), at());
+			const bt = call("bun test", "z2");
+			expect(await toolCall(bt, at())).toBeUndefined();
+			expect(bt.input.command).toBe("bun test");
+		} finally {
+			snap.mockRestore();
+		}
+	});
+
+	test("resume after a read-only box: nothing follows it", async () => {
+		await start(undefined, at());
+		const c = call(PY, "z3");
+		await toolCall(c, at());
+		await toolResult(result(c), at());
+		await start(undefined, at(), true);
+		const bt = call("bun test", "z4");
+		expect(await toolCall(bt, at())).toBeUndefined();
+		expect(bt.input.command).toBe("bun test");
+	});
+
+	test("a run into a repo below is boxed to it, and what follows is boxed", async () => {
+		await start(undefined, at());
+		const c = call(`cd r && ${PY}`, "z5");
+		expect(await toolCall(c, at())).toBeUndefined();
+		expect(policies.at(-1)?.roots).toEqual([r]);
+		expect(logOf("z5")[0].box).toMatchObject({ roots: [r] });
+		await toolResult(result(c), at());
+		const bt = call("bun test", "z6");
+		expect(await toolCall(bt, at())).toBeUndefined();
+		expect(bt.input.command).toStartWith("FAKEBOX ");
+	});
+
+	test("a write to a path in no repo gets a card, with no checkpoint tried", async () => {
+		await start(undefined, at());
+		const cmd = PY.replace("python3 - <<'PY'", "python3 - <<'PY' > out.txt");
+		const ctx = at();
+		const c = call(cmd, "z7");
+		const snap = spyOn(store, "snapshot");
+		try {
+			expect((await toolCall(c, ctx))?.block).toBe(true);
+			expect(ctx.rendered.length).toBe(1);
+			expect(c.input.command).toBe(cmd);
+			// Refused before any checkpoint, so the card comes at once.
+			expect(snap).not.toHaveBeenCalled();
+		} finally {
+			snap.mockRestore();
 		}
 	});
 });
