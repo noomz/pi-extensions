@@ -24,8 +24,8 @@ export interface BoxPolicy {
 	/** Roots, scratch (/tmp, $TMPDIR) and either the scratch volume's tmp and cache dirs or, when allowed, build caches. */
 	writable: string[];
 	/**
-	 * Writable dirs outside the roots that get the roots' name rules: /tmp and $TMPDIR when a scratch volume is set, since
-	 * a folder moved there from a root stays on the same volume. Empty without one.
+	 * /tmp and the system temp dir when a scratch volume is set. They get the roots' name and secret rules; /tmp is then
+	 * not writable at all (a folder moved there would stay on the roots' volume). Empty without one.
 	 */
 	shared: string[];
 	/** macOS: the volume the run's TMPDIR and caches live on (scratch.ts). Undefined on Linux and remote hosts. */

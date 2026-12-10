@@ -159,6 +159,8 @@ export function sweepBox(dir: string, now = Date.now(), maxAgeMs = DAY_MS): void
 	}
 	for (const name of names) {
 		const p = path.join(dir, name);
+		// A walk a dead session left: finishPendingWalks owns it (links.ts), however old.
+		if (name.endsWith(".walk")) continue;
 		try {
 			if (now - fs.lstatSync(p).mtimeMs <= maxAgeMs) continue;
 			fs.rmSync(p, { recursive: true, force: true });

@@ -120,3 +120,56 @@ export function removeLinks(links: string[]): { link: string; why: string }[] {
 	}
 	return failed;
 }
+
+export interface Walk {
+	roots: string[];
+	places: string[];
+}
+
+const WALK = ".walk";
+
+/** Records the walk a run needs before it starts, so a session that dies before the run ends leaves it to the next one. */
+export function pendingWalk(boxDir: string, runId: string, w: Walk): string {
+	fs.mkdirSync(boxDir, { recursive: true, mode: 0o700 });
+	const file = path.join(boxDir, `${runId}${WALK}`);
+	fs.writeFileSync(`${file}.tmp`, JSON.stringify(w), { mode: 0o600 });
+	fs.renameSync(`${file}.tmp`, file);
+	return file;
+}
+
+/** One walk: links found and removed, and whether anything was left (a folder it could not read, a link it could not remove). */
+export function walk(w: Walk): { links: string[]; failed: { link: string; why: string }[]; unreadable: string[]; stuckRoots: string[] } {
+	const { links, unreadable } = scratchLinks(w.roots, w.places);
+	const failed = removeLinks(links);
+	const stuck = [...unreadable, ...failed.map((f) => f.link)];
+	return { links, failed, unreadable, stuckRoots: w.roots.filter((r) => stuck.some((p) => p === r || p.startsWith(`${r}/`))) };
+}
+
+/** Ends a recorded walk: the record goes once its walk left nothing behind; otherwise it stays, and its roots stay refused. */
+export function closeWalk(file: string, stuckRoots: string[]): void {
+	if (!stuckRoots.length) fs.rmSync(file, { force: true });
+}
+
+/** Session start: finishes every walk a dead session left. The roots of a walk that cannot finish stay refused, session after session. */
+export function finishPendingWalks(boxDir: string): { removed: string[]; stuckRoots: string[] } {
+	let names: string[] = [];
+	try {
+		names = fs.readdirSync(boxDir).filter((n) => n.endsWith(WALK));
+	} catch {}
+	const removed: string[] = [];
+	const stuckRoots: string[] = [];
+	for (const n of names) {
+		const file = path.join(boxDir, n);
+		let w: Walk;
+		try {
+			w = JSON.parse(fs.readFileSync(file, "utf8")) as Walk;
+		} catch {
+			continue;
+		}
+		const r = walk(w);
+		removed.push(...r.links.filter((l) => !r.failed.some((f) => f.link === l)));
+		stuckRoots.push(...r.stuckRoots);
+		closeWalk(file, r.stuckRoots);
+	}
+	return { removed, stuckRoots: [...new Set(stuckRoots)] };
+}

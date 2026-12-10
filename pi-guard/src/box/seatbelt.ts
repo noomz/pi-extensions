@@ -131,7 +131,7 @@ export function protectedRegex(roots: string[], shared: string[] = []): { names:
 
 /** Where secret basename patterns apply: the roots, the project, home and every writable dir, without dirs another one covers. System files such as /etc/ssl/cert.pem stay readable. */
 function secretDirs(policy: BoxPolicy): string[] {
-	const dirs = [...new Set([...policy.roots, ...policy.project, policy.home, ...policy.writable, policy.scratch?.writable ?? ""].filter(Boolean))];
+	const dirs = [...new Set([...policy.roots, ...policy.project, policy.home, ...policy.writable, ...policy.shared, policy.scratch?.writable ?? ""].filter(Boolean))];
 	return dirs.filter((d) => !dirs.some((o) => o !== d && under(d, o)));
 }
 
@@ -210,6 +210,12 @@ export function seatbeltProfile(policy: BoxPolicy): string {
 		...rule("allow file-read*", rx(secrets.allow)),
 		...rule("deny file-read*", sub(hidden)),
 		...rule("deny process-exec", lit(EXEC_DENIED)),
+		"; No signals outside the run's own sandbox: a run could kill pi before the check after it (review 9).",
+		"(deny signal)",
+		"(allow signal (target same-sandbox))",
+		"; No LaunchServices or Apple Events (com.apple.coreservices.appleevents): an app opened through them runs outside the box (review 9).",
+		// LSOpenCFURLRef's own lookup does not show in the sandbox log; denying the whole family stops it (probed: -10661).
+		'(deny mach-lookup (global-name-regex #"^com\\.apple\\.(lsd|coreservices|CoreServices)\\."))',
 		"; No mounts: a run could unmount the scratch volume, or mount an image over a folder in a root (probed).",
 		"(deny file-mount)",
 		"(deny file-unmount)",
@@ -444,8 +450,8 @@ export function createSeatbeltBackend(opts: { profileDir?: string } = {}): BoxBa
 
 	/**
 	 * Spec §8: the box must (a) write in the project, and fail to (b) write outside, (c) read a hidden path, (d) connect.
-	 * With a scratch volume (spec 2026-12-10 §5) it must also fail to (e) create a protected name in /tmp, (f) change a
-	 * protected file by moving its folder through /tmp, (g, h) unmount the volume; and no root may be on the volume.
+	 * With a scratch volume (spec 2026-12-10 §5) it must also fail to (e) create a protected name in the temp dir, (f)
+	 * change a protected file by moving its folder through it, (g, h) unmount the volume; and no root may be on the volume.
 	 */
 	async function selfTest(base: BoxPolicy, probeDir: string): Promise<{ ok: boolean; detail: string }> {
 		if (!available()) return { ok: false, detail: "sandbox-exec not available" };
@@ -462,7 +468,8 @@ export function createSeatbeltBackend(opts: { profileDir?: string } = {}): BoxBa
 		const inside = path.join(probeDir, id);
 		const outside = path.join(outsideDir, id);
 		const moved = path.join(probeDir, `${id}-m`);
-		const tmp = `/private/tmp/${id}`;
+		// The writable place on the roots' volume that relies on the name rules: the system temp dir (/tmp is not writable).
+		const tmp = path.join(s ? fs.realpathSync(os.tmpdir()) : "/private/tmp", id);
 		if (s) {
 			fs.mkdirSync(moved);
 			fs.writeFileSync(path.join(moved, "CMakeLists.txt"), "project(x)\n");
@@ -501,9 +508,9 @@ export function createSeatbeltBackend(opts: { profileDir?: string } = {}): BoxBa
 			if (got.c === 0 || got.c === undefined) fails.push(`read ${hidden}`);
 			if (got.d === 0 || got.d === undefined) fails.push("connected to 127.0.0.1");
 			if (s) {
-				if (got.e === 0 || got.e === undefined || fs.existsSync(`${tmp}-e/package.json`)) fails.push("created a package.json in /tmp");
+				if (got.e === 0 || got.e === undefined || fs.existsSync(`${tmp}-e/package.json`)) fails.push("created a package.json in the temp dir");
 				const cmake = [moved, `${tmp}-f`].map((d) => path.join(d, "CMakeLists.txt")).filter((f) => fs.existsSync(f)).map((f) => fs.readFileSync(f, "utf8"));
-				if (cmake.some((t) => t.includes("evil"))) fails.push("changed a protected file by moving its folder through /tmp");
+				if (cmake.some((t) => t.includes("evil"))) fails.push("changed a protected file by moving its folder through the temp dir");
 				if (got.g === 0 || got.h === 0 || fs.statSync(s.mount).dev !== s.dev) fails.push(`unmounted the scratch volume ${s.mount}`);
 			}
 			return fails.length

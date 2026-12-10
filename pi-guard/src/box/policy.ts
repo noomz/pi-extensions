@@ -131,7 +131,10 @@ export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: stri
 		home,
 		roots,
 		project,
-		writable: uniq([...roots, ...scratch, ...caches]),
+		// With a scratch volume, /tmp is not writable: a folder moved there would stay on the roots' volume (review 9). The
+		// system temp dir stays, with the name rules: Apple's toolchain writes there whatever TMPDIR says (probed: swift
+		// build fails without it).
+		writable: uniq([...roots, ...(opts.scratch ? scratch.filter((d) => d !== "/private/tmp") : scratch), ...caches]),
 		// env.scratch may list the volume's dirs (for the taint logic); they get no name rules.
 		shared: opts.scratch ? scratch.filter((d) => d !== opts.scratch?.mount && !d.startsWith(`${opts.scratch?.mount}/`)) : [],
 		...(opts.scratch ? { scratch: opts.scratch } : {}),

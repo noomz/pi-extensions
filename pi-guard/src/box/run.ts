@@ -12,7 +12,7 @@ import { withStoreLock } from "../checkpoint/lock.ts";
 import { type Checkpoint, type CheckpointStore, hashRoot } from "../checkpoint/store.ts";
 import { boxable, cardedAfterBox, followsBox, jevPassed } from "./boxable.ts";
 import { checkProtected, type Kept, keepUnstored } from "./aftercheck.ts";
-import { removeLinks, scratchLinks } from "./links.ts";
+import { closeWalk, pendingWalk, walk } from "./links.ts";
 import { applyOverlay } from "./overlay.ts";
 import { buildPolicy, forgetSecretScan, resetSecretScans } from "./policy.ts";
 import { type BoxedRun, type BoxState, goFile, STOPPED_EXIT, WAIT_S, waitedMarker, waitPrelude, writeGo } from "./state.ts";
@@ -83,24 +83,28 @@ async function checkpoint(deps: BoxDeps, roots: string[], label: string, keepDir
 	}
 }
 
-/**
- * Spec 2026-12-10 §7: links the run left in its roots that lead to a place the box writes outside them (/tmp, the temp
- * dir, the scratch volume) are removed. A root the walk could not fully read, or a link it could not remove, keeps that
- * root out of the box for the rest of the session (fail closed).
- */
-function dropScratchLinks(policy: BoxPolicy, state: BoxState): Wall[] {
-	if (!policy.scratch) return [];
+/** Where a link out of the run's roots must not lead: every place the box writes outside them, and the scratch volume. */
+function walkPlaces(policy: BoxPolicy): string[] {
 	const inRoot = (w: string) => policy.roots.some((r) => w === r || w.startsWith(`${r}/`));
-	const places = [...policy.writable.filter((w) => !inRoot(w)), policy.scratch.mount];
-	const { links, unreadable } = scratchLinks(policy.roots, places);
-	const failed = removeLinks(links);
-	const walls: Wall[] = links.map((l) => {
-		const f = failed.find((x) => x.link === l);
+	return [...policy.writable.filter((w) => !inRoot(w)), ...(policy.scratch ? [policy.scratch.mount] : [])];
+}
+
+const walkFile = (boxDir: string, runId: string) => path.join(boxDir, `${runId}.walk`);
+
+/**
+ * Spec 2026-12-10 §7: links the run left in its roots that lead to a place the box writes outside them are removed. A
+ * root the walk could not fully read, or a link it could not remove, keeps that root out of the box (fail closed): for
+ * this session, and for later ones through the walk's record, which then stays.
+ */
+function dropScratchLinks(run: BoxedRun, state: BoxState, boxDir: string): Wall[] {
+	const r = walk({ roots: run.policy.roots, places: walkPlaces(run.policy) });
+	const walls: Wall[] = r.links.map((l) => {
+		const f = r.failed.find((x) => x.link === l);
 		return { kind: "other", text: f ? `linked ${l} outside the project, and it could not be removed: ${f.why}` : `linked ${l} outside the project (removed)` };
 	});
-	const stuck = [...unreadable, ...failed.map((f) => f.link)];
-	for (const d of unreadable) walls.push({ kind: "other", text: `could not check ${d} for links outside the project` });
-	for (const r of policy.roots) if (stuck.some((p) => p === r || p.startsWith(`${r}/`))) state.unchecked.add(r);
+	for (const d of r.unreadable) walls.push({ kind: "other", text: `could not check ${d} for links outside the project` });
+	for (const root of r.stuckRoots) state.unchecked.add(root);
+	closeWalk(walkFile(boxDir, run.runId), r.stuckRoots);
 	return walls;
 }
 
@@ -189,6 +193,8 @@ export async function startBox(
 			}
 		});
 	}
+	// Before the command runs: if pi dies before finishBox, the next session start finishes this walk (links.ts).
+	if (policy.scratch && w.mode === "in-place") pendingWalk(deps.boxDir, runId, { roots: policy.roots, places: walkPlaces(policy) });
 	return { ok: true, run };
 }
 
@@ -266,6 +272,9 @@ export async function finishBox(
 	const conflicts: string[] = [];
 	const walls: Wall[] = [];
 	try {
+		// Every in-place run with a scratch volume is walked, whatever its output says: a run could print another run's
+		// "waited" marker to look as if it never ran (review 9). First: the check below opens folders the run locked.
+		if (run.wrappedRun.mode === "in-place" && run.policy.scratch) held.push(...dropScratchLinks(run, state, deps.boxDir));
 		if (run.aborted) walls.push({ kind: "other", text: run.aborted.replace(/^pi-guard sandbox: /, "") });
 		else if (output.includes(waitedMarker(run.runId)) && exitCodeOf(event, output) === STOPPED_EXIT) walls.push({ kind: "other", text: "waited for earlier calls" });
 		else if (run.wrappedRun.mode === "overlay") {
@@ -286,8 +295,6 @@ export async function finishBox(
 			}
 		} else {
 			resetSecretScans();
-			// First: the check below opens folders the run locked, which would hide them from this one.
-			held.push(...dropScratchLinks(run.policy, state));
 			held.push(...(await checkProtected(deps.store, run)));
 		}
 		// Walls are read from the full output and the visible text together, so the same wall may be read twice.

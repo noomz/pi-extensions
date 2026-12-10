@@ -653,9 +653,10 @@ describe("seatbelt with a scratch volume", () => {
 	const p = buildPolicy(env, { caches: true, processEnv: {}, scratch });
 	const code = async (c: string) => (await run(g, c, p)).code;
 
-	test("/tmp is shared and the volume's tmp and cache are writable; home caches are not", () => {
+	test("/tmp is shared (secret rules) but not writable; the volume's tmp and cache are writable; home caches are not", () => {
 		expect(p.shared).toEqual(["/private/tmp"]);
 		expect(p.writable).toEqual(expect.arrayContaining([scratch.tmp, scratch.cache]));
+		expect(p.writable).not.toContain("/private/tmp");
 		expect(p.writable.some((w) => w.endsWith("/Library/Caches") || w.endsWith("/.cache"))).toBe(false);
 		expect(p.scratch).toBe(scratch);
 	});
@@ -664,8 +665,9 @@ describe("seatbelt with a scratch volume", () => {
 			expect([c, await code(c)]).not.toEqual([c, 0]);
 		await run(g, "rm -rf /private/tmp/pgs$$", p);
 	});
-	test("plain files in /tmp and anything in the volume's tmp stay writable", async () => {
-		expect(await code("echo x > /private/tmp/pgs-plain$$ && rm /private/tmp/pgs-plain$$")).toBe(0);
+	test("/tmp is not writable at all (review 9: a folder moved through it stays on the roots' volume); the volume's tmp is", async () => {
+		expect(await code("echo x > /private/tmp/pgs-plain$")).not.toBe(0);
+		expect(await code("mkdir -p sub && mv sub /private/tmp/pgs-mv$")).not.toBe(0);
 		expect(await code(`cd ${q(scratch.tmp)} && mkdir -p r && cd r && git init -q && echo {} > package.json && cd .. && rm -rf r`)).toBe(0);
 	});
 	test("the move trick through /tmp leaves the protected file unchanged", async () => {
@@ -697,13 +699,13 @@ describe("seatbelt with a scratch volume", () => {
 		}
 	});
 	test("the run's TMPDIR and caches are on the volume, and mktemp -d goes there", async () => {
-		const r = await run(g, 'echo "t=$TMPDIR"; echo "g=$GOCACHE"; echo "d=$(mktemp -d)"; echo "a=$(mktemp /private/tmp/pga.XXXXXX)"', p);
+		const r = await run(g, 'echo "t=$TMPDIR"; echo "g=$GOCACHE"; echo "d=$(mktemp -d)"; mktemp /private/tmp/pga.XXXXXX; echo "a=$?"', p);
 		const got = Object.fromEntries([...r.out.matchAll(/^(\w)=(.*)$/gm)].map((m) => [m[1], m[2]]));
 		expect(got.t).toBe(`${scratch.tmp}/`);
 		expect(got.g).toBe(path.join(scratch.cache, "go-build"));
 		expect(path.dirname(got.d)).toBe(scratch.tmp);
-		expect(path.dirname(got.a)).toBe("/private/tmp");
-		fs.rmSync(got.a, { force: true });
+		// An absolute template in /tmp hits a wall: /tmp is not writable with a volume.
+		expect(got.a).not.toBe("0");
 		fs.rmSync(got.d, { recursive: true, force: true });
 	});
 	test.if(Bun.which("go") !== null)("go reads GOCACHE from the volume", async () => {
@@ -714,6 +716,33 @@ describe("seatbelt with a scratch volume", () => {
 		const here = { ...scratch, dev: fs.statSync(vol).dev };
 		const r = await g.backend.selfTest({ ...p, scratch: here, roots: [vol] }, vol);
 		expect(r).toEqual({ ok: false, detail: `${vol} is on the scratch volume` });
+	});
+	test("a secret in /tmp stays unreadable", async () => {
+		const f = `/private/tmp/pgsec-${process.pid}.env`;
+		const d = `/private/tmp/pgsec-${process.pid}`;
+		fs.mkdirSync(d, { recursive: true });
+		fs.writeFileSync(path.join(d, ".env"), "K=tmp");
+		try {
+			expect((await run(g, `cat ${q(path.join(d, ".env"))}`, p)).out).not.toContain("K=tmp");
+		} finally {
+			fs.rmSync(d, { recursive: true, force: true });
+			fs.rmSync(f, { force: true });
+		}
+	});
+	test("no signals outside the run's own sandbox (review 9: a run could kill pi); its own children still", async () => {
+		const victim = Bun.spawn(["/bin/sleep", "30"]);
+		try {
+			const r = await run(g, `kill -9 ${victim.pid}; echo "o=$?"; sleep 5 & kill $!; echo "c=$?"`, p);
+			expect(r.out).toContain("o=1");
+			expect(r.out).toContain("c=0");
+			expect(victim.killed || victim.exitCode !== null).toBe(false);
+		} finally {
+			victim.kill();
+		}
+	});
+	test("LaunchServices and Apple Events are out of reach (review 9: an app opened through them runs unboxed)", () => {
+		const sb = seatbeltProfile(p);
+		expect(sb).toContain('(global-name-regex #"^com\\.apple\\.(lsd|coreservices|CoreServices)\\.")');
 	});
 	test("mounts and DiskArbitration are denied", () => {
 		const sb = seatbeltProfile(p);
@@ -746,7 +775,8 @@ describe.if(process.platform === "darwin")("seatbelt self-test on a real scratch
 	});
 	const probe = () => fs.realpathSync(fs.mkdtempSync(path.join(top, "probe-")));
 	const policy = (o: Partial<BoxPolicy> = {}) => {
-		const q = buildPolicy({ ...g.env, scratch: ["/private/tmp"] }, { caches: false, processEnv: {}, scratch: real });
+		// As the guard builds it: /tmp and the system temp dir, the one place on the roots' volume the run writes outside them.
+		const q = buildPolicy({ ...g.env, scratch: ["/private/tmp", fs.realpathSync(os.tmpdir())] }, { caches: false, processEnv: {}, scratch: real });
 		return { ...q, ...o };
 	};
 
@@ -756,12 +786,12 @@ describe.if(process.platform === "darwin")("seatbelt self-test on a real scratch
 		expect(await g.backend.selfTest({ ...q, writable: [...q.writable, d] }, d)).toMatchObject({ ok: true });
 		expect(fs.statSync(mount).dev).toBe(real.dev);
 	});
-	test("fails when /tmp has no name rules", async () => {
+	test("fails when the temp dir has no name rules", async () => {
 		const d = probe();
 		const q = policy({ shared: [] });
 		const r = await g.backend.selfTest({ ...q, writable: [...q.writable, d] }, d);
 		expect(r.ok).toBe(false);
-		expect(r.detail).toContain("created a package.json in /tmp");
-		expect(r.detail).toContain("moving its folder through /tmp");
+		expect(r.detail).toContain("created a package.json in the temp dir");
+		expect(r.detail).toContain("moving its folder through the temp dir");
 	});
 });

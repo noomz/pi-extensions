@@ -22,6 +22,7 @@ import { type BoxDeps, describeWalls, finishBox, planBox, reboxable, startBox } 
 import { pickBackend } from "../src/box/select.ts";
 import { BoxState, sweepBox, type WallRecord } from "../src/box/state.ts";
 import { answerKinds, verifiedTargets, wallKinds, type WallTarget } from "../src/box/walls.ts";
+import { finishPendingWalks } from "../src/box/links.ts";
 import { ensureScratch, type Scratch } from "../src/box/scratch.ts";
 import type { BoxBackend } from "../src/box/types.ts";
 import { CheckpointStore } from "../src/checkpoint/store.ts";
@@ -230,6 +231,15 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	const checkpointBase = path.join(home, ".pi", "agent", "pi-guard", "checkpoints");
 	const checkpoints = opts.checkpoints ?? new CheckpointStore(checkpointBase, { home });
 	const boxDeps: BoxDeps = { backend: undefined, store: checkpoints, lockBase: checkpointBase, boxDir, state: box };
+
+	/** Spec 2026-12-10 §7: walks a session that died left behind (links.ts). A root one cannot finish stays out of the box. */
+	function finishWalks(ctx: ExtensionContext): void {
+		const r = finishPendingWalks(boxDir);
+		for (const root of r.stuckRoots) box.unchecked.add(root);
+		if (!ctx.hasUI) return;
+		if (r.removed.length) ctx.ui.notify(`pi-guard: removed links an earlier sandboxed run left outside the project: ${r.removed.join(", ")}`, "warning");
+		if (r.stuckRoots.length) ctx.ui.notify(`pi-guard: an earlier sandboxed run left ${r.stuckRoots.join(", ")} in a state pi-guard cannot check; calls there get a card until it is fixed.`, "warning");
+	}
 
 	/** Spec 2026-12-10 §5: the Seatbelt box needs its scratch volume; without it boxing is off this session. */
 	async function attachScratch(ctx: ExtensionContext): Promise<boolean> {
@@ -509,6 +519,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			if (!backend) box.note = "box off: no sandbox on this system";
 			else {
 				box.enabled = true;
+				if (backend.name === "seatbelt") finishWalks(ctx);
 				box.ready = backend.name === "seatbelt" ? attachScratch(ctx).then((ok) => ok && selfTest(ctx, backend, setup(ctx).env)) : selfTest(ctx, backend, e);
 			}
 		}

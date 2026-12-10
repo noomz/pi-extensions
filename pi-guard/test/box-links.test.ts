@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { removeLinks, scratchLinks } from "../src/box/links.ts";
+import { finishPendingWalks, pendingWalk, removeLinks, scratchLinks } from "../src/box/links.ts";
 
 const top = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "box-links-")));
 afterAll(() => {
@@ -76,5 +76,27 @@ describe("removeLinks", () => {
 		Bun.spawnSync(["/usr/bin/chflags", "-h", "uchg", l]);
 		expect(removeLinks([l])).toEqual([]);
 		expect(fs.lstatSync(l, { throwIfNoEntry: false })).toBeUndefined();
+	});
+});
+
+describe("pending walks (review 9: pi killed before the check)", () => {
+	const boxDir = path.join(top, "boxdir");
+	test("a walk recorded before a run and never finished is done at the next session start", () => {
+		const r2 = path.join(top, "r2");
+		fs.mkdirSync(r2);
+		const file = pendingWalk(boxDir, "run1", { roots: [r2], places: [vol, tmp] });
+		fs.symlinkSync(path.join(vol, "w/tmp/f1"), path.join(r2, "sub"));
+		const res = finishPendingWalks(boxDir);
+		expect(res.removed).toEqual([path.join(r2, "sub")]);
+		expect(res.stuckRoots).toEqual([]);
+		expect(fs.existsSync(file)).toBe(false);
+	});
+	test("a root the walk cannot finish stays recorded, so every session refuses it until it is fixed", () => {
+		const gone = path.join(top, "gone-root");
+		const file = pendingWalk(boxDir, "run2", { roots: [gone], places: [vol] });
+		expect(finishPendingWalks(boxDir).stuckRoots).toEqual([gone]);
+		expect(fs.existsSync(file)).toBe(true);
+		expect(finishPendingWalks(boxDir).stuckRoots).toEqual([gone]);
+		fs.rmSync(file);
 	});
 });
