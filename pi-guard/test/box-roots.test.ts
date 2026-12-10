@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -82,10 +82,11 @@ describe("runRoots", () => {
 
 describe("startBox roots", () => {
 	const base = path.join(home, ".pi/agent/pi-guard/checkpoints");
+	const shells: string[] = [];
 	const fake: BoxBackend = {
 		name: "fake",
 		available: () => true,
-		wrap: (command) => ({ command, cleanup: () => {}, mode: "in-place" }),
+		wrap: (command, _cwd, _policy, o) => (shells.push(o.shell), { command, cleanup: () => {}, mode: "in-place" }),
 		walls: () => [],
 		selfTest: async () => ({ ok: true, detail: "" }),
 	};
@@ -115,5 +116,27 @@ describe("startBox roots", () => {
 			expect(r.run.root).toBe(a);
 		}
 		expect([...dp.state.boxedRoots]).toEqual([a]);
+	});
+	test("the run is wrapped with the session's box shell", async () => {
+		const dp = deps();
+		dp.state.shell = { path: "/opt/x/bash", heredoc: true };
+		const r = await startBox(dp, args("cd a && cat <<EOF\nx\nEOF", roots("cd a && make"), "t3"));
+		expect(r.ok).toBe(true);
+		expect(shells.at(-1)).toBe("/opt/x/bash");
+	});
+	test("with no shell that runs a heredoc from any cwd, a heredoc from a cwd outside the roots is refused before the checkpoint", async () => {
+		const dp = deps();
+		dp.state.shell = { path: "/bin/bash", heredoc: false };
+		const snap = spyOn(dp.store, "snapshot");
+		const r = await startBox(dp, args("cd a && python3 - <<'PY'\nprint(1)\nPY", roots("cd a && make"), "t4"));
+		expect(r.ok).toBe(false);
+		if (!r.ok) expect(r.why).toContain("brew install bash");
+		expect(snap).not.toHaveBeenCalled();
+		expect((await startBox(dp, args("cd a && make", roots("cd a && make"), "t5"))).ok).toBe(true);
+		expect(shells.at(-1)).toBe("/bin/bash");
+		// From a cwd in a root, bash 3.2 puts the temp file there, which the box can write.
+		const a = path.join(u, "a");
+		const inA = await startBox(dp, { ...args("python3 - <<'PY'\nprint(1)\nPY", [a], "t6"), cwd: a, env: envOf(a) });
+		expect(inA.ok).toBe(true);
 	});
 });

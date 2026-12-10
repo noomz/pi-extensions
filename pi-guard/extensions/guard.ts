@@ -25,7 +25,7 @@ import { answerKinds, verifiedTargets, wallKinds, type WallTarget } from "../src
 import { finishPendingWalks } from "../src/box/links.ts";
 import { restoreMissing } from "../src/box/missing.ts";
 import { ensureScratch, type Scratch } from "../src/box/scratch.ts";
-import type { BoxBackend } from "../src/box/types.ts";
+import { type BoxBackend, type BoxShell, DEFAULT_SHELL } from "../src/box/types.ts";
 import { CheckpointStore } from "../src/checkpoint/store.ts";
 
 /** Session entries that change the monitor's state (clears, vouches); replayed on session_start. */
@@ -259,11 +259,12 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	/** Spec §8: prove the walls hold before the first boxed run. Runs in a temp probe dir; on failure boxing stays off this session. */
 	async function selfTest(ctx: ExtensionContext, backend: BoxBackend, e: Env): Promise<boolean> {
 		let probe: string | undefined;
-		let res: { ok: boolean; detail: string };
+		let res: { ok: boolean; detail: string; shell?: BoxShell };
 		try {
 			probe = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-probe-")));
 			const policy = buildPolicy(e, { caches: false, processEnv: process.env, scratch: box.scratch });
 			res = await backend.selfTest({ ...policy, writable: [...policy.writable, probe] }, probe);
+			if (res.ok) box.shell = res.shell ?? DEFAULT_SHELL;
 		} catch (err) {
 			res = { ok: false, detail: String(err) };
 		} finally {

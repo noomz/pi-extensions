@@ -582,7 +582,7 @@ describe.if(process.platform === "darwin")("seatbelt real runs", () => {
 		const probe = path.join(f.root, ".probe");
 		fs.mkdirSync(probe, { recursive: true });
 		const r = await f.backend.selfTest(p, probe);
-		expect(r).toEqual({ ok: true, detail: expect.any(String) });
+		expect(r).toMatchObject({ ok: true, detail: expect.any(String) });
 	});
 	test("(n) secret names under home are unreadable, system certs are not", async () => {
 		const g = fixture((_root, home) => {
@@ -618,7 +618,7 @@ describe.if(process.platform === "darwin")("seatbelt real runs", () => {
 		fs.chmodSync(g.home, 0o555);
 		try {
 			const r = await g.backend.selfTest(g.policy(), probe);
-			expect(r).toEqual({ ok: true, detail: expect.stringContaining(`outside ${top},`) });
+			expect(r).toMatchObject({ ok: true, detail: expect.stringContaining(`outside ${top},`) });
 		} finally {
 			fs.chmodSync(g.home, 0o755);
 		}
@@ -820,6 +820,26 @@ describe.if(process.platform === "darwin")("seatbelt self-test on a real scratch
 		const q = policy();
 		expect(await g.backend.selfTest({ ...q, writable: [...q.writable, d] }, d)).toMatchObject({ ok: true });
 		expect(fs.statSync(mount).dev).toBe(real.dev);
+	});
+	const shellOf = async (shells: string[]) => {
+		const d = probe();
+		const q = policy();
+		const b = createSeatbeltBackend({ profileDir: g.profileDir, shells });
+		return (await b.selfTest({ ...q, writable: [...q.writable, d] }, d)) as { ok: boolean; shell?: { path: string; heredoc: boolean } };
+	};
+	test("macOS bash 3.2 cannot run a heredoc in the box: the self-test says so", async () => {
+		expect(await shellOf(["/bin/bash"])).toMatchObject({ ok: true, shell: { path: "/bin/bash", heredoc: false } });
+	});
+	test("a missing shell is skipped", async () => {
+		expect((await shellOf([path.join(top, "no-such-bash"), "/bin/bash"])).shell?.path).toBe("/bin/bash");
+	});
+	test.if(fs.existsSync("/opt/homebrew/bin/bash"))("a bash that uses TMPDIR is picked, and a boxed heredoc runs with it", async () => {
+		const r = await shellOf(["/opt/homebrew/bin/bash", "/bin/bash"]);
+		expect(r).toMatchObject({ ok: true, shell: { path: "/opt/homebrew/bin/bash", heredoc: true } });
+		const w = g.backend.wrap("python3 - <<'PY'\nprint('heredoc-ok')\nPY", g.root, policy(), { shell: "/opt/homebrew/bin/bash", runId: `hd${process.pid}` });
+		const p = Bun.spawnSync(["/bin/bash", "-c", w.command], { cwd: g.root, stdout: "pipe", stderr: "pipe" });
+		w.cleanup();
+		expect([p.exitCode, p.stdout.toString().trim()]).toEqual([0, "heredoc-ok"]);
 	});
 	test("fails when the temp dir has no name rules", async () => {
 		const d = probe();

@@ -8,7 +8,7 @@ import type { Checkpoint } from "../checkpoint/store.ts";
 import type { Env } from "../effects.ts";
 import type { Stamp } from "./links.ts";
 import type { Scratch } from "./scratch.ts";
-import type { BoxPolicy, DenialWatch, Wall, Wrapped } from "./types.ts";
+import { type BoxPolicy, type BoxShell, DEFAULT_SHELL, type DenialWatch, type Wall, type Wrapped } from "./types.ts";
 
 export interface BoxedRun {
 	/** The command the agent wrote. */
@@ -83,6 +83,8 @@ export class BoxState {
 	inflight = new Set<string>();
 	/** Why boxing is off this session, for the status line. */
 	note?: string;
+	/** The shell boxed commands run with, from the self-test. */
+	shell: BoxShell = DEFAULT_SHELL;
 	private waiting = new Map<string, { before: Set<string>; release: () => Promise<void> }>();
 
 	reset(): void {
@@ -100,6 +102,7 @@ export class BoxState {
 		this.inflight.clear();
 		this.waiting.clear();
 		this.note = undefined;
+		this.shell = DEFAULT_SHELL;
 	}
 
 	/** Runs release once every id in before has finished. */

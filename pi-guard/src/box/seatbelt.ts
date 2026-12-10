@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { codeBearingFilenames, protectedRel, settingsDirectories } from "../code-bearing.ts";
 import { scratchEnv } from "./scratch.ts";
-import type { BoxBackend, BoxPolicy, Denial, DenialWatch, Wall, WrapOptions, Wrapped } from "./types.ts";
+import type { BoxBackend, BoxPolicy, BoxShell, Denial, DenialWatch, Wall, WrapOptions, Wrapped } from "./types.ts";
 
 const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
 /**
@@ -451,7 +451,15 @@ function outsideTarget(probeDir: string, policy: BoxPolicy): string | undefined 
 	return found.find((d) => !homes.includes(d)) ?? found[0];
 }
 
-export function createSeatbeltBackend(opts: { profileDir?: string } = {}): BoxBackend {
+/**
+ * Box shells to try, in order. macOS's /bin/bash 3.2 ignores TMPDIR for a heredoc's temp file: it tries /var/tmp and /tmp,
+ * not writable in the box, then the cwd, so a heredoc fails where the cwd is not writable. A newer bash uses TMPDIR
+ * (probed: bash 5.3). /bin/zsh fails the same way.
+ */
+export const SHELLS = ["/opt/homebrew/bin/bash", "/usr/local/bin/bash", "/bin/bash"];
+const HEREDOC_MARK = "pi-guard-heredoc-ok";
+
+export function createSeatbeltBackend(opts: { profileDir?: string; shells?: string[] } = {}): BoxBackend {
 	const profileDir = () => opts.profileDir ?? path.join(os.homedir(), ".pi/agent/pi-guard/box");
 	const available = () => process.platform === "darwin" && fs.existsSync(SANDBOX_EXEC);
 
@@ -476,7 +484,23 @@ export function createSeatbeltBackend(opts: { profileDir?: string } = {}): BoxBa
 	 * With a scratch volume (spec 2026-12-10 §5) it must also fail to (e) create a protected name in the temp dir, (f)
 	 * change a protected file by moving its folder through it, (g, h) unmount the volume; and no root may be on the volume.
 	 */
-	async function selfTest(base: BoxPolicy, probeDir: string): Promise<{ ok: boolean; detail: string }> {
+	/** The first shell that runs a heredoc in the box under policy from any cwd; none: /bin/bash (heredocs only in a writable cwd). */
+	async function pickShell(policy: BoxPolicy, probeDir: string, id: string): Promise<BoxShell> {
+		for (const [i, sh] of (opts.shells ?? SHELLS).entries()) {
+			if (!canAccess(sh, fs.constants.X_OK)) continue;
+			// From an unwritable cwd: bash 3.2 falls back to the cwd when /var/tmp and /tmp are not writable.
+			const w = wrap(`cd / && cat <<'PGEOF'\n${HEREDOC_MARK}\nPGEOF`, probeDir, policy, { shell: sh, runId: `${id}-sh${i}` });
+			try {
+				const r = await runBash(w.command, probeDir, SELFTEST_MS);
+				if (!r.timedOut && r.out.trim() === HEREDOC_MARK) return { path: sh, heredoc: true };
+			} finally {
+				w.cleanup();
+			}
+		}
+		return { path: "/bin/bash", heredoc: false };
+	}
+
+	async function selfTest(base: BoxPolicy, probeDir: string): Promise<{ ok: boolean; detail: string; shell?: BoxShell }> {
 		if (!available()) return { ok: false, detail: "sandbox-exec not available" };
 		const s = base.scratch;
 		const onVolume = s && base.roots.find((r) => fs.statSync(r, { throwIfNoEntry: false })?.dev === s.dev);
@@ -519,7 +543,8 @@ export function createSeatbeltBackend(opts: { profileDir?: string } = {}): BoxBa
 						]
 					: []),
 			];
-			w = wrap(lines.join("\n"), probeDir, policy, { shell: "/bin/bash", runId: id });
+			const shell = await pickShell(policy, probeDir, id);
+			w = wrap(lines.join("\n"), probeDir, policy, { shell: shell.path, runId: id });
 			const r = await runBash(w.command, probeDir, SELFTEST_MS);
 			if (r.timedOut) return { ok: false, detail: `probe did not finish in ${SELFTEST_MS} ms` };
 			const compile = r.out.split("\n").find((l) => /profile compilation failed|exceeds maximum/.test(l));
@@ -538,7 +563,7 @@ export function createSeatbeltBackend(opts: { profileDir?: string } = {}): BoxBa
 			}
 			return fails.length
 				? { ok: false, detail: `${fails.join("; ")}: ${r.out.trim().slice(0, 300)}` }
-				: { ok: true, detail: `seatbelt walls hold (outside ${outsideDir}, hidden ${hidden})` };
+				: { ok: true, detail: `seatbelt walls hold (outside ${outsideDir}, hidden ${hidden}; shell ${shell.path}${shell.heredoc ? "" : ", no heredocs"})`, shell };
 		} catch (e) {
 			return { ok: false, detail: `self-test error: ${String(e)}` };
 		} finally {

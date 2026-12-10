@@ -32,6 +32,8 @@ afterAll(() => {
 });
 
 let selfOk = true;
+/** The box shell the fake self-test reports; none: the default. */
+let selfShell: { path: string; heredoc: boolean } | undefined;
 /** When set, wrap returns an overlay run with one upper dir per root, as bwrap does. */
 let overlay = false;
 const uppers: string[] = [];
@@ -56,7 +58,7 @@ const fake: BoxBackend = {
 		if (output.includes("Could not resolve host")) out.push({ kind: "network" });
 		return out;
 	},
-	selfTest: async () => ({ ok: selfOk, detail: selfOk ? "fake walls hold" : "fake self-test failed" }),
+	selfTest: async () => ({ ok: selfOk, detail: selfOk ? "fake walls hold" : "fake self-test failed", ...(selfShell ? { shell: selfShell } : {}) }),
 };
 const store = new CheckpointStore(path.join(home, ".pi", "agent", "pi-guard", "checkpoints"), { home });
 
@@ -189,6 +191,24 @@ describe("boxing", () => {
 		await toolCall(c, ctx);
 		expect(ctx.rendered.length).toBe(1);
 		expect(c.input.command).toBe(cmd);
+	});
+
+	test("with no box shell that uses TMPDIR, a heredoc outside a repo gets a card; in a repo it is boxed", async () => {
+		selfShell = { path: "/bin/bash", heredoc: false };
+		try {
+			await start(undefined, mkCtx({ cwd: umb }));
+			const ctx = mkCtx({ cwd: umb });
+			const c = call(PY, "hd1");
+			expect((await toolCall(c, ctx))?.block).toBe(true);
+			expect(ctx.rendered.length).toBe(1);
+			expect(c.input.command).toBe(PY);
+			await start();
+			const inRepo = call(PY, "hd2");
+			expect(await toolCall(inRepo, mkCtx())).toBeUndefined();
+			expect(inRepo.input.command).toStartWith("FAKEBOX ");
+		} finally {
+			selfShell = undefined;
+		}
 	});
 
 	test("a failing self-test shows a card and a warning", async () => {

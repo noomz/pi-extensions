@@ -6,7 +6,7 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { Decision, Prepared } from "../decide.ts";
-import type { Env } from "../effects.ts";
+import { type Env, physical, within } from "../effects.ts";
 import type { BoxResultEntry } from "../log.ts";
 import { withStoreLock } from "../checkpoint/lock.ts";
 import { type Checkpoint, type CheckpointStore, hashRoot } from "../checkpoint/store.ts";
@@ -143,6 +143,10 @@ export async function startBox(
 	if (backend.name === "seatbelt" && !s) return fail("the sandbox's scratch volume is not attached");
 	if (s && fs.statSync(s.writable, { throwIfNoEntry: false })?.dev !== s.dev) return fail(`the sandbox's scratch volume is gone (${s.mount})`);
 	const policy = buildPolicy(a.env, { caches: jevPassed(a.d), allowExact: [...new Set(a.allowExact ?? [])], processEnv: process.env, roots: a.roots, scratch: s });
+	// Without a shell that uses TMPDIR, a heredoc's temp file goes in the cwd (macOS bash 3.2): a card where that is not writable.
+	const cwdWritable = policy.roots.some((r) => within(physical(a.cwd) ?? a.cwd, r));
+	if (!state.shell.heredoc && !cwdWritable && a.command.includes("<<"))
+		return fail(`no shell here runs a heredoc in the sandbox outside a repo (${state.shell.path} puts its temp file in the cwd); install a newer bash with: brew install bash`);
 	const unchecked = policy.roots.find((r) => state.unchecked.has(r));
 	if (unchecked) return fail(`an earlier sandboxed run left ${unchecked} in a state the sandbox could not check`);
 	const before = new Set([...state.inflight].filter((id) => id !== a.toolCallId));
@@ -155,7 +159,7 @@ export async function startBox(
 	for (const r of policy.roots) state.boxedRoots.add(r);
 	let w: BoxedRun["wrappedRun"];
 	try {
-		w = backend.wrap(a.command, a.cwd, policy, { shell: "/bin/bash", runId });
+		w = backend.wrap(a.command, a.cwd, policy, { shell: state.shell.path, runId });
 	} catch (e) {
 		return fail(`the sandbox could not wrap the command: ${message(e)}`);
 	}

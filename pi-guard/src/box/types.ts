@@ -72,13 +72,23 @@ export interface WrapOptions {
 	runId: string;
 }
 
+/** The shell a boxed command runs with, and whether it can run a heredoc in the box (macOS bash 3.2 cannot: /tmp). */
+export interface BoxShell {
+	path: string;
+	heredoc: boolean;
+}
+
+/** A backend whose self-test names no shell: /bin/bash, with /tmp writable in the box (bwrap). */
+export const DEFAULT_SHELL: BoxShell = { path: "/bin/bash", heredoc: true };
+
 export interface BoxBackend {
 	name: "seatbelt" | "bwrap" | "fake";
 	available(): boolean;
 	wrap(command: string, cwd: string, policy: BoxPolicy, opts: WrapOptions): Wrapped;
 	/** Candidates only; Task 7 verifies before any grant. Relative paths are as printed, relative to the run's cwd. */
 	walls(output: string, policy: BoxPolicy): Wall[];
-	selfTest(policy: BoxPolicy, probeDir: string): Promise<{ ok: boolean; detail: string }>;
+	/** shell: the shell boxed commands run with this session; absent means DEFAULT_SHELL. */
+	selfTest(policy: BoxPolicy, probeDir: string): Promise<{ ok: boolean; detail: string; shell?: BoxShell }>;
 	/**
 	 * Starts watching the kernel's denial records for one run (macOS: a per-run `log stream`). Undefined when the watch
 	 * could not start or was not ready in time: the run's walls then have no evidence (fail closed).
