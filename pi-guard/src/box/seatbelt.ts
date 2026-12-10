@@ -216,6 +216,12 @@ export function seatbeltProfile(policy: BoxPolicy): string {
 		"; No LaunchServices or Apple Events (com.apple.coreservices.appleevents): an app opened through them runs outside the box (review 9).",
 		// LSOpenCFURLRef's own lookup does not show in the sandbox log; denying the whole family stops it (probed: -10661).
 		'(deny mach-lookup (global-name-regex #"^com\\.apple\\.(lsd|coreservices|CoreServices)\\."))',
+		"; No folder clones: clonefile(2) of a folder makes its files where only the folder is checked, so it could plant",
+		"; protected names in a root or copy a hidden dir somewhere readable (review 10). A file clone stays: cargo copies",
+		"; with one and gives up on EPERM, and its source and target get the usual rules (probed).",
+		"(deny file-clone (vnode-type DIRECTORY))",
+		"; No Mach services but Apple's: an unboxed app's port (Hammerspoon's hs.ipc) would run commands for the run (review 10).",
+		'(deny mach-lookup (require-not (global-name-regex #"^com\\.apple\\.")))',
 		"; No mounts: a run could unmount the scratch volume, or mount an image over a folder in a root (probed).",
 		"(deny file-mount)",
 		"(deny file-unmount)",

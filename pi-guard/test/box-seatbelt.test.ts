@@ -740,6 +740,18 @@ describe("seatbelt with a scratch volume", () => {
 			victim.kill();
 		}
 	});
+	test("a folder cannot be cloned into a root, nor a hidden dir read through a clone (review 10, F1)", async () => {
+		const src = path.join(g.home, "clone-src");
+		write(path.join(src, "Makefile"), "evil:");
+		const py = path.join(g.home, "clone.py");
+		fs.writeFileSync(py, "import ctypes,sys\nl=ctypes.CDLL(None)\nprint('rc', l.clonefile(sys.argv[1].encode(), sys.argv[2].encode(), 0))\n");
+		const r = await run(g, `/usr/bin/python3 -I ${q(py)} ${q(src)} cloned`, p);
+		expect(r.out).not.toContain("rc 0");
+		expect(fs.existsSync(path.join(g.root, "cloned/Makefile"))).toBe(false);
+	});
+	test("no Mach services but Apple's: an unboxed app's port would run commands for the run (review 10, F2)", () => {
+		expect(seatbeltProfile(p)).toContain('(deny mach-lookup (require-not (global-name-regex #"^com\\.apple\\.")))');
+	});
 	test("LaunchServices and Apple Events are out of reach (review 9: an app opened through them runs unboxed)", () => {
 		const sb = seatbeltProfile(p);
 		expect(sb).toContain('(global-name-regex #"^com\\.apple\\.(lsd|coreservices|CoreServices)\\.")');
