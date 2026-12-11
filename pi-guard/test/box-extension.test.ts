@@ -1055,6 +1055,21 @@ describe("git preflight", () => {
 		}
 	});
 
+	test("from a folder of repos, cd into one and merge: the card names the protected file (trial 01a2637e)", async () => {
+		await start(undefined, mkCtx({ cwd: home }));
+		const ctx = mkCtx({ cwd: home });
+		const c = call("cd gm && git merge pkgb", "gp3");
+		const snap = spyOn(store, "snapshot");
+		try {
+			expect((await toolCall(c, ctx))?.block).toBe(true);
+			expect(cardText(ctx)).toContain("Not sandboxed: it would change package.json");
+			expect(c.input.command).toBe("cd gm && git merge pkgb");
+			expect(snap).not.toHaveBeenCalled();
+		} finally {
+			snap.mockRestore();
+		}
+	});
+
 	test("a git merge of ordinary files is boxed", async () => {
 		await start(undefined, mkCtx({ cwd: gm }));
 		const c = call("git merge srcb", "gp2");

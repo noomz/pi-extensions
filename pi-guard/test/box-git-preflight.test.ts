@@ -134,7 +134,7 @@ describe("gitPreflight", () => {
 		} finally {
 			g("config", "--unset", "merge.autostash");
 		}
-		expect(await ok("git merge FETCH_HEAD")).toBe(false);
+		expect(await why("git merge FETCH_HEAD")).toContain("several heads");
 	});
 	test("the preflight runs no filter or fsmonitor hook", async () => {
 		await check("git merge src");

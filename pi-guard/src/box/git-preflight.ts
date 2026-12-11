@@ -65,10 +65,12 @@ const readsOnly = (a: string[]) => GIT_READONLY.has(a[0]) || (["branch", "remote
 
 const run = promisify(execFile);
 
-/** Object-only plumbing: nothing here reads the work tree, so no filter, hook, fsmonitor or textconv runs. */
+/**
+ * Object-only plumbing reads no work-tree file, so no filter or textconv runs. diff-tree reads the index, which would start
+ * an fsmonitor hook from config the box can write, so fsmonitor is turned off here (review 25).
+ */
 async function git(dir: string, args: string[]): Promise<string> {
 	const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_")));
-	// diff-tree reads the index, which would start an fsmonitor hook from config the box can write (review 25).
 	const { stdout } = await run("git", ["--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", dir, ...args], {
 		timeout: 2000, maxBuffer: 1_000_000, env: { ...env, GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "", GIT_TERMINAL_PROMPT: "0" },
 	});
