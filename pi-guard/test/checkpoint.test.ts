@@ -614,7 +614,8 @@ describe("warm-up options (spec 2026-12-11 checkpoint warm-up)", () => {
 		setTimeout(() => ac.abort(), 30);
 		expect(await p).toMatchObject({ ok: false });
 		expect(await store.list(root)).toHaveLength(0);
-		const next = await store.snapshot([root], "next");
+		// No budget: this checks the store after a kill, not the speed of a 3000-file first snapshot under load.
+		const next = await store.snapshot([root], "next", { budgetMs: Number.POSITIVE_INFINITY });
 		expect(next).toMatchObject({ ok: true });
 		expect((await store.list(root))[0].files).toBe(3000);
 	});
