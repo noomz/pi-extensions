@@ -881,7 +881,7 @@ export function callNames(groups: SimpleCommand[][], env: Env): string | undefin
 const DELETERS = new Set(["rm", "rmdir", "unlink"]);
 
 /** The dirs git finds its repo and config from: the cwd and the values of -C, --git-dir and --work-tree. */
-function gitDirs(c: SimpleCommand, env: Env): (string | null)[] {
+export function gitDirs(c: SimpleCommand, env: Env): (string | null)[] {
 	const out = [c.cwd];
 	const g = gitGlobals(c);
 	g.forEach((a, i) => {

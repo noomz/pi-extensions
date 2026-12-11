@@ -628,6 +628,25 @@ describe("boxing", () => {
 		expect(logOf("rel1").find((d) => d.type === "box-result")?.walls).toEqual([{ kind: "path", path: path.join(root, "sub/x"), op: "write" }]);
 	});
 
+	test("a relative wall path is resolved against the dir the command cd'd into (trial 01a2637e)", async () => {
+		await start();
+		fs.mkdirSync(path.join(root, "sub2"), { recursive: true });
+		const c = call(`cd sub2 && ${PY}\ntouch y`, "rel2");
+		await toolCall(c);
+		await toolResult(result(c, "touch: y: Operation not permitted"));
+		expect(logOf("rel2").find((d) => d.type === "box-result")?.walls).toEqual([{ kind: "path", path: path.join(root, "sub2/y"), op: "write" }]);
+	});
+
+	test("a relative wall path names the file in the dir it exists in (trial 01a2637e: collie/.npmrc, not ~/Projects/Opensources/.npmrc)", async () => {
+		await start();
+		fs.mkdirSync(path.join(root, "sub3"), { recursive: true });
+		fs.writeFileSync(path.join(root, "sub3", "only-here.txt"), "x");
+		const c = call(`cd sub3 && ${PY}\ncat only-here.txt`, "rel3");
+		await toolCall(c);
+		await toolResult(result(c, "cat: only-here.txt: Operation not permitted"));
+		expect(logOf("rel3").find((d) => d.type === "box-result")?.walls).toEqual([{ kind: "path", path: path.join(root, "sub3/only-here.txt"), op: "write" }]);
+	});
+
 	test("overlay: changes land under the store lock; a file changed on the real side is a conflict wall with a warning", async () => {
 		await start();
 		fs.writeFileSync(path.join(root, "a.txt"), "base a\n");

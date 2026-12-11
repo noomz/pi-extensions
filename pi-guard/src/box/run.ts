@@ -15,6 +15,7 @@ import { closeWalk, pendingWalk, settleOrStuck, type Stamp, type Walk, walkRoots
 import { protectedPresent, restoreMissing } from "./missing.ts";
 import { applyOverlay } from "./overlay.ts";
 import { buildPolicy, forgetSecretScan, resetSecretScans } from "./policy.ts";
+import { workDirs } from "./roots.ts";
 import { type BoxedRun, type BoxState, goFile, STOPPED_EXIT, WAIT_S, waitedMarker, waitPrelude, writeGo } from "./state.ts";
 import type { BoxBackend, BoxPolicy, Wall } from "./types.ts";
 import { denialEvidence, networkDenied, wallTarget } from "./walls.ts";
@@ -173,6 +174,16 @@ async function afterRun(run: BoxedRun, deps: BoxDeps): Promise<Wall[]> {
 	return r.walls.map((text): Wall => ({ kind: "other", text }));
 }
 
+/**
+ * A relative path in the output, against the dir the command ran in (trial 01a2637e: `cd collie && git merge` must not
+ * report collie's files under the folder pi started in). With several dirs, the first where the path exists, else the first where its parent does.
+ */
+function wallPath(run: BoxedRun, rel: string): string {
+	const dirs = run.workDirs?.length ? run.workDirs : [run.cwd];
+	const at = (d: string) => path.resolve(d, rel);
+	return at(dirs.find((d) => fs.existsSync(at(d))) ?? dirs.find((d) => fs.existsSync(path.dirname(at(d)))) ?? dirs[0]);
+}
+
 const runIdOf = (toolCallId: string) => `${toolCallId.replace(/[^\w.-]/g, "_").slice(0, 64)}-${randomBytes(4).toString("hex")}`;
 
 /**
@@ -232,6 +243,7 @@ export async function startBox(
 		follows: a.follows,
 		runId,
 		cwd: a.cwd,
+		workDirs: workDirs(a.env, a.d.parsed?.commands),
 		baseline: snap?.ok ? snap.baseline : new Map(),
 		present: snap?.ok ? snap.present : new Map(),
 		onDisk: snap?.ok ? snap.onDisk : new Map(),
@@ -365,7 +377,7 @@ export async function finishBox(
 		}
 		// Walls are read from the full output and the visible text together, so the same wall may be read twice.
 		const full = fullOutputOf(event);
-		const read = (backend?.walls(full === undefined ? output : `${full}\n${output}`, run.policy) ?? []).map((w) => (w.kind === "path" && !path.isAbsolute(w.path) ? { ...w, path: path.resolve(run.cwd, w.path) } : w));
+		const read = (backend?.walls(full === undefined ? output : `${full}\n${output}`, run.policy) ?? []).map((w) => (w.kind === "path" && !path.isAbsolute(w.path) ? { ...w, path: wallPath(run, w.path) } : w));
 		const seen = [...new Map(read.map((w) => [JSON.stringify(w), w])).values()];
 		// Spec §14: a wall read from output text may become a wall card only when the sandbox log recorded it (macOS).
 		const candidates = run.watch ? seen.flatMap((w) => (w.kind === "path" && wallTarget(w, run.policy, run.env) ? [w.path] : [])) : [];

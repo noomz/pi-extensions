@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Decision } from "../src/decide.ts";
-import { runRoots } from "../src/box/roots.ts";
+import { runRoots, workDirs } from "../src/box/roots.ts";
 import { startBox } from "../src/box/run.ts";
 import { BoxState } from "../src/box/state.ts";
 import type { BoxBackend } from "../src/box/types.ts";
@@ -75,6 +75,21 @@ describe("runRoots", () => {
 		const a = path.join(u, "a");
 		expect(roots("cd /private/tmp && touch box-roots-y", a)).toEqual([a]);
 	});
+	test("git -C, --git-dir and --work-tree name the repo git works in (trial 01a2637e)", () => {
+		expect(roots("git -C a branch backup/x main")).toEqual([path.join(u, "a")]);
+		expect(roots("git -C a branch x && git -C b branch y")).toEqual([path.join(u, "a"), path.join(u, "b")]);
+		expect(roots("git --git-dir=b/.git --work-tree=b status")).toEqual([path.join(u, "b")]);
+		expect(refusal('git -C "$d" branch x')).toContain("cannot tell");
+	});
+
+	test("workDirs: where the call's commands run, after cd and git -C, main path first", () => {
+		const w = (s: string) => workDirs(envOf(u), cmds(s, envOf(u)));
+		expect(w("cd a && make")[0]).toBe(path.join(u, "a"));
+		expect(w("cd a && make && cd ../b && make")).toEqual(expect.arrayContaining([path.join(u, "a"), path.join(u, "b")]));
+		expect(w("git -C b status")).toEqual(expect.arrayContaining([u, path.join(u, "b")]));
+		expect(w('cd "$d" && make')).toEqual([]);
+	});
+
 	test("a write target outside the folder adds no root", () => {
 		expect(roots("cd a && echo x > /private/tmp/box-roots-x")).toEqual([path.join(u, "a")]);
 	});

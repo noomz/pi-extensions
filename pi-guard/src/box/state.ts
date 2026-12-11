@@ -20,6 +20,8 @@ export interface BoxedRun {
 	/** Checkpoints taken before the run; empty when no root changed since its last one. */
 	checkpoints: Checkpoint[];
 	policy: BoxPolicy;
+	/** Where the call's commands run (roots.ts workDirs): relative wall paths are resolved against these. */
+	workDirs?: string[];
 	/** The guard's env at the call, for verifying walls at the result. */
 	env: Env;
 	wrappedRun: Wrapped;

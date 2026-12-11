@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { type Env, liveRoots, physical, within, writeTargets } from "../effects.ts";
+import { type Env, gitDirs, liveRoots, physical, within, writeTargets } from "../effects.ts";
 import type { SimpleCommand } from "../parse.ts";
 
 const real = (p: string) => physical(p) ?? p;
@@ -39,8 +39,10 @@ export function runRoots(env: Env, commands: SimpleCommand[] | undefined): RunRo
 	for (const c of commands) {
 		// Changing dir runs nothing where it stands: the next command's cwd says where the work happens.
 		if (DIR_CHANGERS.has(c.program)) continue;
-		if (c.cwd === null) return umbrella ? unknown : whole();
-		for (const [p, writes] of [[c.cwd, false], ...writeTargets(c, env).map((t) => [t, true] as const)] as const) {
+		// git -C, --git-dir and --work-tree name the repo git works in, like a cd (trial 01a2637e).
+		const here = c.program === "git" ? gitDirs(c, env) : [c.cwd];
+		if (here.includes(null)) return umbrella ? unknown : whole();
+		for (const [p, writes] of [...here.map((d) => [d, false] as const), ...writeTargets(c, env).map((t) => [t, true] as const)] as const) {
 			if (p === null) continue;
 			const at = real(p);
 			const base = [start, ...live].find((t) => within(at, t));
@@ -52,4 +54,22 @@ export function runRoots(env: Env, commands: SimpleCommand[] | undefined): RunRo
 		}
 	}
 	return out.size || umbrella ? { ok: true, roots: [...out] } : whole();
+}
+
+/**
+ * The dirs the call's commands may run in, physical: each command's cwd after cd, and git's -C, --git-dir and --work-tree;
+ * the parser's main copies first, then the copies for a cd that failed. Empty when any is unknown. For reading output
+ * only (relative paths in it); roots come from runRoots.
+ */
+export function workDirs(env: Env, commands: SimpleCommand[] | undefined): string[] {
+	const main = new Set<string>();
+	const alt = new Set<string>();
+	for (const c of commands ?? []) {
+		if (DIR_CHANGERS.has(c.program)) continue;
+		for (const d of c.program === "git" ? gitDirs(c, env) : [c.cwd]) {
+			if (d === null) return [];
+			(c.alt ? alt : main).add(real(d));
+		}
+	}
+	return [...new Set([...main, ...alt])];
 }
