@@ -1018,3 +1018,47 @@ describe("a folder of repos", () => {
 		}
 	});
 });
+
+
+describe("git preflight", () => {
+	/** A repo with commits: branch pkgb changes package.json, branch srcb changes src/a.ts. */
+	const gm = path.join(home, "gm");
+	beforeAll(() => {
+		const g = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args], { cwd: gm });
+		fs.mkdirSync(path.join(gm, "src"), { recursive: true });
+		fs.writeFileSync(path.join(gm, "package.json"), "{}\n");
+		fs.writeFileSync(path.join(gm, "src", "a.ts"), "a\n");
+		g("init", "-q", "-b", "main", ".");
+		g("add", "-A");
+		g("commit", "-qm", "base");
+		for (const [b, file] of [["pkgb", "package.json"], ["srcb", "src/a.ts"]]) {
+			g("checkout", "-q", "-b", b, "main");
+			fs.writeFileSync(path.join(gm, file), "changed\n");
+			g("commit", "-qam", b);
+		}
+		g("checkout", "-q", "main");
+	});
+
+	test("a git merge that would change a protected file gets the card before it runs", async () => {
+		await start(undefined, mkCtx({ cwd: gm }));
+		const ctx = mkCtx({ cwd: gm });
+		const c = call("git merge pkgb", "gp1");
+		const snap = spyOn(store, "snapshot");
+		try {
+			expect((await toolCall(c, ctx))?.block).toBe(true);
+			expect(ctx.rendered.length).toBe(1);
+			expect(cardText(ctx)).toContain("Not sandboxed: it would change package.json");
+			expect(c.input.command).toBe("git merge pkgb");
+			expect(snap).not.toHaveBeenCalled();
+		} finally {
+			snap.mockRestore();
+		}
+	});
+
+	test("a git merge of ordinary files is boxed", async () => {
+		await start(undefined, mkCtx({ cwd: gm }));
+		const c = call("git merge srcb", "gp2");
+		expect(await toolCall(c, mkCtx({ cwd: gm }))).toBeUndefined();
+		expect(c.input.command).toStartWith("FAKEBOX ");
+	});
+});

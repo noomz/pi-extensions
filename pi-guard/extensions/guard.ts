@@ -17,6 +17,7 @@ import { LOG_TYPE, type LogEntry, logEntries, logEntry, statsText, type UserChoi
 import { parseCommand, resolveIn, resolveToolPath } from "../src/parse.ts";
 import { originOwnerOf, untrustedSource } from "../src/provenance.ts";
 import { buildPolicy, forgetSecretScan, resetSecretScans } from "../src/box/policy.ts";
+import { gitPreflight } from "../src/box/git-preflight.ts";
 import { runRoots } from "../src/box/roots.ts";
 import { type BoxDeps, describeWalls, finishBox, planBox, reboxable, startBox } from "../src/box/run.ts";
 import { pickBackend } from "../src/box/select.ts";
@@ -653,8 +654,12 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	/** Starts a boxed run, boxed to the repos the command touches, with their grants (plus extra exact paths) writable. "boxed", or why it could not start. */
 	async function boxRun(toolCallId: string, input: Record<string, unknown>, d: Decision, log: GateLog, ctx: ExtensionContext, st: RuleStore, e: Env, o: { follows: boolean; tag: string; extra?: string[] }): Promise<"boxed" | string> {
 		const command = String(input.command);
-		const rr = runRoots(e, prepare({ tool: "bash", input }, { env: e, cwd: ctx.cwd }).parsed?.commands);
+		const cmds = prepare({ tool: "bash", input }, { env: e, cwd: ctx.cwd }).parsed?.commands;
+		const rr = runRoots(e, cmds);
 		if (!rr.ok) return rr.why;
+		// The box would stop git halfway at a protected file and leave the tree half-changed (trial 01a2637e).
+		const pf = await gitPreflight(cmds, e, { inflight: [...box.inflight].filter((id) => id !== toolCallId).length });
+		if (!pf.ok) return pf.why;
 		const { roots } = rr;
 		const r = await startBox(boxDeps, { d, command, cwd: ctx.cwd, env: e, toolCallId, follows: o.follows, allowExact: [...roots.flatMap((root) => st.boxGrants(root)), ...(o.extra ?? [])], roots });
 		if (!r.ok) return r.why;
