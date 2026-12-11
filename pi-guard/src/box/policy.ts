@@ -29,55 +29,84 @@ const SKIP_DIRS = new Set(["node_modules"]);
 const real = (p: string) => physical(p) ?? p;
 const uniq = (xs: string[]) => [...new Set(xs)];
 
-/** Secret files by dir, scanned once and kept until a write touches a secret basename (see forgetSecretScan). */
-const scans = new Map<string, string[]>();
+/**
+ * One dir's own entries: the secret files in it and the subdirs a scan enters. Kept until a write may have changed that
+ * dir (forgetSecretScan, forgetSecretScansUnder) or the session starts again (resetSecretScans), so a scan of a folder
+ * of repos after a run re-reads only the dirs the run could write (trial 01a2637e: 3.7 s before every boxed call).
+ */
+const dirScans = new Map<string, { files: string[]; dirs: string[] }>();
+/** Secret files directly in dir, for the home root, whose full walk would be the whole home. */
+const shallowScans = new Map<string, string[]>();
+
+function scanDir(d: string): { files: string[]; dirs: string[] } {
+	const cached = dirScans.get(d);
+	if (cached) return cached;
+	let entries: fs.Dirent[] = [];
+	try {
+		entries = fs.readdirSync(d, { withFileTypes: true });
+	} catch {}
+	const out = { files: [] as string[], dirs: [] as string[] };
+	for (const e of entries) {
+		const p = path.join(d, e.name);
+		if (e.isDirectory()) {
+			if (!SKIP_DIRS.has(e.name) && !(e.name === "objects" && path.basename(d) === ".git")) out.dirs.push(p);
+		} else if (SECRET_BASENAME.some((re) => re.test(e.name))) out.files.push(p);
+	}
+	dirScans.set(d, out);
+	return out;
+}
 
 /** Existing files under dir whose basename matches SECRET_BASENAME. Links are not followed; node_modules and .git/objects are skipped. */
 function scanSecrets(dir: string): string[] {
-	const cached = scans.get(dir);
-	if (cached) return cached;
 	const found: string[] = [];
 	const walk = (d: string) => {
-		let entries: fs.Dirent[];
-		try {
-			entries = fs.readdirSync(d, { withFileTypes: true });
-		} catch {
-			return;
-		}
-		for (const e of entries) {
-			const p = path.join(d, e.name);
-			if (e.isDirectory()) {
-				if (!SKIP_DIRS.has(e.name) && !(e.name === "objects" && path.basename(d) === ".git")) walk(p);
-			} else if (SECRET_BASENAME.some((re) => re.test(e.name))) found.push(p);
-		}
+		const s = scanDir(d);
+		found.push(...s.files);
+		for (const c of s.dirs) walk(c);
 	};
 	walk(dir);
-	scans.set(dir, found);
 	return found;
 }
 
 /** Secret files directly in dir (one level, no recursion): the home root, whose full walk would be the whole home. */
 function scanSecretsShallow(dir: string): string[] {
-	const key = `shallow:${dir}`;
-	const cached = scans.get(key);
+	const cached = shallowScans.get(dir);
 	if (cached) return cached;
 	let entries: fs.Dirent[] = [];
 	try {
 		entries = fs.readdirSync(dir, { withFileTypes: true });
 	} catch {}
 	const found = entries.filter((e) => !e.isDirectory() && SECRET_BASENAME.some((re) => re.test(e.name))).map((e) => path.join(dir, e.name));
-	scans.set(key, found);
+	shallowScans.set(dir, found);
 	return found;
 }
 
-/** A write touched file: forget the scans when its basename names a secret, so the next policy sees it. */
-export function forgetSecretScan(file: string): void {
-	if (SECRET_BASENAME.some((re) => re.test(path.basename(file)))) scans.clear();
+/** Forget dir's own entries and those of every dir above it: a write there may have added a file or a new subdir. */
+function forgetUp(dir: string): void {
+	for (let d = dir; ; d = path.dirname(d)) {
+		dirScans.delete(d);
+		shallowScans.delete(d);
+		if (d === path.dirname(d)) return;
+	}
 }
 
-/** Forget every scan: a new session may have new secret files. */
+/** A write to file: if its name is a secret name, the scans that could hold it read its dir again (new dirs above it too). */
+export function forgetSecretScan(file: string): void {
+	if (!SECRET_BASENAME.some((re) => re.test(path.basename(file)))) return;
+	forgetUp(path.dirname(file));
+}
+
+/** A boxed run could write anywhere under dirs (its roots and writable places): forget every scan there, and the dirs above. */
+export function forgetSecretScansUnder(dirs: string[]): void {
+	const tops = dirs.map(real);
+	for (const d of [...dirScans.keys()]) if (tops.some((t) => d === t || d.startsWith(`${t}/`))) dirScans.delete(d);
+	for (const t of tops) forgetUp(t);
+}
+
+/** Forget every scan: a new session, or a call that may have written anywhere. */
 export function resetSecretScans(): void {
-	scans.clear();
+	dirScans.clear();
+	shallowScans.clear();
 }
 
 /**

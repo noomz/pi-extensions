@@ -726,6 +726,22 @@ describe("boxing", () => {
 			fs.rmSync(secret, { force: true });
 		}
 	});
+	test("an unboxed read-only call keeps the scan (trial 01a2637e); a writing one does not", async () => {
+		await start();
+		await toolCall(call(PY, "ro1"));
+		const secret = path.join(root, ".env.ro");
+		fs.writeFileSync(secret, "K=v\n");
+		try {
+			await toolResult(result(call("ls -la", "ro2")));
+			await toolCall(call(PY, "ro3"));
+			expect(policies.at(-1)?.hidden).not.toContain(secret);
+			await toolResult(result(call("ls $(cat list.txt)", "ro4")));
+			await toolCall(call(PY, "ro5"));
+			expect(policies.at(-1)?.hidden).toContain(secret);
+		} finally {
+			fs.rmSync(secret, { force: true });
+		}
+	});
 	test("an aborted waiting run is dropped: a later end of the earlier call takes no checkpoint and writes no go-file", async () => {
 		await start();
 		for (const f of fs.readdirSync(boxDir)) fs.rmSync(path.join(boxDir, f), { recursive: true, force: true });

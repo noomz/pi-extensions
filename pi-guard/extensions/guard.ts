@@ -8,7 +8,7 @@ import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Component, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { analyse, type ClassifyFn, type Decision, DEFAULT_THRESHOLDS, decide, decidePaused, GATED_TOOLS, prepare, type Thresholds } from "../src/decide.ts";
-import { type Env, inProject, pathDirsOf, physical, scratchRoots, within, worktreesOf } from "../src/effects.ts";
+import { type Env, inProject, pathDirsOf, physical, scratchRoots, tagsOf, within, worktreesOf } from "../src/effects.ts";
 import { hasBinaryPatch, pushSummary, readGitDiff, readGitInfo, reviewTarget } from "../src/git-review.ts";
 import { observationOf, TraceMonitor } from "../src/monitor.ts";
 import { defaultWhat, type OfferPlan, planOffers, type Where } from "../src/offers.ts";
@@ -567,8 +567,11 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			const p = resolveToolPath(input.path, ctx.cwd, home);
 			if (p) forgetSecretScan(p);
 		} else if (event.toolName === "bash") {
-			// An unboxed bash call may have written any file, a new secret included: the next policy scans again.
-			resetSecretScans();
+			// An unboxed bash call may have written any file, a new secret included: the next policy scans again, unless
+			// every command was provably read-only (trial 01a2637e: each rescan of a folder of repos cost seconds).
+			const { env: e } = setup(ctx);
+			const cmds = prepare({ tool: "bash", input }, { env: e, cwd: ctx.cwd }).parsed?.commands;
+			if (!cmds?.length || !cmds.every((c) => !c.dynamic && tagsOf(c, e).has("readonly"))) resetSecretScans();
 		}
 		await box.finished(event.toolCallId);
 		if (!ran.delete(event.toolCallId)) return out;

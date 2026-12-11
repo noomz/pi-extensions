@@ -1,10 +1,10 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { gitControlPaths, protectedRel } from "../src/code-bearing.ts";
-import { BUILD_CACHE_DIRS, buildPolicy, EXEC_DIRS, forgetSecretScan, HIDDEN_DIRS } from "../src/box/policy.ts";
+import { BUILD_CACHE_DIRS, buildPolicy, EXEC_DIRS, forgetSecretScan, forgetSecretScansUnder, HIDDEN_DIRS, resetSecretScans } from "../src/box/policy.ts";
 import { type Env, isSecretPath, SECRET_BASENAME } from "../src/effects.ts";
 
 const top = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "box-policy-")));
@@ -215,5 +215,55 @@ describe("final review: secrets in home", () => {
 		const f = fixture();
 		const q = buildPolicy(f.env, { caches: false, processEnv: {} });
 		for (const r of [".zsh_history", ".bash_history", ".local/share/fish/fish_history", ".python_history", ".node_repl_history"]) expect(q.hidden).toContain(path.join(f.home, r));
+	});
+});
+
+
+describe("secret scan cache (trial 01a2637e: a folder of repos was walked again before every boxed call)", () => {
+	/** pi started in a folder holding repos a and b. */
+	function umbrella() {
+		const home = path.join(top, `home-${fs.readdirSync(top).length}`);
+		const root = path.join(home, "umb");
+		for (const r of ["a", "b"]) {
+			write(path.join(root, r, "src/x.ts"));
+			for (let i = 0; i < 30; i++) write(path.join(root, r, `d${i}/f.txt`));
+		}
+		const env: Env = { root, home, cdpath: false };
+		return { env, root, a: path.join(root, "a"), b: path.join(root, "b") };
+	}
+	const hidden = (env: Env, roots: string[]) => buildPolicy(env, { caches: false, processEnv: {}, roots }).hidden;
+
+	test("forgetting a run's roots finds a secret written there, in a new dir too, without reading the other repos again", () => {
+		const u = umbrella();
+		hidden(u.env, [u.a]);
+		write(path.join(u.a, "new/deep/.env"), "K=v");
+		forgetSecretScansUnder([u.a]);
+		const spy = spyOn(fs, "readdirSync");
+		try {
+			expect(hidden(u.env, [u.a])).toContain(path.join(u.a, "new/deep/.env"));
+			const read = spy.mock.calls.map((c) => String(c[0]));
+			expect(read.filter((d) => d === u.b || d.startsWith(`${u.b}/`))).toEqual([]);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	test("a secret outside the forgotten dirs shows only after a full reset", () => {
+		const u = umbrella();
+		hidden(u.env, [u.a]);
+		write(path.join(u.b, ".env.late"), "K=v");
+		forgetSecretScansUnder([u.a]);
+		expect(hidden(u.env, [u.a])).not.toContain(path.join(u.b, ".env.late"));
+		resetSecretScans();
+		expect(hidden(u.env, [u.a])).toContain(path.join(u.b, ".env.late"));
+	});
+
+	test("forgetting a secret file in a new nested dir finds it", () => {
+		const u = umbrella();
+		hidden(u.env, [u.a]);
+		const late = path.join(u.a, "n1/n2/.env.dev");
+		write(late, "K=v");
+		forgetSecretScan(late);
+		expect(hidden(u.env, [u.a])).toContain(late);
 	});
 });

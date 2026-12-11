@@ -14,7 +14,7 @@ import { boxable, cardedAfterBox, followsBox, jevPassed } from "./boxable.ts";
 import { closeWalk, pendingWalk, settleOrStuck, type Stamp, type Walk, walkRoots } from "./links.ts";
 import { protectedPresent, restoreMissing } from "./missing.ts";
 import { applyOverlay } from "./overlay.ts";
-import { buildPolicy, forgetSecretScan, resetSecretScans } from "./policy.ts";
+import { buildPolicy, forgetSecretScan, forgetSecretScansUnder } from "./policy.ts";
 import { workDirs } from "./roots.ts";
 import { type BoxedRun, type BoxState, goFile, STOPPED_EXIT, WAIT_S, waitedMarker, waitPrelude, writeGo } from "./state.ts";
 import type { BoxBackend, BoxPolicy, Wall } from "./types.ts";
@@ -372,8 +372,9 @@ export async function finishBox(
 				}
 			}
 		} else {
-			// A secret file the run made must reach the next policy's hidden list.
-			resetSecretScans();
+			// A secret file the run made must reach the next policy's hidden list: the run could write only its roots and
+			// its writable places, so only scans there are read again.
+			forgetSecretScansUnder([...run.policy.roots, ...run.policy.writable, ...run.policy.allowExact.map((p) => path.dirname(p))]);
 		}
 		// Walls are read from the full output and the visible text together, so the same wall may be read twice.
 		const full = fullOutputOf(event);
