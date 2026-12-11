@@ -9,7 +9,7 @@ import type { Decision, Prepared } from "../decide.ts";
 import { type Env, physical, within } from "../effects.ts";
 import type { BoxResultEntry } from "../log.ts";
 import { withStoreLock } from "../checkpoint/lock.ts";
-import { type Checkpoint, type CheckpointStore, hashRoot } from "../checkpoint/store.ts";
+import { type Checkpoint, type CheckpointStore, hashRoot, type SnapResult } from "../checkpoint/store.ts";
 import { boxable, cardedAfterBox, followsBox, jevPassed } from "./boxable.ts";
 import { closeWalk, pendingWalk, settleOrStuck, type Stamp, type Walk, walkRoots } from "./links.ts";
 import { protectedPresent, restoreMissing } from "./missing.ts";
@@ -27,7 +27,13 @@ export interface BoxDeps {
 	/** Per-run files: go-files here, profiles and run dirs from the backend. */
 	boxDir: string;
 	state: BoxState;
+	/** How long a checkpoint that missed its budget may go on in the background (default WARM_CAP_MS). */
+	warmCapMs?: number;
 }
+
+/** Spec 2026-12-11 warm-up §D4: open-design (14k files) needed about 12 s. */
+export const WARM_CAP_MS = 60_000;
+const warmingWhy = (roots: string[]) => `checkpoint still being made in the background for ${roots.join(", ")}; try again shortly`;
 
 /** What the box does with a decided bash call: run it boxed, show a card although a rule allowed it, or nothing. */
 export type BoxPlan = { kind: "box"; follows: boolean } | { kind: "card"; why: string } | undefined;
@@ -65,29 +71,59 @@ type Snap = { ok: true; checkpoints: Checkpoint[]; baseline: Map<string, string>
 async function checkpoint(deps: BoxDeps, roots: string[], label: string): Promise<Snap> {
 	// A read-only box (no roots) has nothing to undo.
 	if (!roots.length) return { ok: true, checkpoints: [], baseline: new Map(), present: new Map(), onDisk: new Map() };
-	try {
-		return await withStoreLock(deps.lockBase, ["store"], async (): Promise<Snap> => {
-			const snap = await deps.store.snapshot(roots, label);
-			if (!snap.ok) return fail(`checkpoint ${snap.why}${snap.detail ? ` (${snap.detail})` : ""}`);
-			if (snap.nested.length) return fail(`nested git repos a rollback cannot restore: ${snap.nested.join(", ")}`);
-			// Their files are not in the checkpoint, so the check after the run could not tell the run's changes from them.
-			if (snap.unreadable.length) return fail(`folders the checkpoint cannot read: ${snap.unreadable.join(", ")}`);
-			const baseline = new Map<string, string>();
-			const present = new Map<string, string[]>();
-			for (const r of roots) {
-				const id = snap.checkpoints.find((c) => c.root === r)?.id ?? (await deps.store.list(r))[0]?.id;
-				if (!id) return fail(`no checkpoint holds ${r}`);
-				baseline.set(r, id);
-				present.set(r, await protectedPresent(deps.store, r, id));
-			}
-			// Every protected path on disk now, ignored ones too: one that is there after the run and not now is moved aside.
-			const disk = walkRoots(roots, [], { unlock: false });
-			if (disk.unreadable.length) return fail(`folders pi-guard cannot read: ${disk.unreadable.join(", ")}`);
-			return { ok: true, checkpoints: snap.checkpoints, baseline, present, onDisk: disk.protectedPaths };
-		});
-	} catch (e) {
-		return fail(message(e));
+	// The store lock is one for all roots: any checkpoint would wait for the warm-up.
+	if (deps.state.warming) return fail(warmingWhy(deps.state.warming.roots));
+	const ac = new AbortController();
+	let abandoned = false;
+	let decide!: (s: Snap | "too-slow") => void;
+	const decided = new Promise<Snap | "too-slow">((r) => (decide = r));
+	// Spec 2026-12-11 warm-up §D1: this function stays the lock holder until the snapshot ends, also after the caller
+	// gave up at the budget, so no git runs on the store without the lock. The budget covers the snapshot only, as before.
+	const job = withStoreLock(deps.lockBase, ["store"], async (): Promise<void> => {
+		const budget = setTimeout(() => {
+			abandoned = true;
+			decide("too-slow");
+		}, deps.store.budgetMs);
+		const snap = await deps.store.snapshot(roots, () => (abandoned ? `warm-up: ${label}` : label), { budgetMs: Number.POSITIVE_INFINITY, signal: ac.signal });
+		clearTimeout(budget);
+		if (abandoned) return;
+		decide(await baselineOf(deps, roots, snap));
+	})
+		.catch((e: unknown) => decide(fail(message(e))))
+		.finally(() => decide(fail("the checkpoint ended without a result")));
+	const first = await decided;
+	if (first !== "too-slow") return first;
+	const cap = setTimeout(() => ac.abort(), deps.warmCapMs ?? WARM_CAP_MS);
+	const warming: NonNullable<BoxState["warming"]> = {
+		roots,
+		abort: () => ac.abort(),
+		done: job.then(() => {
+			clearTimeout(cap);
+			if (deps.state.warming === warming) deps.state.warming = undefined;
+		}),
+	};
+	deps.state.warming = warming;
+	return fail(`checkpoint too-slow: the first checkpoint of ${roots.join(", ")} is still being made in the background; the next call should fit`);
+}
+
+/** The run's baseline from a finished snapshot, under the store lock. */
+async function baselineOf(deps: BoxDeps, roots: string[], snap: SnapResult): Promise<Snap> {
+	if (!snap.ok) return fail(`checkpoint ${snap.why}${snap.detail ? ` (${snap.detail})` : ""}`);
+	if (snap.nested.length) return fail(`nested git repos a rollback cannot restore: ${snap.nested.join(", ")}`);
+	// Their files are not in the checkpoint, so the check after the run could not tell the run's changes from them.
+	if (snap.unreadable.length) return fail(`folders the checkpoint cannot read: ${snap.unreadable.join(", ")}`);
+	const baseline = new Map<string, string>();
+	const present = new Map<string, string[]>();
+	for (const r of roots) {
+		const id = snap.checkpoints.find((c) => c.root === r)?.id ?? (await deps.store.list(r))[0]?.id;
+		if (!id) return fail(`no checkpoint holds ${r}`);
+		baseline.set(r, id);
+		present.set(r, await protectedPresent(deps.store, r, id));
 	}
+	// Every protected path on disk now, ignored ones too: one that is there after the run and not now is moved aside.
+	const disk = walkRoots(roots, [], { unlock: false });
+	if (disk.unreadable.length) return fail(`folders pi-guard cannot read: ${disk.unreadable.join(", ")}`);
+	return { ok: true, checkpoints: snap.checkpoints, baseline, present, onDisk: disk.protectedPaths };
 }
 
 /** Where a link out of the run's roots must not lead: every place the box writes outside them, and the scratch volume. */

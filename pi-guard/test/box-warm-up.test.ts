@@ -1,0 +1,165 @@
+/** Spec 2026-12-11 checkpoint warm-up: a too-slow first checkpoint gets its card at the budget and finishes in the background. */
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { Decision } from "../src/decide.ts";
+import { LockTimeout, withStoreLock } from "../src/checkpoint/lock.ts";
+import { CheckpointStore, type SnapResult } from "../src/checkpoint/store.ts";
+import { startBox } from "../src/box/run.ts";
+import { BoxState } from "../src/box/state.ts";
+import type { BoxBackend } from "../src/box/types.ts";
+import type { Env } from "../src/effects.ts";
+
+const top = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "box-warm-")));
+afterAll(() => fs.rmSync(top, { recursive: true, force: true }));
+const home = path.join(top, "home");
+let n = 0;
+function repo(): string {
+	const r = path.join(home, `r${n++}`);
+	fs.mkdirSync(r, { recursive: true });
+	fs.writeFileSync(path.join(r, "x"), "x");
+	execFileSync("git", ["init", "-q", "."], { cwd: r });
+	return r;
+}
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const fake: BoxBackend = {
+	name: "fake",
+	available: () => true,
+	wrap: (command) => ({ command, cleanup: () => {}, mode: "in-place" }),
+	walls: () => [],
+	selfTest: async () => ({ ok: true, detail: "" }),
+};
+function deps(o: { budgetMs?: number; warmCapMs?: number } = {}) {
+	const base = path.join(home, `ckpt-${n++}`);
+	const state = new BoxState();
+	state.enabled = true;
+	state.ready = Promise.resolve(true);
+	const store = new CheckpointStore(base, { home, budgetMs: o.budgetMs ?? 150 });
+	return { backend: fake, store, lockBase: base, boxDir: path.join(base, "box"), state, ...(o.warmCapMs ? { warmCapMs: o.warmCapMs } : {}) };
+}
+const d = { decision: "allow", stage: "rules" } as unknown as Decision;
+const envOf = (root: string): Env => ({ root, home, cdpath: false });
+const args = (root: string, id: string, command = "make") => ({ d, command, cwd: root, env: envOf(root), toolCallId: id, follows: false, roots: [root] });
+/** The store's snapshot, slowed down by ms before it starts. */
+function slow(store: CheckpointStore, ms: number) {
+	const real = store.snapshot.bind(store);
+	return spyOn(store, "snapshot").mockImplementation(async (roots, label, opts) => {
+		await sleep(ms);
+		return real(roots, label, opts);
+	});
+}
+
+describe("a too-slow first checkpoint", () => {
+	test("gets its card at the budget while the snapshot keeps the lock and finishes", async () => {
+		const dp = deps();
+		const root = repo();
+		const spy = slow(dp.store, 400);
+		try {
+			const t0 = performance.now();
+			const r = await startBox(dp, args(root, "w1", "make all"));
+			expect(performance.now() - t0).toBeLessThan(300);
+			expect(r.ok).toBe(false);
+			if (!r.ok) expect(r.why).toContain("still being made");
+			const warming = dp.state.warming;
+			expect(warming?.roots).toEqual([root]);
+			// Nobody else may take the store lock while the background snapshot runs.
+			await expect(withStoreLock(dp.lockBase, ["store"], async () => "got", 100)).rejects.toBeInstanceOf(LockTimeout);
+			await warming?.done;
+			expect(dp.state.warming).toBeUndefined();
+			const [c] = await dp.store.list(root);
+			expect(c.label).toBe("warm-up: make all");
+			expect(await withStoreLock(dp.lockBase, ["store"], async () => "got", 1000)).toBe("got");
+		} finally {
+			spy.mockRestore();
+		}
+		// Warm now: the next call is boxed.
+		const next = await startBox(dp, args(root, "w2"));
+		expect(next.ok).toBe(true);
+	});
+
+	test("a call during the warm-up fails at once, without waiting for the lock", async () => {
+		const dp = deps();
+		const root = repo();
+		const spy = slow(dp.store, 600);
+		try {
+			await startBox(dp, args(root, "w3"));
+			const t0 = performance.now();
+			const r = await startBox(dp, args(repo(), "w4"));
+			expect(performance.now() - t0).toBeLessThan(100);
+			expect(r.ok).toBe(false);
+			if (!r.ok) expect(r.why).toContain("still being made");
+			expect(spy).toHaveBeenCalledTimes(1);
+			await dp.state.warming?.done;
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	test("a snapshot that fits the budget is not a warm-up", async () => {
+		const dp = deps({ budgetMs: 5000 });
+		const root = repo();
+		const r = await startBox(dp, args(root, "w5"));
+		expect(r.ok).toBe(true);
+		expect(dp.state.warming).toBeUndefined();
+		expect((await dp.store.list(root))[0].label).toBe("make");
+	});
+
+	test("the warm-up is stopped at its cap", async () => {
+		const dp = deps({ warmCapMs: 150 });
+		const root = repo();
+		let signal: AbortSignal | undefined;
+		const spy = spyOn(dp.store, "snapshot").mockImplementation(async (_roots, _label, opts): Promise<SnapResult> => {
+			signal = opts?.signal;
+			await new Promise((r) => opts?.signal?.addEventListener("abort", r, { once: true }));
+			return { ok: false, why: "too-slow", ms: 0, detail: "cap" };
+		});
+		try {
+			const t0 = performance.now();
+			expect((await startBox(dp, args(root, "w6"))).ok).toBe(false);
+			await dp.state.warming?.done;
+			expect(performance.now() - t0).toBeLessThan(1000);
+			expect(signal?.aborted).toBe(true);
+			expect(dp.state.warming).toBeUndefined();
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	test("a session reset stops the warm-up", async () => {
+		const dp = deps({ warmCapMs: 60_000 });
+		const root = repo();
+		let signal: AbortSignal | undefined;
+		const spy = spyOn(dp.store, "snapshot").mockImplementation(async (_roots, _label, opts): Promise<SnapResult> => {
+			signal = opts?.signal;
+			await new Promise((r) => opts?.signal?.addEventListener("abort", r, { once: true }));
+			return { ok: false, why: "too-slow", ms: 0, detail: "cap" };
+		});
+		try {
+			await startBox(dp, args(root, "w7"));
+			const done = dp.state.warming?.done;
+			dp.state.reset();
+			expect(signal?.aborted).toBe(true);
+			await done;
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	test("a follower in the same batch whose checkpoint is too slow is still aborted", async () => {
+		const dp = deps();
+		const root = repo();
+		dp.state.inflight.add("lead");
+		const r = await startBox(dp, args(root, "f1"));
+		expect(r.ok).toBe(true);
+		const spy = slow(dp.store, 300);
+		try {
+			await dp.state.finished("lead");
+			if (r.ok) expect(r.run.aborted).toContain("still being made");
+			await dp.state.warming?.done;
+		} finally {
+			spy.mockRestore();
+		}
+	});
+});

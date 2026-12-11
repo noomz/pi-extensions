@@ -197,13 +197,22 @@ export class CheckpointStore {
 		};
 	}
 
-	/** Snapshot every root, or none. A root with no change since its last checkpoint adds nothing. */
-	async snapshot(roots: string[], label: string): Promise<SnapResult> {
+	/** The time a snapshot may take once it holds the lock. */
+	get budgetMs(): number {
+		return this.max.budgetMs;
+	}
+
+	/**
+	 * Snapshot every root, or none. A root with no change since its last checkpoint adds nothing. A label function is read
+	 * when the checkpoint is committed. `budgetMs` overrides the store's budget; an aborted `signal` kills git and stops
+	 * the snapshot with nothing committed (too-slow, "cap").
+	 */
+	async snapshot(roots: string[], label: string | (() => string), opts: { budgetMs?: number; signal?: AbortSignal } = {}): Promise<SnapResult> {
 		const t0 = performance.now();
 		const ms = () => Math.round(performance.now() - t0);
 		try {
 			// The budget starts once the lock is held: time spent waiting for another process does not count.
-			const { checkpoints, nested, unreadable } = await this.locked(["store"], () => this.snapshotLocked(roots, label, this.max.budgetMs, performance.now()));
+			const { checkpoints, nested, unreadable } = await this.locked(["store"], () => this.snapshotLocked(roots, label, opts.budgetMs ?? this.max.budgetMs, performance.now(), opts.signal));
 			return { ok: true, checkpoints, nested, unreadable, ms: ms() };
 		} catch (err) {
 			if (err instanceof LockTimeout) return { ok: false, why: "locked", ms: ms(), detail: err.message };
@@ -332,7 +341,11 @@ export class CheckpointStore {
 		return withStoreLock(this.base, keys, fn, this.max.lockTimeoutMs);
 	}
 
-	private async snapshotLocked(roots: string[], label: string, budgetMs: number, t0: number): Promise<{ checkpoints: Checkpoint[]; nested: string[]; unreadable: string[] }> {
+	private async snapshotLocked(roots: string[], label: string | (() => string), budgetMs: number, t0: number, signal?: AbortSignal): Promise<{ checkpoints: Checkpoint[]; nested: string[]; unreadable: string[] }> {
+		const stopped = () => {
+			if (signal?.aborted) throw new SnapStop("too-slow", "cap");
+		};
+		stopped();
 		const canon = [...new Set(roots.map(canonical))];
 		for (const r of canon) if (r === path.parse(r).root || r === this.home || this.home.startsWith(r + path.sep)) throw new SnapStop("too-broad", r);
 		for (const r of canon) if (!fs.statSync(r, { throwIfNoEntry: false })?.isDirectory()) throw new SnapStop("git-failed", `not a directory: ${r}`);
@@ -343,13 +356,18 @@ export class CheckpointStore {
 		const nested = new Set<string>();
 		const unreadable: string[] = [];
 		for (const r of canon) {
-			const s = await this.stage(r, overBudget);
+			const s = await this.stage(r, overBudget, signal).catch((e: unknown) => {
+				stopped();
+				throw e;
+			});
+			stopped();
 			for (const n of s.nested) nested.add(n);
 			unreadable.push(...s.unreadable);
 			if (s.staged) staged.push(s.staged);
 			else this.touchProject(r, hashRoot(r), s.nested);
 		}
-		const first = oneLine(label);
+		stopped();
+		const first = oneLine(typeof label === "function" ? label() : label);
 		const stamp = new Date().toISOString();
 		const out: Checkpoint[] = [];
 		for (const s of staged) {
@@ -375,13 +393,14 @@ export class CheckpointStore {
 	}
 
 	/** Bring one root's index up to date and compute its tree. `staged` is undefined when nothing changed. */
-	private async stage(root: string, overBudget: () => boolean): Promise<{ staged: Staged | undefined; nested: string[]; unreadable: string[] }> {
+	private async stage(root: string, overBudget: () => boolean, signal?: AbortSignal): Promise<{ staged: Staged | undefined; nested: string[]; unreadable: string[] }> {
 		const hash = hashRoot(root);
+		const git = (args: string[], o: { input?: string; ok?: number[] } = {}) => this.git(root, hash, args, { ...o, signal });
 		const excludes = path.join(this.base, "indexes", `${hash}.exclude`);
 		fs.mkdirSync(path.join(this.base, "indexes"), { recursive: true });
 		const ignore = readIfSmall(path.join(root, ".gitignore"));
 		fs.writeFileSync(excludes, ignore);
-		const ls = await this.git(root, hash, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
+		const ls = await git(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
 		const listed = ls.out.split("\0").filter(Boolean);
 		// Files not stored: over the size cap, or pi-guard's own project file, which it rewrites on rule hits.
 		const unstored: string[] = [];
@@ -407,23 +426,23 @@ export class CheckpointStore {
 		if (overBudget()) throw new SnapStop("too-slow", "listing");
 		if (unstored.length) {
 			fs.appendFileSync(excludes, `${ignore.endsWith("\n") || !ignore ? "" : "\n"}${unstored.map(ignoreLine).join("\n")}\n`);
-			await this.git(root, hash, ["rm", "-q", "-f", "--cached", "--ignore-unmatch", "--pathspec-from-file=-", "--pathspec-file-nul"], { input: unstored.join("\0") });
+			await git(["rm", "-q", "-f", "--cached", "--ignore-unmatch", "--pathspec-from-file=-", "--pathspec-file-nul"], { input: unstored.join("\0") });
 		}
 		// Exit 1 is a file git could not index, such as a nested repo with no commit; those are reported in `nested`.
-		const add = await this.git(root, hash, ["add", "-A", "--ignore-errors"], { ok: [0, 1] });
+		const add = await git(["add", "-A", "--ignore-errors"], { ok: [0, 1] });
 		const unreadable = unreadableIn(root, ls.err, add.err);
 		if (overBudget()) throw new SnapStop("too-slow", "add");
-		const tree = (await this.git(root, hash, ["write-tree"])).out.trim();
+		const tree = (await git(["write-tree"])).out.trim();
 		// A committed nested repo is stored as a gitlink (mode 160000) with none of its files.
-		for (const entry of (await this.git(root, hash, ["ls-tree", "-r", "-z", tree])).out.split("\0")) {
+		for (const entry of (await git(["ls-tree", "-r", "-z", tree])).out.split("\0")) {
 			if (entry.startsWith("160000 ")) nested.add(entry.slice(entry.indexOf("\t") + 1));
 		}
-		const head = await this.git(root, hash, ["rev-parse", "--verify", "-q", `${refOf(hash)}^{commit}`], { ok: [0, 1] });
+		const head = await git(["rev-parse", "--verify", "-q", `${refOf(hash)}^{commit}`], { ok: [0, 1] });
 		const parent = head.code === 0 ? head.out.trim() : undefined;
-		const parentTree = parent ? (await this.git(root, hash, ["rev-parse", `${parent}^{tree}`])).out.trim() : EMPTY_TREE;
+		const parentTree = parent ? (await git(["rev-parse", `${parent}^{tree}`])).out.trim() : EMPTY_TREE;
 		const nestedHere = [...nested].sort();
 		if (tree === parentTree) return { staged: undefined, nested: nestedHere, unreadable };
-		const stat = (await this.git(root, hash, ["diff-tree", "-r", "--numstat", "--no-renames", parentTree, tree])).out.split("\n").filter(Boolean);
+		const stat = (await git(["diff-tree", "-r", "--numstat", "--no-renames", parentTree, tree])).out.split("\n").filter(Boolean);
 		let added = 0;
 		let removed = 0;
 		for (const line of stat) {
@@ -518,7 +537,7 @@ export class CheckpointStore {
 	}
 
 	/** Run git against the store, with no user config, hooks or fsmonitor. */
-	private git(root: string | undefined, hash: string | undefined, args: string[], o: { input?: string; ok?: number[]; magicPathspecs?: true } = {}): Promise<Run> {
+	private git(root: string | undefined, hash: string | undefined, args: string[], o: { input?: string; ok?: number[]; magicPathspecs?: true; signal?: AbortSignal } = {}): Promise<Run> {
 		const env: Record<string, string> = {};
 		for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !k.startsWith("GIT_")) env[k] = v;
 		Object.assign(env, {
@@ -549,12 +568,16 @@ export class CheckpointStore {
 			child.stdout.on("data", (b: Buffer) => out.push(b));
 			child.stderr.on("data", (b: Buffer) => err.push(b));
 			const timer = setTimeout(() => child.kill("SIGKILL"), GIT_TIMEOUT_MS);
+			const kill = () => child.kill("SIGKILL");
+			if (o.signal?.aborted) kill();
+			o.signal?.addEventListener("abort", kill, { once: true });
+			const done = () => (clearTimeout(timer), o.signal?.removeEventListener("abort", kill));
 			child.on("error", (e) => {
-				clearTimeout(timer);
+				done();
 				reject(e);
 			});
 			child.on("close", (code) => {
-				clearTimeout(timer);
+				done();
 				const run = { code: code ?? -1, out: Buffer.concat(out).toString("utf8"), err: Buffer.concat(err).toString("utf8") };
 				if (!(o.ok ?? [0]).includes(run.code)) reject(new GitError(`git ${args[0]} exited ${run.code}: ${run.err.trim().slice(0, 300)}`));
 				else resolve(run);

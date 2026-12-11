@@ -570,3 +570,52 @@ describe("fix round 1", () => {
 		expect(err).not.toContain("ExperimentalWarning");
 	});
 });
+
+
+describe("warm-up options (spec 2026-12-11 checkpoint warm-up)", () => {
+	test("budgetMs: Infinity never reports too-slow, whatever the store's budget", async () => {
+		const { store } = setup({ budgetMs: 0 });
+		const r = await store.snapshot([project()], "x", { budgetMs: Number.POSITIVE_INFINITY });
+		expect(r.ok).toBe(true);
+	});
+
+	test("the store reports its budget", () => {
+		expect(setup({ budgetMs: 1234 }).store.budgetMs).toBe(1234);
+		expect(setup().store.budgetMs).toBe(2000);
+	});
+
+	test("a label function is read when the checkpoint is committed", async () => {
+		const { store } = setup();
+		const root = project();
+		let label = "before";
+		const p = store.snapshot([root], () => label);
+		label = "warm-up: make";
+		expect(await p).toMatchObject({ ok: true });
+		expect((await store.list(root))[0].label).toBe("warm-up: make");
+	});
+
+	test("an aborted snapshot commits nothing, and the next one succeeds", async () => {
+		const { store } = setup();
+		const root = project();
+		const ac = new AbortController();
+		ac.abort();
+		expect(await store.snapshot([root], "x", { signal: ac.signal })).toMatchObject({ ok: false, why: "too-slow", detail: "cap" });
+		expect(await store.list(root)).toHaveLength(0);
+		expect((await store.snapshot([root], "y")).ok).toBe(true);
+	});
+
+	test("a snapshot killed during git add leaves the store usable", async () => {
+		const { store } = setup();
+		const files: Record<string, string> = {};
+		for (let i = 0; i < 3000; i++) files[`d${i % 30}/f${i}.txt`] = `${"x".repeat(2000)}${i}\n`;
+		const root = project(files);
+		const ac = new AbortController();
+		const p = store.snapshot([root], "killed", { signal: ac.signal });
+		setTimeout(() => ac.abort(), 30);
+		expect(await p).toMatchObject({ ok: false });
+		expect(await store.list(root)).toHaveLength(0);
+		const next = await store.snapshot([root], "next");
+		expect(next).toMatchObject({ ok: true });
+		expect((await store.list(root))[0].files).toBe(3000);
+	});
+});

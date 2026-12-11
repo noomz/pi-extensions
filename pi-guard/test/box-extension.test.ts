@@ -245,6 +245,30 @@ describe("boxing", () => {
 		}
 	});
 
+	test("a checkpoint that misses its budget shows a card at once and finishes in the background", async () => {
+		await start();
+		const real = store.snapshot.bind(store);
+		const snap = spyOn(store, "snapshot").mockImplementation(async (roots, label, opts) => {
+			await sleep(400);
+			return real(roots, label, opts);
+		});
+		Object.defineProperty(store, "budgetMs", { value: 50, configurable: true });
+		try {
+			const ctx = mkCtx();
+			const c = call(PY, "wu1");
+			const t0 = performance.now();
+			await toolCall(c, ctx);
+			expect(performance.now() - t0).toBeLessThan(350);
+			expect(ctx.rendered.length).toBe(1);
+			expect(cardText(ctx)).toContain("is still being made in the background");
+			expect(c.input.command).toBe(PY);
+		} finally {
+			await sleep(600);
+			delete (store as unknown as Record<string, unknown>).budgetMs;
+			snap.mockRestore();
+		}
+	});
+
 	test("nested repos (not undoable) show a card", async () => {
 		await start();
 		const snap = spyOn(store, "snapshot").mockResolvedValueOnce({ ok: true, checkpoints: [], nested: ["vendor/x"], unreadable: [], ms: 5 });

@@ -85,9 +85,13 @@ export class BoxState {
 	note?: string;
 	/** The shell boxed commands run with, from the self-test. */
 	shell: BoxShell = DEFAULT_SHELL;
+	/** Spec 2026-12-11 warm-up: a checkpoint that missed its budget and is still being made in the background. */
+	warming?: { roots: string[]; done: Promise<void>; abort: () => void };
 	private waiting = new Map<string, { before: Set<string>; release: () => Promise<void> }>();
 
 	reset(): void {
+		this.warming?.abort();
+		this.warming = undefined;
 		this.ready = Promise.resolve(false);
 		this.scratch = undefined;
 		this.unchecked.clear();
