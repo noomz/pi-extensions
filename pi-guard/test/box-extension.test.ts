@@ -129,6 +129,15 @@ function mkCtx(o: { keys?: string[]; classify?: Classify; cwd?: string } = {}) {
 	};
 }
 
+/** A fixed whole-second mtime for dir, so a later write can be hidden from the scan's mtime check (writeKeepingMtime). */
+const PINNED = new Date("2001-01-01T00:00:00Z");
+const pinMtime = (dir: string) => fs.utimesSync(dir, PINNED, PINNED);
+/** Writes a secret file and pins its dir's mtime again, as a change the scan's mtime check cannot see: the forget rules decide. */
+function writeKeepingMtime(file: string): void {
+	fs.writeFileSync(file, "K=v\n");
+	pinMtime(path.dirname(file));
+}
+
 /** The first card's text, unwrapped. */
 const cardText = (ctx: { rendered: string[][] }) => ctx.rendered[0].map((l) => l.trim()).join(" ").replace(/\s+/g, " ");
 
@@ -682,9 +691,10 @@ describe("boxing", () => {
 
 	test("a write to a secret-named file makes the next policy see it", async () => {
 		await start();
+		pinMtime(root);
 		await toolCall(call(PY, "sec1"));
 		const secret = path.join(root, ".env.local");
-		fs.writeFileSync(secret, "K=v\n");
+		writeKeepingMtime(secret);
 		try {
 			await toolCall(call(PY, "sec2"));
 			expect(policies.at(-1)?.hidden).not.toContain(secret);
@@ -713,9 +723,10 @@ describe("boxing", () => {
 	});
 	test("an unboxed bash call may have written a secret file: the next policy scans again", async () => {
 		await start();
+		pinMtime(root);
 		await toolCall(call(PY, "ub1"));
 		const secret = path.join(root, ".env.ub");
-		fs.writeFileSync(secret, "K=v\n");
+		writeKeepingMtime(secret);
 		try {
 			await toolCall(call(PY, "ub2"));
 			expect(policies.at(-1)?.hidden).not.toContain(secret);
@@ -728,9 +739,10 @@ describe("boxing", () => {
 	});
 	test("an unboxed read-only call keeps the scan (trial 01a2637e); a writing one does not", async () => {
 		await start();
+		pinMtime(root);
 		await toolCall(call(PY, "ro1"));
 		const secret = path.join(root, ".env.ro");
-		fs.writeFileSync(secret, "K=v\n");
+		writeKeepingMtime(secret);
 		try {
 			await toolResult(result(call("ls -la", "ro2")));
 			await toolCall(call(PY, "ro3"));
