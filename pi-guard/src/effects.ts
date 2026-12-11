@@ -418,7 +418,7 @@ const READONLY = new Set([
  * rust-toolchain.toml and go.mod's toolchain line pick, or download, the binary that runs.
  */
 const VERSION_FLAGS = new Map([["swift", ["--version"]], ["node", ["--version"]], ["bun", ["--version"]], ["python3", ["--version", "-V"]], ["git", ["--version"]]]);
-export const GIT_READONLY = new Set(["status", "diff", "log", "show", "rev-parse", "ls-files", "blame", "describe", "shortlog", "grep", "reflog"]);
+const GIT_READONLY = new Set(["status", "diff", "log", "show", "rev-parse", "ls-files", "blame", "describe", "shortlog", "grep", "reflog"]);
 
 /**
  * The positionals a read-only command can have, by program: any, a first word from a list (`only` = and

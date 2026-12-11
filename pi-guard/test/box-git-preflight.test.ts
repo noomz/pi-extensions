@@ -81,8 +81,9 @@ describe("gitPreflight", () => {
 		expect(await why("cd r && git merge pkg", top)).toContain("package.json");
 	});
 	test("every git command of a compound is checked", async () => {
-		expect(await why("cd r && git status && git merge pkg && npm test", top)).toContain("package.json");
-		expect(await ok("cd r && git status && git merge src && npm test", top)).toBe(true);
+		expect(await why("cd r && git merge pkg && npm test", top)).toContain("package.json");
+		expect(await ok("cd r && git merge src && npm test", top)).toBe(true);
+		expect(await why("cd r && git status && git merge src", top)).toContain("may change what it writes");
 	});
 	test("an earlier command that may change refs or the tree, or another call in flight, gets the card", async () => {
 		expect(await why("git fetch && git merge src")).toContain("may change what it writes");
@@ -137,9 +138,9 @@ describe("gitPreflight", () => {
 		expect(await why("git merge FETCH_HEAD")).toContain("several heads");
 	});
 	test("a GIT_* variable set in the call, or submodule.recurse, gets the card (review 26)", async () => {
-		expect(await why("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=merge.autostash GIT_CONFIG_VALUE_0=true git merge src")).toContain("GIT_");
-		expect(await why("export GIT_CONFIG_PARAMETERS=\"'merge.autostash=true'\"; git merge src")).toContain("GIT_");
-		expect(await why("env GIT_DIR=elsewhere git checkout src")).toContain("GIT_");
+		expect(await why("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=merge.autostash GIT_CONFIG_VALUE_0=true git merge src")).toContain("wrapper or variable");
+		expect(await ok("export GIT_CONFIG_PARAMETERS=\"'merge.autostash=true'\"; git merge src")).toBe(false);
+		expect(await why("env GIT_DIR=elsewhere git checkout src")).toContain("wrapper or variable");
 		g("config", "submodule.recurse", "true");
 		try {
 			expect(await why("git merge src")).toContain("submodule");
@@ -147,7 +148,20 @@ describe("gitPreflight", () => {
 		} finally {
 			g("config", "--unset", "submodule.recurse");
 		}
-		expect(await ok("LC_ALL=C git merge src")).toBe(true);
+	});
+	test("a merge is listed only when the call before it is plain (review 27)", async () => {
+		for (const c of [
+			"env -S 'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=merge.autostash GIT_CONFIG_VALUE_0=true' git merge src",
+			"set -a; read -r GIT_CONFIG_PARAMETERS <<'EOF'\n'merge.autostash=true'\nEOF\ngit merge src",
+			"set -a; : \"${GIT_CONFIG_PARAMETERS:='merge.autostash=true'}\"; git merge src",
+			"HOME=/tmp/h git merge src",
+			"export XDG_CONFIG_HOME=/tmp/x; git merge src",
+			"cp .git/refs/heads/pkg .git/refs/heads/src && git merge src",
+			"LC_ALL=C git merge src",
+		]) {
+			expect({ c, ok: await ok(c) }).toEqual({ c, ok: false });
+		}
+		expect(await ok("cd r && git merge src", top)).toBe(true);
 	});
 	test("the preflight runs no filter or fsmonitor hook", async () => {
 		await check("git merge src");

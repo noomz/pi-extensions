@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { protectedRel } from "../code-bearing.ts";
-import { ambiguousSubcommand, type Env, GIT_READONLY, gitArgs, gitBuiltin } from "../effects.ts";
+import { ambiguousSubcommand, type Env, gitArgs, gitBuiltin, onlySetsDir } from "../effects.ts";
 import { gitRunDir } from "../git-review.ts";
 import { commandGroups, type SimpleCommand } from "../parse.ts";
 import { inRepo } from "./roots.ts";
@@ -61,7 +61,11 @@ function reach(c: SimpleCommand): Reach {
 	return { kind: "box" };
 }
 
-const readsOnly = (a: string[]) => GIT_READONLY.has(a[0]) || (["branch", "remote"].includes(a[0]) && a.length === 1);
+/**
+ * Only a plain cd may come before a listed command. Any other command, a read-only git one too (a pager, an fsmonitor
+ * hook, diff --output), could change git's refs, config or environment first (reviews 26, 27).
+ */
+const movesOnly = (c: SimpleCommand) => ["cd", "pushd", "popd"].includes(c.program) && onlySetsDir(c);
 
 const run = promisify(execFile);
 
@@ -95,17 +99,14 @@ async function writes(dir: string, r: { sub: "merge" | "checkout"; rev: string }
  * stop git halfway and leave the tree half-changed. Best effort, not a boundary: the box still walls what this misses.
  */
 export async function gitPreflight(commands: SimpleCommand[] | undefined, env: Env, opts: { inflight: number }): Promise<Preflight> {
-	let earlierWrites = false;
+	let unsettled = opts.inflight > 0;
 	// A group is one command and its copies for the other dirs the parser says it may run in.
 	for (const group of commandGroups(commands ?? [])) {
-		let writer = false;
 		for (const c of group) {
-			if (c.program !== "git") continue;
-			const why = await check(c, env, earlierWrites || opts.inflight > 0);
+			const why = c.program === "git" ? await check(c, env, unsettled) : undefined;
 			if (why) return { ok: false, why };
-			writer ||= !readsOnly(gitArgs(c));
 		}
-		earlierWrites ||= writer;
+		if (!group.every(movesOnly)) unsettled = true;
 	}
 	return { ok: true };
 }
@@ -120,8 +121,8 @@ async function check(c: SimpleCommand, env: Env, unsettled: boolean): Promise<st
 	// In a dir in no repo git stops before it writes anything.
 	if (dir && !inRepo(dir)) return undefined;
 	if (unsettled || c.mayRepeat) return `git ${sub} runs after or beside a command that may change what it writes`;
-	// GIT_CONFIG_*, GIT_DIR and the like change what git does, and the preflight's own git runs without them (review 26).
-	if ([...c.assigns, ...c.envSet].some((a) => a.startsWith("GIT_"))) return `git ${sub} runs with a GIT_ variable set, which the preflight cannot list for`;
+	// GIT_CONFIG_*, GIT_DIR, HOME and `env -S` change what git does; the preflight's own git runs without them (reviews 26, 27).
+	if (c.via.length || c.assigns.length || c.envSet.length || c.dynamic) return `git ${sub} runs with a wrapper or variable the preflight cannot check`;
 	// FETCH_HEAD may hold several heads, and only the first would be listed.
 	if (r.sub === "merge" && r.rev === "FETCH_HEAD") return "git merge FETCH_HEAD may merge several heads, which cannot be listed before it runs";
 	// Autostash writes dirty files back after the merge; the object diff does not list them (review 25).
