@@ -30,22 +30,25 @@ const real = (p: string) => physical(p) ?? p;
 const uniq = (xs: string[]) => [...new Set(xs)];
 
 /**
- * One dir's own entries: the secret files in it and the subdirs a scan enters. Kept until a write may have changed that
- * dir (forgetSecretScan, forgetSecretScansUnder) or the session starts again (resetSecretScans), so a scan of a folder
- * of repos after a run re-reads only the dirs the run could write (trial 01a2637e: 3.7 s before every boxed call).
+ * One dir's own entries: the secret files in it and the subdirs a scan enters, with the dir's mtime. Read again when the
+ * mtime changed (any process), when a write may have changed it (forgetSecretScan, forgetSecretScansUnder), or when the
+ * session starts again (resetSecretScans): a scan of a folder of repos re-reads only changed dirs (trial 01a2637e: 3.7 s
+ * before every boxed call).
  */
-const dirScans = new Map<string, { files: string[]; dirs: string[] }>();
+const dirScans = new Map<string, { files: string[]; dirs: string[]; mtimeMs: number }>();
 /** Secret files directly in dir, for the home root, whose full walk would be the whole home. */
 const shallowScans = new Map<string, string[]>();
 
 function scanDir(d: string): { files: string[]; dirs: string[] } {
+	// A dir's mtime changes when an entry is added, removed or renamed in it, by any process (review 24).
+	const mtimeMs = fs.statSync(d, { throwIfNoEntry: false })?.mtimeMs ?? -1;
 	const cached = dirScans.get(d);
-	if (cached) return cached;
+	if (cached && cached.mtimeMs === mtimeMs) return cached;
 	let entries: fs.Dirent[] = [];
 	try {
 		entries = fs.readdirSync(d, { withFileTypes: true });
 	} catch {}
-	const out = { files: [] as string[], dirs: [] as string[] };
+	const out = { files: [] as string[], dirs: [] as string[], mtimeMs };
 	for (const e of entries) {
 		const p = path.join(d, e.name);
 		if (e.isDirectory()) {

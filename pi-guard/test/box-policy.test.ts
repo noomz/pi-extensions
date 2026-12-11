@@ -248,14 +248,17 @@ describe("secret scan cache (trial 01a2637e: a folder of repos was walked again 
 		}
 	});
 
-	test("a secret outside the forgotten dirs shows only after a full reset", () => {
+	test("a secret another process adds outside the forgotten dirs is found: a changed dir is read again (review 24)", () => {
 		const u = umbrella();
 		hidden(u.env, [u.a]);
-		write(path.join(u.b, ".env.late"), "K=v");
+		write(path.join(u.b, "d3/.env.late"), "K=v");
 		forgetSecretScansUnder([u.a]);
-		expect(hidden(u.env, [u.a])).not.toContain(path.join(u.b, ".env.late"));
-		resetSecretScans();
-		expect(hidden(u.env, [u.a])).toContain(path.join(u.b, ".env.late"));
+		expect(hidden(u.env, [u.a])).toContain(path.join(u.b, "d3/.env.late"));
+		// A symlink named like a secret: its target joins the hidden list (policy.ts hides real paths too).
+		const target = path.join(u.root, "..", "vault.txt");
+		write(target, "K=v");
+		fs.symlinkSync(target, path.join(u.b, ".env.link"));
+		expect(hidden(u.env, [u.a])).toContain(path.join(u.b, ".env.link"));
 	});
 
 	test("forgetting a secret file in a new nested dir finds it", () => {
