@@ -1,0 +1,272 @@
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { gitControlPaths, protectedRel } from "../src/code-bearing.ts";
+import { BUILD_CACHE_DIRS, buildPolicy, EXEC_DIRS, forgetSecretScan, forgetSecretScansUnder, HIDDEN_DIRS, resetSecretScans } from "../src/box/policy.ts";
+import { type Env, isSecretPath, SECRET_BASENAME } from "../src/effects.ts";
+
+const top = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "box-policy-")));
+afterAll(() => fs.rmSync(top, { recursive: true, force: true }));
+const write = (file: string, text = "x") => {
+	fs.mkdirSync(path.dirname(file), { recursive: true });
+	fs.writeFileSync(file, text);
+};
+const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" });
+
+/** A temp home holding a project with a linked worktree, never the real ~. */
+function fixture(name = "proj") {
+	const home = path.join(top, `home-${fs.readdirSync(top).length}`);
+	const root = path.join(home, name);
+	write(path.join(root, "package.json"), "{}");
+	write(path.join(root, "Makefile"));
+	write(path.join(root, ".env"), "K=v");
+	write(path.join(root, "src/a.ts"));
+	write(path.join(root, "node_modules/x/.env"), "skip");
+	git(root, "init", "-q", ".");
+	git(root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "i");
+	write(path.join(root, ".git/extra.cfg"), "[x]\n\ty = 1\n");
+	fs.appendFileSync(path.join(root, ".git/config"), "[include]\n\tpath = extra.cfg\n");
+	fs.mkdirSync(path.join(root, ".git/hooks"), { recursive: true });
+	write(path.join(home, ".ssh/id_test"));
+	write(path.join(home, ".git-credentials"));
+	write(path.join(home, ".cargo/bin/tool"));
+	write(path.join(home, ".cache/x"));
+	const wt = path.join(top, `wt-${path.basename(home)}`);
+	git(root, "worktree", "add", "-q", "-b", `b-${path.basename(home)}`, wt);
+	const env: Env = { root, home, cdpath: false, worktrees: [wt] };
+	return { env, root, home, wt };
+}
+
+describe("buildPolicy review fixes", () => {
+	test("a missing hooksPath dir and a missing include target are read-only", () => {
+		const f = fixture();
+		git(f.root, "config", "core.hooksPath", "tools/hooks");
+		fs.appendFileSync(path.join(f.root, ".git/config"), "[include]\n\tpath = missing.cfg\n[includeIf \"gitdir:/nowhere/\"]\n\tpath = ~/cond.cfg\n");
+		const paths = gitControlPaths(f.root, f.env);
+		for (const x of [path.join(f.root, "tools/hooks"), path.join(f.root, ".git/missing.cfg"), path.join(f.home, "cond.cfg"), path.join(f.root, ".git/config.worktree")]) expect(paths).toContain(x);
+		const q = buildPolicy(f.env, { caches: false, processEnv: {} });
+		expect(q.readOnly).toContain(path.join(f.root, ".git/missing.cfg"));
+		expect(q.readOnly).toContain(path.join(f.root, "tools/hooks"));
+	});
+	test("a missing $PATH dir under the root is read-only", () => {
+		const f = fixture();
+		const bin = path.join(f.root, "bin");
+		expect(buildPolicy({ ...f.env, pathDirs: [bin] }, { caches: false, processEnv: {} }).readOnly).toContain(bin);
+	});
+	test("nested .git dirs and submodule gitdirs are read-only", () => {
+		const f = fixture();
+		write(path.join(f.root, "vendor/x/.git/HEAD"), "ref: refs/heads/m");
+		write(path.join(f.root, ".git/modules/sub/HEAD"), "ref: refs/heads/m");
+		const q = buildPolicy(f.env, { caches: false, processEnv: {} });
+		expect(q.readOnly).not.toContain(path.join(f.root, "vendor/x/.git"));
+		expect(protectedRel("vendor/x/.git")).toBe(true);
+		for (const n of ["hooks", "config", "config.worktree"]) expect(q.readOnly).toContain(path.join(f.root, ".git/modules/sub", n));
+		expect(q.readOnly).not.toContain(path.join(f.root, ".git"));
+	});
+	test("a linked worktree's admin commondir and gitdir are read-only", () => {
+		const f = fixture();
+		const admin = fs.readdirSync(path.join(f.root, ".git/worktrees")).map((n) => path.join(f.root, ".git/worktrees", n));
+		const paths = gitControlPaths(f.wt, f.env);
+		for (const a of admin) for (const n of ["commondir", "gitdir"]) expect(paths).toContain(path.join(a, n));
+	});
+	test("AUTH matches only as a whole segment", () => {
+		const q = buildPolicy(fixture().env, { caches: false, processEnv: { GIT_AUTHOR_NAME: "a", GIT_AUTHOR_EMAIL: "b", GH_AUTH_TOKEN: "c", MY_AUTH: "d", AUTH_X: "e" } });
+		expect(q.stripEnv).toEqual(["GH_AUTH_TOKEN", "MY_AUTH", "AUTH_X"]);
+	});
+	test("AUTHKEY, AUTHORIZATION and OAUTH names are stripped, GIT_AUTHOR_* kept", () => {
+		const q = buildPolicy(fixture().env, { caches: false, processEnv: { TS_AUTHKEY: "a", X_AUTHORIZATION: "b", GOOGLE_OAUTH_CLIENT: "c", GIT_AUTHOR_NAME: "d" } });
+		expect(q.stripEnv).toEqual(["TS_AUTHKEY", "X_AUTHORIZATION", "GOOGLE_OAUTH_CLIENT"]);
+	});
+	test("the whole modules dir is read-only, even when missing", () => {
+		const f = fixture();
+		expect(fs.existsSync(path.join(f.root, ".git/modules"))).toBe(false);
+		expect(gitControlPaths(f.root, f.env)).toContain(path.join(f.root, ".git/modules"));
+		expect(buildPolicy(f.env, { caches: false, processEnv: {} }).readOnly).toContain(path.join(f.root, ".git/modules"));
+	});
+	test("relative $PATH entries resolve against every root", () => {
+		const f = fixture();
+		const q = buildPolicy({ ...f.env, pathDirs: ["node_modules/.bin", "bin"] }, { caches: false, processEnv: {} });
+		for (const r of [f.root, f.wt]) for (const e of ["node_modules/.bin", "bin"]) expect(q.readOnly).toContain(path.join(r, e));
+	});
+	test("hidden entries behind symlinks are hidden by their real path too", () => {
+		const f = fixture();
+		write(path.join(f.home, "dotfiles/gh/hosts.yml"));
+		write(path.join(f.home, "dotfiles/env"));
+		fs.mkdirSync(path.join(f.home, ".config"), { recursive: true });
+		fs.symlinkSync(path.join(f.home, "dotfiles/gh"), path.join(f.home, ".config/gh"));
+		fs.symlinkSync(path.join(f.home, "dotfiles/env"), path.join(f.root, ".env.prod"));
+		forgetSecretScan(path.join(f.root, ".env.prod"));
+		const q = buildPolicy(f.env, { caches: false, processEnv: {} });
+		for (const x of [".config/gh", "dotfiles/gh", "dotfiles/env"]) expect(q.hidden).toContain(path.join(f.home, x));
+		expect(q.hidden).toContain(path.join(f.root, ".env.prod"));
+		expect(q.home).toBe(f.home);
+	});
+	test("tool caches that run code are exec dirs", () => {
+		expect(EXEC_DIRS).toContain(".cache/pre-commit");
+		expect(EXEC_DIRS).toContain(".cache/node/corepack");
+	});
+});
+
+describe("buildPolicy", () => {
+	const f = fixture();
+	const p = buildPolicy(f.env, { caches: false, processEnv: {} });
+	const withCaches = buildPolicy(f.env, { caches: true, processEnv: {} });
+
+	test("writable has the root, a worktree and real /tmp", () => {
+		expect(p.roots).toContain(f.root);
+		expect(p.writable).toContain(f.root);
+		expect(p.writable).toContain(f.wt);
+		expect(p.writable).toContain(fs.realpathSync("/tmp"));
+		expect(p.writable).not.toContain(path.join(f.home, ".cargo/bin"));
+	});
+	test("build caches are writable only when allowed", () => {
+		expect(p.writable).not.toContain(path.join(f.home, ".cache"));
+		expect(withCaches.writable).toContain(path.join(f.home, ".cache"));
+	});
+	test("readOnly has git control paths, exec dirs and a worktree's .git file, no code-bearing files", () => {
+		for (const x of [path.join(f.root, "package.json"), path.join(f.root, "Makefile")]) expect(p.readOnly).not.toContain(x);
+		for (const x of [path.join(f.root, ".git/hooks"), path.join(f.root, ".git/config"), path.join(f.root, ".git/extra.cfg"), path.join(f.home, ".cargo/bin")])
+			expect(p.readOnly).toContain(x);
+		expect(p.readOnly).not.toContain(path.join(f.root, ".git"));
+		expect(p.readOnly).not.toContain(path.join(f.root, "src/a.ts"));
+		expect(p.readOnly).toContain(path.join(f.wt, ".git"));
+	});
+	test("hidden has credential dirs and files, and secret files in the roots", () => {
+		for (const x of [path.join(f.home, ".ssh"), path.join(f.home, ".pi"), path.join(f.home, ".git-credentials"), path.join(f.root, ".env")]) expect(p.hidden).toContain(x);
+		expect(p.hidden).not.toContain(path.join(f.root, "node_modules/x/.env"));
+		expect(p.hiddenPatterns.length).toBeGreaterThan(0);
+	});
+	test("hidden follows credential env vars", () => {
+		const q = buildPolicy(f.env, { caches: false, processEnv: { AWS_SHARED_CREDENTIALS_FILE: "~/creds/aws", DOCKER_CONFIG: path.join(f.home, "dk") } });
+		expect(q.hidden).toContain(path.join(f.home, "creds/aws"));
+		expect(q.hidden).toContain(path.join(f.home, "dk"));
+	});
+	test("a secret file written later shows after the scan is forgotten", () => {
+		write(path.join(f.root, "later/.env.local"));
+		forgetSecretScan(path.join(f.root, "later/.env.local"));
+		expect(buildPolicy(f.env, { caches: false, processEnv: {} }).hidden).toContain(path.join(f.root, "later/.env.local"));
+	});
+	test("stripEnv takes secret-looking names, not PATH or HOME", () => {
+		const q = buildPolicy(f.env, { caches: false, processEnv: { GITHUB_TOKEN: "a", AWS_SECRET_ACCESS_KEY: "b", PATH: "/bin", HOME: "/h" } });
+		expect(q.stripEnv).toEqual(["GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY"]);
+	});
+	test("ipcHidden lists run dirs, the runtime dir and the agent socket dir", () => {
+		const q = buildPolicy(f.env, { caches: false, processEnv: { XDG_RUNTIME_DIR: "/run/user/1", SSH_AUTH_SOCK: "/tmp/ssh-x/agent.1" } });
+		expect(q.ipcHidden).toEqual(expect.arrayContaining(["/run", "/var/run", "/run/user/1", "/tmp/ssh-x"]));
+		expect(q.network).toBe("none");
+	});
+	test("allowExact is exact", () => {
+		const exact = path.join(f.root, "Makefile");
+		const q = buildPolicy(f.env, { caches: false, allowExact: [exact], processEnv: {} });
+		expect(q.allowExact).toEqual([exact]);
+	});
+	test("buildPolicy does not walk the tree for code-bearing files", () => {
+		const g = fixture();
+		for (let i = 0; i < 2000; i++) write(path.join(g.root, `d${i % 40}/e${i}/package.json`), "{}");
+		const q = buildPolicy(g.env, { caches: false, processEnv: {} });
+		expect(q.readOnly.length).toBeLessThan(100);
+	});
+	test("policy paths with spaces and quotes round-trip", () => {
+		const odd = fixture("proj 'x' é");
+		const q = buildPolicy(odd.env, { caches: false, processEnv: {} });
+		expect(q.roots).toContain(odd.root);
+		expect(q.readOnly).toContain(path.join(odd.root, ".git/hooks"));
+		expect(q.hidden).toContain(path.join(odd.root, ".env"));
+	});
+	test("the exported tables are relative to home", () => {
+		for (const t of [BUILD_CACHE_DIRS, EXEC_DIRS, HIDDEN_DIRS]) expect(t.every((d) => !d.startsWith("/"))).toBe(true);
+		expect(HIDDEN_DIRS).toContain(".config/gh");
+	});
+});
+
+describe("final review: secrets in home", () => {
+	test("secret names in the home root are hidden, other home files are not", () => {
+		const f = fixture();
+		for (const n of [".npmrc", ".pypirc", ".pgpass"]) write(path.join(f.home, n), "TOKEN");
+		write(path.join(f.home, "notes.txt"));
+		const q = buildPolicy(f.env, { caches: false, processEnv: {} });
+		for (const n of [".npmrc", ".pypirc", ".pgpass"]) expect(q.hidden).toContain(path.join(f.home, n));
+		expect(q.hidden).not.toContain(path.join(f.home, "notes.txt"));
+	});
+	test("a secret name written to the home root after a scan shows up once the scan is forgotten", () => {
+		const f = fixture();
+		buildPolicy(f.env, { caches: false, processEnv: {} });
+		const late = path.join(f.home, ".npmrc");
+		write(late, "TOKEN");
+		forgetSecretScan(late);
+		expect(buildPolicy(f.env, { caches: false, processEnv: {} }).hidden).toContain(late);
+	});
+	test("agent credential files are hidden; .credentials.json is a secret name", () => {
+		const f = fixture();
+		const files = [".claude/.credentials.json", ".gemini/oauth_creds.json", ".codex/auth.json", ".local/share/opencode/auth.json"];
+		for (const r of files) write(path.join(f.home, r), "{}");
+		const q = buildPolicy(f.env, { caches: false, processEnv: {} });
+		for (const r of files) expect(q.hidden).toContain(path.join(f.home, r));
+		expect(q.hidden).toContain(path.join(f.home, ".config/github-copilot"));
+		// The rest of ~/.claude (settings, skills) stays readable.
+		expect(q.hidden).not.toContain(path.join(f.home, ".claude"));
+		for (const n of [".credentials.json", ".credentials", "credentials.json"]) expect([n, SECRET_BASENAME.some((re) => re.test(n))]).toEqual([n, true]);
+		expect(isSecretPath("/h/.claude/.credentials.json")).toBe(true);
+		expect(isSecretPath("/h/.claude/settings.json")).toBe(false);
+	});
+	test("shell and REPL history files are hidden", () => {
+		const f = fixture();
+		const q = buildPolicy(f.env, { caches: false, processEnv: {} });
+		for (const r of [".zsh_history", ".bash_history", ".local/share/fish/fish_history", ".python_history", ".node_repl_history"]) expect(q.hidden).toContain(path.join(f.home, r));
+	});
+});
+
+
+describe("secret scan cache (trial 01a2637e: a folder of repos was walked again before every boxed call)", () => {
+	/** pi started in a folder holding repos a and b. */
+	function umbrella() {
+		const home = path.join(top, `home-${fs.readdirSync(top).length}`);
+		const root = path.join(home, "umb");
+		for (const r of ["a", "b"]) {
+			write(path.join(root, r, "src/x.ts"));
+			for (let i = 0; i < 30; i++) write(path.join(root, r, `d${i}/f.txt`));
+		}
+		const env: Env = { root, home, cdpath: false };
+		return { env, root, a: path.join(root, "a"), b: path.join(root, "b") };
+	}
+	const hidden = (env: Env, roots: string[]) => buildPolicy(env, { caches: false, processEnv: {}, roots }).hidden;
+
+	test("forgetting a run's roots finds a secret written there, in a new dir too, without reading the other repos again", () => {
+		const u = umbrella();
+		hidden(u.env, [u.a]);
+		write(path.join(u.a, "new/deep/.env"), "K=v");
+		forgetSecretScansUnder([u.a]);
+		const spy = spyOn(fs, "readdirSync");
+		try {
+			expect(hidden(u.env, [u.a])).toContain(path.join(u.a, "new/deep/.env"));
+			const read = spy.mock.calls.map((c) => String(c[0]));
+			expect(read.filter((d) => d === u.b || d.startsWith(`${u.b}/`))).toEqual([]);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	test("a secret another process adds outside the forgotten dirs is found: a changed dir is read again (review 24)", () => {
+		const u = umbrella();
+		hidden(u.env, [u.a]);
+		write(path.join(u.b, "d3/.env.late"), "K=v");
+		forgetSecretScansUnder([u.a]);
+		expect(hidden(u.env, [u.a])).toContain(path.join(u.b, "d3/.env.late"));
+		// A symlink named like a secret: its target joins the hidden list (policy.ts hides real paths too).
+		const target = path.join(u.root, "..", "vault.txt");
+		write(target, "K=v");
+		fs.symlinkSync(target, path.join(u.b, ".env.link"));
+		expect(hidden(u.env, [u.a])).toContain(path.join(u.b, ".env.link"));
+	});
+
+	test("forgetting a secret file in a new nested dir finds it", () => {
+		const u = umbrella();
+		hidden(u.env, [u.a]);
+		const late = path.join(u.a, "n1/n2/.env.dev");
+		write(late, "K=v");
+		forgetSecretScan(late);
+		expect(hidden(u.env, [u.a])).toContain(late);
+	});
+});
