@@ -129,6 +129,9 @@ function mkCtx(o: { keys?: string[]; classify?: Classify; cwd?: string } = {}) {
 	};
 }
 
+/** The first card's text, unwrapped. */
+const cardText = (ctx: { rendered: string[][] }) => ctx.rendered[0].map((l) => l.trim()).join(" ").replace(/\s+/g, " ");
+
 const PY = "python3 - <<'PY'\nopen('a.txt','w').write('b')\nPY";
 type Input = { command: string };
 const call = (command: string, id: string) => ({ toolName: "bash", toolCallId: id, input: { command } as Input });
@@ -235,6 +238,7 @@ describe("boxing", () => {
 			const c = call(PY, "t1");
 			await toolCall(c, ctx);
 			expect(ctx.rendered.length).toBe(1);
+			expect(cardText(ctx)).toContain("Not sandboxed: checkpoint too-slow");
 			expect(c.input.command).toBe(PY);
 		} finally {
 			snap.mockRestore();
@@ -933,6 +937,8 @@ describe("a folder of repos", () => {
 		try {
 			expect((await toolCall(c, ctx))?.block).toBe(true);
 			expect(ctx.rendered.length).toBe(1);
+			expect(cardText(ctx)).toContain("Not sandboxed: it writes");
+			expect(cardText(ctx)).toContain("which is in no git repo");
 			expect(c.input.command).toBe(cmd);
 			// Refused before any checkpoint, so the card comes at once.
 			expect(snap).not.toHaveBeenCalled();

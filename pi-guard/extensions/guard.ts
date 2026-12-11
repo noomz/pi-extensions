@@ -413,6 +413,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		wallNote?: string[],
 		/** Spec §6: that wall was a network wall. */
 		netWall?: boolean,
+		/** Why an asked call could not run in the sandbox. */
+		boxRefusal?: string,
 	): Promise<{ allowed: boolean; tag?: string; user: UserChoice; askMs: number }> {
 		const rules = st.all().map((r) => r.rule);
 		const tainted = d.stage === "monitor";
@@ -447,6 +449,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			wallNote,
 			netWall,
 			allowedWhy: noOffers,
+			boxRefusal,
 		});
 		const defaults = { project: defaultWhat(plan, "project"), global: defaultWhat(plan, "global"), session: defaultWhat(plan, "session") };
 		counters.asking++;
@@ -767,7 +770,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		if (shown.decision === "ask" || (d.stage === "monitor" && ctx.hasUI)) {
 			if (!ctx.hasUI) return block(`pi-guard: needs approval and no UI is available (${shown.reason})`);
 			const wallNote = wallRec ? [`Blocked in the sandbox: ${describeWalls(wallRec.walls)}`, ...(wallRec.checkpointId ? [`checkpoint ${wallRec.checkpointId.slice(0, 8)} was taken before the sandboxed attempt; /guard rollback undoes it`] : [])] : undefined;
-			const res = await ask(ctx, tool, label, shown, st, mon, e, boxed && d.decision === "allow" ? boxed : undefined, wallNote, wallRec?.walls.some((w) => w.kind === "network"));
+			const res = await ask(ctx, tool, label, shown, st, mon, e, boxed && d.decision === "allow" ? boxed : undefined, wallNote, wallRec?.walls.some((w) => w.kind === "network"), boxed && d.decision !== "allow" ? boxed : undefined);
 			log.user = res.user;
 			log.askMs = res.askMs;
 			if (wallRec) for (const k of answerKinds(wallRec, e)) st.recordWallAnswer(wallRec.root, k, res.allowed);

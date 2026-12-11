@@ -261,6 +261,8 @@ export interface AskInput {
 	netWall?: boolean;
 	/** Why a call the policy allowed still gets a card (after a sandboxed run). */
 	allowedWhy?: string;
+	/** Why an asked call could not run in the sandbox, e.g. "not sandboxed: checkpoint too-slow (add)". */
+	boxRefusal?: string;
 }
 
 export interface Part {
@@ -303,6 +305,7 @@ export interface AskModel {
 	diffSummary?: string;
 	diffLines: string[];
 	wallNote?: string[];
+	boxRefusal?: string;
 }
 
 const PKG = new Set(["npm", "pnpm", "yarn", "bun"]);
@@ -541,6 +544,7 @@ export function buildAskModel(i: AskInput): AskModel {
 		diffSummary,
 		diffLines: i.pushDiff?.lines ?? [],
 		...(i.wallNote?.length ? { wallNote: i.wallNote.map(printable) } : {}),
+		...(i.boxRefusal ? { boxRefusal: printable(`${i.boxRefusal[0].toUpperCase()}${i.boxRefusal.slice(1)}.`) } : {}),
 	};
 }
 
@@ -751,6 +755,7 @@ export function renderMain(m: AskModel, st: AskState, width: number, t: ThemeLik
 	out.push("");
 	out.push(...wrap(t.fg("text", m.reason), width));
 	for (const l of m.wallNote ?? []) out.push(...wrap(t.fg("warning", l), width));
+	if (m.boxRefusal) out.push(...wrap(t.fg("warning", m.boxRefusal), width));
 	if (m.diffSummary) out.push(...wrap(t.fg("muted", m.diffSummary), width));
 	if (m.tainted && st.showDiff) {
 		out.push(...(m.diffLines.length ? m.diffLines.slice(0, 20) : ["(no diff available)"]).map((l) => truncateToWidth(t.fg("dim", `  ${l}`), width)));
