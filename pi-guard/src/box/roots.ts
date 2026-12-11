@@ -13,7 +13,7 @@ function repoTop(p: string, top: string): string | undefined {
 }
 
 /** Some dir at or above p holds a .git entry. */
-function inRepo(p: string): boolean {
+export function inRepo(p: string): boolean {
 	for (let d = p; ; d = path.dirname(d)) {
 		if (fs.existsSync(path.join(d, ".git"))) return true;
 		if (d === path.dirname(d)) return false;

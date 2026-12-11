@@ -418,7 +418,7 @@ const READONLY = new Set([
  * rust-toolchain.toml and go.mod's toolchain line pick, or download, the binary that runs.
  */
 const VERSION_FLAGS = new Map([["swift", ["--version"]], ["node", ["--version"]], ["bun", ["--version"]], ["python3", ["--version", "-V"]], ["git", ["--version"]]]);
-const GIT_READONLY = new Set(["status", "diff", "log", "show", "rev-parse", "ls-files", "blame", "describe", "shortlog", "grep", "reflog"]);
+export const GIT_READONLY = new Set(["status", "diff", "log", "show", "rev-parse", "ls-files", "blame", "describe", "shortlog", "grep", "reflog"]);
 
 /**
  * The positionals a read-only command can have, by program: any, a first word from a list (`only` = and
@@ -466,6 +466,11 @@ function afterGlobal(c: SimpleCommand): { args: string[]; ambiguous: boolean } {
 	const rest = a.slice(i);
 	const ambiguous = SUBCOMMAND_CLIS.has(c.program) && rest.length > 0 && rest[0].startsWith("-") && rest.some((x) => !x.startsWith("-"));
 	return { args: rest, ambiguous };
+}
+
+/** Git's subcommand and its args, after git's own options. */
+export function gitArgs(c: SimpleCommand): string[] {
+	return afterGlobal(c).args;
 }
 
 /** Git's options before the subcommand, such as `-c a=b` or `-C dir`. */
@@ -1088,8 +1093,13 @@ export function gitReviewKind(c: SimpleCommand): "commit" | "push" | "other" | u
 	if (ambiguousSubcommand(c) || gitChanges.has(sub) ||
 		(sub === "stash" && !["list", "show"].includes(verb))) return "other";
 	// An unrecognised subcommand can expand to any configured alias.
+	return gitBuiltin(sub) ? undefined : "other";
+}
+
+/** A subcommand built into git; any other name can expand to a configured alias. */
+export function gitBuiltin(sub: string): boolean {
 	gitBuiltins ??= new Set((spawnSync("git", ["-c", "core.fsmonitor=false", "--list-cmds=builtins"], { encoding: "utf8" }).stdout ?? "").trim().split("\n"));
-	return gitBuiltins.has(sub) ? undefined : "other";
+	return gitBuiltins.has(sub);
 }
 
 const configReadModifiers = new Set([

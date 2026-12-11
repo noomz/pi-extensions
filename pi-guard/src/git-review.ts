@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import { type GitInfo, redact } from "./context.ts";
 import { type Env, gitGlobals, gitReviewKind, onlySetsDir, physical, standardProgram, within } from "./effects.ts";
 import { callKeepsEnv } from "./forge.ts";
-import type { ParseResult } from "./parse.ts";
+import type { ParseResult, SimpleCommand } from "./parse.ts";
 import type { Subject } from "./rules.ts";
 
 export interface GitReview {
@@ -22,12 +22,20 @@ export function reviewTarget(subjects: Subject[], parsed: ParseResult | undefine
 	if (actions.length !== 1 || s?.tool !== "bash" || s.host || (!s.envFixed && !callKeepsEnv(command, parsed, true))) return undefined;
 	const c = s.cmd;
 	const kind = gitReviewKind(c);
-	if (c.program !== "git" || !kind || !c.cwd || c.dynamic || c.assigns.length || c.via.length || c.redirects.length || !standardProgram(c)) return undefined;
+	if (c.program !== "git" || !kind || c.dynamic || c.assigns.length || c.via.length || c.redirects.length || !standardProgram(c)) return undefined;
+	const cwd = gitRunDir(c, env);
+	if (!cwd) return undefined;
+	return { kind, cwd, args: c.args.slice(gitGlobals(c).length + 1) };
+}
+
+/** The real dir a git command runs in, with each -C applied in order; null for other globals or a dir outside the project. */
+export function gitRunDir(c: SimpleCommand, env: Env): string | null {
+	if (!c.cwd) return null;
 	let cwd = c.cwd;
 	const globals = gitGlobals(c);
 	for (let i = 0; i < globals.length; i++) {
 		if (globals[i] === "--no-pager") continue;
-		if (globals[i] !== "-C" || globals[i + 1] === undefined) return undefined;
+		if (globals[i] !== "-C" || globals[i + 1] === undefined) return null;
 		// Preserve '..' until realpath so a symlink followed by '..' resolves as git's chdir does.
 		const dir = globals[++i];
 		cwd = path.isAbsolute(dir) ? dir : `${cwd}/${dir}`;
@@ -36,8 +44,8 @@ export function reviewTarget(subjects: Subject[], parsed: ParseResult | undefine
 	if (!real || ![env.root, ...(env.roots ?? [])].some(root => {
 		const base = physical(root);
 		return base !== null && within(real, base);
-	})) return undefined;
-	return { kind, cwd: real, args: c.args.slice(globals.length + 1) };
+	})) return null;
+	return real;
 }
 
 const run = promisify(execFile);
