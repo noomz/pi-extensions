@@ -1061,24 +1061,14 @@ describe("git preflight", () => {
 		expect(await toolCall(c, mkCtx({ cwd: gm }))).toBeUndefined();
 		expect(c.input.command).toStartWith("FAKEBOX ");
 	});
-
-	test("a boxed git merge that hits a protected wall names its abort command", async () => {
-		await start(undefined, mkCtx({ cwd: gm }));
-		const c = call("git merge srcb", "pw3");
-		expect(await toolCall(c, mkCtx({ cwd: gm }))).toBeUndefined();
-		const r = await toolResult(result(c, "touch: package.json: Operation not permitted"), mkCtx({ cwd: gm }));
-		const text = r?.content?.map((x) => x.text).join("\n") ?? "";
-		expect(text).toContain(`run: git -C ${gm} merge --abort.`);
-	});
 });
 
 describe("a protected wall", () => {
-	test("blockedLine says the tree may be partly changed, names the checkpoint and the abort command", async () => {
+	test("blockedLine says the tree may be partly changed and names the checkpoint", async () => {
 		const { blockedLine } = await import("../src/box/run.ts");
 		const walls: Wall[] = [{ kind: "path", path: "/r/package.json", op: "write" }];
-		const line = blockedLine(walls, { protectedHit: true, checkpointId: "0123456789abcdef", abort: "git -C /r merge --abort" });
-		expect(line).toContain("The command may have changed other files before it stopped; checkpoint 01234567 holds the state before it (/guard rollback).");
-		expect(line).toContain("If git stopped halfway, run: git -C /r merge --abort.");
+		const line = blockedLine(walls, { protectedHit: true, checkpointId: "0123456789abcdef" });
+		expect(line).toEndWith("The command may have changed other files before it stopped; checkpoint 01234567 holds the state before it (/guard rollback).");
 		expect(blockedLine(walls)).not.toContain("may have changed other files");
 	});
 

@@ -68,7 +68,8 @@ const run = promisify(execFile);
 /** Object-only plumbing: nothing here reads the work tree, so no filter, hook, fsmonitor or textconv runs. */
 async function git(dir: string, args: string[]): Promise<string> {
 	const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_")));
-	const { stdout } = await run("git", ["--no-pager", "--no-optional-locks", "-C", dir, ...args], {
+	// diff-tree reads the index, which would start an fsmonitor hook from config the box can write (review 25).
+	const { stdout } = await run("git", ["--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", dir, ...args], {
 		timeout: 2000, maxBuffer: 1_000_000, env: { ...env, GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "", GIT_TERMINAL_PROMPT: "0" },
 	});
 	return stdout;
@@ -116,9 +117,15 @@ async function check(c: SimpleCommand, env: Env, unsettled: boolean): Promise<st
 	// In a dir in no repo git stops before it writes anything.
 	if (dir && !inRepo(dir)) return undefined;
 	if (unsettled || c.mayRepeat) return `git ${sub} runs after or beside a command that may change what it writes`;
+	// FETCH_HEAD may hold several heads, and only the first would be listed.
+	if (r.sub === "merge" && r.rev === "FETCH_HEAD") return "git merge FETCH_HEAD may merge several heads, which cannot be listed before it runs";
+	// Autostash writes dirty files back after the merge; the object diff does not list them (review 25).
+	if (dir && r.sub === "merge" && (await git(dir, ["config", "--type=bool", "--get", "merge.autostash"]).catch(() => "")).trim() === "true")
+		return "git merge with merge.autostash may write back files that cannot be listed before it runs";
 	const paths = dir ? await writes(dir, r).catch(() => undefined) : undefined;
 	if (!paths) return `git ${sub} ${r.rev}: pi-guard could not list what it would change`;
-	const hits = paths.filter(protectedRel);
+	const depth = (p: string) => p.split("/").length;
+	const hits = paths.filter(protectedRel).sort((a, b) => depth(a) - depth(b) || (a < b ? -1 : 1));
 	if (!hits.length) return undefined;
 	const more = hits.length > 3 ? ` +${hits.length - 3}` : "";
 	return `it would change ${hits.slice(0, 3).join(", ")}${more} (protected); git would stop halfway in the sandbox`;

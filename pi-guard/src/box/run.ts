@@ -7,9 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Decision, Prepared } from "../decide.ts";
 import { protectedRel } from "../code-bearing.ts";
-import { type Env, gitArgs, physical, within } from "../effects.ts";
-import { gitRunDir } from "../git-review.ts";
-import type { SimpleCommand } from "../parse.ts";
+import { type Env, physical, within } from "../effects.ts";
 import type { BoxResultEntry } from "../log.ts";
 import { withStoreLock } from "../checkpoint/lock.ts";
 import { type Checkpoint, type CheckpointStore, hashRoot, type SnapResult } from "../checkpoint/store.ts";
@@ -18,7 +16,7 @@ import { closeWalk, pendingWalk, settleOrStuck, type Stamp, type Walk, walkRoots
 import { protectedPresent, restoreMissing } from "./missing.ts";
 import { applyOverlay } from "./overlay.ts";
 import { buildPolicy, forgetSecretScan, forgetSecretScansUnder } from "./policy.ts";
-import { inRepo, workDirs } from "./roots.ts";
+import { workDirs } from "./roots.ts";
 import { type BoxedRun, type BoxState, goFile, STOPPED_EXIT, WAIT_S, waitedMarker, waitPrelude, writeGo } from "./state.ts";
 import type { BoxBackend, BoxPolicy, Wall } from "./types.ts";
 import { denialEvidence, networkDenied, wallTarget } from "./walls.ts";
@@ -252,7 +250,6 @@ export async function startBox(
 		onDisk: snap?.ok ? snap.onDisk : new Map(),
 		watch,
 		startedAt,
-		abort: abortOf(a.d.parsed?.commands, a.env),
 	};
 	if (before.size) {
 		state.waitFor(a.toolCallId, before, async () => {
@@ -280,36 +277,24 @@ export async function startBox(
 	return { ok: true, run };
 }
 
-/** Git commands that stop halfway with their own --abort. */
-const UNDOABLE = new Set(["merge", "cherry-pick", "revert", "rebase", "am"]);
-const shellWord = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`);
-
-function abortOf(commands: SimpleCommand[] | undefined, env: Env): string | undefined {
-	for (const c of commands ?? []) {
-		const sub = c.program === "git" ? gitArgs(c)[0] : undefined;
-		const dir = sub && UNDOABLE.has(sub) ? gitRunDir(c, env) : null;
-		if (dir && inRepo(dir)) return `git -C ${shellWord(dir)} ${sub} --abort`;
-	}
-	return undefined;
-}
-
-/** The run root in which a write wall hit a protected file. */
+/** The innermost run root in which a write wall hit a protected file. */
 function protectedRoot(run: BoxedRun, walls: Wall[]): string | undefined {
+	const roots = [...run.policy.roots].sort((a, b) => b.length - a.length);
 	for (const w of walls) {
 		if (w.kind !== "path" || w.op === "read") continue;
-		const root = run.policy.roots.find((r) => within(w.path, r));
+		const root = roots.find((r) => within(w.path, r));
 		if (root && protectedRel(path.relative(root, w.path))) return root;
 	}
 	return undefined;
 }
 
 /** With protectedHit, the run may have stopped halfway (trial 01a2637e: a git merge left the tree half-merged). */
-export function blockedLine(walls: Wall[], o: { protectedHit?: boolean; checkpointId?: string; abort?: string } = {}): string {
+export function blockedLine(walls: Wall[], o: { protectedHit?: boolean; checkpointId?: string } = {}): string {
 	const line = `pi-guard sandbox blocked: ${describeWalls(walls)}. If this is needed, run the same command again and pi-guard will ask the user.`;
 	if (!o.protectedHit) return line;
 	const partial = " The command may have changed other files before it stopped";
 	const checkpoint = o.checkpointId ? `; checkpoint ${o.checkpointId.slice(0, 8)} holds the state before it (/guard rollback).` : ".";
-	return line + partial + checkpoint + (o.abort ? ` If git stopped halfway, run: ${o.abort}.` : "");
+	return line + partial + checkpoint;
 }
 
 export function describeWalls(walls: Wall[]): string {
@@ -433,7 +418,7 @@ export async function finishBox(
 			// pi joins text blocks with nothing between them.
 			const sep = output && !output.endsWith("\n") ? "\n" : "";
 			const hitRoot = protectedRoot(run, walls);
-			const partial = hitRoot && { protectedHit: true, checkpointId: run.checkpoints.find((c) => c.root === hitRoot)?.id ?? run.baseline.get(hitRoot), abort: run.abort };
+			const partial = hitRoot && { protectedHit: true, checkpointId: run.checkpoints.find((c) => c.root === hitRoot)?.id ?? run.baseline.get(hitRoot) };
 			content = [...(Array.isArray(event.content) ? event.content : []), { type: "text", text: sep + blockedLine(walls, partial || undefined) }];
 			// The checkpoint before the run: a new one, or the root's newest when nothing changed since.
 			state.needsOutside.set(run.original, { walls, checkpointId: run.checkpoints[0]?.id ?? run.baseline.get(run.root), root: run.root, policy: run.policy });

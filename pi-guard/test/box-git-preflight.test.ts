@@ -40,6 +40,10 @@ branch("ren", () => g("mv", "tsconfig.json", "old-config.txt"));
 branch("edit", () => put("a.txt", "b\n"));
 // Ours side renames a.txt to a protected name; merging "edit" (which changes a.txt) would write Makefile.
 branch("ours", () => g("mv", "a.txt", "Makefile"));
+branch("two", () => {
+	put("a/b/package.json", "{}\n");
+	put("tsconfig.json", '{"x":1}\n');
+});
 const srcSha = g("rev-parse", "src");
 const wt = path.join(top, "wt");
 const wt2 = path.join(top, "wt2");
@@ -49,6 +53,8 @@ g("worktree", "add", "-q", wt2, "ours");
 const marker = path.join(top, "filter-ran");
 g("config", "filter.x.clean", `touch ${marker}`);
 g("config", "filter.x.smudge", `touch ${marker}`);
+// review 25: diff-tree reads the index, which starts the fsmonitor hook unless it is turned off.
+g("config", "core.fsmonitor", `touch ${marker}; false`);
 
 const env: Env = { root: top, home, cdpath: false };
 const check = (command: string, cwd = r, inflight = 0) => gitPreflight(parseCommand(command, cwd, env).commands, env, { inflight });
@@ -118,7 +124,19 @@ describe("gitPreflight", () => {
 			expect({ c, ok: await ok(c) }).toEqual({ c, ok: true });
 		}
 	});
-	test("the preflight runs no filter", async () => {
+	test("protected names are listed shallowest first", async () => {
+		expect(await why("git merge two")).toStartWith("it would change tsconfig.json, a/b/package.json (protected)");
+	});
+	test("autostash, or FETCH_HEAD that may hold several heads, gets the card", async () => {
+		g("config", "merge.autostash", "true");
+		try {
+			expect(await why("git merge src")).toContain("autostash");
+		} finally {
+			g("config", "--unset", "merge.autostash");
+		}
+		expect(await ok("git merge FETCH_HEAD")).toBe(false);
+	});
+	test("the preflight runs no filter or fsmonitor hook", async () => {
 		await check("git merge src");
 		await check("git checkout pkg");
 		expect(fs.existsSync(marker)).toBe(false);

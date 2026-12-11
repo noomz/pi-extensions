@@ -41,8 +41,6 @@ export interface BoxedRun {
 	startedAt: number;
 	/** Set when the release failed: the wrapper printed this and stopped before the command ran. */
 	aborted?: string;
-	/** The command that ends an unfinished git merge, cherry-pick, revert, rebase or am the call runs. */
-	abort?: string;
 }
 
 export interface WallRecord {
