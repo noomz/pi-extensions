@@ -280,3 +280,9 @@ describe("a read redirect is a read of its target", () => {
 		expect(verdict(command)).toBe("allow builtin");
 	});
 });
+
+describe("a statement that is only a redirect (review 28)", () => {
+	test.each(["> ~/.zshrc; ls", "> package.json; ls", "ls; >> ~/.bashrc"])("%s is not read-only", (command) => {
+		expect(verdict(command)).not.toBe("allow builtin");
+	});
+});

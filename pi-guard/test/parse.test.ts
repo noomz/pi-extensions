@@ -118,3 +118,12 @@ describe("parse", () => {
 		expect(r.commands[1].dynamic).toBe(true);
 	});
 });
+
+describe("a statement that is only a redirect (review 28)", () => {
+	test("opens its file all the same, so the call is not plain", () => {
+		for (const s of ["> package.json; ls", "> ~/.zshrc; ls", ">> x", "2> x; ls", "< secret; ls"]) {
+			expect({ s, unknown: p(s).unknown }).toEqual({ s, unknown: ["redirect with no command"] });
+		}
+		expect(p("> /dev/null; ls").unknown).toEqual([]);
+	});
+});

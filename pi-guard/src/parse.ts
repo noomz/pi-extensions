@@ -302,7 +302,11 @@ class Walker {
 			st = { cwd: st.cwd };
 		}
 		const cmd = s?.cmd;
-		if (!cmd) return;
+		if (!cmd) {
+			// A statement that is only redirects (`> file`) opens the file all the same (review 28).
+			if ((s?.redirs ?? []).map((r: Node) => this.redir(r, st)).some(opensFile)) this.unknown.push("redirect with no command");
+			return;
+		}
 		if (!plainStmt(s)) this.plain = false;
 		const shifts = this.homeShifts;
 		const redirs: Redirect[] = (s.redirs ?? []).map((r: Node) => {
