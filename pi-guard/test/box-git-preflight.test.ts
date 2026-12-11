@@ -136,6 +136,19 @@ describe("gitPreflight", () => {
 		}
 		expect(await why("git merge FETCH_HEAD")).toContain("several heads");
 	});
+	test("a GIT_* variable set in the call, or submodule.recurse, gets the card (review 26)", async () => {
+		expect(await why("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=merge.autostash GIT_CONFIG_VALUE_0=true git merge src")).toContain("GIT_");
+		expect(await why("export GIT_CONFIG_PARAMETERS=\"'merge.autostash=true'\"; git merge src")).toContain("GIT_");
+		expect(await why("env GIT_DIR=elsewhere git checkout src")).toContain("GIT_");
+		g("config", "submodule.recurse", "true");
+		try {
+			expect(await why("git merge src")).toContain("submodule");
+			expect(await why("git checkout src")).toContain("submodule");
+		} finally {
+			g("config", "--unset", "submodule.recurse");
+		}
+		expect(await ok("LC_ALL=C git merge src")).toBe(true);
+	});
 	test("the preflight runs no filter or fsmonitor hook", async () => {
 		await check("git merge src");
 		await check("git checkout pkg");

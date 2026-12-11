@@ -77,6 +77,7 @@ async function git(dir: string, args: string[]): Promise<string> {
 	return stdout;
 }
 
+const configTrue = async (dir: string, key: string) => (await git(dir, ["config", "--type=bool", "--get", key]).catch(() => "")).trim() === "true";
 const commit = async (dir: string, rev: string) => (await git(dir, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${rev}^{commit}`])).trim();
 const changed = async (dir: string, from: string, to: string) => (await git(dir, ["diff-tree", "-r", "-z", "--name-only", "--no-renames", from, to])).split("\0").filter(Boolean);
 
@@ -119,11 +120,15 @@ async function check(c: SimpleCommand, env: Env, unsettled: boolean): Promise<st
 	// In a dir in no repo git stops before it writes anything.
 	if (dir && !inRepo(dir)) return undefined;
 	if (unsettled || c.mayRepeat) return `git ${sub} runs after or beside a command that may change what it writes`;
+	// GIT_CONFIG_*, GIT_DIR and the like change what git does, and the preflight's own git runs without them (review 26).
+	if ([...c.assigns, ...c.envSet].some((a) => a.startsWith("GIT_"))) return `git ${sub} runs with a GIT_ variable set, which the preflight cannot list for`;
 	// FETCH_HEAD may hold several heads, and only the first would be listed.
 	if (r.sub === "merge" && r.rev === "FETCH_HEAD") return "git merge FETCH_HEAD may merge several heads, which cannot be listed before it runs";
 	// Autostash writes dirty files back after the merge; the object diff does not list them (review 25).
-	if (dir && r.sub === "merge" && (await git(dir, ["config", "--type=bool", "--get", "merge.autostash"]).catch(() => "")).trim() === "true")
+	if (dir && r.sub === "merge" && (await configTrue(dir, "merge.autostash")))
 		return "git merge with merge.autostash may write back files that cannot be listed before it runs";
+	// The diff lists a submodule as one gitlink, not the files it would rewrite in it (review 26).
+	if (dir && (await configTrue(dir, "submodule.recurse"))) return `git ${sub} with submodule.recurse may change submodule files that cannot be listed before it runs`;
 	const paths = dir ? await writes(dir, r).catch(() => undefined) : undefined;
 	if (!paths) return `git ${sub} ${r.rev}: pi-guard could not list what it would change`;
 	const depth = (p: string) => p.split("/").length;
