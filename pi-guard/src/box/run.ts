@@ -33,6 +33,11 @@ export interface BoxDeps {
 
 /** Spec 2026-12-11 warm-up §D4: open-design (14k files) needed about 12 s. */
 export const WARM_CAP_MS = 60_000;
+/** Warm-ups in progress in this process: pi exiting kills their git (spec §D5). One listener per module, not per load. */
+const warmUps = new Set<AbortController>();
+process.once("exit", () => {
+	for (const ac of warmUps) ac.abort();
+});
 const warmingWhy = (roots: string[]) => `checkpoint still being made in the background for ${roots.join(", ")}; try again shortly`;
 
 /** What the box does with a decided bash call: run it boxed, show a card although a rule allowed it, or nothing. */
@@ -84,7 +89,13 @@ async function checkpoint(deps: BoxDeps, roots: string[], label: string): Promis
 			abandoned = true;
 			decide("too-slow");
 		}, deps.store.budgetMs);
-		const snap = await deps.store.snapshot(roots, () => (abandoned ? `warm-up: ${label}` : label), { budgetMs: Number.POSITIVE_INFINITY, signal: ac.signal });
+		// Read when the commit is made: from then on the call waits for it (review 23: no commit made for a call that got a card
+		// carries the call's own label).
+		const labelNow = () => {
+			clearTimeout(budget);
+			return abandoned ? `warm-up: ${label}` : label;
+		};
+		const snap = await deps.store.snapshot(roots, labelNow, { budgetMs: Number.POSITIVE_INFINITY, signal: ac.signal });
 		clearTimeout(budget);
 		if (abandoned) return;
 		decide(await baselineOf(deps, roots, snap));
@@ -94,11 +105,14 @@ async function checkpoint(deps: BoxDeps, roots: string[], label: string): Promis
 	const first = await decided;
 	if (first !== "too-slow") return first;
 	const cap = setTimeout(() => ac.abort(), deps.warmCapMs ?? WARM_CAP_MS);
+	cap.unref?.();
+	warmUps.add(ac);
 	const warming: NonNullable<BoxState["warming"]> = {
 		roots,
 		abort: () => ac.abort(),
 		done: job.then(() => {
 			clearTimeout(cap);
+			warmUps.delete(ac);
 			if (deps.state.warming === warming) deps.state.warming = undefined;
 		}),
 	};

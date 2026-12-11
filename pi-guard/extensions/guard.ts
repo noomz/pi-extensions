@@ -505,8 +505,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		return { ...out, allowed: true, tag: allowTag(d, st.all(), { where: "once" }) };
 	}
 
-	// Spec 2026-12-11 warm-up §D5: a checkpoint still being made in the background stops with pi (its git is killed).
-	process.once("exit", () => box.warming?.abort());
+	// Spec 2026-12-11 warm-up §D5: a checkpoint still being made in the background stops with the session (its git is
+	// killed); run.ts stops it at process exit.
 	pi.on("session_shutdown", async () => {
 		box.warming?.abort();
 	});

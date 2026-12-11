@@ -97,6 +97,26 @@ describe("a too-slow first checkpoint", () => {
 		}
 	});
 
+	test("a snapshot past its budget only while committing is the call's checkpoint, not a warm-up (review 23)", async () => {
+		const dp = deps();
+		const root = repo();
+		const real = dp.store.snapshot.bind(dp.store);
+		const spy = spyOn(dp.store, "snapshot").mockImplementation(async (roots, label, opts) => {
+			const r = await real(roots, label, opts);
+			// The label was read at commit time; the budget runs out after it, before the snapshot returns.
+			await sleep(300);
+			return r;
+		});
+		try {
+			const r = await startBox(dp, args(root, "w8", "make lbl"));
+			expect(r.ok).toBe(true);
+			expect(dp.state.warming).toBeUndefined();
+			expect((await dp.store.list(root))[0].label).toBe("make lbl");
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
 	test("a snapshot that fits the budget is not a warm-up", async () => {
 		const dp = deps({ budgetMs: 5000 });
 		const root = repo();
