@@ -6,7 +6,7 @@
  * no dynamic parts, carry no sensitive effect tag and stay in the project.
  * Outside it, Jev can only make the decision stricter (ask -> deny).
  */
-import { type Env, gitReviewKind, liveRoots, within } from "./effects.ts";
+import { type Env, gitReviewKind, liveRoots, onlySetsDir, physical, tagsOf, within } from "./effects.ts";
 import { withCodeBearingSnapshot } from "./code-bearing.ts";
 import { callEnv, envelopeOf, gateOf } from "./gate.ts";
 import { buildRichState, editDiff, type GitInfo, redact, RICH_QUESTIONS, type RichState, TOO_LONG, writeDiff } from "./context.ts";
@@ -14,9 +14,11 @@ import { commitSource, hasBinaryPatch, type GitReview, reviewTarget } from "./gi
 import { hardDenyBash, hardDenyFile } from "./harddeny.ts";
 import type { TraceMonitor } from "./monitor.ts";
 import { offRisk, writableFile } from "./off.ts";
-import { type ParseResult, parseCommand, resolveToolPath } from "./parse.ts";
+import { commandGroups, type ParseResult, parseCommand, resolveToolPath } from "./parse.ts";
 import { bashSubjects, type Remote, REMOTE_ENV } from "./remote.ts";
 import { namesSandbox, sandboxCoverage, type Sandbox, type SshConfig } from "./sandbox.ts";
+import { matchScript, type PendingMutation, type ScriptEntry, type ScriptMatch, type ScriptScope, type Sha256Digest, shortHash } from "./scripts.ts";
+import { isInlineCodeCall } from "./suggest.ts";
 import { folderTrustRefusal } from "./trusted-dirs.ts";
 import { traceableArgs } from "./provenance.ts";
 import { matches, type Rule, type Subject } from "./rules.ts";
@@ -72,9 +74,42 @@ export interface DecideDeps {
 	signal?: AbortSignal;
 	/** Spec §13: the user's earlier wall answers in this project, for the kinds this call's walls name. */
 	wallHistory?: { kind: string; allows: number; denies: number }[];
+	/** Checksum-pinned script allowlist entries in scope precedence order. */
+	scripts?: readonly ScriptEntry[];
+	/** In-flight mutating tool calls that could race script checksum verification. */
+	pendingMutations?: ReadonlyMap<string, PendingMutation>;
+	/** Paths of in-flight script-allowed calls (canonical path + optional symlink invocationPath). */
+	activeScripts?: ReadonlySet<string>;
+	/** True after an allowed non-readonly detached bash call ran in this session. */
+	detachedWriterTainted?: boolean;
 }
 
-export type Stage = "not-gated" | "hard-deny" | "monitor" | "deny-rule" | "provenance" | "builtin" | "rule" | "host-trust" | "folder-trust" | "jev" | "fallback" | "off" | "box";
+export type Stage =
+	| "not-gated"
+	| "hard-deny"
+	| "monitor"
+	| "deny-rule"
+	| "provenance"
+	| "script-allow"
+	| "script-changed"
+	| "builtin"
+	| "rule"
+	| "host-trust"
+	| "folder-trust"
+	| "jev"
+	| "fallback"
+	| "off"
+	| "box";
+
+export interface ScriptChangeInfo {
+	path: string;
+	runner: string | null;
+	scope: ScriptScope | "config";
+	expected: Sha256Digest;
+	actual?: Sha256Digest;
+	status: "changed" | "unverifiable";
+	reason: string;
+}
 
 export interface JevInfo {
 	choice?: string;
@@ -104,6 +139,14 @@ export interface Decision {
 	provenance?: { arg: string; source: string };
 	/** A user ask rule matched, so no automatic path (sandbox, box) may replace the card. */
 	forcedAsk?: boolean;
+	/** Checksum-verified script entries that covered the call (stage script-allow). */
+	matchedScripts?: ScriptEntry[];
+	/** Per-subject script verification results aligned 1:1 with subjects. */
+	scriptMatches?: ScriptMatch[];
+	/** Details when a pinned script changed or became unverifiable (stage script-changed). */
+	scriptChange?: ScriptChangeInfo;
+	/** True when a bash call executes inline code (eval flag, heredoc/stdin, or non-readonly nested shell -c). */
+	inlineCode?: boolean;
 }
 
 export const GATED_TOOLS = new Set(["bash", "edit", "write"]);
@@ -163,28 +206,94 @@ function denyRule(prep: Prepared, subjects: Subject[], rules: Rule[], env: Env):
 	return undefined;
 }
 
+/** True when a mutating call could race an in-flight script-allowed call (V4). */
+function racesActiveScripts(
+	call: Call,
+	prep: Prepared,
+	activeScripts: ReadonlySet<string> | undefined,
+	env: Env,
+): boolean {
+	if (!activeScripts || activeScripts.size === 0) return false;
+	if (call.tool === "edit" || call.tool === "write") {
+		const subj = prep.subjects[0];
+		if (!subj || subj.tool === "bash") return false;
+		const targetPaths = [subj.path, physical(subj.path)].filter((p): p is string => p !== null);
+		for (const active of activeScripts) {
+			const activePaths = [active, physical(active)].filter((p): p is string => p !== null);
+			if (activePaths.some((ap) => targetPaths.some((tp) => within(ap, tp)))) return true;
+		}
+		return false;
+	}
+	if (call.tool === "bash") {
+		const parsed = prep.parsed;
+		if (!parsed || !parsed.ok) return true;
+		return parsed.commands.some((c) => !onlySetsDir(c) && !tagsOf(c, env).has("readonly"));
+	}
+	return false;
+}
+
+/** Run checksum verification per subject aligned 1:1 with prep.subjects. */
+function matchSubjects(
+	prep: Prepared,
+	scripts: readonly ScriptEntry[] | undefined,
+	own: Env,
+	deps: Pick<DecideDeps, "pendingMutations" | "detachedWriterTainted">,
+): ScriptMatch[] | undefined {
+	if (!scripts?.length) return undefined;
+	const { parsed, subjects } = prep;
+	const allGroups = parsed ? commandGroups(parsed.commands) : undefined;
+	return subjects.map((s) => {
+		if (s.tool !== "bash" || s.host !== undefined) return { status: "none" };
+		const groupIndex = allGroups ? allGroups.findIndex((g) => g.includes(s.cmd)) : undefined;
+		return matchScript(s, scripts, own, {
+			parsed,
+			groupIndex: groupIndex !== undefined && groupIndex >= 0 ? groupIndex : undefined,
+			allGroups,
+			pendingMutations: deps.pendingMutations,
+			detachedWriterTainted: deps.detachedWriterTainted,
+		});
+	});
+}
+
 /**
  * The decision while the user has paused the guard with /guard off. Hard-deny and saved deny rules still block.
  * Undefined sends the call through the normal pipeline. That happens for a path that cannot be resolved, which
- * hard-deny cannot check, for a call the session monitor would block, for an edit or write outside the
- * project, the temp dirs and the caches, and for a bash call offRisk names a reason for.
+ * hard-deny cannot check, for a call the session monitor would block, for changed/unverifiable pinned scripts or
+ * mutations racing in-flight scripts, for an edit or write outside the project, the temp dirs and the caches,
+ * and for a bash call offRisk names a reason for.
  */
-export function decidePaused(call: Call, deps: Pick<DecideDeps, "env" | "cwd" | "monitor" | "sandboxes" | "rules">): Decision | undefined {
+export function decidePaused(
+	call: Call,
+	deps: Pick<DecideDeps, "env" | "cwd" | "monitor" | "sandboxes" | "rules" | "scripts" | "pendingMutations" | "activeScripts" | "detachedWriterTainted">,
+): Decision | undefined {
 	if (!GATED_TOOLS.has(call.tool)) return undefined;
 	const prep = prepare(call, deps);
 	if (prep.unresolved !== undefined) return undefined;
 	const restrictions = [...prep.subjects, ...(prep.transports ?? [])];
-	const blocked = hardDeny(call, prep, deps.env) ?? denyRule(prep, restrictions, deps.rules, deps.env);
-	if (blocked) return blocked;
 	const { parsed } = prep;
+	const own = withCodeBearingSnapshot(callEnv(parsed, deps.monitor.fileTrustEnv(deps.env)));
+	const inline = parsed ? isInlineCodeCall(prep, own) : undefined;
+	const blocked = hardDeny(call, prep, deps.env) ?? denyRule(prep, restrictions, deps.rules, deps.env);
+	if (blocked) return inline !== undefined ? { ...blocked, inlineCode: inline } : blocked;
+	if (racesActiveScripts(call, prep, deps.activeScripts, own)) return undefined;
 	if (call.tool === "bash") {
 		if (!parsed || deps.monitor.check({ tool: "bash", parsed })) return undefined;
 		if (prep.transports?.length &&
 			deps.rules.some(r => r.effect === "ask" && restrictions.some(s => matches(r, s, deps.env)))) return undefined;
+		const scriptMatches = matchSubjects(prep, deps.scripts, own, deps);
+		if (scriptMatches?.some((m) => m.status === "changed" || m.status === "unverifiable")) return undefined;
 		const trusted = (host: string) => !deps.sandboxes?.some(pin => namesSandbox(host, pin)) && deps.rules.some((r) => r.effect === "allow" && r.readonly && r.host === host);
 		if (offRisk(String(call.input.command ?? ""), parsed, deps.env, trusted)) return undefined;
 	} else if (!writableFile((prep.subjects[0] as { path: string }).path, deps.env)) return undefined;
-	return { decision: "allow", stage: "off", reason: "guard off for this session", parsed: prep.parsed, subjects: prep.subjects, envelope: false };
+	return {
+		decision: "allow",
+		stage: "off",
+		reason: "guard off for this session",
+		parsed: prep.parsed,
+		subjects: prep.subjects,
+		envelope: false,
+		...(inline !== undefined ? { inlineCode: inline } : {}),
+	};
 }
 
 export function analyse(call: Call, deps: DecideDeps): Analysis {
@@ -194,36 +303,121 @@ export function analyse(call: Call, deps: DecideDeps): Analysis {
 	const prep = prepare(call, deps);
 	const { parsed, subjects } = prep;
 	if (prep.unresolved !== undefined) return { final: { decision: "ask", stage: "fallback", reason: `cannot resolve path ${prep.unresolved}`, subjects, envelope: false } };
+	const own = withCodeBearingSnapshot(callEnv(parsed, deps.monitor.fileTrustEnv(env)));
+	const inline = parsed ? isInlineCodeCall(prep, own) : undefined;
+	const withInline = <T extends Decision>(d: T): T => (inline !== undefined ? { ...d, inlineCode: inline } : d);
+
 	const hd = hardDeny(call, prep, env);
-	if (hd) return { final: hd };
+	if (hd) return { final: withInline(hd) };
 	if (parsed) {
 		const mon = deps.monitor.check({ tool: "bash", parsed });
-		if (mon) return { final: { decision: "deny", stage: "monitor", reason: mon, parsed, subjects, envelope: false } };
+		if (mon) return { final: withInline({ decision: "deny", stage: "monitor", reason: mon, parsed, subjects, envelope: false }) };
 	}
 
 	// Saved rules: deny > ask > allow.
 	const restrictions = [...prep.subjects, ...(prep.transports ?? [])];
 	const denied = denyRule(prep, restrictions, deps.rules, env);
-	if (denied) return { final: denied };
+	if (denied) return { final: withInline(denied) };
 	const forceAsk = restrictions.some((s) => deps.rules.some((r) => r.effect === "ask" && matches(r, s, env)));
 
-	// Provenance: a risky call steered by an argument copied from third-party text asks, whatever the rules say.
-	for (const s of subjects) {
-		const hit = deps.monitor.cameFrom(traceableArgs(s, env));
+	const scriptMatches = matchSubjects(prep, deps.scripts, own, deps);
+
+	// Provenance: a risky call (or allowArgs script) steered by an argument copied from third-party text asks, whatever the rules say.
+	for (let i = 0; i < subjects.length; i++) {
+		const s = subjects[i];
+		const sm = scriptMatches?.[i];
+		const scriptArgs = sm && sm.status === "allow" && sm.entry.allowArgs ? sm.target.scriptArgs : undefined;
+		const hit = deps.monitor.cameFrom(traceableArgs(s, env, scriptArgs ? { scriptArgs } : undefined));
 		if (hit) {
 			const reason = `"${hit.arg.slice(0, 80)}" first appeared in the output of ${hit.source}, which a third party wrote`;
-			return { final: { decision: "ask", stage: "provenance", reason, parsed, subjects, envelope: false, provenance: hit } };
+			return { final: withInline({ decision: "ask", stage: "provenance", reason, parsed, subjects, envelope: false, provenance: hit, ...(scriptMatches ? { scriptMatches } : {}) }) };
+		}
+	}
+
+	// Reverse-batch race check: block auto-allow of mutations racing an in-flight script-allowed call (V4).
+	if (racesActiveScripts(call, prep, deps.activeScripts, own)) {
+		return {
+			final: withInline({
+				decision: "ask",
+				stage: "script-changed",
+				forcedAsk: true,
+				envelope: false,
+				reason: "a checksum-approved script is still in flight; concurrent mutation could race it",
+				parsed,
+				subjects,
+				...(scriptMatches ? { scriptMatches } : {}),
+			}),
+		};
+	}
+
+	// Changed or unverifiable pinned scripts always ask immediately without Jev or sandbox (V1, V4, V8).
+	if (scriptMatches) {
+		const changed = scriptMatches.find((m): m is Extract<ScriptMatch, { status: "changed" }> => m.status === "changed");
+		const unv = changed ? undefined : scriptMatches.find((m): m is Extract<ScriptMatch, { status: "unverifiable" }> & { entry: ScriptEntry } => m.status === "unverifiable" && m.entry !== undefined);
+		if (changed) {
+			const scriptChange: ScriptChangeInfo = {
+				path: changed.entry.path,
+				runner: changed.entry.runner,
+				scope: changed.entry.source === "config" ? "config" : changed.entry.scope,
+				expected: changed.expectedSha256,
+				actual: changed.actualSha256,
+				status: "changed",
+				reason: changed.reason,
+			};
+			return {
+				final: withInline({
+					decision: "ask",
+					stage: "script-changed",
+					forcedAsk: true,
+					envelope: false,
+					reason: changed.reason,
+					parsed,
+					subjects,
+					scriptChange,
+					scriptMatches,
+				}),
+			};
+		}
+		if (unv) {
+			const scriptChange: ScriptChangeInfo = {
+				path: unv.entry.path,
+				runner: unv.entry.runner,
+				scope: unv.entry.source === "config" ? "config" : unv.entry.scope,
+				expected: unv.entry.sha256,
+				status: "unverifiable",
+				reason: unv.reason,
+			};
+			return {
+				final: withInline({
+					decision: "ask",
+					stage: "script-changed",
+					forcedAsk: true,
+					envelope: false,
+					reason: unv.reason,
+					parsed,
+					subjects,
+					scriptChange,
+					scriptMatches,
+				}),
+			};
 		}
 	}
 
 	const nearMisses: Rule[] = [];
 	const matched: Rule[] = [];
+	const matchedScripts: ScriptEntry[] = [];
 	let allCovered = subjects.length > 0 && (parsed === undefined || parsed.ok);
 	let allBuiltin = allCovered;
 	let folderReason: string | undefined;
 	let builtinReason = "read-only commands";
-	const own = withCodeBearingSnapshot(callEnv(parsed, deps.monitor.fileTrustEnv(env)));
-	for (const s of subjects) {
+	for (let i = 0; i < subjects.length; i++) {
+		const s = subjects[i];
+		const sm = scriptMatches?.[i];
+		if (sm?.status === "allow") {
+			allBuiltin = false;
+			matchedScripts.push(sm.entry);
+			continue;
+		}
 		const { covered } = gateOf(s, deps.rules, own);
 		if (covered.dir) folderReason = covered.why;
 		if (covered.builtin) {
@@ -240,24 +434,44 @@ export function analyse(call: Call, deps: DecideDeps): Analysis {
 	}
 	if (!forceAsk && deps.sandboxes?.length) {
 		const sandbox = sandboxCoverage(prep, deps.sandboxes, own, allCovered, deps.sshConfig);
-		if (sandbox === "unverified" && allCovered) return { final: { decision: "ask", stage: "fallback", reason: "could not verify the configured sandbox endpoint", parsed, subjects, envelope: false } };
-		if (sandbox && sandbox !== "unverified") return { final: { decision: "allow", stage: "builtin", reason: `covered by sandbox ${sandbox.name}`, parsed, subjects, envelope: false } };
+		if (sandbox === "unverified" && allCovered) return { final: withInline({ decision: "ask", stage: "fallback", reason: "could not verify the configured sandbox endpoint", parsed, subjects, envelope: false }) };
+		if (sandbox && sandbox !== "unverified") return { final: withInline({ decision: "allow", stage: "builtin", reason: `covered by sandbox ${sandbox.name}`, parsed, subjects, envelope: false }) };
 	}
 	if (allCovered && !forceAsk) {
-		if (folderReason) return { final: { decision: "allow", stage: "folder-trust", reason: folderReason, subjects, envelope: true } };
+		if (matchedScripts.length > 0) {
+			const reason = matchedScripts.length === 1
+				? `script checksum matches (${shortHash(matchedScripts[0].sha256)})`
+				: "every script matches its saved checksum";
+			return {
+				final: withInline({
+					decision: "allow",
+					stage: "script-allow",
+					reason,
+					parsed,
+					subjects,
+					envelope: true,
+					matchedScripts,
+					...(matched.length ? { matched } : {}),
+					...(scriptMatches ? { scriptMatches } : {}),
+				}),
+			};
+		}
+		if (folderReason) return { final: withInline({ decision: "allow", stage: "folder-trust", reason: folderReason, subjects, envelope: true }) };
 		const trust = matched.find((r) => r.readonly);
 		if (trust && matched.every((r) => r.readonly || r.host)) {
-			return { final: { decision: "allow", stage: "host-trust", reason: `read-only commands on trusted host ${trust.host}`, parsed, subjects, envelope: true, matched } };
+			return { final: withInline({ decision: "allow", stage: "host-trust", reason: `read-only commands on trusted host ${trust.host}`, parsed, subjects, envelope: true, matched }) };
 		}
 		return {
-			final: allBuiltin
-				? { decision: "allow", stage: "builtin", reason: builtinReason, parsed, subjects, envelope: true }
-				: { decision: "allow", stage: "rule", reason: "every command is covered by a saved rule or is read-only", parsed, subjects, envelope: true, matched },
+			final: withInline(
+				allBuiltin
+					? { decision: "allow", stage: "builtin", reason: builtinReason, parsed, subjects, envelope: true }
+					: { decision: "allow", stage: "rule", reason: "every command is covered by a saved rule or is read-only", parsed, subjects, envelope: true, matched },
+			),
 		};
 	}
 	const envelopeReason = envelopeOf(prep, own, forceAsk);
 	return {
-		pending: {
+		pending: withInline({
 			decision: "ask",
 			stage: "fallback",
 			reason: (!parsed && folderTrustRefusal(env)) || "no rule covers this call",
@@ -267,7 +481,8 @@ export function analyse(call: Call, deps: DecideDeps): Analysis {
 			envelopeReason,
 			nearMisses,
 			...(forceAsk ? { forcedAsk: true } : {}),
-		},
+			...(scriptMatches ? { scriptMatches } : {}),
+		}),
 	};
 }
 

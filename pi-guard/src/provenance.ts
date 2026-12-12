@@ -82,13 +82,33 @@ export function tokens(text: string): string[] {
 	return text.split(/[\s'"`<>(),;|]+/).filter((w) => w.length >= MIN_ARG && !SHA.test(w));
 }
 
-/** A copied endpoint steers even a remote read. Other operands matter on risky calls. */
-export function traceableArgs(s: Subject, env: Env): string[] {
+/** A copied endpoint steers even a remote read. Other operands matter on risky calls and allowArgs scripts. */
+export function traceableArgs(s: Subject, env: Env, opts?: { scriptArgs?: readonly string[] }): string[] {
 	if (s.tool !== "bash") return risky(s, env) ? [s.path] : [];
 	const args = transportEndpoints(s.outer ?? s.cmd).flatMap(host => [host, hostname(host)]);
 	if (risky(s, env)) {
 		args.push(...s.cmd.args);
 		if (s.outer) for (const r of s.cmd.redirects) if (r.target) args.push(r.target);
 	}
-	return args.filter(a => !a.startsWith("-") && a.length >= MIN_ARG && !SHA.test(a));
+	const out = args.filter(a => !a.startsWith("-") && a.length >= MIN_ARG && !SHA.test(a));
+	if (opts?.scriptArgs?.length) {
+		const seen = new Set(out);
+		const add = (w: string) => {
+			if (w.length >= MIN_ARG && !SHA.test(w) && !seen.has(w)) {
+				seen.add(w);
+				out.push(w);
+			}
+		};
+		for (const raw of opts.scriptArgs) {
+			add(raw);
+			for (const w of tokens(raw)) add(w);
+			const eq = raw.indexOf("=");
+			if (eq >= 0 && eq < raw.length - 1) {
+				const val = raw.slice(eq + 1);
+				add(val);
+				for (const w of tokens(val)) add(w);
+			}
+		}
+	}
+	return out;
 }

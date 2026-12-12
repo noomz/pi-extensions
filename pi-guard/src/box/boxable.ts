@@ -5,7 +5,7 @@ import { expandRemote, remoteReadonly, remoteSetsDir, transportEndpoints } from 
 import type { BoxCtx, BoxVerdict } from "./types.ts";
 
 /** Stages (and user ask rules) that no box may replace: the call keeps its verdict and card. */
-const NEVER_BOXED = new Set<Decision["stage"]>(["hard-deny", "monitor", "deny-rule", "provenance"]);
+const NEVER_BOXED = new Set<Decision["stage"]>(["hard-deny", "monitor", "deny-rule", "provenance", "script-changed"]);
 /** The only stages whose final ask the box may replace. */
 const BOXABLE_STAGES = new Set<Decision["stage"]>(["fallback", "jev"]);
 

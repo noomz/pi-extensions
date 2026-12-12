@@ -69,7 +69,7 @@ describe("boxable", () => {
 		expect(boxable(d, { ...prep, remotes: [{ host: "h", script: "ls", parsed: d.parsed! }] }, ctx())).toEqual({ ok: false, why: "remote" });
 		expect(boxable(d, { ...prep, transports: [{ tool: "bash", cmd: d.parsed!.commands[0], host: "h" }] }, ctx())).toEqual({ ok: false, why: "remote" });
 	});
-	test.each(["hard-deny", "monitor", "deny-rule", "provenance"] as const)("stage %s is refused", (stage) => {
+	test.each(["hard-deny", "monitor", "deny-rule", "provenance", "script-changed"] as const)("stage %s is refused", (stage) => {
 		const { d, prep } = run(bash(PY));
 		expect(boxable({ ...d, stage }, prep, ctx())).toEqual({ ok: false, why: "stage" });
 		expect(boxable({ ...d, stage, decision: "deny" }, prep, ctx())).toEqual({ ok: false, why: "stage" });
@@ -123,6 +123,10 @@ describe("followsBox", () => {
 		const r = follows("bun test", ["bun test"]);
 		expect(r.d.decision).toBe("allow");
 		expect(r.ok).toBe(true);
+	});
+	test("a script-allow local call follows box", () => {
+		const { d, prep } = run(bash("bash ./scripts/deploy.sh"));
+		expect(followsBox({ ...d, decision: "allow", stage: "script-allow" }, prep, env)).toBe(true);
 	});
 	test("a read-only command does not", () => expect(follows("git status")).toMatchObject({ ok: false, d: { decision: "allow" } }));
 	test("git push does not", () => expect(follows("git push", ["git push"]).ok).toBe(false));
@@ -215,7 +219,7 @@ describe("cardedAfterBox", () => {
 });
 
 describe("never boxed", () => {
-	const BAD = ["hard-deny", "monitor", "deny-rule", "provenance"] as const;
+	const BAD = ["hard-deny", "monitor", "deny-rule", "provenance", "script-changed"] as const;
 	const seen: Record<string, number> = { "hard-deny": 0, "deny-rule": 0, forcedAsk: 0, boxed: 0 };
 
 	test("hard-deny, deny-rule, forced asks and the other bad stages never box", () => {
