@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { DYN, parseCommand } from "../src/parse.ts";
+import { DYN, parseCommand, readsScriptFromStdin, shellPreScriptArgs } from "../src/parse.ts";
 
 const ROOT = "/home/dev/proj";
 const HOME = "/home/dev";
@@ -125,5 +125,104 @@ describe("a statement that is only a redirect (review 28)", () => {
 			expect({ s, unknown: p(s).unknown }).toEqual({ s, unknown: ["redirect with no command"] });
 		}
 		expect(p("> /dev/null; ls").unknown).toEqual([]);
+	});
+});
+
+describe("V2: nested shell standard-path guard, inlineShell, and option boundaries", () => {
+	test("standard nested shell -c expands and sets inlineShell: true", () => {
+		for (const cmd of ["bash -c 'echo hi'", "/bin/bash -c 'echo hi'", "/usr/bin/sh -ec 'echo hi'", "/bin/dash -c 'ls'"]) {
+			const r = p(cmd);
+			expect(r.ok).toBe(true);
+			expect(r.inlineShell).toBe(true);
+			expect(r.commands.map((c) => c.program)).not.toContain("bash");
+			expect(r.commands.map((c) => c.program)).not.toContain("sh");
+			expect(r.commands.map((c) => c.program)).not.toContain("dash");
+		}
+		expect(p("bash ./scripts/task.sh").inlineShell).toBeUndefined();
+		expect(p("ls").inlineShell).toBeUndefined();
+	});
+
+	test("non-standard shell executable stays unexpanded and keeps its argv0", () => {
+		for (const [cmd, argv0] of [
+			["./bash -c 'ls'", "./bash"],
+			["/tmp/evil/sh -c 'ls'", "/tmp/evil/sh"],
+			["~/bin/bash -c 'echo ok'", `${HOME}/bin/bash`],
+		] as const) {
+			const r = p(cmd);
+			expect(r.inlineShell).toBeUndefined();
+			expect(r.ok).toBe(false);
+			expect(r.commands).toHaveLength(1);
+			expect(r.commands[0].argv0).toBe(argv0);
+			expect(r.commands[0].args).toEqual(["-c", expect.any(String)]);
+		}
+	});
+
+	test("shellPreScriptArgs stops at first positional operand or -- and respects -o <opt>", () => {
+		expect(shellPreScriptArgs(["./task.sh", "-c", "report"])).toEqual({ options: [], operand: "./task.sh", operandIndex: 0 });
+		expect(shellPreScriptArgs(["-o", "pipefail", "./task.sh", "-c", "report"])).toEqual({ options: ["-o"], operand: "./task.sh", operandIndex: 2 });
+		expect(shellPreScriptArgs(["-eo", "pipefail", "./task.sh", "-s"])).toEqual({ options: ["-eo"], operand: "./task.sh", operandIndex: 2 });
+		expect(shellPreScriptArgs(["-e", "--", "./task.sh", "-c", "report"])).toEqual({ options: ["-e"], operand: "./task.sh", operandIndex: 2 });
+		expect(shellPreScriptArgs(["--", "-c"])).toEqual({ options: [], operand: "-c", operandIndex: 1 });
+		expect(shellPreScriptArgs(["--rcfile", "/tmp/rc", "-c", "id"])).toEqual({ options: ["--rcfile", "-c"], operand: "id", operandIndex: 3 });
+		expect(shellPreScriptArgs(["+e", "-c", "id"])).toEqual({ options: ["+e", "-c"], operand: "id", operandIndex: 2 });
+	});
+
+	test("post-script -c flags do not mark shell script invocations unknown", () => {
+		for (const cmd of [
+			"bash ./task.sh -c report",
+			"bash -e ./task.sh -c report",
+			"bash -o pipefail ./task.sh -c report",
+			"bash -e -u -x -o pipefail ./task.sh -c report",
+			"bash -- ./task.sh -c report",
+			"bash -- -c",
+		]) {
+			const r = p(cmd);
+			expect({ cmd, ok: r.ok, unknown: r.unknown }).toEqual({ cmd, ok: true, unknown: [] });
+		}
+		for (const cmd of [
+			"bash -o pipefail -c 'ls'",
+			"bash -e -c 'ls'",
+			"bash --rcfile /tmp/rc -c 'ls'",
+			"bash +e -c 'ls'",
+			"sh -lc 'ls'",
+		]) {
+			const r = p(cmd);
+			expect({ cmd, ok: r.ok }).toEqual({ cmd, ok: false });
+			expect(r.unknown.some((u) => u.endsWith(" -c"))).toBe(true);
+		}
+	});
+
+	test("readsScriptFromStdin respects shell -s option boundary and ignores python -s", () => {
+		for (const cmd of [
+			"bash ./task.sh -s",
+			"bash -e ./task.sh -s",
+			"bash -o pipefail ./task.sh -s",
+			"bash -- ./task.sh -s",
+			"bash -- -s",
+			"python3 -s ./task.py",
+			"python -s ./task.py -c prod",
+		]) {
+			const r = p(cmd);
+			expect({ cmd, ok: r.ok, unknown: r.unknown }).toEqual({ cmd, ok: true, unknown: [] });
+			expect(readsScriptFromStdin(r.commands[0])).toBe(false);
+		}
+
+		for (const cmd of [
+			"bash -s",
+			"bash -s arg1",
+			"bash -e -s arg1",
+			"bash -o pipefail -s arg1",
+			"bash -es arg1",
+			"bash -",
+			"bash -- -",
+			"bash -o pipefail",
+			"bash -e",
+			"python3 -",
+			"python3 -s",
+		]) {
+			const r = p(cmd);
+			expect({ cmd, ok: r.ok }).toEqual({ cmd, ok: false });
+			expect(readsScriptFromStdin(r.commands[0])).toBe(true);
+		}
 	});
 });

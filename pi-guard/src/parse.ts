@@ -8,7 +8,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as shParse } from "sh-syntax/sync";
-import type { Env } from "./effects.ts";
+import { type Env, PROGRAM_DIRS } from "./effects.ts";
 
 /** Placeholder for an argument whose value is not known statically. */
 export const DYN = "\u0000dyn";
@@ -92,6 +92,8 @@ export interface ParseResult {
 	shellFeeders: string[];
 	/** Some job runs in the background (`x &`) and may still run after the call, which a trailing bare `wait` rules out. */
 	detached: boolean;
+	/** True when a standard nested shell (`sh`, `bash`, `dash`) expanded a `-c` script. */
+	inlineShell?: boolean;
 }
 
 export const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "ash", "csh", "tcsh"]);
@@ -213,6 +215,7 @@ class Walker {
 	unknown: string[] = [];
 	feeders: string[] = [];
 	backgrounds = 0;
+	inlineShell = false;
 	/** A function named wait, `enable` or `alias` may make a trailing `wait` return before the jobs end. */
 	waitShadowed = false;
 	private substProgs: string[] = [];
@@ -742,7 +745,9 @@ class Walker {
 
 		// `bash -c '<fixed script>'`: read the script as nested commands that inherit this call's
 		// cwd, wrappers, env and redirects (so `> build.log` still counts as a write).
-		if (NESTED_SHELLS.has(program) && !dynamicIn) {
+		// Only expand standard shell executables; non-standard paths like `./bash -c '...'` stay unexpanded.
+		const standardShell = !first.includes("/") || PROGRAM_DIRS.some((d) => first === `${d}/${program}`);
+		if (NESTED_SHELLS.has(program) && standardShell && !dynamicIn) {
 			const flag = rest[0];
 			const script = rest[1];
 			if (flag && /^-[ex]*c[ex]*$/.test(flag) && typeof script === "string" && rest.slice(2).every((w) => w !== null)) {
@@ -753,6 +758,7 @@ class Walker {
 					this.unknown.push(`${program} -c: parse error: ${String(e).slice(0, 80)}`);
 					return;
 				}
+				this.inlineShell = true;
 				const start = this.commands.length;
 				// A child shell sees neither this shell's functions nor its unexported variables.
 				const [vars, funcs, bodies, called] = [this.vars, this.funcs, this.bodies, this.called];
@@ -775,7 +781,8 @@ class Walker {
 			this.unknown.push(program);
 		}
 		if (SHELLS.has(program)) {
-			if (rest.some((w) => w !== null && /^-[a-zA-Z]*c[a-zA-Z]*$/.test(w))) this.unknown.push(`${program} -c`);
+			const pre = shellPreScriptArgs(rest);
+			if (pre.options.some((w) => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(w))) this.unknown.push(`${program} -c`);
 			if (rest.some((w) => w === null)) this.unknown.push(`${program} with dynamic script`);
 			if (subst.length) this.feeders.push(...subst);
 		}
@@ -1217,15 +1224,67 @@ export function isWriteRedirect(r: Redirect): boolean {
 	return r.op.startsWith(">") || r.op.startsWith("&>") || r.op === "<>";
 }
 
+const SHELL_VALUE_LONG_OPTS = new Set(["--rcfile", "--init-file"]);
+
+export interface ShellPreScript {
+	/** Option tokens before `--` and before the first positional script operand (excluding option values such as `pipefail` after `-o`). */
+	options: string[];
+	/** First positional script operand, if present (`null` or `DYN` when dynamic). */
+	operand?: string | null;
+	/** Index of `operand` in `args`, or -1 if none. */
+	operandIndex: number;
+}
+
+/** Parse shell options before `--` or the first positional script operand (handling `-o <opt>` / `+o <opt>` and `--rcfile`/`--init-file`). */
+export function shellPreScriptArgs(args: readonly (string | null)[]): ShellPreScript {
+	const options: string[] = [];
+	let i = 0;
+	while (i < args.length) {
+		const a = args[i];
+		if (a === null || a === DYN) {
+			return { options, operand: a, operandIndex: i };
+		}
+		if (a === "--") {
+			return i + 1 < args.length
+				? { options, operand: args[i + 1], operandIndex: i + 1 }
+				: { options, operandIndex: -1 };
+		}
+		if (a === "-") {
+			return { options, operand: "-", operandIndex: i };
+		}
+		if (a.startsWith("--")) {
+			options.push(a);
+			i += SHELL_VALUE_LONG_OPTS.has(a) ? 2 : 1;
+			continue;
+		}
+		if (a.length > 1 && (a.startsWith("-") || a.startsWith("+"))) {
+			options.push(a);
+			// `-o <opt>`, `+o <opt>`, or short-flag cluster ending in `o` (e.g. `-eo pipefail`) takes the next word.
+			i += /^[-+][a-zA-Z]*o$/.test(a) ? 2 : 1;
+			continue;
+		}
+		return { options, operand: a, operandIndex: i };
+	}
+	return { options, operandIndex: -1 };
+}
+
 /** An interpreter invoked with no script argument reads its program from stdin. */
 export function readsScriptFromStdin(c: SimpleCommand): boolean {
 	if (!INTERPRETERS.has(c.program) && !/^python[0-9.]*$/.test(c.program)) return false;
+	if (SHELLS.has(c.program)) {
+		const { options, operand } = shellPreScriptArgs(c.args);
+		if (options.some((a) => /^-[a-zA-Z]*s[a-zA-Z]*$/.test(a))) return true;
+		if (operand === undefined) {
+			return !options.some((a) => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a) || a === "--version" || a === "-V" || a === "--help");
+		}
+		return operand === "-";
+	}
 	const positional = c.args.filter((a) => !a.startsWith("-") || a === "-");
 	if (positional.length === 0) {
-		// `python -c x`, `node -e x`, `bash -c x`: code is an argument, not stdin.
+		// `python -c x`, `node -e x`: code is an argument, not stdin.
 		return !c.args.some((a) => /^-[a-zA-Z]*[ce]$/.test(a) || a === "--eval" || a === "-p" || a === "--version" || a === "-V" || a === "--help");
 	}
-	return positional[0] === "-" || c.args.includes("-s");
+	return positional[0] === "-";
 }
 
 /** Parse a bash command line. Never throws: parser errors give UNKNOWN. */
@@ -1253,7 +1312,15 @@ export function parseCommand(text: string, cwd: string, env: Pick<Env, "home" | 
 	const shadowed = w.waitShadowed || w.commands.some((c) => c.program === "enable" || c.program === "alias");
 	const waits = !shadowed && !last?.background && last?.cmd?.type === "CallExpr" && last.cmd.args?.length === 1 && last.cmd.args[0].parts?.length === 1 && last.cmd.args[0].parts[0].value === "wait";
 	const detached = w.backgrounds > 0 && !(waits && w.backgrounds === stmts.filter((s) => s.background).length);
-	return { ok: w.unknown.length === 0, budgetExhausted: w.budgetExhausted, commands: w.commands, unknown: w.unknown, shellFeeders: w.feeders, detached };
+	return {
+		ok: w.unknown.length === 0,
+		budgetExhausted: w.budgetExhausted,
+		commands: w.commands,
+		unknown: w.unknown,
+		shellFeeders: w.feeders,
+		detached,
+		...(w.inlineShell ? { inlineShell: true } : {}),
+	};
 }
 
 /** Short display form, e.g. `pnpm test --filter web @/repo`. */
