@@ -13,11 +13,21 @@ import fs from "node:fs";
 import { isSandbox, type Sandbox } from "./sandbox.ts";
 import type { ProvenanceConfig } from "./provenance.ts";
 import path from "node:path";
-import { ambiguousSubcommand, type Env, flagsOf, isGuardPath, isSecretPath, pathArgs, positional, tagsOf, within, writeTargets } from "./effects.ts";
+import { ambiguousSubcommand, type Env, flagsOf, isGuardPath, isSecretPath, pathArgs, physical, positional, tagsOf, within, writeTargets } from "./effects.ts";
 import { gateOf } from "./gate.ts";
 import { HIDDEN_DIRS } from "./box/policy.ts";
 import { checkS3, dangerFlags } from "./harddeny.ts";
+import { expandHome } from "./parse.ts";
 import { conflicts, contains, describe, matches, parseRule, type Rule, type Subject } from "./rules.ts";
+import {
+	parseScriptEntry,
+	prepareScriptSave,
+	type ScriptCandidate,
+	scriptContains,
+	type ScriptEntry,
+	type ScriptScope,
+	type Sha256Digest,
+} from "./scripts.ts";
 
 export type Scope = "once" | "session" | "project" | "global";
 
@@ -44,6 +54,10 @@ export interface GuardConfig {
 	provenance?: ProvenanceConfig;
 	/** "on" runs unjudgeable bash calls in the OS sandbox instead of asking (spec §5). Unset means off. */
 	sandbox?: "on" | "off";
+	/** Suggest standalone reusable scripts over inline code (default true). */
+	suggestScripts?: boolean;
+	/** Hand-written read-only checksum-pinned script entries. */
+	scripts?: unknown[];
 }
 
 export interface FsLike {
@@ -83,6 +97,16 @@ export interface StoreOptions {
 export interface SaveResult {
 	ok: boolean;
 	saved?: SavedRule;
+	reason?: string;
+	warnings: string[];
+}
+
+export interface SaveScriptResult {
+	ok: boolean;
+	kind?: "integrity" | "persist" | "policy";
+	saved?: ScriptEntry;
+	replaced?: Sha256Digest;
+	clearedShadows?: ScriptScope[];
 	reason?: string;
 	warnings: string[];
 }
@@ -155,7 +179,30 @@ export function prepareSave(scope: Scope, candidate: Rule, c0: Subject, env: Env
 interface FileShape {
 	version?: number;
 	rules?: unknown[];
+	scripts?: unknown[];
 	box?: unknown;
+}
+
+type ScriptTargetKey = { path: string; invocationPath?: string; runner: string | null };
+
+function sameScriptTarget(a: ScriptTargetKey, b: ScriptTargetKey): boolean {
+	if (a.runner !== b.runner) return false;
+	if (a.path === b.path) return true;
+	if (a.invocationPath !== undefined && (a.invocationPath === b.invocationPath || a.invocationPath === b.path)) return true;
+	if (b.invocationPath !== undefined && b.invocationPath === a.path) return true;
+	return false;
+}
+
+function recomputeScopeConflicts(list: ScriptEntry[]): void {
+	for (const entry of list) delete entry.conflict;
+	for (let i = 0; i < list.length; i++) {
+		for (let j = i + 1; j < list.length; j++) {
+			if (sameScriptTarget(list[i], list[j])) {
+				list[i].conflict = true;
+				list[j].conflict = true;
+			}
+		}
+	}
 }
 
 /** Spec §13: box-write grants (exact absolute paths) and wall answers, kept in the global rules file under "box". */
@@ -186,6 +233,10 @@ export class RuleStore {
 	project: SavedRule[] = [];
 	global: SavedRule[] = [];
 	config: SavedRule[] = [];
+	sessionScripts: ScriptEntry[] = [];
+	projectScripts: ScriptEntry[] = [];
+	globalScripts: ScriptEntry[] = [];
+	configScripts: ScriptEntry[] = [];
 	settings: GuardConfig = {};
 	warnings: string[] = [];
 	box: BoxData = { grants: [], answers: [] };
@@ -205,35 +256,84 @@ export class RuleStore {
 	/** (Re)load project and global files. Lenient: bad entries become warnings. */
 	load(): void {
 		this.warnings = [];
-		this.global = this.readFile(this.globalFile, "global");
+		const globalLoaded = this.readScopeFile(this.globalFile, "global");
+		this.global = globalLoaded.rules;
+		this.globalScripts = globalLoaded.scripts;
 		this.box = this.readBoxFile();
-		this.config = this.readConfig();
-		this.project = this.opts.trusted() ? this.readFile(this.opts.projectFile, "project") : [];
-		if (!this.opts.trusted() && this.fs.readFile(this.opts.projectFile) !== undefined) {
-			this.warnings.push(`${this.opts.projectFile}: project not trusted, rules ignored`);
+		const configLoaded = this.readConfig();
+		this.config = configLoaded.rules;
+		this.configScripts = configLoaded.scripts;
+		if (this.opts.trusted()) {
+			const projectLoaded = this.readScopeFile(this.opts.projectFile, "project");
+			this.project = projectLoaded.rules;
+			this.projectScripts = projectLoaded.scripts;
+		} else {
+			this.project = [];
+			this.projectScripts = [];
+			if (this.fs.readFile(this.opts.projectFile) !== undefined) {
+				this.warnings.push(`${this.opts.projectFile}: project not trusted, rules ignored`);
+			}
 		}
 		for (const c of conflicts(this.all().map((r) => r.rule))) {
 			this.warnings.push(`conflict: "${describe(c.allow)}" overlaps "${describe(c.deny)}" (${c.deny.effect} wins)`);
 		}
 	}
 
-	private readFile(file: string, scope: Scope): SavedRule[] {
+	private markScopeConflicts(list: ScriptEntry[], file: string, scopeLabel: string): void {
+		const warned = new Set<number>();
+		for (let i = 0; i < list.length; i++) {
+			for (let j = i + 1; j < list.length; j++) {
+				if (!sameScriptTarget(list[i], list[j])) continue;
+				list[i].conflict = true;
+				list[j].conflict = true;
+				if (!warned.has(j)) {
+					warned.add(j);
+					const label = list[j].invocationPath ?? list[j].path;
+					this.warnings.push(`${file}: duplicate script entry for ${list[j].runner ?? "direct"} ${label} in ${scopeLabel} scope; marked conflict`);
+				}
+			}
+		}
+	}
+
+	private parseScriptList(rawList: unknown, file: string, scope: ScriptScope, source?: "config"): ScriptEntry[] {
+		if (rawList === undefined) return [];
+		if (!Array.isArray(rawList)) {
+			this.warnings.push(`${file}: "scripts" should be a list; ignored`);
+			return [];
+		}
+		const out: ScriptEntry[] = [];
+		rawList.forEach((entry, i) => {
+			const parsed = parseScriptEntry(entry, scope, this.opts.env, source);
+			const prefix = source === "config" ? `${file} script ${i + 1}` : `${file}#scripts[${i}]`;
+			for (const w of parsed.warnings) this.warnings.push(`${prefix}: ${w}`);
+			if (parsed.entry) out.push(parsed.entry);
+		});
+		this.markScopeConflicts(out, file, source ?? scope);
+		return out;
+	}
+
+	private readScopeFile(file: string, scope: "project" | "global"): { rules: SavedRule[]; scripts: ScriptEntry[] } {
 		const text = this.fs.readFile(file);
-		if (text === undefined) return [];
+		if (text === undefined) return { rules: [], scripts: [] };
 		let data: unknown;
 		try {
 			data = JSON.parse(text);
 		} catch (e) {
 			this.warnings.push(`${file}: not valid JSON (${String(e).slice(0, 80)}); no rules loaded from it`);
-			return [];
+			return { rules: [], scripts: [] };
 		}
-		const list = Array.isArray(data) ? data : (data as FileShape)?.rules;
+		const obj = !Array.isArray(data) && data && typeof data === "object" ? (data as FileShape) : undefined;
+		const list = Array.isArray(data) ? data : obj?.rules;
+		const scripts = obj ? this.parseScriptList(obj.scripts, file, scope) : [];
 		if (!Array.isArray(list)) {
+			if (obj && obj.rules === undefined && obj.scripts !== undefined) {
+				return { rules: [], scripts };
+			}
 			this.warnings.push(`${file}: expected {"rules": [...]} or a list`);
-			return [];
+			return { rules: [], scripts };
 		}
 		const defaults: Partial<Rule> = scope === "project" ? { pathGlob: `${this.opts.env.root}/**` } : {};
-		const out: SavedRule[] = [];
+		const rules: SavedRule[] = [];
 		list.forEach((entry, i) => {
 			// Saved entries wrap the rule ({rule, scope, hits, ...}); the rule may be an object or text.
 			const wrapped = entry && typeof entry === "object" && "rule" in (entry as object) && ("scope" in (entry as object) || "hits" in (entry as object) || typeof (entry as SavedRule).rule === "object");
@@ -249,7 +349,7 @@ export class RuleStore {
 			}
 			if (s3.narrowed) this.warnings.push(`${file}#${i}: ${s3.reason}`);
 			const meta = entry && typeof entry === "object" ? (entry as SavedRule) : undefined;
-			out.push({
+			rules.push({
 				rule: s3.rule,
 				scope,
 				shown: meta?.shown,
@@ -259,7 +359,7 @@ export class RuleStore {
 				...(typeof meta?.lastUsed === "string" ? { lastUsed: meta.lastUsed } : {}),
 			});
 		});
-		return out;
+		return { rules, scripts };
 	}
 
 	private readBoxFile(): BoxData {
@@ -292,33 +392,35 @@ export class RuleStore {
 		return exactPath(root) && exactPath(p) && p !== root && within(p, root) && !isSecretPath(p, env) && !isGuardPath(p, env);
 	}
 
-	/** Config file: `{"rules": [...], "model": "...", "thresholds": {...}}`. Never throws. */
-	private readConfig(): SavedRule[] {
+	/** Config file: `{"rules": [...], "scripts": [...], "suggestScripts": true, "model": "...", "thresholds": {...}}`. Never throws. */
+	private readConfig(): { rules: SavedRule[]; scripts: ScriptEntry[] } {
 		this.settings = {};
 		const file = this.opts.configFile;
-		if (!file) return [];
+		if (!file) return { rules: [], scripts: [] };
 		const text = this.fs.readFile(file);
-		if (text === undefined) return [];
+		if (text === undefined) return { rules: [], scripts: [] };
 		let data: unknown;
 		try {
 			data = JSON.parse(text);
 		} catch (e) {
 			this.warnings.push(`${file}: not valid JSON (${String(e).slice(0, 80)}); ignored`);
-			return [];
+			return { rules: [], scripts: [] };
 		}
 		if (Array.isArray(data)) data = { rules: data };
 		if (!data || typeof data !== "object") {
 			this.warnings.push(`${file}: expected an object; ignored`);
-			return [];
+			return { rules: [], scripts: [] };
 		}
 		const o = data as Record<string, unknown>;
-		for (const k of Object.keys(o)) if (!["rules", "model", "thresholds", "version", "provenance", "sandboxes", "sandbox"].includes(k)) this.warnings.push(`${file}: unknown key "${k}" ignored`);
+		for (const k of Object.keys(o)) if (!["rules", "scripts", "suggestScripts", "model", "thresholds", "version", "provenance", "sandboxes", "sandbox"].includes(k)) this.warnings.push(`${file}: unknown key "${k}" ignored`);
 		if (o.sandboxes !== undefined) {
 			if (Array.isArray(o.sandboxes) && o.sandboxes.every(isSandbox)) this.settings.sandboxes = o.sandboxes;
 			else this.warnings.push(`${file}: sandboxes should be a list of name, user, IP host and numeric port entries; ignored`);
 		}
 		if (o.sandbox === "on" || o.sandbox === "off") this.settings.sandbox = o.sandbox;
 		else if (o.sandbox !== undefined) this.warnings.push(`${file}: sandbox should be "on" or "off"; ignored`);
+		if (typeof o.suggestScripts === "boolean") this.settings.suggestScripts = o.suggestScripts;
+		else if (o.suggestScripts !== undefined) this.warnings.push(`${file}: "suggestScripts" should be a boolean; ignored`);
 		if (typeof o.model === "string") this.settings.model = o.model;
 		else if (o.model !== undefined) this.warnings.push(`${file}: "model" should be a string; ignored`);
 		if (o.thresholds && typeof o.thresholds === "object") {
@@ -343,12 +445,14 @@ export class RuleStore {
 			};
 			this.settings.provenance = { untrustedTools: list("untrustedTools"), trustedTools: list("trustedTools"), ownOwners: list("ownOwners") };
 		}
-		if (o.rules === undefined) return [];
+		const scripts = this.parseScriptList(o.scripts, file, "global", "config");
+		if (Array.isArray(o.scripts)) this.settings.scripts = o.scripts;
+		if (o.rules === undefined) return { rules: [], scripts };
 		if (!Array.isArray(o.rules)) {
 			this.warnings.push(`${file}: "rules" should be a list; ignored`);
-			return [];
+			return { rules: [], scripts };
 		}
-		const out: SavedRule[] = [];
+		const rules: SavedRule[] = [];
 		o.rules.forEach((entry, i) => {
 			const parsed = parseRule(entry, this.opts.env);
 			for (const w of parsed.warnings) this.warnings.push(`${file} rule ${i + 1}: ${w}`);
@@ -359,22 +463,61 @@ export class RuleStore {
 				return;
 			}
 			if (s3.narrowed) this.warnings.push(`${file} rule ${i + 1}: ${s3.reason}`);
-			out.push({ rule: s3.rule, scope: "global", source: "config" });
+			rules.push({ rule: s3.rule, scope: "global", source: "config" });
 		});
-		return out;
+		return { rules, scripts };
 	}
 
 	all(): SavedRule[] {
 		return [...this.session, ...(this.opts.trusted() ? this.project : []), ...this.global, ...this.config];
 	}
 
+	allScripts(): ScriptEntry[] {
+		return [...this.sessionScripts, ...(this.opts.trusted() ? this.projectScripts : []), ...this.globalScripts, ...this.configScripts];
+	}
+
+	private serializeScript(entry: ScriptEntry, scope: "project" | "global"): Record<string, unknown> {
+		const physRoot = physical(this.opts.env.root) ?? this.opts.env.root;
+		const fmtPath = (p: string) => (scope === "project" && p !== physRoot && within(p, physRoot) ? path.posix.relative(physRoot, p) : p);
+		return {
+			path: fmtPath(entry.path),
+			...(entry.invocationPath !== undefined ? { invocationPath: fmtPath(entry.invocationPath) } : {}),
+			sha256: entry.sha256,
+			runner: entry.runner,
+			runnerFlags: entry.runnerFlags,
+			allowArgs: entry.allowArgs,
+			...(!entry.allowArgs && entry.exactArgs !== undefined ? { exactArgs: entry.exactArgs } : {}),
+			...(scope === "global" && entry.pathGlob !== undefined ? { pathGlob: entry.pathGlob } : {}),
+			...(entry.net ? { net: true } : {}),
+			...(entry.savedAt !== undefined ? { savedAt: entry.savedAt } : {}),
+			...(entry.hits !== undefined ? { hits: entry.hits } : {}),
+			...(entry.lastUsed !== undefined ? { lastUsed: entry.lastUsed } : {}),
+			...(entry.approved !== undefined ? { approved: entry.approved } : {}),
+			...(entry.bytes !== undefined ? { bytes: entry.bytes } : {}),
+		};
+	}
+
 	private persist(scope: Scope): void {
-		if (scope === "project") this.fs.writeFile(this.opts.projectFile, `${JSON.stringify({ version: 1, rules: this.project }, null, 2)}\n`);
-		if (scope === "global") this.fs.writeFile(this.globalFile, `${JSON.stringify({ version: 1, rules: this.global, box: this.box }, null, 2)}\n`);
+		if (scope === "project") {
+			this.fs.writeFile(
+				this.opts.projectFile,
+				`${JSON.stringify({ version: 1, rules: this.project, scripts: this.projectScripts.map((e) => this.serializeScript(e, "project")) }, null, 2)}\n`,
+			);
+		}
+		if (scope === "global") {
+			this.fs.writeFile(
+				this.globalFile,
+				`${JSON.stringify({ version: 1, rules: this.global, scripts: this.globalScripts.map((e) => this.serializeScript(e, "global")), box: this.box }, null, 2)}\n`,
+			);
+		}
 	}
 
 	private listOf(scope: Scope): SavedRule[] | undefined {
 		return scope === "session" ? this.session : scope === "project" ? this.project : scope === "global" ? this.global : undefined;
+	}
+
+	private scriptListOf(scope: ScriptScope): ScriptEntry[] {
+		return scope === "session" ? this.sessionScripts : scope === "project" ? this.projectScripts : this.globalScripts;
 	}
 
 	/** Exact paths a boxed run in root may write although the policy denies them. */
@@ -476,5 +619,164 @@ export class RuleStore {
 			this.persist(scope);
 		}
 		return { ok: true, saved, warnings };
+	}
+
+	/** Higher-precedence mutable scopes currently holding a pin for the same script target. */
+	shadowingScopes(scope: ScriptScope, target: { path: string; invocationPath?: string; runner: string | null }): ScriptScope[] {
+		const higher: ScriptScope[] =
+			scope === "session" ? [] : scope === "project" ? ["session"] : ["session", ...(this.opts.trusted() ? (["project"] as const) : [])];
+		return higher.filter((sc) => this.scriptListOf(sc).some((e) => sameScriptTarget(e, target)));
+	}
+
+	/**
+	 * Save a checksum-pinned script entry after re-hashing and verifying S1,
+	 * structural S2 (`scriptContains`), and S4. Replaces any prior or conflicted
+	 * entry in `scope` and clears stale shadowing pins in higher mutable scopes.
+	 */
+	saveScript(scope: ScriptScope, candidate: ScriptCandidate, shown: ScriptCandidate, c0: Subject, approved: string): SaveScriptResult {
+		const warnings: string[] = [];
+		const env = this.opts.env;
+		if (scope === "project" && !this.opts.trusted()) {
+			return { ok: false, kind: "policy", reason: "project is not trusted; use session or global", warnings };
+		}
+		const prep = prepareScriptSave(scope, candidate, c0, env);
+		warnings.push(...prep.warnings);
+		if (!prep.entry) {
+			return { ok: false, kind: "integrity", reason: prep.reason, warnings };
+		}
+		const entry = prep.entry;
+		const { scope: _s, ...asCandidate } = entry;
+		if (!scriptContains(shown, asCandidate)) {
+			return { ok: false, kind: "integrity", reason: "S2: script entry is wider than what was shown", warnings };
+		}
+		// S4: never edit or drop deny/ask rules; report any that still take precedence.
+		for (const sr of this.all()) {
+			if (sr.rule.effect === "allow") continue;
+			if (matches(sr.rule, c0, env)) {
+				warnings.push(`"${describe(sr.rule)}" still takes precedence over the script allowlist`);
+			}
+		}
+
+		const saved: ScriptEntry = { ...entry, approved, savedAt: new Date().toISOString() };
+		const targetList = this.scriptListOf(scope);
+		const existing = targetList.filter((e) => sameScriptTarget(e, saved));
+		const replaced = existing[0]?.sha256;
+		const clearedShadows = this.shadowingScopes(scope, saved);
+
+		const snapSession = [...this.sessionScripts];
+		const snapProject = [...this.projectScripts];
+		const snapGlobal = [...this.globalScripts];
+
+		const removeMatches = (list: ScriptEntry[]) => {
+			for (let i = list.length - 1; i >= 0; i--) {
+				if (sameScriptTarget(list[i], saved)) list.splice(i, 1);
+			}
+			recomputeScopeConflicts(list);
+		};
+		removeMatches(targetList);
+		targetList.push(saved);
+		for (const sh of clearedShadows) removeMatches(this.scriptListOf(sh));
+
+		const toPersist = new Set<ScriptScope>();
+		if (scope === "project" || scope === "global") toPersist.add(scope);
+		for (const sh of clearedShadows) {
+			if (sh === "project" || sh === "global") toPersist.add(sh);
+		}
+		try {
+			for (const sc of toPersist) this.persist(sc);
+		} catch (e) {
+			this.sessionScripts = snapSession;
+			this.projectScripts = snapProject;
+			this.globalScripts = snapGlobal;
+			return { ok: false, kind: "persist", reason: `failed to save ${scope} scripts: ${String(e)}`, warnings };
+		}
+
+		return {
+			ok: true,
+			saved,
+			...(replaced !== undefined ? { replaced } : {}),
+			...(clearedShadows.length > 0 ? { clearedShadows } : {}),
+			warnings,
+		};
+	}
+
+	removeScript(entry: ScriptEntry): { ok: boolean; reason?: string } {
+		if (entry.source === "config") return { ok: false, reason: `edit ${this.opts.configFile} to change config scripts` };
+		const list = this.scriptListOf(entry.scope);
+		const i = list.indexOf(entry);
+		if (i < 0) return { ok: false, reason: "script entry not found" };
+		list.splice(i, 1);
+		recomputeScopeConflicts(list);
+		this.persist(entry.scope);
+		return { ok: true };
+	}
+
+	private candidateScriptPaths(targetPath: string): Set<string> {
+		const out = new Set<string>();
+		const raw = targetPath.trim();
+		if (!raw || raw.includes("\0")) return out;
+		const { env } = this.opts;
+		const physRoot = physical(env.root) ?? env.root;
+		const physHome = physical(env.home) ?? env.home;
+		const add = (p: string | null | undefined) => {
+			if (!p) return;
+			const norm = path.posix.normalize(p);
+			out.add(norm);
+			const phys = physical(norm);
+			if (phys) out.add(phys);
+		};
+		if (raw.startsWith("~/")) {
+			add(expandHome(raw, env.home));
+			add(expandHome(raw, physHome));
+		} else if (raw.startsWith("/")) {
+			add(raw);
+			if (env.root !== physRoot && (raw === env.root || raw.startsWith(`${env.root}/`))) {
+				add(`${physRoot}${raw.slice(env.root.length)}`);
+			}
+			if (env.home !== physHome && (raw === env.home || raw.startsWith(`${env.home}/`))) {
+				add(`${physHome}${raw.slice(env.home.length)}`);
+			}
+		} else {
+			add(path.posix.join(env.root, raw));
+			add(path.posix.join(physRoot, raw));
+		}
+		return out;
+	}
+
+	removeScriptsByPath(targetPath: string): { removed: number; configSkipped: number } {
+		const candidates = this.candidateScriptPaths(targetPath);
+		if (candidates.size === 0) return { removed: 0, configSkipped: 0 };
+		const matchesPath = (e: ScriptEntry) => candidates.has(e.path) || (e.invocationPath !== undefined && candidates.has(e.invocationPath));
+		const configSkipped = this.configScripts.filter(matchesPath).length;
+		let removed = 0;
+		const scopes: ScriptScope[] = ["session", ...(this.opts.trusted() ? (["project"] as const) : []), "global"];
+		const touched = new Set<ScriptScope>();
+		for (const sc of scopes) {
+			const list = this.scriptListOf(sc);
+			const before = list.length;
+			for (let i = list.length - 1; i >= 0; i--) {
+				if (matchesPath(list[i])) list.splice(i, 1);
+			}
+			const diff = before - list.length;
+			if (diff > 0) {
+				removed += diff;
+				recomputeScopeConflicts(list);
+				if (sc === "project" || sc === "global") touched.add(sc);
+			}
+		}
+		for (const sc of touched) this.persist(sc);
+		return { removed, configSkipped };
+	}
+
+	/** Count a use of each script entry (by identity) and persist touched non-config scopes. */
+	recordScriptHits(entries: readonly ScriptEntry[], now = new Date()): void {
+		const touched = new Set<ScriptScope>();
+		for (const se of this.allScripts()) {
+			if (!entries.includes(se)) continue;
+			se.hits = (se.hits ?? 0) + 1;
+			se.lastUsed = now.toISOString();
+			if (!se.source && (se.scope === "project" || se.scope === "global")) touched.add(se.scope);
+		}
+		for (const sc of touched) this.persist(sc);
 	}
 }
