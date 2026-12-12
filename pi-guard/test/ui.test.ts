@@ -1,9 +1,16 @@
 import { describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { StdinBuffer, visibleWidth } from "@earendil-works/pi-tui";
 import { ansiTheme as t, askSample, env, mainSample, rmSample, rulesSample, sshSample, taintSample, transcriptSample } from "../bench/ui-samples.ts";
 import { parseRule, type Rule } from "../src/rules.ts";
-import { DEFAULT_THRESHOLDS, type Decision } from "../src/decide.ts";
-import { AskState, askScreen, buildAskModel, buildWallModel, KEY_GUARD_MS, KEY_SETTLE_MS, KeyGuard, OffState, offScreen, PASTE_GUARD_MS, keyName, renderAsk, renderRules, renderTranscript, statusText, WallState, wallScreen, withTag } from "../src/ui.ts";
+import { analyse, DEFAULT_THRESHOLDS, type Decision } from "../src/decide.ts";
+import { userChoice } from "../src/log.ts";
+import { TraceMonitor } from "../src/monitor.ts";
+import { defaultWhat, planOffers } from "../src/offers.ts";
+import { hashScript, type ScriptEntry, shortHash } from "../src/scripts.ts";
+import { AskState, allowTag, askScreen, buildAskModel, buildWallModel, KEY_GUARD_MS, KEY_SETTLE_MS, KeyGuard, OffState, offScreen, PASTE_GUARD_MS, keyName, renderAsk, renderRules, renderTranscript, scriptPickerRows, statusText, WallState, wallScreen, withTag } from "../src/ui.ts";
 
 const strip = (lines: string[]) => lines.map((l) => l.replace(/\x1b\[[0-9;]*m/g, ""));
 
@@ -832,5 +839,170 @@ describe("wall card", () => {
 		expect(s).toContain("also write /home/dev/proj/go.mod");
 		expect(s).toContain("also lets it write these 2 paths");
 		expect(s).toContain("You allowed makefile in this project 1 time, denied 2 times.");
+	});
+});
+
+describe("checksum-pinned script ask card, tags, and Scripts manager (V1, V9, V15)", () => {
+	function withTempProj(fn: (ctx: { root: string; home: string; env: { root: string; home: string; cdpath: false } }) => void) {
+		const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-ui-scripts-")));
+		const home = path.join(base, "home");
+		const root = path.join(home, "proj");
+		fs.mkdirSync(path.join(root, "scripts"), { recursive: true });
+		try {
+			fn({ root, home, env: { root, home, cdpath: false } });
+		} finally {
+			fs.rmSync(base, { recursive: true, force: true });
+		}
+	}
+
+	test("V1/V9/V15: [script changed] card shows expected->actual hash, update + shadow-clearing preview, script-args note, and emits save-script", () => {
+		withTempProj(({ root, env: e }) => {
+			const scriptPath = path.join(root, "scripts", "release.sh");
+			fs.writeFileSync(scriptPath, "#!/usr/bin/env bash\necho v1\n");
+			const v1 = hashScript(scriptPath);
+			expect(v1.ok).toBe(true);
+			if (!v1.ok) return;
+
+			const sessionPin: ScriptEntry = {
+				path: scriptPath,
+				sha256: v1.sha256,
+				runner: "bash",
+				runnerFlags: [],
+				allowArgs: false,
+				exactArgs: ["--dry"],
+				pathGlob: `${root}/**`,
+				scope: "session",
+			};
+			const projectPin: ScriptEntry = {
+				...sessionPin,
+				scope: "project",
+			};
+
+			// Edit script to trigger script-changed
+			fs.writeFileSync(scriptPath, "#!/usr/bin/env bash\necho v2\n");
+			const v2 = hashScript(scriptPath);
+			expect(v2.ok).toBe(true);
+			if (!v2.ok) return;
+
+			const cmd = "bash ./scripts/release.sh --dry";
+			const a = analyse(
+				{ tool: "bash", input: { command: cmd } },
+				{ env: e, cwd: root, rules: [], scripts: [sessionPin, projectPin], monitor: new TraceMonitor(e) },
+			);
+			expect(a.final?.stage).toBe("script-changed");
+			const d = a.final as Decision;
+			const plan = planOffers(d.subjects, d.parsed, [], e, true, { scripts: [sessionPin, projectPin], scriptMatches: d.scriptMatches });
+			const model = buildAskModel({
+				tool: "bash",
+				label: cmd,
+				cwd: root,
+				env: e,
+				decision: d,
+				plan,
+				saved: [],
+				savedScripts: [sessionPin, projectPin],
+				thresholds: DEFAULT_THRESHOLDS,
+				trusted: true,
+			});
+
+			const defaults = {
+				project: defaultWhat(plan, "project"),
+				global: defaultWhat(plan, "global"),
+				session: defaultWhat(plan, "session"),
+			};
+			expect(defaults).toEqual({ project: "script-exact", global: "script-exact", session: "script-exact" });
+
+			const state = new AskState(model, defaults);
+			for (const width of [50, 80, 120]) {
+				for (const l of renderAsk(model, state, width, t)) expect(visibleWidth(l)).toBeLessThanOrEqual(width);
+			}
+			const mainText = strip(renderAsk(model, state, 120, t)).join("\n");
+			expect(mainText).toContain("[script changed]");
+			expect(mainText).toContain(`script ./scripts/release.sh (${shortHash(v2.sha256)})`);
+			expect(mainText).toContain(`${shortHash(v1.sha256)} -> ${shortHash(v2.sha256)}`);
+
+			// Session shortcut `s` returns save-script with script-exact
+			const sessionRes = new AskState(model, defaults).handle("s");
+			expect(sessionRes).toEqual({ kind: "save-script", where: "session", what: "script-exact" });
+			expect(userChoice(sessionRes)).toBe("session");
+
+			// Remember view: default is project + script-exact (replaces + clears shadowing session pin)
+			state.handle("a");
+			expect(state.view).toBe("remember");
+			for (const width of [50, 80, 120]) {
+				for (const l of renderAsk(model, state, width, t)) expect(visibleWidth(l)).toBeLessThanOrEqual(width);
+			}
+			const rememberExact = strip(renderAsk(model, state, 120, t)).join("\n");
+			expect(rememberExact).toContain(`allow script bash ./scripts/release.sh --dry [${shortHash(v2.sha256)}]`);
+			expect(rememberExact).toContain("if ./scripts/release.sh changes");
+			expect(rememberExact).toContain(`replaces ${shortHash(v1.sha256)} -> ${shortHash(v2.sha256)}`);
+			expect(rememberExact).toContain("(also clears shadowing session pin)");
+
+			// Move to script-args: shows explicit note that script body controls how arguments are used
+			state.handle("right");
+			state.handle("down");
+			const rememberArgs = strip(renderAsk(model, state, 120, t)).join("\n");
+			expect(rememberArgs).toContain("script body controls how passed arguments are used");
+
+			const enterRes = state.handle("enter");
+			expect(enterRes).toEqual({ kind: "save-script", where: "project", what: "script-args" });
+			expect(userChoice(enterRes)).toBe("project");
+		});
+	});
+
+	test("I.ui: allowTag formats script-allow and ask-card saved script tags", () => {
+		const base: Decision = { decision: "allow", stage: "script-allow", reason: "ok", subjects: [], envelope: true };
+		const projEntry: ScriptEntry = {
+			path: "/home/dev/proj/scripts/a.sh",
+			sha256: `sha256:${"a".repeat(64)}`,
+			runner: "bash",
+			runnerFlags: [],
+			allowArgs: false,
+			exactArgs: [],
+			scope: "project",
+		};
+		expect(allowTag({ ...base, matchedScripts: [projEntry] }, [])).toBe("script · project");
+		expect(allowTag({ ...base, matchedScripts: [{ ...projEntry, scope: "global", source: "config" }] }, [])).toBe("script · config");
+		expect(allowTag(base, [], { where: "project", script: true })).toBe("you · script · project");
+		expect(allowTag(base, [], { where: "session", script: true })).toBe("you · script · session");
+	});
+
+	test("I.ui: RulesState key x opens Scripts picker when scriptCount > 0 and scriptPickerRows shows live status", () => {
+		const { state } = rulesSample();
+		// Default scriptCount = 0: x does nothing and hint is hidden
+		expect(state.scriptCount).toBe(0);
+		expect(state.handle("x")).toBeUndefined();
+		expect(strip(renderRules(state, 120, t)).join("\n")).not.toContain("Scripts (");
+
+		// With scripts present: x returns { kind: "scripts" } and hint appears
+		state.scriptCount = 2;
+		expect(state.handle("x")).toEqual({ kind: "scripts" });
+		const rendered = strip(renderRules(state, 120, t)).join("\n");
+		expect(rendered).toContain("Scripts (2)");
+
+		withTempProj(({ root, env: e }) => {
+			const okPath = path.join(root, "scripts", "ok.sh");
+			const changedPath = path.join(root, "scripts", "changed.sh");
+			const missingPath = path.join(root, "scripts", "missing.sh");
+			fs.writeFileSync(okPath, "#!/usr/bin/env bash\necho ok\n");
+			fs.writeFileSync(changedPath, "#!/usr/bin/env bash\necho v1\n");
+			const okHash = hashScript(okPath);
+			const v1Hash = hashScript(changedPath);
+			expect(okHash.ok && v1Hash.ok).toBe(true);
+			if (!okHash.ok || !v1Hash.ok) return;
+			fs.writeFileSync(changedPath, "#!/usr/bin/env bash\necho v2\n");
+
+			const entries: ScriptEntry[] = [
+				{ path: okPath, sha256: okHash.sha256, runner: "bash", runnerFlags: [], allowArgs: false, exactArgs: [], scope: "project" },
+				{ path: changedPath, sha256: v1Hash.sha256, runner: "bash", runnerFlags: [], allowArgs: true, scope: "global" },
+				{ path: missingPath, sha256: okHash.sha256, runner: "python3", runnerFlags: [], allowArgs: false, exactArgs: [], scope: "session" },
+				{ path: okPath, sha256: okHash.sha256, runner: "bash", runnerFlags: [], allowArgs: false, exactArgs: [], scope: "global", source: "config", conflict: true },
+			];
+			const rows = scriptPickerRows(entries, e);
+			expect(rows[0].label).toBe(`[project] bash ./scripts/ok.sh [${shortHash(okHash.sha256)}] (ok)`);
+			expect(rows[1].label).toBe(`[global] bash ./scripts/changed.sh [${shortHash(v1Hash.sha256)}] (CHANGED)`);
+			expect(rows[2].label).toBe(`[session] python3 ./scripts/missing.sh [${shortHash(okHash.sha256)}] (missing)`);
+			expect(rows[3].label).toBe(`[config] bash ./scripts/ok.sh [${shortHash(okHash.sha256)}] (unverifiable)`);
+		});
 	});
 });

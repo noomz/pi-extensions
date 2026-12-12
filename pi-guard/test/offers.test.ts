@@ -1,11 +1,15 @@
 import { describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { checkS3 } from "../src/harddeny.ts";
 import { analyse } from "../src/decide.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 import { askSample, env as uiEnv } from "../bench/ui-samples.ts";
-import { coversText, defaultWhat, examples, planOffers } from "../src/offers.ts";
+import { coversText, defaultWhat, examples, planOffers, scriptExamples } from "../src/offers.ts";
 import { parseCommand } from "../src/parse.ts";
 import { describe as describeRule, describeHuman, matches, parseRule, type Rule, ruleLabel, type Subject } from "../src/rules.ts";
+import { hashScript, type PendingMutation, type ScriptEntry, type ScriptMatch } from "../src/scripts.ts";
 import { type FsLike, RuleStore } from "../src/store.ts";
 
 const env = { root: "/home/dev/proj", home: "/home/dev", cdpath: false };
@@ -149,5 +153,188 @@ describe("a command that may run in two dirs", () => {
 		for (const o of s.plan.options) expect(new Set(o.rules.map((r) => JSON.stringify(r))).size).toBe(o.rules.length);
 		const args = s.plan.options.find((o) => o.what === "args");
 		expect(args && coversText("cd /tmp/x; rm y", args.rules, uiEnv.root, uiEnv)).toBe(true);
+	});
+});
+
+describe("checksum-pinned script offers (V1, V3, V15)", () => {
+	function withTempProj(
+		fn: (ctx: { root: string; home: string; scratchDir: string; env: { root: string; home: string; cdpath: false; scratch: string[] } }) => void,
+	) {
+		const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-offers-")));
+		const home = path.join(base, "home");
+		const root = path.join(home, "proj");
+		const scratchDir = path.join(base, "scratch");
+		fs.mkdirSync(path.join(root, "scripts"), { recursive: true });
+		fs.mkdirSync(scratchDir, { recursive: true });
+		try {
+			fn({ root, home, scratchDir, env: { root, home, cdpath: false, scratch: [scratchDir] } });
+		} finally {
+			fs.rmSync(base, { recursive: true, force: true });
+		}
+	}
+
+	test("V15/V3: eligible script emits checksum-pinned scriptOptions, never unpinned Rule offers, and defaults to script-exact", () => {
+		withTempProj(({ root, env: e }) => {
+			const scriptPath = path.join(root, "scripts", "build.sh");
+			fs.writeFileSync(scriptPath, "#!/usr/bin/env bash\necho build\n");
+			const hashed = hashScript(scriptPath);
+			expect(hashed.ok).toBe(true);
+			if (!hashed.ok) return;
+
+			const cmd = "bash -e ./scripts/build.sh --prod";
+			const parsed = parseCommand(cmd, root, e);
+			const subjects: Subject[] = parsed.commands.map((c) => ({ tool: "bash", cmd: c }));
+			const p = planOffers(subjects, parsed, [], e, true);
+
+			expect(p.options).toEqual([]);
+			expect(p.scriptTarget).toEqual({ path: scriptPath, runner: "bash", sha256: hashed.sha256 });
+			expect(p.scriptOptions?.length).toBe(6); // 3 scopes x 2 whats
+			for (const where of ["project", "global", "session"] as const) {
+				// Even with extra script args (--prod), defaultWhat MUST pick script-exact (V15)
+				expect(defaultWhat(p, where)).toBe("script-exact");
+				const exact = p.scriptOptions?.find((o) => o.where === where && o.what === "script-exact");
+				const anyArgs = p.scriptOptions?.find((o) => o.where === where && o.what === "script-args");
+				expect(exact?.entries[0]).toMatchObject({
+					path: scriptPath,
+					runner: "bash",
+					runnerFlags: ["-e"],
+					sha256: hashed.sha256,
+					allowArgs: false,
+					exactArgs: ["--prod"],
+				});
+				expect(anyArgs?.entries[0]).toMatchObject({
+					path: scriptPath,
+					runner: "bash",
+					runnerFlags: ["-e"],
+					sha256: hashed.sha256,
+					allowArgs: true,
+				});
+			}
+
+			// Untrusted project hides project scope
+			const untrusted = planOffers(subjects, parsed, [], e, false);
+			expect(untrusted.scriptOptions?.some((o) => o.where === "project")).toBe(false);
+			expect(untrusted.scriptOptions?.some((o) => o.where === "session")).toBe(true);
+
+			// scriptExamples distinguishes exact vs args and always includes "if <path> changes"
+			const exactOpt = p.scriptOptions!.find((o) => o.where === "project" && o.what === "script-exact")!;
+			const argsOpt = p.scriptOptions!.find((o) => o.where === "project" && o.what === "script-args")!;
+			const exExact = scriptExamples(exactOpt.targets[0], exactOpt.entries[0], e);
+			expect(exExact.covers).toEqual(["bash -e ./scripts/build.sh --prod"]);
+			expect(exExact.asks).toContain("if ./scripts/build.sh changes");
+			expect(exExact.asks.some((a) => a.includes("--other"))).toBe(true);
+
+			const exArgs = scriptExamples(argsOpt.targets[0], argsOpt.entries[0], e);
+			expect(exArgs.covers).toContain("bash -e ./scripts/build.sh --prod");
+			expect(exArgs.covers.some((c) => c.includes("--other"))).toBe(true);
+			expect(exArgs.asks).toContain("if ./scripts/build.sh changes");
+		});
+	});
+
+	test("V15: missing or ineligible script never falls back to unpinned interpreter Rule offers", () => {
+		withTempProj(({ root, scratchDir, env: e }) => {
+			// Missing file
+			const missingParsed = parseCommand("python3 ./scripts/missing.py", root, e);
+			const missingPlan = planOffers(
+				missingParsed.commands.map((c) => ({ tool: "bash" as const, cmd: c })),
+				missingParsed,
+				[],
+				e,
+				true,
+			);
+			expect(missingPlan.options).toEqual([]);
+			expect(missingPlan.scriptOptions).toEqual([]);
+			expect(missingPlan.reason).toBeDefined();
+
+			// Scratch file outside project
+			const scratch = path.join(scratchDir, "temp.py");
+			fs.writeFileSync(scratch, "print(1)\n");
+			const scratchParsed = parseCommand(`python3 ${scratch}`, root, e);
+			const scratchPlan = planOffers(
+				scratchParsed.commands.map((c) => ({ tool: "bash" as const, cmd: c })),
+				scratchParsed,
+				[],
+				e,
+				true,
+			);
+			expect(scratchPlan.options).toEqual([]);
+			expect(scratchPlan.scriptOptions).toEqual([]);
+			expect(scratchPlan.reason).toContain("scratch");
+		});
+	});
+
+	test("V1: changed script stays in uncovered even when a broad Rule matches, offering updated checksum pin", () => {
+		withTempProj(({ root, env: e }) => {
+			const scriptPath = path.join(root, "scripts", "deploy.sh");
+			fs.writeFileSync(scriptPath, "#!/usr/bin/env bash\necho v1\n");
+			const v1 = hashScript(scriptPath);
+			expect(v1.ok).toBe(true);
+			if (!v1.ok) return;
+
+			const pinned: ScriptEntry = {
+				path: scriptPath,
+				sha256: v1.sha256,
+				runner: "bash",
+				runnerFlags: [],
+				allowArgs: false,
+				exactArgs: [],
+				pathGlob: `${root}/**`,
+				scope: "project",
+			};
+
+			// Modify script on disk
+			fs.writeFileSync(scriptPath, "#!/usr/bin/env bash\necho v2\n");
+			const v2 = hashScript(scriptPath);
+			expect(v2.ok).toBe(true);
+			if (!v2.ok) return;
+
+			const broadRule: Rule = { effect: "allow", tool: "bash", program: "bash", argv: [], extraArgs: true };
+			const cmd = "bash ./scripts/deploy.sh";
+			const parsed = parseCommand(cmd, root, e);
+			const subjects: Subject[] = parsed.commands.map((c) => ({ tool: "bash", cmd: c }));
+			const p = planOffers(subjects, parsed, [broadRule], e, true, { scripts: [pinned] });
+
+			expect(p.uncovered).toHaveLength(1);
+			expect(p.options).toEqual([]);
+			expect(p.scriptTarget?.sha256).toBe(v2.sha256);
+			expect(p.scriptOptions?.some((o) => o.where === "project" && o.what === "script-exact" && o.entries[0].sha256 === v2.sha256)).toBe(true);
+		});
+	});
+
+	test("V1/V15: unverifiable script match or concurrent pending mutation offers Allow once only", () => {
+		withTempProj(({ root, env: e }) => {
+			const scriptPath = path.join(root, "scripts", "run.sh");
+			fs.writeFileSync(scriptPath, "#!/usr/bin/env bash\necho ok\n");
+			const cmd = "bash ./scripts/run.sh";
+			const parsed = parseCommand(cmd, root, e);
+			const subjects: Subject[] = parsed.commands.map((c) => ({ tool: "bash", cmd: c }));
+
+			const unvMatches: ScriptMatch[] = [{ status: "unverifiable", reason: "symlink retargeted" }];
+			const pUnv = planOffers(subjects, parsed, [], e, true, { scriptMatches: unvMatches });
+			expect(pUnv.options).toEqual([]);
+			expect(pUnv.scriptOptions).toEqual([]);
+			expect(pUnv.reason).toBe("symlink retargeted");
+
+			const pending = new Map<string, PendingMutation>([["call-1", { kind: "file", path: scriptPath }]]);
+			const pPending = planOffers(subjects, parsed, [], e, true, { pendingMutations: pending });
+			expect(pPending.options).toEqual([]);
+			expect(pPending.scriptOptions).toEqual([]);
+			expect(pPending.reason).toContain("concurrent file mutation");
+		});
+	});
+
+	test("V15: mixed script + non-script command returns Allow once with clear reason", () => {
+		withTempProj(({ root, env: e }) => {
+			const scriptPath = path.join(root, "scripts", "gen.sh");
+			fs.writeFileSync(scriptPath, "#!/usr/bin/env bash\necho gen\n");
+			const cmd = "bash ./scripts/gen.sh && pnpm test";
+			const parsed = parseCommand(cmd, root, e);
+			const subjects: Subject[] = parsed.commands.map((c) => ({ tool: "bash", cmd: c }));
+			const p = planOffers(subjects, parsed, [], e, true);
+
+			expect(p.options).toEqual([]);
+			expect(p.scriptOptions).toEqual([]);
+			expect(p.reason).toBe("includes a script and another command; approve once or run separately to allowlist the script");
+		});
 	});
 });

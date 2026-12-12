@@ -59,7 +59,7 @@ const SUMMARY_MAX = 200;
 
 export function userChoice(r: AskResult | undefined): UserChoice {
 	if (!r || r.kind === "deny") return "deny";
-	if (r.kind === "save") return r.where;
+	if (r.kind === "save" || r.kind === "save-script") return r.where;
 	return r.kind;
 }
 

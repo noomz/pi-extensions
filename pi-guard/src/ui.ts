@@ -4,14 +4,15 @@
  */
 import { withCodeBearingSnapshot } from "./code-bearing.ts";
 import { Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import type { Decision, Thresholds } from "./decide.ts";
+import type { Decision, ScriptChangeInfo, Thresholds } from "./decide.ts";
 import { callEnv, gateOf } from "./gate.ts";
 import { folderScope, folderTrustRefusal, type TrustedDir } from "./trusted-dirs.ts";
-import { type Env, positional, tagsOf, within } from "./effects.ts";
-import { examples, type OfferPlan, type What, WHATS, type Where, WHERES } from "./offers.ts";
+import { type Env, physical, positional, tagsOf, within } from "./effects.ts";
+import { examples, type OfferPlan, scriptExamples, type What, WHATS, type Where, WHERES } from "./offers.ts";
 import { remoteScript, REMOTE_ENV } from "./remote.ts";
 import { commandGroups, DYN, type SimpleCommand } from "./parse.ts";
-import { conflicts, describeHuman, type Effect, matches, type Rule, ruleLabel, type Subject, whereLabel } from "./rules.ts";
+import { conflicts, describeHuman, type Effect, matches, type Rule, ruleLabel, type Subject, tildePath, whereLabel } from "./rules.ts";
+import { describeScript, inspectScriptEntry, type ScriptDiskStatus, type ScriptEntry, type ScriptScope, type Sha256Digest, shortHash } from "./scripts.ts";
 import type { SavedRule, Scope } from "./store.ts";
 import { wallFocus, type WallTarget } from "./box/walls.ts";
 
@@ -263,6 +264,14 @@ export interface AskInput {
 	allowedWhy?: string;
 	/** Why an asked call could not run in the sandbox, e.g. "not sandboxed: checkpoint too-slow (add)". */
 	boxRefusal?: string;
+	/** Changed/unverifiable script details (defaults to decision.scriptChange). */
+	scriptChange?: ScriptChangeInfo;
+	/** Recognized script target (defaults to plan.scriptTarget). */
+	scriptTarget?: { path: string; runner: string | null; sha256: Sha256Digest };
+	/** Saved script entries used to preview replacements and shadow clearing. */
+	savedScripts?: readonly ScriptEntry[];
+	/** Optional override returning higher-precedence mutable scopes shadowing a script target. */
+	shadowingScopes?: (scope: ScriptScope, target: { path: string; invocationPath?: string; runner: string | null }) => ScriptScope[];
 }
 
 export interface Part {
@@ -271,6 +280,7 @@ export interface Part {
 }
 
 export interface Option {
+	kind: "rule" | "script";
 	where: Where;
 	what: What;
 	label: string;
@@ -278,6 +288,7 @@ export interface Option {
 	covers: string[];
 	asks: string[];
 	check: { ok: boolean; text: string };
+	note?: string;
 }
 
 export interface AskModel {
@@ -306,6 +317,9 @@ export interface AskModel {
 	diffLines: string[];
 	wallNote?: string[];
 	boxRefusal?: string;
+	scriptChange?: ScriptChangeInfo;
+	scriptTarget?: { path: string; runner: string | null; sha256: Sha256Digest };
+	scriptChangeLine?: string;
 }
 
 const PKG = new Set(["npm", "pnpm", "yarn", "bun"]);
@@ -357,6 +371,7 @@ function allowedBy(d: Decision, parts: Part[], env: Env): string {
 	if (d.stage === "rule" && labels.length) return `Your rule${labels.length > 1 ? "s" : ""} ${labels.join(", ")}${readonly ? " and read-only checks cover" : labels.length > 1 ? " cover" : " covers"} it`;
 	if (d.stage === "rule") return "Read-only checks cover it";
 	if (d.stage === "jev") return "Jev allowed it";
+	if (d.stage === "script-allow") return "Your checksum-pinned script covers it";
 	if (d.stage === "host-trust") return "Your host trust covers it";
 	if (d.stage === "folder-trust") return "Folder trust covers it";
 	if (d.stage === "builtin") return "pi-guard's built-in checks allow it";
@@ -392,14 +407,39 @@ function sawFromState(state: Record<string, unknown> | undefined, env: Env, bina
 	return out;
 }
 
+function sameScriptTarget(
+	a: { path: string; invocationPath?: string; runner: string | null },
+	b: { path: string; invocationPath?: string; runner: string | null },
+): boolean {
+	if (a.runner !== b.runner) return false;
+	if (a.path === b.path) return true;
+	if (a.invocationPath !== undefined && (a.invocationPath === b.invocationPath || a.invocationPath === b.path)) return true;
+	if (b.invocationPath !== undefined && b.invocationPath === a.path) return true;
+	return false;
+}
+
+function canonicalDisplayEnv(env: Env): Env {
+	return {
+		...env,
+		root: physical(env.root) ?? env.root,
+		home: physical(env.home) ?? env.home,
+	};
+}
+
 export function buildAskModel(i: AskInput): AskModel {
 	const { decision: d, plan } = i;
 	const env = withCodeBearingSnapshot(i.env);
 	const rules = i.saved.map((s) => s.rule);
 	const tainted = d.stage === "monitor";
+	const scriptChange = i.scriptChange ?? d.scriptChange;
+	const scriptTarget = i.scriptTarget ?? plan.scriptTarget;
+	const displayEnv = scriptChange || scriptTarget || plan.scriptOptions?.length ? canonicalDisplayEnv(env) : env;
 	const cmds = d.parsed?.commands ?? [];
 	const own = callEnv(d.parsed, env);
-	const judged = d.subjects.map((subject) => {
+	const judged = d.subjects.map((subject, idx) => {
+		const sm = d.scriptMatches?.[idx];
+		if (sm?.status === "changed" || sm?.status === "unverifiable") return { subject, role: "needs" as Part["role"] };
+		if (sm?.status === "allow") return { subject, role: (tainted ? "needs" : "rule") as Part["role"] };
 		const { covered } = gateOf(subject, rules, own);
 		const role: Part["role"] = !covered.ok || (tainted && covered.rule) ? "needs" : covered.role ?? (covered.rule ? "rule" : "covered");
 		return { subject, role };
@@ -439,9 +479,10 @@ export function buildAskModel(i: AskInput): AskModel {
 	const showDir = shared && !(host && dirs.some((dir) => dir !== null && within(dir, REMOTE_ENV.home)));
 	const where = dirs.map((dir) => dir === null ? "an unknown dir" : host ? dir : tilde(dir, env)).join(" or ");
 	const location = showDir ? printable(`in ${where}${host ? ` on ${host}` : ""}`) : undefined;
+	const scriptInfo = scriptTarget ? printable(`script ${tildePath(scriptTarget.path, displayEnv)} (${shortHash(scriptTarget.sha256)})`) : undefined;
 	const effects =
 		i.tool === "bash"
-			? [`needs OK: ${needs.join(", ") || "—"}`, location, net ? "uses the network" : "no network", ...phrases].filter(Boolean).join(" · ")
+			? [`needs OK: ${needs.join(", ") || "—"}`, scriptInfo, location, net ? "uses the network" : "no network", ...phrases].filter(Boolean).join(" · ")
 			: `needs OK: ${i.label} · ${d.envelopeReason ?? "inside the project"}`;
 	const nearMiss = d.nearMisses?.[0];
 	const uncovered = judged.filter((j) => j.role === "needs").map((j) => j.subject);
@@ -455,8 +496,20 @@ export function buildAskModel(i: AskInput): AskModel {
 			? `No rule covers commands on ${hosts.length === 1 ? hosts[0] : `${hosts.slice(0, -1).join(", ")} or ${hosts.at(-1)}`}.`
 			: "No saved rule covers it.";
 	const refusal = i.tool !== "bash" && folderTrustRefusal(env);
+	const scriptChangeLine =
+		d.stage === "script-changed" && scriptChange
+			? scriptChange.status === "changed" && scriptChange.actual
+				? printable(`checksum (${scriptChange.scope}): ${shortHash(scriptChange.expected)} -> ${shortHash(scriptChange.actual)} (${tildePath(scriptChange.path, displayEnv)})`)
+				: printable(`script (${scriptChange.scope}, ${shortHash(scriptChange.expected)}): ${scriptChange.reason}`)
+			: undefined;
 	const reason = i.allowedWhy
 		? `${lead}${d.jev ? "" : " Jev was not asked."}`
+		: d.stage === "script-changed"
+			? scriptChange?.status === "changed" && scriptChange.actual
+				? `Pinned script ${tildePath(scriptChange.path, displayEnv)} (${scriptChange.scope}) changed since it was allowlisted. Review before running.`
+				: scriptChange
+					? `Pinned script ${tildePath(scriptChange.path, displayEnv)} (${scriptChange.scope}) could not be verified: ${scriptChange.reason}.`
+					: `${d.reason}.`
 		: d.stage === "provenance"
 			? `${d.reason}. Saved rules don't apply to it; check the value before you allow it.`
 			: d.stage === "fallback" && d.reason.startsWith("cannot resolve")
@@ -465,10 +518,11 @@ export function buildAskModel(i: AskInput): AskModel {
 
 	// Remember options
 	const nonAllow = rules.filter((r) => r.effect !== "allow");
-	const options: Option[] = plan.options.map((o) => {
+	const ruleOptions: Option[] = plan.options.map((o) => {
 		const ex = i.tool === "bash" ? examples(i.label, o.rules, i.cwd, env, rules) : { covers: [i.label.replace(/^\w+ /, "")], asks: [] };
 		const clash = conflicts([...o.rules, ...nonAllow]).filter((c) => o.rules.includes(c.allow));
 		return {
+			kind: "rule",
 			where: o.where,
 			what: o.what,
 			label: printable(o.rules.map((r) => ruleLabel(r, env)).join(" + ")),
@@ -481,11 +535,73 @@ export function buildAskModel(i: AskInput): AskModel {
 		};
 	});
 
+	const findShadows = (scope: ScriptScope, target: { path: string; invocationPath?: string; runner: string | null }): ScriptScope[] => {
+		if (i.shadowingScopes) return i.shadowingScopes(scope, target);
+		if (!i.savedScripts?.length) return [];
+		const higher: ScriptScope[] =
+			scope === "session" ? [] : scope === "project" ? ["session"] : ["session", ...(i.trusted ? (["project"] as const) : [])];
+		return higher.filter((sc) => i.savedScripts!.some((e) => !e.source && e.scope === sc && sameScriptTarget(e, target)));
+	};
+
+	const scriptOptions: Option[] = (plan.scriptOptions ?? []).map((o) => {
+		const covers: string[] = [];
+		const asks: string[] = [];
+		const replaces: string[] = [];
+		const shadowSet = new Set<ScriptScope>();
+
+		o.entries.forEach((entry, idx) => {
+			const ex = scriptExamples(o.targets[idx] ?? o.targets[0], entry, displayEnv);
+			for (const c of ex.covers) if (!covers.includes(c)) covers.push(c);
+			for (const a of ex.asks) if (!asks.includes(a)) asks.push(a);
+
+			const existing = i.savedScripts?.find((e) => !e.source && e.scope === o.where && sameScriptTarget(e, entry));
+			const oldSha =
+				existing?.sha256 ??
+				(scriptChange && scriptChange.scope === o.where && scriptChange.path === entry.path && scriptChange.runner === entry.runner
+					? scriptChange.expected
+					: undefined);
+			if (oldSha !== undefined) {
+				const rep = `replaces ${shortHash(oldSha)} -> ${shortHash(entry.sha256)}`;
+				if (!replaces.includes(rep)) replaces.push(rep);
+			}
+			for (const sc of findShadows(o.where, entry)) shadowSet.add(sc);
+		});
+
+		const clashRule = nonAllow.find((r) => o.targets.some((t) => matches(r, t, own)));
+		const shadows = [...shadowSet];
+		const shadowText = shadows.length > 0 ? `(also clears shadowing ${shadows.join(", ")} pin)` : undefined;
+		const updateSummary = [...replaces, shadowText].filter(Boolean).join(" ");
+		const argsNote = o.what === "script-args" ? "Note: the script body controls how passed arguments are used." : undefined;
+		const check = clashRule
+			? { ok: false, text: printable(`“${ruleLabel(clashRule, env)}” still ${clashRule.effect === "deny" ? "blocks" : "asks"} first`) }
+			: { ok: true, text: printable(updateSummary || "pinned by sha256 · re-asks if the file changes") };
+		const noteParts = [...(clashRule && updateSummary ? [updateSummary] : []), ...(argsNote ? [argsNote] : [])];
+
+		return {
+			kind: "script",
+			where: o.where,
+			what: o.what,
+			label: printable(o.entries.map((e) => describeScript(e, displayEnv)).join(" + ")),
+			rule: printable(
+				`allow script ${o.entries.map((e) => `${describeScript(e, displayEnv)} [${shortHash(e.sha256)}]`).join(" + ")}${o.where === "session" ? " until pi exits" : ""}`,
+			),
+			covers: covers.map(printable),
+			asks: asks.map(printable),
+			check,
+			...(noteParts.length ? { note: printable(noteParts.join(" · ")) } : {}),
+		};
+	});
+
+	const options: Option[] = [...ruleOptions, ...scriptOptions];
+
 	// Details
 	const labels = { dir: "sets dir", readonly: "read-only", needs: "needs OK", rule: "rule", covered: "covered" };
 	const parsed = commands.map(({ text, role, effects }) => ({ text, role: labels[role], effects: effects.join(" · ") }));
 	const checks: AskModel["details"]["checks"] = [{ mark: "✓", color: "success", text: "hard-deny  clear" }];
 	checks.push(i.taint ? { mark: "▲", color: "warning", text: `session trace  ${i.taint.what}` } : { mark: "✓", color: "success", text: "session trace  clean" });
+	if (scriptChange) {
+		checks.push({ mark: "!", color: "warning", text: printable(`script checksum  ${scriptChange.reason}`) });
+	}
 	const misses = d.nearMisses ?? [];
 	const scopeOf = (r: Rule) => scopeName(i.saved.find((s) => s.rule === r)?.source ?? i.saved.find((s) => s.rule === r)?.scope ?? "session");
 	const firstNeeds = uncovered[0];
@@ -524,18 +640,23 @@ export function buildAskModel(i: AskInput): AskModel {
 	}
 	const isPush = cmds.some((c) => tagsOf(c, env).has("push"));
 	if (tainted && isPush && !i.pushDiff) diffSummary = "Outgoing patch unavailable.";
+	const chip = tainted
+		? { text: "after secret read", color: "warning" as Color }
+		: d.stage === "script-changed"
+			? { text: "script changed", color: "warning" as Color }
+			: risk;
 	return {
 		tool: i.tool,
 		folder: i.folder,
 		tainted,
 		title: tainted ? "wants to send data out" : i.tool === "bash" ? "wants to run" : `wants to ${i.tool}`,
-		chip: tainted ? { text: "after secret read", color: "warning" } : risk,
+		chip,
 		parts,
 		ssh,
 		effects,
 		reason: printable(tainted ? (taintNote ?? d.reason) : refusal ? `${reason} ${refusal}` : reason),
 		onceLabel: tainted && isPush ? "Push once" : "Allow once",
-		cantRemember: plan.options.length || !plan.reason ? undefined : printable(plan.reason),
+		cantRemember: options.length || !plan.reason ? undefined : printable(plan.reason),
 		options,
 		whereLabels: { project: `this project  ${tilde(env.root, env)}`, global: "everywhere", session: "until pi exits" },
 		details: { parsed, checks, saw: sawFromState(d.state, env, d.binaryPatch), probs: p ? { allow: p.allow ?? 0, ask: p.ask ?? 0, deny: p.deny ?? 0 } : undefined },
@@ -545,6 +666,9 @@ export function buildAskModel(i: AskInput): AskModel {
 		diffLines: i.pushDiff?.lines ?? [],
 		...(i.wallNote?.length ? { wallNote: i.wallNote.map(printable) } : {}),
 		...(i.boxRefusal ? { boxRefusal: printable(`${i.boxRefusal[0].toUpperCase()}${i.boxRefusal.slice(1)}.`) } : {}),
+		...(scriptChange ? { scriptChange } : {}),
+		...(scriptTarget ? { scriptTarget } : {}),
+		...(scriptChangeLine ? { scriptChangeLine } : {}),
 	};
 }
 
@@ -552,7 +676,14 @@ export function buildAskModel(i: AskInput): AskModel {
 // Ask state machine
 // ---------------------------------------------------------------------------
 
-export type AskResult = { kind: "folder"; dir: TrustedDir } | { kind: "once" } | { kind: "save"; where: Where; what: What } | { kind: "deny" } | { kind: "clear" } | { kind: "egress"; host: string };
+export type AskResult =
+	| { kind: "folder"; dir: TrustedDir }
+	| { kind: "once" }
+	| { kind: "save"; where: Where; what: What }
+	| { kind: "save-script"; where: Where; what: "script-exact" | "script-args" }
+	| { kind: "deny" }
+	| { kind: "clear" }
+	| { kind: "egress"; host: string };
 export type View = "main" | "remember" | "details";
 
 const PICKER_KEYS: ReadonlySet<string> = new Set(["enter", "escape", "up", "down", "left", "right", "tab", "shift+tab"]);
@@ -651,7 +782,12 @@ export class AskState {
 			if (k === "escape") this.view = "main";
 			else if (k === "enter") {
 				const o = this.selected();
-				if (o) return { kind: "save", where: o.where, what: o.what };
+				if (o) {
+					if (o.kind === "script" && (o.what === "script-exact" || o.what === "script-args")) {
+						return { kind: "save-script", where: o.where, what: o.what };
+					}
+					return { kind: "save", where: o.where, what: o.what };
+				}
 			} else if (FOCUS_KEYS.has(k)) this.col = this.col === 0 ? 1 : 0;
 			else if (k === "up" || k === "down") {
 				const d = k === "up" ? -1 : 1;
@@ -685,7 +821,13 @@ export class AskState {
 		if (k === "e") this.view = this.view === "details" ? "main" : "details";
 		else if (k === "s") {
 			const what = this.sessionWhat();
-			if (what) return { kind: "save", where: "session", what };
+			if (what) {
+				const o = this.model.options.find((x) => x.where === "session" && x.what === what);
+				if (o?.kind === "script" && (what === "script-exact" || what === "script-args")) {
+					return { kind: "save-script", where: "session", what };
+				}
+				return { kind: "save", where: "session", what };
+			}
 		} else if (k === "a") {
 			this.view = "remember";
 			this.col = 0;
@@ -754,6 +896,7 @@ export function renderMain(m: AskModel, st: AskState, width: number, t: ThemeLik
 	if (!m.tainted) out.push(...wrap(t.fg("muted", m.effects), width, "  "));
 	out.push("");
 	out.push(...wrap(t.fg("text", m.reason), width));
+	if (m.scriptChangeLine) out.push(...wrap(t.fg("warning", m.scriptChangeLine), width));
 	for (const l of m.wallNote ?? []) out.push(...wrap(t.fg("warning", l), width));
 	if (m.boxRefusal) out.push(...wrap(t.fg("warning", m.boxRefusal), width));
 	if (m.diffSummary) out.push(...wrap(t.fg("muted", m.diffSummary), width));
@@ -781,7 +924,14 @@ export function renderRemember(m: AskModel, st: AskState, width: number, t: Them
 		const row = `${cursor}${on ? t.fg("accent", "●") : t.fg("dim", "○")} ${on ? t.fg("text", m.whereLabels[w]) : t.fg("muted", m.whereLabels[w])}`;
 		return st.hover === `where:${i}` ? t.bg("selectedBg", row) : row;
 	});
-	const kind: Record<What, string> = { exact: "exact", args: "any args", wider: "wider", trust: "trust host" };
+	const kind: Record<What, string> = {
+		exact: "exact",
+		args: "any args",
+		wider: "wider",
+		trust: "trust host",
+		"script-exact": "script exact",
+		"script-args": "script + args",
+	};
 	const whatRows = whats.map((w, i) => {
 		const on = i === st.whatIdx;
 		const o = m.options.find((x) => x.where === curWhere && x.what === w) as Option;
@@ -816,6 +966,7 @@ export function renderRemember(m: AskModel, st: AskState, width: number, t: Them
 		if (o.covers.length) out.push(...wrap(`${lab("covers")}${o.covers.map((c) => `${t.fg("success", "✓")} ${c}`).join("   ")}`, width));
 		if (o.asks.length) out.push(...wrap(`${lab("still asks")}${o.asks.map((c) => `${t.fg("warning", "?")} ${c}`).join("   ")}`, width));
 		out.push(...wrap(o.check.ok ? `${t.fg("success", "✓")} ${t.fg("muted", o.check.text)}` : `${t.fg("warning", "!")} ${t.fg("warning", o.check.text)}`, width));
+		if (o.note) out.push(...wrap(t.fg("muted", o.note), width));
 	}
 	out.push("");
 	const h = (id: string | undefined, k: string, label: string, primary: false | Color = false) => hint(t, st.hover, id, k, label, primary);
@@ -1053,8 +1204,15 @@ export function statusText(c: Counters, tainted: boolean, t: ThemeLike, off = fa
 }
 
 /** Why a call was allowed, for the dim tag on its tool line. */
-export function allowTag(d: Decision, saved: SavedRule[], asked?: { where?: Where | "once" }): string | undefined {
-	if (asked) return asked.where === undefined || asked.where === "once" ? "you · once" : asked.where === "session" ? "you · session" : `you · always · ${asked.where}`;
+export function allowTag(d: Decision, saved: SavedRule[], asked?: { where?: Where | "once"; script?: boolean }): string | undefined {
+	if (asked) {
+		if (asked.script && asked.where && asked.where !== "once") return `you · script · ${asked.where}`;
+		return asked.where === undefined || asked.where === "once" ? "you · once" : asked.where === "session" ? "you · session" : `you · always · ${asked.where}`;
+	}
+	if (d.stage === "script-allow") {
+		const sc = d.matchedScripts?.[0];
+		return `script · ${sc ? (sc.source ?? sc.scope) : "session"}`;
+	}
 	if (d.stage === "builtin") return d.subjects[0]?.tool === "bash" ? "read-only" : d.reason;
 	if (d.stage === "folder-trust") return "trusted folder";
 	if (d.stage === "off") return "guard off";
@@ -1126,10 +1284,37 @@ export function rulesRows(saved: SavedRule[], env: Env, now: Date): RulesRow[] {
 	}));
 }
 
-export type RulesAction = { kind: "folders" } | { kind: "edit" | "move" | "delete"; row: RulesRow } | { kind: "test" | "filter" | "open" | "close" };
+export interface ScriptPickerRow {
+	entry: ScriptEntry;
+	disk: ScriptDiskStatus;
+	label: string;
+	confirmText: string;
+}
+
+/** Format saved script entries with live disk status for the Scripts manager picker. */
+export function scriptPickerRows(entries: readonly ScriptEntry[], env: Env): ScriptPickerRow[] {
+	const displayEnv = canonicalDisplayEnv(env);
+	return entries.map((entry) => {
+		const disk = inspectScriptEntry(entry, env);
+		const scope = entry.source ?? entry.scope;
+		const runner = entry.runner ?? "direct";
+		const p = tildePath(entry.invocationPath ?? entry.path, displayEnv);
+		const statusLabel = disk.status === "changed" ? "CHANGED" : disk.status;
+		const label = printable(`[${scope}] ${runner} ${p} [${shortHash(entry.sha256)}] (${statusLabel})`);
+		const confirmText = printable(`${describeScript(entry, displayEnv)} [${shortHash(entry.sha256)}] (${scope})`);
+		return { entry, disk, label, confirmText };
+	});
+}
+
+export type RulesAction =
+	| { kind: "folders" }
+	| { kind: "scripts" }
+	| { kind: "edit" | "move" | "delete"; row: RulesRow }
+	| { kind: "test" | "filter" | "open" | "close" };
 
 export class RulesState {
 	folderCount = 0;
+	scriptCount = 0;
 	tab: Tab = "all";
 	sel = 0;
 	filter = "";
@@ -1161,6 +1346,7 @@ export class RulesState {
 			return { kind: "close" };
 		}
 		if (k === "f" && this.folderCount) return { kind: "folders" };
+		if (k === "x" && this.scriptCount) return { kind: "scripts" };
 		if (k === "q") return { kind: "close" };
 		if (k === "up") this.sel = Math.max(0, this.sel - 1);
 		else if (k === "down") this.sel = Math.min(Math.max(0, vis.length - 1), this.sel + 1);
@@ -1252,7 +1438,18 @@ export function renderRules(st: RulesState, width: number, t: ThemeLike, message
 	packHints(
 		out,
 		regions,
-		[...(st.folderCount ? [h("f", "f", `Trusted folders (${st.folderCount})`)] : []), h("e", "e", "Edit"), h("m", "m", "Move scope"), h("d", "d", "Delete"), h("t", "t", "Test a command"), h("/", "/", "Filter"), h("o", "o", "Open file"), h(undefined, "←→", "scope"), h("escape", "esc", "close")],
+		[
+			...(st.folderCount ? [h("f", "f", `Trusted folders (${st.folderCount})`)] : []),
+			...(st.scriptCount ? [h("x", "x", `Scripts (${st.scriptCount})`)] : []),
+			h("e", "e", "Edit"),
+			h("m", "m", "Move scope"),
+			h("d", "d", "Delete"),
+			h("t", "t", "Test a command"),
+			h("/", "/", "Filter"),
+			h("o", "o", "Open file"),
+			h(undefined, "←→", "scope"),
+			h("escape", "esc", "close"),
+		],
 		width,
 	);
 	out.push(rule(width, t, "accent"));
