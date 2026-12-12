@@ -974,7 +974,7 @@ export function tartIp(args: string[]): boolean {
 }
 
 /** Directories a bare program name resolves through, so naming one of their files adds nothing unknown. */
-const PROGRAM_DIRS = ["/bin", "/usr/bin", "/sbin", "/usr/sbin", "/usr/local/bin", "/opt/homebrew/bin", "/home/linuxbrew/.linuxbrew/bin"];
+export const PROGRAM_DIRS = ["/bin", "/usr/bin", "/sbin", "/usr/sbin", "/usr/local/bin", "/opt/homebrew/bin", "/home/linuxbrew/.linuxbrew/bin"];
 
 /**
  * argv[0] is a bare name the shell looks up in PATH, or a file in one of PROGRAM_DIRS. Any other path
