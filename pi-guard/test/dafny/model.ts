@@ -1,0 +1,149 @@
+/**
+ * Marshalling between pi-guard's TS values and the Dafny model compiled by
+ * test/dafny/build.ts. The correspondence is exact: an absent optional field is
+ * None and a present one Some (program "" is Some(""), argv [] is Some([])),
+ * an absent boolean is false, and a null cwd or touched entry is None.
+ */
+import { createRequire } from "node:module";
+import type { Rule } from "../../src/rules.ts";
+import type { Features } from "../z3/encode.ts";
+import { buildModel } from "./build.ts";
+
+// The generated JavaScript has no types.
+type Gen = any;
+
+/** A rule as the model sees it: every field present, None as null. */
+export interface Canon {
+	effect: Rule["effect"];
+	tool: Rule["tool"];
+	program: string | null;
+	argv: string[] | null;
+	extraArgs: boolean;
+	allow: string[] | null;
+	deny: string[] | null;
+	pathGlob: string | null;
+	net: boolean;
+	host: string | null;
+	readonly: boolean;
+}
+
+export interface ModelSubj {
+	f: Features;
+	builtin: boolean;
+	onlySetsDir: boolean;
+}
+
+/** Decide.Req: the facts analyse() computes outside the rule language. */
+export interface ModelReq {
+	subjects: ModelSubj[];
+	unresolved: boolean;
+	hardDenied: boolean;
+	monitorDenied: boolean;
+	parseOk: boolean;
+	provenance: boolean;
+}
+
+export type Verdict = "Allowed" | "Asked" | "Denied";
+
+const EFFECTS = ["allow", "deny", "ask"] as const;
+const RTOOLS = ["bash", "edit", "write", "*"] as const;
+
+export function loadModel() {
+	const { _dafny, Glob, Rules, Decide }: Record<string, Gen> = createRequire(import.meta.url)(buildModel());
+	const R = Rules.__default;
+	const D = Decide.__default;
+
+	const str = (s: string) => _dafny.Seq.UnicodeFromString(s);
+	const unstr = (s: Gen): string => s.toVerbatimString(false);
+	const strs = (xs: string[]) => _dafny.Seq.of(...xs.map(str));
+	const some = (v: Gen) => Rules.Option.create_Some(v);
+	const none = () => Rules.Option.create_None();
+	const opt = <T>(v: T | undefined | null, f: (x: T) => Gen) => (v === undefined || v === null ? none() : some(f(v)));
+	const unopt = <T>(o: Gen, f: (x: Gen) => T): T | null => (o.is_Some ? f(o.dtor_v) : null);
+	const unstrs = (s: Gen): string[] => [...s].map(unstr);
+
+	const effect = (e: Rule["effect"]) => (e === "allow" ? Rules.Effect.create_Allow() : e === "deny" ? Rules.Effect.create_Deny() : Rules.Effect.create_Ask());
+	const rtool = (t: Rule["tool"]) =>
+		t === "bash" ? Rules.RTool.create_RBash() : t === "edit" ? Rules.RTool.create_REdit() : t === "write" ? Rules.RTool.create_RWrite() : Rules.RTool.create_RAny();
+	const ctool = (t: Features["tool"]) => (t === "bash" ? Rules.CTool.create_Bash() : t === "edit" ? Rules.CTool.create_Edit() : Rules.CTool.create_Write());
+
+	function toRule(r: Rule): Gen {
+		return Rules.Rule.create_Rule(
+			effect(r.effect),
+			rtool(r.tool),
+			opt(r.program, str),
+			opt(r.argv, strs),
+			!!r.extraArgs,
+			opt(r.flags?.allow, strs),
+			opt(r.flags?.deny, strs),
+			opt(r.pathGlob, str),
+			!!r.net,
+			opt(r.host, str),
+			!!r.readonly,
+		);
+	}
+
+	function fromRule(g: Gen): Canon {
+		return {
+			effect: EFFECTS[[g.dtor_effect.is_Allow, g.dtor_effect.is_Deny, g.dtor_effect.is_Ask].indexOf(true)],
+			tool: RTOOLS[[g.dtor_tool.is_RBash, g.dtor_tool.is_REdit, g.dtor_tool.is_RWrite, g.dtor_tool.is_RAny].indexOf(true)],
+			program: unopt(g.dtor_program, unstr),
+			argv: unopt(g.dtor_argv, unstrs),
+			extraArgs: g.dtor_extraArgs,
+			allow: unopt(g.dtor_allow, unstrs),
+			deny: unopt(g.dtor_deny, unstrs),
+			pathGlob: unopt(g.dtor_pathGlob, unstr),
+			net: g.dtor_net,
+			host: unopt(g.dtor_host, unstr),
+			readonly: g.dtor_readonly,
+		};
+	}
+
+	function toCall(f: Features): Gen {
+		return Rules.Call.create_Call(
+			ctool(f.tool),
+			opt(f.host, str),
+			str(f.program),
+			strs(f.pos),
+			strs(f.flags),
+			opt(f.cwd, str),
+			_dafny.Seq.of(...f.touched.map((t) => opt(t, str))),
+			f.dynamic,
+			f.ambiguous,
+			f.net,
+			f.privileged,
+			f.onceOnly,
+			f.protW,
+			f.remoteRO,
+			str(f.path),
+			f.pathProt,
+		);
+	}
+
+	const toReq = (q: ModelReq) =>
+		Decide.Req.create_Req(
+			_dafny.Seq.of(...q.subjects.map((s) => Decide.Subj.create_Subj(toCall(s.f), s.builtin, s.onlySetsDir))),
+			q.unresolved,
+			q.hardDenied,
+			q.monitorDenied,
+			q.parseOk,
+			q.provenance,
+		);
+
+	return {
+		canon: (r: Rule): Canon => fromRule(toRule(r)),
+		globMatch: (g: string, p: string): boolean => Glob.__default.Match(str(g), str(p)),
+		globContains: (a: string, b: string): boolean => Glob.__default.Contains(str(a), str(b)),
+		matches: (r: Rule, f: Features): boolean => R.Matches(toRule(r), toCall(f)),
+		contains: (a: Rule, b: Rule): boolean => R.Contains(toRule(a), toRule(b)),
+		checkS3: (r: Rule, confined: boolean): Canon | null => unopt(D.CheckS3(toRule(r), confined), fromRule),
+		prepareSave: (cand: Rule, c0: Features, confined: boolean, narrowToRoot: boolean, rootGlob: string): Canon | null =>
+			unopt(D.PrepareSave(toRule(cand), toCall(c0), confined, narrowToRoot, str(rootGlob)), fromRule),
+		decide: (rules: Rule[], q: ModelReq): Verdict => {
+			const d = D.Decide(_dafny.Seq.of(...rules.map(toRule)), toReq(q));
+			return d.is_Allowed ? "Allowed" : d.is_Denied ? "Denied" : "Asked";
+		},
+	};
+}
+
+export type Model = ReturnType<typeof loadModel>;

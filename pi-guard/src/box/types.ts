@@ -1,0 +1,115 @@
+import type { Env } from "../effects.ts";
+import type { Scratch } from "./scratch.ts";
+
+/** Why a call is not boxed. */
+export type BoxRefusal = "not-bash" | "not-ask" | "stage" | "remote" | "net" | "outside-root" | "needs-outside" | "off";
+
+export interface BoxCtx {
+	env: Env;
+	cwd: string;
+	/** The session has not turned boxing off. */
+	enabled: boolean;
+	/** This exact command already hit a wall in the box (spec §6). */
+	needsOutside: (command: string) => boolean;
+}
+
+/** What the sandbox lets a boxed command touch (spec §8, §12, §14). Backends turn it into Seatbelt or bubblewrap rules. */
+export interface BoxPolicy {
+	/** The user's home, physical. Secret basename patterns apply under it and under the roots. */
+	home: string;
+	/** Writable project roots (env.root and its live worktrees), physical. Code-bearing names under them (protectedRel) are read-only by rule. */
+	roots: string[];
+	/** The folder pi started in and its live worktrees, physical: secret patterns apply there even when a run's roots are repos inside it. */
+	project: string[];
+	/** Roots, scratch (/tmp, $TMPDIR) and either the scratch volume's tmp and cache dirs or, when allowed, build caches. */
+	writable: string[];
+	/**
+	 * /tmp and the system temp dir when a scratch volume is set. They get the roots' name and secret rules; /tmp is then
+	 * not writable at all (a folder moved there would stay on the roots' volume). Empty without one.
+	 */
+	shared: string[];
+	/** macOS: the volume the run's TMPDIR and caches live on (scratch.ts). Undefined on Linux and remote hosts. */
+	scratch?: Scratch;
+	/** Paths that must not change; some may not exist yet, so backends must deny creating them: git control paths, a worktree's .git file, exec dirs. */
+	readOnly: string[];
+	/** The readOnly entries that are dirs (exec dirs, $PATH dirs, hooks dirs). A backend may create a missing one empty to protect it; never a file-type entry. */
+	readOnlyDirs?: string[];
+	/** Exact paths granted writable, overriding readOnly and protected names for that path only. */
+	allowExact: string[];
+	/** Dirs and files that read as empty or not found. */
+	hidden: string[];
+	/** Basename patterns for backends that can match by regex. */
+	hiddenPatterns: RegExp[];
+	/** Dirs holding sockets that reach other processes: /run, /var/run, $XDG_RUNTIME_DIR, the dir of $SSH_AUTH_SOCK. */
+	ipcHidden: string[];
+	/** Env var names removed from the boxed process. */
+	stripEnv: string[];
+	network: "none";
+}
+
+/** A wall a boxed run may have hit, read from its output. Candidates only: a grant needs verification first (spec §14). */
+export type Wall =
+	| { kind: "network" }
+	/** evidence: the kernel's own record of the attempt (applyOverlay's held list, or the macOS sandbox log). Output text never sets it. */
+	| { kind: "path"; path: string; op: "write" | "create" | "read"; evidence?: "overlay" | "sandbox-log" }
+	| { kind: "other"; text: string };
+
+export interface Wrapped {
+	/** The shell string to run in place of the original command. */
+	command: string;
+	/** Removes the per-run files wrap wrote. */
+	cleanup(): void;
+	mode: "in-place" | "overlay";
+	overlay?: { root: string; upper: string; work: string }[];
+}
+
+export interface WrapOptions {
+	/** e.g. "/bin/bash" */
+	shell: string;
+	/** pi's shellCommandPrefix, run inside the box before the command. */
+	prefix?: string;
+	/** Names the per-run files, e.g. the tool call id. */
+	runId: string;
+}
+
+/** The shell a boxed command runs with, and whether it can run a heredoc in the box (macOS bash 3.2 cannot: /tmp). */
+export interface BoxShell {
+	path: string;
+	heredoc: boolean;
+}
+
+/** A backend whose self-test names no shell: /bin/bash, with /tmp writable in the box (bwrap). */
+export const DEFAULT_SHELL: BoxShell = { path: "/bin/bash", heredoc: true };
+
+export interface BoxBackend {
+	name: "seatbelt" | "bwrap" | "fake";
+	available(): boolean;
+	wrap(command: string, cwd: string, policy: BoxPolicy, opts: WrapOptions): Wrapped;
+	/** Candidates only; Task 7 verifies before any grant. Relative paths are as printed, relative to the run's cwd. */
+	walls(output: string, policy: BoxPolicy): Wall[];
+	/** shell: the shell boxed commands run with this session; absent means DEFAULT_SHELL. */
+	selfTest(policy: BoxPolicy, probeDir: string): Promise<{ ok: boolean; detail: string; shell?: BoxShell }>;
+	/**
+	 * Starts watching the kernel's denial records for one run (macOS: a per-run `log stream`). Undefined when the watch
+	 * could not start or was not ready in time: the run's walls then have no evidence (fail closed).
+	 */
+	watch?(): Promise<DenialWatch | undefined>;
+}
+
+/** A denial the kernel recorded: process, operation, path and, when the record has one, its time in ms since the epoch. */
+export interface Denial {
+	process: string;
+	pid: number;
+	op: string;
+	path: string;
+	time?: number;
+}
+
+export interface DenialWatch {
+	/** Waits briefly for late records, stops the watcher and returns the write denials it saw. */
+	collect(): Promise<Denial[]>;
+	/** Stops the watcher. Safe to call more than once. */
+	stop(): void;
+}
+
+export type BoxVerdict = { ok: true } | { ok: false; why: BoxRefusal };

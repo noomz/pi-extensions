@@ -1,0 +1,223 @@
+// The save step (store.ts prepareSave + save) and the decision pipeline of
+// decide.ts analyse(), over the Rules model. Facts computed outside the rule
+// language (hard-deny, monitor, provenance, read-only built-ins, cd-only) are
+// free fields, so each theorem holds for any combination of them.
+include "Rules.dfy"
+
+module Decide {
+  import opened Rules
+  import G = Glob
+
+  datatype Decision = Allowed | Asked | Denied
+
+  datatype Subj = Subj(c: Call, builtin: bool, onlySetsDir: bool)
+
+  datatype Req = Req(
+    subjects: seq<Subj>, unresolved: bool, hardDenied: bool, monitorDenied: bool,
+    parseOk: bool, provenance: bool)
+
+  predicate HostCd(rules: seq<Rule>, s: Subj) {
+    s.c.tool == Bash && s.c.host.Some? && s.onlySetsDir &&
+    exists r :: r in rules && r.effect == Allow && r.host == s.c.host
+  }
+
+  predicate Covered(rules: seq<Rule>, s: Subj) {
+    s.builtin || HostCd(rules, s) || exists r :: r in rules && r.effect == Allow && Matches(r, s.c)
+  }
+
+  predicate HitBy(rules: seq<Rule>, q: Req, e: Effect) {
+    exists s, r :: s in q.subjects && r in rules && r.effect == e && Matches(r, s.c)
+  }
+
+  // analyse(): unresolved path, hard-deny, monitor, deny rules, provenance, then coverage and ask rules.
+  function Decide(rules: seq<Rule>, q: Req): Decision {
+    if q.unresolved then Asked
+    else if q.hardDenied || q.monitorDenied then Denied
+    else if HitBy(rules, q, Deny) then Denied
+    else if q.provenance then Asked
+    else if |q.subjects| > 0 && q.parseOk && (forall s :: s in q.subjects ==> Covered(rules, s)) && !HitBy(rules, q, Ask) then Allowed
+    else Asked
+  }
+
+  // ---------------------------------------------------------------------------
+  // S3: checkS3() in harddeny.ts. confined is the path test the model cannot
+  // express: pathGlob set, not "/**", and home not inside its directory.
+
+  const DISK: set<string> := {"mkfs", "wipefs", "fdisk", "sfdisk", "parted", "mkswap", "shutdown", "reboot", "halt", "poweroff"}
+  const SHELLS: set<string> := {"sh", "bash", "zsh", "dash", "ksh", "fish", "ash", "csh", "tcsh"}
+
+  predicate IsDisk(p: string) { p in DISK || G.StartsWith(p, "mkfs.") }
+
+  function DangerFlags(p: string): seq<string> {
+    if p == "rm" then ["-r", "-R", "--recursive"]
+    else if p == "chmod" || p == "chown" || p == "chgrp" then ["-R", "--recursive"]
+    else if p == "git" then ["--force", "-f", "--force-with-lease", "--hard", "-D", "--no-verify", "--mirror", "--delete", "-c", "--config-env", "--exec-path"]
+    else if p == "find" then ["-delete", "-exec", "-execdir"]
+    else []
+  }
+
+  // danger.filter(f => !denied.has(f) && (allowList === undefined || allowList.some(a => flagHits(a, f))))
+  function Missing(danger: seq<string>, denied: seq<string>, allow: Option<seq<string>>): seq<string> {
+    if |danger| == 0 then []
+    else (if danger[0] !in denied && (allow.None? || exists a :: a in allow.v && Hits(a, danger[0])) then [danger[0]] else []) + Missing(danger[1..], denied, allow)
+  }
+
+  lemma MissingFacts(danger: seq<string>, denied: seq<string>, allow: Option<seq<string>>, d: string, a: string)
+    requires d in danger && (allow.None? || (a in allow.v && Hits(a, d)))
+    ensures d in denied || d in Missing(danger, denied, allow)
+  {
+    if danger[0] != d { MissingFacts(danger[1..], denied, allow, d, a); }
+  }
+
+  predicate Truthy'(o: Option<string>) { o.Some? && o.v != "" }
+
+  function CheckS3(rule: Rule, confined: bool): Option<Rule> {
+    if rule.host.Some? && rule.tool != RBash then None
+    else if rule.effect != Allow then Some(rule)
+    else if rule.readonly then
+      (if Truthy'(rule.host) && !Truthy(rule.program) && |OrEmpty(rule.argv)| == 0 then Some(rule) else None)
+    else if rule.host.Some? && rule.pathGlob.Some? then None
+    else if rule.tool == REdit || rule.tool == RWrite then (if rule.pathGlob.None? then None else Some(rule))
+    else if rule.tool == RAny then None
+    else if !Truthy(rule.program) then None
+    else
+      var p := rule.program.v;
+      if IsDisk(p) || p == "dd" || p == "init" then None
+      else if (p in SHELLS || p in {"eval", "source", ".", "sudo", "doas", "xargs", "env"}) && rule.extraArgs then None
+      else
+        var danger := DangerFlags(p);
+        if rule.extraArgs && |danger| > 0 then
+          var denied := OrEmpty(rule.deny);
+          var missing := Missing(danger, denied, rule.allow);
+          var needed := if p in {"rm", "chmod", "chown", "chgrp", "find"} && confined then [] else missing;
+          if |needed| > 0 then Some(rule.(deny := Some(denied + needed))) else Some(rule)
+        else Some(rule)
+  }
+
+  // ---------------------------------------------------------------------------
+  // Save: prepareSave() then S2, then append.
+
+  // prepareSave(): allow only, not once-only, S3, project confinement (narrowToRoot), S1.
+  function PrepareSave(cand: Rule, c0: Call, confined: bool, narrowToRoot: bool, rootGlob: string): Option<Rule> {
+    if cand.effect != Allow then None
+    else if c0.tool == Bash && c0.onceOnly then None
+    else
+      var s3 := CheckS3(cand, confined);
+      if s3.None? then None
+      else
+        var rule := if narrowToRoot then s3.v.(pathGlob := Some(rootGlob)) else s3.v;
+        if Matches(rule, c0) then Some(rule) else None
+  }
+
+  function Save(store: seq<Rule>, cand: Rule, shown: Rule, c0: Call, confined: bool, narrowToRoot: bool, rootGlob: string): seq<Rule> {
+    var prep := PrepareSave(cand, c0, confined, narrowToRoot, rootGlob);
+    if prep.Some? && Contains(shown, prep.v) then store + [prep.v] else store
+  }
+
+  // ---------------------------------------------------------------------------
+
+  lemma HardDenyNeverAllows(rules: seq<Rule>, q: Req)
+    requires q.hardDenied || q.monitorDenied
+    ensures Decide(rules, q) != Allowed
+  {}
+
+  lemma DenyPrecedence(rules: seq<Rule>, q: Req)
+    requires HitBy(rules, q, Deny)
+    ensures Decide(rules, q) != Allowed
+    ensures !q.unresolved ==> Decide(rules, q) == Denied
+  {}
+
+  lemma AskPrecedence(rules: seq<Rule>, q: Req)
+    requires HitBy(rules, q, Ask)
+    ensures Decide(rules, q) != Allowed
+  {}
+
+  // A save appends one allow rule R with S1 and S2.
+  lemma SaveFacts(store: seq<Rule>, cand: Rule, shown: Rule, c0: Call, confined: bool, narrowToRoot: bool, rootGlob: string)
+    ensures var s := Save(store, cand, shown, c0, confined, narrowToRoot, rootGlob);
+      s == store ||
+      (|s| == |store| + 1 && s[..|store|] == store &&
+       s[|store|].effect == Allow && Contains(shown, s[|store|]) && Matches(s[|store|], c0))
+  {}
+
+  // After a save, every subject of an allowed call was covered before, or is
+  // matched by the shown rule G, or only sets the directory on G's host.
+  lemma SaveNeverWidens(store: seq<Rule>, cand: Rule, shown: Rule, c0: Call, confined: bool, narrowToRoot: bool, rootGlob: string, q: Req)
+    requires Decide(Save(store, cand, shown, c0, confined, narrowToRoot, rootGlob), q) == Allowed
+    ensures !q.unresolved && !q.hardDenied && !q.monitorDenied && !q.provenance && q.parseOk && |q.subjects| > 0
+    ensures !HitBy(store, q, Deny) && !HitBy(store, q, Ask)
+    ensures forall s :: s in q.subjects ==>
+      Covered(store, s) || Matches(shown, s.c) || (s.onlySetsDir && s.c.tool == Bash && s.c.host.Some? && s.c.host == shown.host)
+  {
+    var nw := Save(store, cand, shown, c0, confined, narrowToRoot, rootGlob);
+    SaveFacts(store, cand, shown, c0, confined, narrowToRoot, rootGlob);
+    if nw != store {
+      var R := nw[|store|];
+      assert forall r :: r in nw ==> r in store || r == R;
+      assert forall r :: r in store ==> r in nw;
+      if HitBy(store, q, Deny) {
+        var s, r :| s in q.subjects && r in store && r.effect == Deny && Matches(r, s.c);
+        assert HitBy(nw, q, Deny);
+      }
+      if HitBy(store, q, Ask) {
+        var s, r :| s in q.subjects && r in store && r.effect == Ask && Matches(r, s.c);
+        assert HitBy(nw, q, Ask);
+      }
+      forall s | s in q.subjects
+        ensures Covered(store, s) || Matches(shown, s.c) || (s.onlySetsDir && s.c.tool == Bash && s.c.host.Some? && s.c.host == shown.host)
+      {
+        assert Covered(nw, s);
+        if !Covered(store, s) {
+          if HostCd(nw, s) && !HostCd(store, s) {
+            assert R.host == s.c.host;
+          } else if !HostCd(nw, s) {
+            var r :| r in nw && r.effect == Allow && Matches(r, s.c);
+            assert r == R;
+            ContainsSound(shown, R, s.c);
+          }
+        }
+      }
+    }
+  }
+
+  // Hard-deny clauses the rule language can express, for allow rules S3 accepted.
+  function RecursiveOpts(p: string): seq<string> {
+    if p == "rm" then ["-r", "-R", "--recursive"]
+    else if p == "chmod" || p == "chown" || p == "chgrp" then ["-R", "--recursive"]
+    else if p == "find" then ["-delete"]
+    else if p == "git" then ["--force", "-f", "--force-with-lease"]
+    else []
+  }
+
+  // Effect-table fact assumed, not proved: remoteReadonly() rejects every write (tested in test/host.test.ts).
+  predicate RemoteReadonlyWrites(c: Call) { c.remoteRO ==> !c.protW }
+
+  lemma S3Disjoint(rule: Rule, confined: bool, c: Call)
+    requires CheckS3(rule, confined).Some? && rule.effect == Allow && RemoteReadonlyWrites(c)
+    requires Matches(CheckS3(rule, confined).v, c)
+    ensures c.tool == Bash ==> !c.protW
+    ensures c.tool != Bash ==> !c.pathProt
+    ensures c.tool == Bash && !rule.readonly ==> !IsDisk(c.program) && c.program != "dd"
+    ensures (c.tool == Bash && !rule.readonly && rule.extraArgs &&
+      !(confined && c.program in {"rm", "chmod", "chown", "chgrp", "find"})) ==>
+      (forall f, d :: f in c.flags && d in RecursiveOpts(c.program) ==> !Hits(f, d))
+  {
+    var r2 := CheckS3(rule, confined).v;
+    if c.tool == Bash && !rule.readonly && rule.extraArgs && !(confined && c.program in {"rm", "chmod", "chown", "chgrp", "find"}) {
+      forall f, d | f in c.flags && d in RecursiveOpts(c.program) ensures !Hits(f, d) {
+        if Hits(f, d) {
+          var p := rule.program.v;
+          assert c.program == p;
+          var danger := DangerFlags(p);
+          assert d in danger;
+          var denied := OrEmpty(rule.deny);
+          if rule.allow.Some? { assert f in rule.allow.v; }
+          MissingFacts(danger, denied, rule.allow, d, f);
+          assert d in OrEmpty(r2.deny);
+          assert DeniedBy(r2.deny.v, f);
+          assert false;
+        }
+      }
+    }
+  }
+}

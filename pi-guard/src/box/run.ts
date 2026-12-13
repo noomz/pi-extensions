@@ -1,0 +1,431 @@
+/**
+ * The box flow between pi's tool_call and tool_result (spec §5, §6, §7, §14): decide whether a call runs boxed, take
+ * the checkpoint, wrap the command, and at the result apply the overlay, read the walls and record them.
+ */
+import { randomBytes } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import type { Decision, Prepared } from "../decide.ts";
+import { protectedRel } from "../code-bearing.ts";
+import { type Env, physical, within } from "../effects.ts";
+import type { BoxResultEntry } from "../log.ts";
+import { withStoreLock } from "../checkpoint/lock.ts";
+import { type Checkpoint, type CheckpointStore, hashRoot, type SnapResult } from "../checkpoint/store.ts";
+import { boxable, cardedAfterBox, followsBox, jevPassed } from "./boxable.ts";
+import { closeWalk, pendingWalk, settleOrStuck, type Stamp, type Walk, walkRoots } from "./links.ts";
+import { protectedPresent, restoreMissing } from "./missing.ts";
+import { applyOverlay } from "./overlay.ts";
+import { buildPolicy, forgetSecretScan, forgetSecretScansUnder } from "./policy.ts";
+import { workDirs } from "./roots.ts";
+import { type BoxedRun, type BoxState, goFile, STOPPED_EXIT, WAIT_S, waitedMarker, waitPrelude, writeGo } from "./state.ts";
+import type { BoxBackend, BoxPolicy, Wall } from "./types.ts";
+import { denialEvidence, networkDenied, wallTarget } from "./walls.ts";
+
+export interface BoxDeps {
+	backend: BoxBackend | undefined;
+	store: CheckpointStore;
+	/** The checkpoint store's base dir: the store lock lives there. */
+	lockBase: string;
+	/** Per-run files: go-files here, profiles and run dirs from the backend. */
+	boxDir: string;
+	state: BoxState;
+	/** How long a checkpoint that missed its budget may go on in the background (default WARM_CAP_MS). */
+	warmCapMs?: number;
+}
+
+/** Spec 2026-12-11 warm-up §D4: open-design (14k files) needed about 12 s. */
+export const WARM_CAP_MS = 60_000;
+/** Warm-ups in progress in this process: pi exiting kills their git (spec §D5). One listener per module, not per load. */
+const warmUps = new Set<AbortController>();
+process.once("exit", () => {
+	for (const ac of warmUps) ac.abort();
+});
+const warmingWhy = (roots: string[]) => `checkpoint still being made in the background for ${roots.join(", ")}; try again shortly`;
+
+/** What the box does with a decided bash call: run it boxed, show a card although a rule allowed it, or nothing. */
+export type BoxPlan = { kind: "box"; follows: boolean } | { kind: "card"; why: string } | undefined;
+
+export function planBox(d: Decision, prep: Prepared, state: BoxState, env: Env, cwd: string): BoxPlan {
+	if (prep.command === undefined) return undefined;
+	if (d.decision === "ask") {
+		const v = boxable(d, prep, { env, cwd, enabled: state.enabled, needsOutside: (c) => state.needsOutside.has(c) });
+		return v.ok ? { kind: "box", follows: false } : undefined;
+	}
+	if (d.decision !== "allow" || !state.tainted) return undefined;
+	if (state.needsOutside.has(prep.command)) return { kind: "card", why: "it hit a wall in the sandbox before" };
+	if (cardedAfterBox(d, prep, env)) return { kind: "card", why: "it may run project code that an earlier sandboxed run changed" };
+	if (followsBox(d, prep, env)) return { kind: "box", follows: true };
+	return undefined;
+}
+
+/** Spec §13: a call that hit a wall may run in the box again (wall card) when it would be boxed but for the wall. */
+export function reboxable(d: Decision, prep: Prepared, state: BoxState, env: Env, cwd: string): boolean {
+	if (prep.command === undefined) return false;
+	if (d.decision === "ask") return boxable(d, prep, { env, cwd, enabled: state.enabled, needsOutside: () => false }).ok;
+	return d.decision === "allow" && state.enabled && state.tainted && !cardedAfterBox(d, prep, env) && followsBox(d, prep, env);
+}
+
+type Fail = { ok: false; why: string };
+const fail = (why: string): Fail => ({ ok: false, why });
+const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+type Snap = { ok: true; checkpoints: Checkpoint[]; baseline: Map<string, string>; present: Map<string, string[]>; onDisk: Map<string, Stamp[]> } | Fail;
+
+/**
+ * Spec §7: a checkpoint of every root, and each root's newest checkpoint as the run's baseline, with the protected
+ * files it holds and every protected path on disk (for settle() after the run). Fails closed.
+ */
+async function checkpoint(deps: BoxDeps, roots: string[], label: string): Promise<Snap> {
+	// A read-only box (no roots) has nothing to undo.
+	if (!roots.length) return { ok: true, checkpoints: [], baseline: new Map(), present: new Map(), onDisk: new Map() };
+	// The store lock is one for all roots: any checkpoint would wait for the warm-up.
+	if (deps.state.warming) return fail(warmingWhy(deps.state.warming.roots));
+	const ac = new AbortController();
+	let abandoned = false;
+	let decide!: (s: Snap | "too-slow") => void;
+	const decided = new Promise<Snap | "too-slow">((r) => (decide = r));
+	// Spec 2026-12-11 warm-up §D1: this function stays the lock holder until the snapshot ends, also after the caller
+	// gave up at the budget, so no git runs on the store without the lock. The budget covers the snapshot only, as before.
+	const job = withStoreLock(deps.lockBase, ["store"], async (): Promise<void> => {
+		const budget = setTimeout(() => {
+			abandoned = true;
+			decide("too-slow");
+		}, deps.store.budgetMs);
+		// Read when the commit is made: from then on the call waits for it (review 23: no commit made for a call that got a card
+		// carries the call's own label).
+		const labelNow = () => {
+			clearTimeout(budget);
+			return abandoned ? `warm-up: ${label}` : label;
+		};
+		const snap = await deps.store.snapshot(roots, labelNow, { budgetMs: Number.POSITIVE_INFINITY, signal: ac.signal });
+		clearTimeout(budget);
+		if (abandoned) return;
+		decide(await baselineOf(deps, roots, snap));
+	})
+		.catch((e: unknown) => decide(fail(message(e))))
+		.finally(() => decide(fail("the checkpoint ended without a result")));
+	const first = await decided;
+	if (first !== "too-slow") return first;
+	const cap = setTimeout(() => ac.abort(), deps.warmCapMs ?? WARM_CAP_MS);
+	cap.unref?.();
+	warmUps.add(ac);
+	const warming: NonNullable<BoxState["warming"]> = {
+		roots,
+		abort: () => ac.abort(),
+		done: job.then(() => {
+			clearTimeout(cap);
+			warmUps.delete(ac);
+			if (deps.state.warming === warming) deps.state.warming = undefined;
+		}),
+	};
+	deps.state.warming = warming;
+	return fail(`checkpoint too-slow: the first checkpoint of ${roots.join(", ")} is still being made in the background; the next call should fit`);
+}
+
+/** The run's baseline from a finished snapshot, under the store lock. */
+async function baselineOf(deps: BoxDeps, roots: string[], snap: SnapResult): Promise<Snap> {
+	if (!snap.ok) return fail(`checkpoint ${snap.why}${snap.detail ? ` (${snap.detail})` : ""}`);
+	if (snap.nested.length) return fail(`nested git repos a rollback cannot restore: ${snap.nested.join(", ")}`);
+	// Their files are not in the checkpoint, so the check after the run could not tell the run's changes from them.
+	if (snap.unreadable.length) return fail(`folders the checkpoint cannot read: ${snap.unreadable.join(", ")}`);
+	const baseline = new Map<string, string>();
+	const present = new Map<string, string[]>();
+	for (const r of roots) {
+		const id = snap.checkpoints.find((c) => c.root === r)?.id ?? (await deps.store.list(r))[0]?.id;
+		if (!id) return fail(`no checkpoint holds ${r}`);
+		baseline.set(r, id);
+		present.set(r, await protectedPresent(deps.store, r, id));
+	}
+	// Every protected path on disk now, ignored ones too: one that is there after the run and not now is moved aside.
+	const disk = walkRoots(roots, [], { unlock: false });
+	if (disk.unreadable.length) return fail(`folders pi-guard cannot read: ${disk.unreadable.join(", ")}`);
+	return { ok: true, checkpoints: snap.checkpoints, baseline, present, onDisk: disk.protectedPaths };
+}
+
+/** Where a link out of the run's roots must not lead: every place the box writes outside them, and the scratch volume. */
+function walkPlaces(policy: BoxPolicy): string[] {
+	const inRoot = (w: string) => policy.roots.some((r) => w === r || w.startsWith(`${r}/`));
+	return [...policy.writable.filter((w) => !inRoot(w)), ...(policy.scratch ? [policy.scratch.mount] : [])];
+}
+
+const walkFile = (boxDir: string, runId: string) => path.join(boxDir, `${runId}.walk`);
+
+/** The run's settle record: its links to check and, once its checkpoint exists, its files to restore and its paths before. */
+function walkOf(run: BoxedRun): Walk {
+	const restore = [...run.baseline].map(([root, id]) => ({ root, id, rels: run.present.get(root) ?? [] }));
+	const before = [...run.onDisk].map(([root, rels]) => ({ root, rels }));
+	return { roots: run.policy.roots, places: walkPlaces(run.policy), restore, before, allowExact: run.policy.allowExact };
+}
+
+/** Records (or updates) the run's settle record on disk, for the next session start if pi dies before the run ends. */
+function recordWalk(boxDir: string, run: BoxedRun): void {
+	pendingWalk(boxDir, run.runId, walkOf(run));
+}
+
+/**
+ * Spec 2026-12-10 §7, §9: links the run left in its roots that lead to a place the box writes outside them are removed,
+ * then protected files the baseline held and the root lost are restored. A root the walk could not fully read, or that
+ * kept a link or lost a file that could not be put back, stays out of the box (fail closed): for this session, and for
+ * later ones through the walk's record, which then stays.
+ */
+async function afterRun(run: BoxedRun, deps: BoxDeps): Promise<Wall[]> {
+	const r = await settleOrStuck(walkOf(run), { restore: (root, id, rels) => restoreMissing(deps.store, root, id, rels), aside: path.join(deps.boxDir, `${run.runId}.planted`) });
+	for (const root of r.stuckRoots) deps.state.unchecked.add(root);
+	closeWalk(walkFile(deps.boxDir, run.runId), r.stuckRoots);
+	return r.walls.map((text): Wall => ({ kind: "other", text }));
+}
+
+/**
+ * A relative path in the output, against the dir the command ran in (trial 01a2637e: `cd collie && git merge` must not
+ * report collie's files under the folder pi started in). With several dirs, the first where the path exists, else the first where its parent does.
+ */
+function wallPath(run: BoxedRun, rel: string): string {
+	const dirs = run.workDirs?.length ? run.workDirs : [run.cwd];
+	const at = (d: string) => path.resolve(d, rel);
+	return at(dirs.find((d) => fs.existsSync(at(d))) ?? dirs.find((d) => fs.existsSync(path.dirname(at(d)))) ?? dirs[0]);
+}
+
+const runIdOf = (toolCallId: string) => `${toolCallId.replace(/[^\w.-]/g, "_").slice(0, 64)}-${randomBytes(4).toString("hex")}`;
+
+/**
+ * Wraps the command for the box. With no earlier call of the batch in flight, the checkpoint is taken now, and a failure
+ * returns ok false (the caller shows the card). Otherwise the wrapper waits for its go-file, written when the earlier
+ * calls have finished, after the checkpoint; a checkpoint that fails then aborts the run (spec §14, same-batch ordering).
+ */
+export async function startBox(
+	deps: BoxDeps,
+	a: { d: Decision; command: string; cwd: string; env: Env; toolCallId: string; follows: boolean; allowExact?: string[]; roots: string[] },
+): Promise<{ ok: true; run: BoxedRun } | Fail> {
+	const { backend, state } = deps;
+	if (!backend) return fail("no sandbox on this system");
+	if (!state.enabled) return fail("the sandbox is off for this session");
+	if (!(await state.ready)) return fail("the sandbox self-test failed");
+	// Seatbelt stops the move trick only with the run's scratch on its own volume (spec 2026-12-10 §5): no volume, no box.
+	const s = state.scratch;
+	if (backend.name === "seatbelt" && !s) return fail("the sandbox's scratch volume is not attached");
+	if (s && fs.statSync(s.writable, { throwIfNoEntry: false })?.dev !== s.dev) return fail(`the sandbox's scratch volume is gone (${s.mount})`);
+	const policy = buildPolicy(a.env, { caches: jevPassed(a.d), allowExact: [...new Set(a.allowExact ?? [])], processEnv: process.env, roots: a.roots, scratch: s });
+	// Without a shell that uses TMPDIR, a heredoc's temp file goes in the cwd (macOS bash 3.2): a card where that is not writable.
+	const cwdWritable = policy.roots.some((r) => within(physical(a.cwd) ?? a.cwd, r));
+	if (!state.shell.heredoc && !cwdWritable && a.command.includes("<<"))
+		return fail(`no shell here runs a heredoc in the sandbox outside a repo (${state.shell.path} puts its temp file in the cwd); install a newer bash with: brew install bash`);
+	const unchecked = policy.roots.find((r) => state.unchecked.has(r));
+	if (unchecked) return fail(`an earlier sandboxed run left ${unchecked} in a state the sandbox could not check`);
+	const before = new Set([...state.inflight].filter((id) => id !== a.toolCallId));
+	const runId = runIdOf(a.toolCallId);
+	let snap: Snap | undefined;
+	if (before.size === 0) {
+		snap = await checkpoint(deps, policy.roots, a.command);
+		if (!snap.ok) return snap;
+	}
+	for (const r of policy.roots) state.boxedRoots.add(r);
+	let w: BoxedRun["wrappedRun"];
+	try {
+		w = backend.wrap(a.command, a.cwd, policy, { shell: state.shell.path, runId });
+	} catch (e) {
+		return fail(`the sandbox could not wrap the command: ${message(e)}`);
+	}
+	const go = goFile(deps.boxDir, runId);
+	// Spec §14: watch the kernel's denial records from before the wrapper can act. No watch: the walls get no evidence.
+	const startedAt = Date.now();
+	const watch = w.mode === "in-place" && backend.watch ? await backend.watch().catch(() => undefined) : undefined;
+	const wrappedRun = {
+		...w,
+		cleanup: () => (watch?.stop(), w.cleanup(), fs.rmSync(go, { force: true }), fs.rmSync(`${go}.tmp`, { force: true })),
+	};
+	const run: BoxedRun = {
+		original: a.command,
+		wrapped: before.size ? waitPrelude(go, WAIT_S, waitedMarker(runId)) + w.command : w.command,
+		root: policy.roots[0] ?? a.env.root,
+		checkpoints: snap?.ok ? snap.checkpoints : [],
+		policy,
+		env: a.env,
+		wrappedRun,
+		follows: a.follows,
+		runId,
+		cwd: a.cwd,
+		workDirs: workDirs(a.env, a.d.parsed?.commands),
+		baseline: snap?.ok ? snap.baseline : new Map(),
+		present: snap?.ok ? snap.present : new Map(),
+		onDisk: snap?.ok ? snap.onDisk : new Map(),
+		watch,
+		startedAt,
+	};
+	if (before.size) {
+		state.waitFor(a.toolCallId, before, async () => {
+			const s = await checkpoint(deps, policy.roots, a.command);
+			try {
+				if (s.ok) {
+					run.checkpoints = s.checkpoints;
+					run.baseline = s.baseline;
+					run.present = s.present;
+					run.onDisk = s.onDisk;
+					if (policy.scratch && w.mode === "in-place") recordWalk(deps.boxDir, run);
+					writeGo(go, "go");
+				} else {
+					run.aborted = `pi-guard sandbox: ${s.why}; the command did not run`;
+					writeGo(go, run.aborted);
+				}
+			} catch (e) {
+				// No go-file: the wrapper gives up after its wait and the run hits a wall.
+				run.aborted ??= `pi-guard sandbox: could not release the run (${message(e)})`;
+			}
+		});
+	}
+	// Before the command runs: if pi dies before finishBox, the next session start finishes this walk (links.ts).
+	if (policy.scratch && w.mode === "in-place") recordWalk(deps.boxDir, run);
+	return { ok: true, run };
+}
+
+/** The innermost run root in which a write wall hit a protected file. */
+function protectedRoot(run: BoxedRun, walls: Wall[]): string | undefined {
+	const roots = [...run.policy.roots].sort((a, b) => b.length - a.length);
+	for (const w of walls) {
+		if (w.kind !== "path" || w.op === "read") continue;
+		const root = roots.find((r) => within(w.path, r));
+		if (root && protectedRel(path.relative(root, w.path))) return root;
+	}
+	return undefined;
+}
+
+/** With protectedHit, the run may have stopped halfway (trial 01a2637e: a git merge left the tree half-merged). */
+export function blockedLine(walls: Wall[], o: { protectedHit?: boolean; checkpointId?: string } = {}): string {
+	const line = `pi-guard sandbox blocked: ${describeWalls(walls)}. If this is needed, run the same command again and pi-guard will ask the user.`;
+	if (!o.protectedHit) return line;
+	const partial = " The command may have changed other files before it stopped";
+	const checkpoint = o.checkpointId ? `; checkpoint ${o.checkpointId.slice(0, 8)} holds the state before it (/guard rollback).` : ".";
+	return line + partial + checkpoint;
+}
+
+export function describeWalls(walls: Wall[]): string {
+	return [...new Set(walls.map((w) => (w.kind === "network" ? "network access" : w.kind === "path" ? `${w.op} ${w.path}` : w.text)))].join("; ");
+}
+
+/** The bash tool's exit code: structuredContent.exit_code, else its "Command exited with code N" status line. */
+function exitCodeOf(event: { structuredContent?: unknown }, output: string): number | undefined {
+	const code = (event.structuredContent as { exit_code?: unknown } | undefined)?.exit_code;
+	if (typeof code === "number") return code;
+	const m = /Command exited with code (\d+)\s*$/.exec(output);
+	return m ? Number(m[1]) : output ? 0 : undefined;
+}
+
+function textOf(content: unknown): string {
+	if (!Array.isArray(content)) return typeof content === "string" ? content : "";
+	return content.map((b) => (b && typeof b === "object" && (b as { type?: string }).type === "text" ? String((b as { text?: string }).text ?? "") : "")).join("\n");
+}
+
+/** At most this much of a saved full output is read for walls: its head and its tail, half each. */
+const FULL_OUTPUT_MAX = 16 * 1024 * 1024;
+
+/** The first and last bytes of file, max in all, or undefined when it can't be read. */
+function readCapped(file: string, max: number): string | undefined {
+	let fd: number | undefined;
+	try {
+		fd = fs.openSync(file, "r");
+		const size = fs.fstatSync(fd).size;
+		if (size <= max) return fs.readFileSync(fd, "utf8");
+		const half = Math.floor(max / 2);
+		const head = Buffer.alloc(half);
+		const tail = Buffer.alloc(max - half);
+		fs.readSync(fd, head, 0, half, 0);
+		fs.readSync(fd, tail, 0, tail.length, size - tail.length);
+		return `${head.toString("utf8")}\n${tail.toString("utf8")}`;
+	} catch {
+		return undefined;
+	} finally {
+		if (fd !== undefined) fs.closeSync(fd);
+	}
+}
+
+/**
+ * The run's output beyond what the model sees: pi's bash tool truncates the text to its last lines, but keeps the
+ * output in structuredContent.output (up to 1 MB, head and tail) and the whole of it in full_output_path when cut.
+ */
+function fullOutputOf(event: { structuredContent?: unknown }): string | undefined {
+	const sc = event.structuredContent as { output?: unknown; full_output_path?: unknown } | undefined;
+	const saved = typeof sc?.full_output_path === "string" ? readCapped(sc.full_output_path, FULL_OUTPUT_MAX) : undefined;
+	return saved ?? (typeof sc?.output === "string" ? sc.output : undefined);
+}
+
+/**
+ * Spec §6, §14 at tool_result: check the wrapper ran as set, restore the original command, apply the overlay under the
+ * store and root lock, collect walls (output, held changes, conflicts), record them, clean up and return the log entry.
+ * Every "other" wall from the apply also gets a warning: those changes did not land.
+ */
+export async function finishBox(
+	deps: BoxDeps,
+	toolCallId: string,
+	run: BoxedRun,
+	event: { input: Record<string, unknown>; content: unknown; structuredContent?: unknown },
+	warn: (m: string) => void,
+): Promise<{ content?: unknown[]; entry: BoxResultEntry }> {
+	const { state, backend } = deps;
+	const tampered = event.input.command !== run.wrapped;
+	if (tampered) warn("pi-guard: the sandboxed command was replaced before it ran (another extension's tool_call hook?). It may have run outside the sandbox.");
+	event.input.command = run.original;
+	const output = textOf(event.content);
+	const held: Wall[] = [];
+	const conflicts: string[] = [];
+	const walls: Wall[] = [];
+	try {
+		// Every in-place run with a scratch volume is walked, whatever its output says: a run could print another run's
+		// "waited" marker to look as if it never ran (review 9). First: the check below opens folders the run locked.
+		if (run.wrappedRun.mode === "in-place" && run.policy.scratch) held.push(...(await afterRun(run, deps)));
+		if (run.aborted) walls.push({ kind: "other", text: run.aborted.replace(/^pi-guard sandbox: /, "") });
+		else if (output.includes(waitedMarker(run.runId)) && exitCodeOf(event, output) === STOPPED_EXIT) walls.push({ kind: "other", text: "waited for earlier calls" });
+		else if (run.wrappedRun.mode === "overlay") {
+			for (const ov of run.wrappedRun.overlay ?? []) {
+				try {
+					const r = await withStoreLock(deps.lockBase, ["store", hashRoot(ov.root)], async () => {
+						const id = run.baseline.get(ov.root);
+						if (!id) throw new Error("no baseline checkpoint");
+						return applyOverlay(ov, run.policy, await deps.store.filesAt(ov.root, id));
+					});
+					// applyOverlay found these in the upper dir: the kernel's own record of the writes.
+					held.push(...r.held.map((w): Wall => (w.kind === "path" ? { ...w, evidence: "overlay" } : w)));
+					conflicts.push(...r.conflicts);
+					for (const p of r.applied) forgetSecretScan(p);
+				} catch (e) {
+					held.push({ kind: "other", text: `could not apply the sandbox's changes to ${ov.root}: ${message(e)}` });
+				}
+			}
+		} else {
+			// A secret file the run made must reach the next policy's hidden list: the run could write only its roots and
+			// its writable places, so only scans there are read again.
+			forgetSecretScansUnder([...run.policy.roots, ...run.policy.writable, ...run.policy.allowExact.map((p) => path.dirname(p))]);
+		}
+		// Walls are read from the full output and the visible text together, so the same wall may be read twice.
+		const full = fullOutputOf(event);
+		const read = (backend?.walls(full === undefined ? output : `${full}\n${output}`, run.policy) ?? []).map((w) => (w.kind === "path" && !path.isAbsolute(w.path) ? { ...w, path: wallPath(run, w.path) } : w));
+		const seen = [...new Map(read.map((w) => [JSON.stringify(w), w])).values()];
+		// Spec §14: a wall read from output text may become a wall card only when the sandbox log recorded it (macOS).
+		const candidates = run.watch ? seen.flatMap((w) => (w.kind === "path" && wallTarget(w, run.policy, run.env) ? [w.path] : [])) : [];
+		// A failed run may have hit the network wall with output no pattern knows: the log's network-outbound records tell.
+		// A run that exited 0 with no candidate is not held for the log's last records.
+		const failed = exitCodeOf(event, output) !== 0;
+		const denials = run.watch && (candidates.length || failed) ? await run.watch.collect().catch(() => []) : [];
+		const end = Date.now();
+		run.watch?.stop();
+		const recorded = new Set(candidates.length ? denialEvidence(denials, candidates, run.startedAt, end) : []);
+		for (const [i, w] of seen.entries()) if (w.kind === "path" && recorded.has(w.path)) seen[i] = { ...w, evidence: "sandbox-log" };
+		if (failed && !seen.some((w) => w.kind === "network") && networkDenied(denials, run.startedAt, end)) seen.push({ kind: "network" });
+		const conflictWalls: Wall[] = conflicts.map((c) => ({ kind: "other", text: `changed outside the sandbox during the run, not applied: ${c}` }));
+		walls.push(...seen, ...held, ...conflictWalls);
+		const notLanded = [...held, ...conflictWalls].filter((w) => w.kind === "other");
+		if (notLanded.length) warn(`pi-guard: some sandboxed changes were not applied: ${describeWalls(notLanded)}`);
+		let content: unknown[] | undefined;
+		if (walls.length) {
+			// pi joins text blocks with nothing between them.
+			const sep = output && !output.endsWith("\n") ? "\n" : "";
+			const hitRoot = protectedRoot(run, walls);
+			const partial = hitRoot && { protectedHit: true, checkpointId: run.checkpoints.find((c) => c.root === hitRoot)?.id ?? run.baseline.get(hitRoot) };
+			content = [...(Array.isArray(event.content) ? event.content : []), { type: "text", text: sep + blockedLine(walls, partial || undefined) }];
+			// The checkpoint before the run: a new one, or the root's newest when nothing changed since.
+			state.needsOutside.set(run.original, { walls, checkpointId: run.checkpoints[0]?.id ?? run.baseline.get(run.root), root: run.root, policy: run.policy });
+		}
+		return { content, entry: { type: "box-result", toolCallId, walls, held, conflicts, tampered } };
+	} finally {
+		run.wrappedRun.cleanup();
+		state.boxed.delete(toolCallId);
+	}
+}

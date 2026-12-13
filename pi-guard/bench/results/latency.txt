@@ -1,0 +1,7 @@
+| stage | unit | n | p50 µs | p95 µs |
+|---|---|---|---|---|
+| parse | one bash command | 20800 | 41.9 | 67.5 |
+| match | one simple command vs 12 rules | 26200 | 0.8 | 22.4 |
+| contains | 12x12 = 144 rule pairs | 200 | 14.5 | 43.3 |
+| pipeline | analyse() one case, no Jev (deps built outside the timer) | 24800 | 65.7 | 109.9 |
+| baseline_local | specpi classifyCommandLocal one command | 20800 | 2.3 | 7.2 |
