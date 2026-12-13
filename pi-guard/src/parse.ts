@@ -60,6 +60,8 @@ export interface SimpleCommand {
 	piped?: boolean;
 	/** Shared identifier for commands running concurrently inside the same pipeline. */
 	pipeId?: number;
+	/** Command runs inside a background (`&`) statement. */
+	background?: boolean;
 	/**
 	 * For ssh, scp and rsync: words of args (by index) that are `user@` plus the address of a tart VM, written
 	 * `$(tart ip NAME)` or as a variable whose only assignment is that. The word carries TART_MARK where the address stood.
@@ -94,6 +96,8 @@ export interface ParseResult {
 	shellFeeders: string[];
 	/** Some job runs in the background (`x &`) and may still run after the call, which a trailing bare `wait` rules out. */
 	detached: boolean;
+	/** Any command in the call runs asynchronously in the background (`&`, `sudo -b`, or process substitution), even if a trailing `wait` joins it. */
+	hasBackground?: boolean;
 	/** True when a standard nested shell (`sh`, `bash`, `dash`) expanded a `-c` script. */
 	inlineShell?: boolean;
 }
@@ -281,10 +285,14 @@ class Walker {
 		this.depth++;
 		const cds = this.cds;
 		st.hard = undefined;
+		const bgStart = s?.background ? this.commands.length : -1;
 		try {
 			this.stmtCmd(s, st);
 		} finally {
 			this.depth--;
+			if (bgStart >= 0) {
+				for (const c of this.commands.slice(bgStart)) c.background = true;
+			}
 		}
 		// A compound that ran a cd may fail anywhere inside it.
 		st.hard ??= this.cds === cds ? st.cwd : null;
@@ -1264,8 +1272,8 @@ export function shellPreScriptArgs(args: readonly (string | null)[]): ShellPreSc
 		}
 		if (a.length > 1 && (a.startsWith("-") || a.startsWith("+"))) {
 			options.push(a);
-			// `-o <opt>`, `+o <opt>`, or short-flag cluster ending in `o` (e.g. `-eo pipefail`) takes the next word.
-			i += /^[-+][a-zA-Z]*o$/.test(a) ? 2 : 1;
+			// `-o <opt>`, `+o <opt>`, `-O <shopt>`, `+O <shopt>`, or short-flag clusters ending in `o`/`O` take the next word.
+			i += /^[-+][a-zA-Z]*[oO]$/.test(a) ? 2 : 1;
 			continue;
 		}
 		return { options, operand: a, operandIndex: i };
@@ -1324,6 +1332,7 @@ export function parseCommand(text: string, cwd: string, env: Pick<Env, "home" | 
 		unknown: w.unknown,
 		shellFeeders: w.feeders,
 		detached,
+		...(w.backgrounds > 0 ? { hasBackground: true } : {}),
 		...(w.inlineShell ? { inlineShell: true } : {}),
 	};
 }

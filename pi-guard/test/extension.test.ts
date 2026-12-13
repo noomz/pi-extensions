@@ -1851,6 +1851,53 @@ describe("extension wiring", () => {
 			await guardCmd().handler("untrust-script scripts/rpc.py", rpcCtx);
 			expect(notes.at(-1)).toContain("removed 1 script pin");
 		});
+
+		test("B10 & B11: Allow once reverifies displayed checksum on mid-card tamper, and verified runs register activeScriptRuns even if persist fails", async () => {
+			const ctx = mkCtx({ hasUI: true });
+			ctx.mode = "rpc";
+			await handlers.get("session_start")?.({}, ctx);
+
+			// B10: edit script while card is open, then pick "Allow once" -> MUST BLOCK
+			const onceFile = writeScript("once-tamper.py", "print('v1')\n");
+			Object.assign(ctx.ui, {
+				select: async () => {
+					fs.writeFileSync(onceFile, "print('tampered')\n");
+					return "Allow once";
+				},
+			});
+			const tamperOnce = (await handlers.get("tool_call")?.(call("python3 scripts/once-tamper.py", "b10-1"), ctx)) as { block?: boolean; reason?: string } | undefined;
+			expect(tamperOnce).toMatchObject({ block: true });
+			expect(tamperOnce?.reason).toContain("changed or became unverifiable");
+
+			// B11: save-script verifies cleanly, persist fails (replace .pi/pi-guard.json with a directory), falls back to allow once,
+			// and MUST still register activeScriptRuns so a concurrent edit in the same batch is blocked without UI.
+			writeScript("persist-fail.py", "print('ok')\n");
+			const projectRulesPath = path.join(ctx.cwd, ".pi", "pi-guard.json");
+			fs.mkdirSync(projectRulesPath, { recursive: true });
+			try {
+				Object.assign(ctx.ui, {
+					select: async (_title: string, options: string[]) =>
+						options.find((o) => o.startsWith("Always (project): allow script")) ?? "Deny",
+				});
+				const allowedOnce = await handlers.get("tool_call")?.(call("python3 scripts/persist-fail.py", "b11-run"), ctx);
+				expect(allowedOnce).toBeUndefined();
+
+				// Same-batch edit targeting the in-flight verified script must be forced to ask (blocked with no UI)
+				const racingEdit = (await handlers.get("tool_call")?.(
+					{ toolName: "edit", toolCallId: "b11-edit", input: { path: "scripts/persist-fail.py" } },
+					mkCtx({ hasUI: false }),
+				)) as { block?: boolean; reason?: string } | undefined;
+				expect(racingEdit).toMatchObject({ block: true });
+				expect(racingEdit?.reason).toContain("still in flight");
+
+				await handlers.get("tool_result")?.(
+					{ toolName: "bash", toolCallId: "b11-run", input: { command: "python3 scripts/persist-fail.py" }, content: [], isError: false },
+					ctx,
+				);
+			} finally {
+				fs.rmSync(projectRulesPath, { recursive: true, force: true });
+			}
+		});
 	});
 
 	test("the injected home owns the store", () => {

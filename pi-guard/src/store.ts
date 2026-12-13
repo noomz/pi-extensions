@@ -682,13 +682,46 @@ export class RuleStore {
 		for (const sh of clearedShadows) {
 			if (sh === "project" || sh === "global") toPersist.add(sh);
 		}
+		const fileOfScope = (sc: ScriptScope) => (sc === "project" ? this.opts.projectFile : this.globalFile);
+		const prevFiles = new Map<ScriptScope, string | undefined>();
+		for (const sc of toPersist) {
+			prevFiles.set(sc, this.fs.readFile(fileOfScope(sc)));
+		}
+		const persisted: ScriptScope[] = [];
 		try {
-			for (const sc of toPersist) this.persist(sc);
+			for (const sc of toPersist) {
+				this.persist(sc);
+				persisted.push(sc);
+			}
 		} catch (e) {
 			this.sessionScripts = snapSession;
 			this.projectScripts = snapProject;
 			this.globalScripts = snapGlobal;
-			return { ok: false, kind: "persist", reason: `failed to save ${scope} scripts: ${String(e)}`, warnings };
+			const rollbackFailed: ScriptScope[] = [];
+			for (const doneSc of persisted) {
+				try {
+					const prev = prevFiles.get(doneSc);
+					if (prev !== undefined) this.fs.writeFile(fileOfScope(doneSc), prev);
+					else this.persist(doneSc);
+				} catch {
+					rollbackFailed.push(doneSc);
+				}
+			}
+			if (rollbackFailed.includes(scope)) {
+				// The primary scope pin remained on disk; keep memory aligned and report the partial save honestly (B12).
+				const list = this.scriptListOf(scope);
+				removeMatches(list);
+				list.push(saved);
+				warnings.push(`saved ${scope} script pin, but failed to update shadowed scope files (${String(e)})`);
+				return {
+					ok: true,
+					saved,
+					...(replaced !== undefined ? { replaced } : {}),
+					warnings,
+				};
+			}
+			const detail = rollbackFailed.length > 0 ? `; rollback failed for ${rollbackFailed.join(", ")}` : "";
+			return { ok: false, kind: "persist", reason: `failed to save ${scope} scripts: ${String(e)}${detail}`, warnings };
 		}
 
 		return {

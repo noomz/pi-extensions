@@ -8,7 +8,7 @@ import { withCodeBearingSnapshot } from "./code-bearing.ts";
 import { ambiguousSubcommand, type Env, flagsOf, onlySetsDir, pathArgs, physical, positional, readTargets, tagsOf, within, writeTargets } from "./effects.ts";
 import { callEnv, gateOf } from "./gate.ts";
 import { dangerFlags } from "./harddeny.ts";
-import { commandGroups, type ParseResult, parseCommand } from "./parse.ts";
+import { commandGroups, isWriteRedirect, type ParseResult, parseCommand } from "./parse.ts";
 import { bashSubjects, REMOTE_ENV, remoteReadonly, remoteSetsDir } from "./remote.ts";
 import { matches, type Rule, type Subject, tildePath } from "./rules.ts";
 import {
@@ -17,6 +17,7 @@ import {
 	matchScript,
 	type PendingMutation,
 	prepareScriptSave,
+	resolveFilesystemPath,
 	scriptCallInvalidReason,
 	type ScriptCandidate,
 	type ScriptEntry,
@@ -83,6 +84,14 @@ function scriptInProject(s: Extract<Subject, { tool: "bash" }>, env: Env, physRo
 		return real !== null && within(real, physRoot);
 	};
 	const c = s.cmd;
+	for (const r of c.redirects) {
+		if (r.op === "<<" || r.op === "<<-" || r.op === "<<<") continue;
+		if (r.target?.startsWith("&")) continue;
+		if (isWriteRedirect(r) && (r.target === "/dev/null" || r.target === "/dev/stdout" || r.target === "/dev/stderr")) continue;
+		if (r.target === null) return false;
+		const real = r.word !== undefined ? resolveFilesystemPath(r.word, c.cwd, env) : physical(r.target);
+		if (real === null || !within(real, physRoot)) return false;
+	}
 	return [c.cwd, ...pathArgs(c, env), ...readTargets(c), ...writeTargets(c, env)].every(ok);
 }
 

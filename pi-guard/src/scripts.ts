@@ -29,7 +29,7 @@ import {
 } from "./effects.ts";
 import { gateOf } from "./gate.ts";
 import { protectedWrite } from "./harddeny.ts";
-import { commandGroups, DYN, expandHome, type ParseResult, type SimpleCommand } from "./parse.ts";
+import { commandGroups, DYN, expandHome, isWriteRedirect, type ParseResult, type SimpleCommand } from "./parse.ts";
 import { globContains, globMatch, type Subject, tildePath } from "./rules.ts";
 
 // ---------------------------------------------------------------------------
@@ -172,8 +172,8 @@ function hasDotDot(p: string): boolean {
 	return p.split("/").includes("..");
 }
 
-function isSlashOrTilde(p: string): boolean {
-	return p.includes("/") || p.startsWith("~/");
+function isSlashPath(p: string): boolean {
+	return p.includes("/");
 }
 
 function isUrlOperand(p: string): boolean {
@@ -394,7 +394,7 @@ function parseRunnerArgs(
 		return undefined;
 	}
 	if (hasDotDot(rawPath)) return undefined;
-	if (spec.requireSlashOrTilde && !isSlashOrTilde(rawPath)) return undefined;
+	if (spec.requireSlashOrTilde && !isSlashPath(rawPath)) return undefined;
 	if (spec.requireExtension && !spec.requireExtension.test(rawPath)) return undefined;
 	if (spec.rejectUrl && isUrlOperand(rawPath)) return undefined;
 
@@ -415,19 +415,15 @@ function validateStoredRunnerFlags(runner: string | null, runnerFlags: readonly 
 }
 
 /**
- * Compute invocationPath without dereferencing a symlink at the final basename
- * (or intermediate symlinks in rawPath), while normalizing cwd/home/root aliases.
+ * Compute invocationPath from the exact argv operand the shell passes (without
+ * re-expanding `~`, since Walker.word() already expanded unquoted tildes and
+ * preserved quoted ones), without dereferencing symlinks at the final basename.
  */
 function resolveInvocationPath(rawPath: string, cwd: string | null, env: Env): string | null {
 	if (!rawPath || rawPath.includes(DYN) || rawPath.includes("\0") || hasDotDot(rawPath) || rawPath.endsWith("/")) {
 		return null;
 	}
 	const cEnv = canonicalEnv(env);
-	if (rawPath === "~") return null;
-	if (rawPath.startsWith("~/")) {
-		return path.posix.normalize(`${cEnv.home}${rawPath.slice(1)}`);
-	}
-	if (rawPath.startsWith("~")) return null;
 	if (rawPath.startsWith("/")) {
 		let norm = path.posix.normalize(rawPath);
 		norm = rebaseAliasPrefix(norm, env.root, cEnv.root);
@@ -437,6 +433,60 @@ function resolveInvocationPath(rawPath: string, cwd: string | null, env: Env): s
 	if (cwd === null) return null;
 	const baseCwd = physical(cwd) ?? cwd;
 	return path.posix.normalize(path.posix.join(baseCwd, rawPath));
+}
+
+/**
+ * Resolve a shell word (such as a redirect target or path argument) in kernel
+ * filesystem order so `..` after a symlink traverses the symlink's real parent
+ * rather than being collapsed lexically first. Returns null when dynamic,
+ * unresolvable, or crossing a missing/dangling component before `..`.
+ */
+export function resolveFilesystemPath(rawWord: string, cwd: string | null, env: Env): string | null {
+	if (!rawWord || rawWord.includes(DYN) || rawWord.includes("\0")) return null;
+	const cEnv = canonicalEnv(env);
+	let cur: string;
+	if (rawWord.startsWith("/")) {
+		cur = "/";
+	} else {
+		if (cwd === null) return null;
+		const baseCwd = physical(cwd);
+		if (baseCwd === null) return null;
+		cur = baseCwd;
+	}
+	const segments = rawWord.split("/");
+	for (const seg of segments) {
+		if (seg === "" || seg === ".") continue;
+		if (seg === "..") {
+			try {
+				cur = fs.realpathSync.native(cur);
+			} catch {
+				return null;
+			}
+			cur = path.posix.dirname(cur);
+		} else {
+			cur = path.posix.join(cur, seg);
+		}
+	}
+	cur = rebaseAliasPrefix(cur, env.root, cEnv.root);
+	cur = rebaseAliasPrefix(cur, env.home, cEnv.home);
+	return physical(cur);
+}
+
+function redirectFileTargets(c: SimpleCommand, env: Env): { op: string; write: boolean; resolved: string | null }[] {
+	const out: { op: string; write: boolean; resolved: string | null }[] = [];
+	for (const r of c.redirects) {
+		if (r.op === "<<" || r.op === "<<-" || r.op === "<<<") continue;
+		if (r.target?.startsWith("&")) continue;
+		const write = isWriteRedirect(r);
+		if (write && (r.target === "/dev/null" || r.target === "/dev/stdout" || r.target === "/dev/stderr")) continue;
+		if (r.target === null) {
+			out.push({ op: r.op, write, resolved: null });
+			continue;
+		}
+		const resolved = r.word !== undefined ? resolveFilesystemPath(r.word, c.cwd, env) : physical(r.target);
+		out.push({ op: r.op, write, resolved });
+	}
+	return out;
 }
 
 /**
@@ -468,13 +518,12 @@ export function extractScript(c: SimpleCommand, env: Env): ScriptTarget | undefi
 	}
 
 	// Case 2: Direct executable invocation (runner: null)
-	if (!isSlashOrTilde(c.argv0) || hasDotDot(c.argv0) || c.argv0.endsWith("/")) return undefined;
+	if (!isSlashPath(c.argv0) || hasDotDot(c.argv0) || c.argv0.endsWith("/")) return undefined;
 	if (PROGRAM_DIRS.some((d) => c.argv0 === `${d}/${c.program}`)) return undefined;
 	const invocationPath = resolveInvocationPath(c.argv0, c.cwd, env);
 	if (invocationPath === null) return undefined;
 	if (PROGRAM_DIRS.some((d) => path.posix.dirname(invocationPath) === d)) return undefined;
 	const realPath = physical(invocationPath);
-	if (realPath !== null && PROGRAM_DIRS.some((d) => path.posix.dirname(realPath) === d)) return undefined;
 
 	return {
 		runner: null,
@@ -522,6 +571,9 @@ export function scriptPathPolicy(realPath: string, scope: ScriptScope, env: Env)
 	const prot = protectedWrite(realPath, env) ?? protectedWrite(realPath, cEnv) ?? protectedWrite(vol, volEnv);
 	if (prot) {
 		return { ok: false, reason: `protected path (${prot}) cannot be script-allowlisted` };
+	}
+	if (PROGRAM_DIRS.some((d) => path.posix.dirname(realPath) === d || path.posix.dirname(vol) === d)) {
+		return { ok: false, reason: "system program directory paths cannot be script-allowlisted" };
 	}
 	if (isScratchPathString(realPath, env, cEnv)) {
 		return { ok: false, reason: "scratch directory scripts cannot be allowlisted" };
@@ -593,6 +645,10 @@ function groupIsPassive(group: readonly SimpleCommand[], env: Env): boolean {
 	return group.every((cmd) => onlySetsDir(cmd) || tagsOf(cmd, env).has("readonly"));
 }
 
+function groupIsBareWait(group: readonly SimpleCommand[]): boolean {
+	return group.every((cmd) => cmd.program === "wait" && cmd.args.length === 0 && cmd.redirects.length === 0 && cmd.via.length === 0);
+}
+
 export function scriptCallInvalidReason(
 	c: SimpleCommand,
 	target: ScriptTarget,
@@ -611,6 +667,25 @@ export function scriptCallInvalidReason(
 	if (opts?.parsed && !opts.parsed.ok) return "call contains statically unresolvable shell constructs";
 	if (c.mayRepeat) return "script runs inside a loop that may execute repeatedly";
 
+	// Self-modifying redirect check: bash opens/truncates output redirects before the runner reads the script (B5/V1).
+	const verifiedPaths = new Set<string>();
+	for (const p of [target.realPath, target.invocationPath, opts?.entry?.path, opts?.entry?.invocationPath]) {
+		if (typeof p === "string") {
+			verifiedPaths.add(p);
+			const phys = physical(p);
+			if (phys !== null) verifiedPaths.add(phys);
+		}
+	}
+	for (const rf of redirectFileTargets(c, env)) {
+		if (!rf.write) continue;
+		if (rf.resolved === null) {
+			return "call has an unresolved write redirect that could modify the script";
+		}
+		if (verifiedPaths.has(rf.resolved)) {
+			return "call redirects output into the verified script itself";
+		}
+	}
+
 	const allGroups = opts?.allGroups ?? (opts?.parsed ? commandGroups(opts.parsed.commands) : undefined);
 	if (allGroups && allGroups.length > 1) {
 		const idx = opts?.groupIndex ?? allGroups.findIndex((g) => g.includes(c));
@@ -619,6 +694,15 @@ export function scriptCallInvalidReason(
 		for (let i = 0; i < idx; i++) {
 			if (!groupIsPassive(allGroups[i], env)) {
 				return "an earlier non-readonly command in the same call could modify the script";
+			}
+		}
+		// Overlapping background jobs before a trailing `wait` (B6/V4)
+		if (c.background || opts?.parsed?.hasBackground) {
+			for (let j = 0; j < allGroups.length; j++) {
+				if (j === idx) continue;
+				if (!groupIsPassive(allGroups[j], env) && !groupIsBareWait(allGroups[j])) {
+					return "a concurrent background or overlapping non-readonly command in the same call could modify the script";
+				}
 			}
 		}
 		// Concurrent sibling groups in the same pipeline (including compound left-hand stages)
@@ -639,9 +723,7 @@ export function scriptCallInvalidReason(
 	}
 
 	if (opts?.pendingMutations && opts.pendingMutations.size > 0) {
-		const targetPaths = [target.realPath, target.invocationPath, opts.entry?.path, opts.entry?.invocationPath].filter(
-			(p): p is string => typeof p === "string",
-		);
+		const targetPaths = [...verifiedPaths];
 		for (const mut of opts.pendingMutations.values()) {
 			if (mut.kind === "bash") {
 				return "a non-readonly bash call is still in flight";
@@ -669,10 +751,36 @@ function checkV3CallSafety(c: SimpleCommand, entry: ScriptEntry, target: ScriptT
 	if (writeTargets(c, env).some((p) => p !== null && protectedWrite(p, env) !== undefined)) return false;
 	if (tags.has("net") && !entry.net) return false;
 
+	// Filesystem-order verification of redirect targets before lexical `..` collapse (B5, B7)
+	const verifiedPaths = new Set<string>(
+		[target.realPath, target.invocationPath, entry.path, entry.invocationPath].filter((p): p is string => typeof p === "string"),
+	);
+	const redirFiles = redirectFileTargets(c, env);
+	for (const rf of redirFiles) {
+		if (rf.resolved === null) return false;
+		if (rf.write) {
+			if (verifiedPaths.has(rf.resolved)) return false;
+			if (protectedWrite(rf.resolved, env) !== undefined) return false;
+			if (isGuardPath(rf.resolved, env) || isSecretPath(rf.resolved, env, true)) return false;
+		} else if (isSecretPath(rf.resolved, env, true)) {
+			return false;
+		}
+	}
+
 	if (entry.pathGlob !== undefined) {
 		if (c.cwd === null) return false;
 		const cwdReal = physical(c.cwd);
 		if (cwdReal === null || !globMatch(entry.pathGlob, cwdReal)) return false;
+		for (const rf of redirFiles) {
+			if (rf.resolved === null || !globMatch(entry.pathGlob, rf.resolved)) return false;
+		}
+		// Check any `..`-bearing script args in filesystem order as well
+		for (const a of target.scriptArgs) {
+			if (hasDotDot(a)) {
+				const argReal = resolveFilesystemPath(a, c.cwd, env);
+				if (argReal === null || !globMatch(entry.pathGlob, argReal)) return false;
+			}
+		}
 		const touched = [...pathArgs(c, env), ...readTargets(c), ...writeTargets(c, env)];
 		for (const p of touched) {
 			if (p === null) return false;
@@ -1085,13 +1193,27 @@ export function parseScriptEntry(
 // Disk status inspection & display formatting
 // ---------------------------------------------------------------------------
 
+function safeLstat(p: string): { ok: true; stat: fs.Stats | undefined } | { ok: false; reason: string } {
+	try {
+		return { ok: true, stat: fs.lstatSync(p, { throwIfNoEntry: false }) };
+	} catch (err) {
+		const code = (err as NodeJS.ErrnoException).code;
+		if (code === "ENOTDIR") return { ok: false, reason: "parent path is not a directory" };
+		if (code === "EACCES" || code === "EPERM") return { ok: false, reason: "script path is not accessible" };
+		return { ok: false, reason: `cannot inspect script path (${code ?? String(err)})` };
+	}
+}
+
 export function inspectScriptEntry(entry: ScriptEntry, env: Env): ScriptDiskStatus {
 	if (entry.conflict) {
 		return { status: "unverifiable", reason: "conflicting duplicate entries in the same scope" };
 	}
 	if (entry.invocationPath !== undefined) {
-		const invStat = fs.lstatSync(entry.invocationPath, { throwIfNoEntry: false });
-		if (!invStat) {
+		const invRes = safeLstat(entry.invocationPath);
+		if (!invRes.ok) {
+			return { status: "unverifiable", reason: invRes.reason };
+		}
+		if (!invRes.stat) {
 			return { status: "missing", reason: `symlink ${tildePath(entry.invocationPath, env)} does not exist` };
 		}
 		const resolved = physical(entry.invocationPath);
@@ -1102,11 +1224,14 @@ export function inspectScriptEntry(entry: ScriptEntry, env: Env): ScriptDiskStat
 			return { status: "unverifiable", reason: `symlink retargeted to ${tildePath(resolved, env)}` };
 		}
 	}
-	const lst = fs.lstatSync(entry.path, { throwIfNoEntry: false });
-	if (!lst) {
+	const lstRes = safeLstat(entry.path);
+	if (!lstRes.ok) {
+		return { status: "unverifiable", reason: lstRes.reason };
+	}
+	if (!lstRes.stat) {
 		return { status: "missing", reason: "script file does not exist" };
 	}
-	if (lst.isSymbolicLink()) {
+	if (lstRes.stat.isSymbolicLink()) {
 		return { status: "unverifiable", reason: "script path is now a symlink" };
 	}
 	const policy = scriptPathPolicy(entry.path, entry.scope, env);

@@ -613,4 +613,45 @@ describe("checksum-pinned scripts store (V5, V6, V7, V9, I.store)", () => {
 		expect(JSON.parse(mem.files["/g/rules.json"]).scripts).toHaveLength(0);
 		expect(f1).toBeTruthy();
 	});
+
+	test("B12: saveScript rolls back already-written global file when clearing project shadow fails", () => {
+		writeScript("scripts/rollback.sh", "echo v1\n");
+		const { s, cand } = candidateFor("bash ./scripts/rollback.sh");
+
+		const files: Record<string, string> = {
+			"/g/rules.json": JSON.stringify({ version: 1, rules: [], scripts: [] }),
+		};
+		let failProjectWrite = false;
+		const flakeyFs: FsLike = {
+			readFile: (p) => files[p],
+			writeFile: (p, data) => {
+				if (failProjectWrite && p === `${sRoot}/.pi/pi-guard.json`) {
+					throw new Error("EACCES: project rules read-only");
+				}
+				files[p] = data;
+			},
+		};
+		const store = new RuleStore({
+			env: sEnv,
+			globalDir: "/g",
+			projectFile: `${sRoot}/.pi/pi-guard.json`,
+			trusted: () => true,
+			fs: flakeyFs,
+		});
+		store.load();
+
+		// First save a project pin (will become a shadow when saving globally)
+		expect(store.saveScript("project", cand, cand, s, "bash ./scripts/rollback.sh").ok).toBe(true);
+		expect(store.projectScripts).toHaveLength(1);
+		const globalBefore = files["/g/rules.json"];
+
+		// Fail project write when saving globally -> global write must be rolled back on disk
+		failProjectWrite = true;
+		const res = store.saveScript("global", cand, cand, s, "bash ./scripts/rollback.sh");
+		expect(res.ok).toBe(false);
+		expect(res.kind).toBe("persist");
+		expect(store.globalScripts).toHaveLength(0);
+		expect(store.projectScripts).toHaveLength(1);
+		expect(files["/g/rules.json"]).toBe(globalBefore);
+	});
 });
