@@ -24,6 +24,7 @@ import {
 	scriptContains,
 	type ScriptEntry,
 	type ScriptScope,
+	type Sha256Digest,
 	shortHash,
 } from "../src/scripts.ts";
 import { inlineBlockHint, inlineResultTip, isInlineCodeCall, SCRIPT_GUIDELINE, SuggestionTracker } from "../src/suggest.ts";
@@ -117,6 +118,7 @@ interface GateLog {
 	error?: string;
 	box?: LogEntry["box"];
 	savedScripts?: ScriptEntry[];
+	verifiedScriptPaths?: string[];
 }
 
 /** The key guard's time source. Tests pass fake ones. */
@@ -417,7 +419,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		return parsed.commands.some((c) => c.dynamic || (!onlySetsDir(c) && !tagsOf(c, e).has("readonly")));
 	}
 
-	function scriptRunPaths(entries: readonly ScriptEntry[]): Set<string> {
+	function scriptRunPaths(entries: readonly Pick<ScriptEntry, "path" | "invocationPath">[]): Set<string> {
 		const out = new Set<string>();
 		for (const entry of entries) {
 			out.add(entry.path);
@@ -494,7 +496,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		netWall?: boolean,
 		/** Why an asked call could not run in the sandbox. */
 		boxRefusal?: string,
-	): Promise<{ allowed: boolean; tag?: string; user: UserChoice; askMs: number; blockReason?: string; savedScripts?: ScriptEntry[] }> {
+	): Promise<{ allowed: boolean; tag?: string; user: UserChoice; askMs: number; blockReason?: string; savedScripts?: ScriptEntry[]; verifiedScriptPaths?: string[] }> {
 		const rules = st.all().map((r) => r.rule);
 		const tainted = d.stage === "monitor";
 		const offerEnv = mon.fileTrustEnv(e);
@@ -539,6 +541,46 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			boxRefusal,
 		});
 		const defaults = { project: defaultWhat(plan, "project"), global: defaultWhat(plan, "global"), session: defaultWhat(plan, "session") };
+		// Snapshot verifiable scripts displayed on the card so Allow once can reverify them before running (B10, B11).
+		const shownScripts: { path: string; invocationPath?: string; sha256: Sha256Digest; runner: string | null }[] = [];
+		const addShown = (item: { path: string; invocationPath?: string; sha256: Sha256Digest; runner: string | null }) => {
+			if (!shownScripts.some((x) => x.path === item.path && x.invocationPath === item.invocationPath && x.runner === item.runner)) {
+				shownScripts.push(item);
+			}
+		};
+		if (plan.scriptOptions?.length) {
+			for (const cand of plan.scriptOptions[0].entries) {
+				addShown({ path: cand.path, invocationPath: cand.invocationPath, sha256: cand.sha256, runner: cand.runner });
+			}
+		} else {
+			if (d.scriptMatches) {
+				for (const sm of d.scriptMatches) {
+					if (sm.status === "changed" && sm.target.realPath) {
+						addShown({
+							path: sm.target.realPath,
+							invocationPath: sm.target.invocationPath !== sm.target.realPath ? sm.target.invocationPath : undefined,
+							sha256: sm.actualSha256,
+							runner: sm.target.runner,
+						});
+					} else if (sm.status === "allow" && sm.target.realPath) {
+						addShown({
+							path: sm.target.realPath,
+							invocationPath: sm.target.invocationPath !== sm.target.realPath ? sm.target.invocationPath : undefined,
+							sha256: sm.sha256,
+							runner: sm.target.runner,
+						});
+					}
+				}
+			}
+		}
+		if (plan.scriptTarget) {
+			addShown({
+				path: plan.scriptTarget.path,
+				invocationPath: plan.scriptTarget.invocationPath,
+				sha256: plan.scriptTarget.sha256,
+				runner: plan.scriptTarget.runner,
+			});
+		}
 		counters.asking++;
 		refreshStatus(ctx);
 		let r: AskResult | undefined;
@@ -623,11 +665,13 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				}
 				for (const w of res.warnings) ctx.ui.notify(`pi-guard: ${w}`, "info");
 			}
+			const verifiedPaths = [...scriptRunPaths(so.entries)];
 			return {
 				...out,
 				allowed: true,
 				tag: persistFailed ? allowTag(d, st.all(), { where: "once" }) : allowTag(d, st.all(), { where, script: true }),
 				savedScripts: newlySaved,
+				verifiedScriptPaths: verifiedPaths,
 			};
 		}
 		if (r.kind === "save") {
@@ -640,6 +684,23 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				for (const w of res.warnings) ctx.ui.notify(`pi-guard: ${w}`, "info");
 			}
 			return { ...out, allowed: true, tag: allowTag(d, st.all(), { where }) };
+		}
+		// Allow once: reverify any displayed script digest and invocation identity before running (B10, B11).
+		if (shownScripts.length > 0) {
+			for (const snap of shownScripts) {
+				if (snap.invocationPath !== undefined && physical(snap.invocationPath) !== snap.path) {
+					const why = `symlink ${snap.invocationPath} retargeted while approval card was open`;
+					ctx.ui.notify(`pi-guard: script verification failed after approval (${why}); the call was blocked.`, "warning");
+					return { ...out, allowed: false, blockReason: `pi-guard: script changed or became unverifiable while the approval card was open (${why})` };
+				}
+				const hashed = hashScript(snap.path, { requireExecutableShebang: snap.runner === null });
+				if (!hashed.ok || hashed.sha256 !== snap.sha256) {
+					const why = !hashed.ok ? hashed.reason : `checksum changed (${shortHash(snap.sha256)} -> ${shortHash(hashed.sha256)})`;
+					ctx.ui.notify(`pi-guard: script verification failed after approval (${why}); the call was blocked.`, "warning");
+					return { ...out, allowed: false, blockReason: `pi-guard: script changed or became unverifiable while the approval card was open (${why})` };
+				}
+			}
+			return { ...out, allowed: true, tag: allowTag(d, st.all(), { where: "once" }), verifiedScriptPaths: [...scriptRunPaths(shownScripts)] };
 		}
 		return { ...out, allowed: true, tag: allowTag(d, st.all(), { where: "once" }) };
 	}
@@ -802,6 +863,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					}
 					if (log.savedScripts?.length) {
 						for (const p of scriptRunPaths(log.savedScripts)) activePaths.add(p);
+					}
+					if (log.verifiedScriptPaths?.length) {
+						for (const p of log.verifiedScriptPaths) activePaths.add(p);
 					}
 					if (activePaths.size > 0) activeScriptRuns.set(event.toolCallId, activePaths);
 				}
@@ -1013,6 +1077,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			if (wallRec) for (const k of answerKinds(wallRec, e)) st.recordWallAnswer(wallRec.root, k, res.allowed);
 			if (!res.allowed) return block(res.blockReason ?? "pi-guard: blocked by user");
 			if (res.savedScripts?.length) log.savedScripts = res.savedScripts;
+			if (res.verifiedScriptPaths?.length) log.verifiedScriptPaths = res.verifiedScriptPaths;
 			if (d.inlineCode === true) askedInline.add(toolCallId);
 			tag = res.tag;
 		} else if (d.decision !== "allow") return block(`pi-guard: denied (${d.stage}): ${d.reason}`);

@@ -370,4 +370,24 @@ describe("checksum-pinned script offers (V1, V3, V15)", () => {
 			expect(p.reason).toContain("same pipeline");
 		});
 	});
+
+	test("B15/I.offers: outer block redirect opened in caller cwd still produces project scriptOptions after inner cd", () => {
+		withTempProj(({ root, env: e }) => {
+			const subDir = path.join(root, "sub");
+			const logsDir = path.join(root, "logs");
+			fs.mkdirSync(subDir, { recursive: true });
+			fs.mkdirSync(logsDir, { recursive: true });
+			fs.symlinkSync(logsDir, path.join(root, "loglink"));
+			fs.writeFileSync(path.join(subDir, "inner.sh"), "#!/usr/bin/env bash\necho ok\n");
+
+			const cmd = "{ cd sub && bash ./inner.sh; } > loglink/../out.log";
+			const parsed = parseCommand(cmd, root, e);
+			const subjects: Subject[] = parsed.commands.map((c) => ({ tool: "bash", cmd: c }));
+			const cdAllow: Rule = { effect: "allow", tool: "bash", program: "cd", argv: [], extraArgs: true };
+			const p = planOffers(subjects, parsed, [cdAllow], e, true);
+
+			expect(p.options).toEqual([]);
+			expect(p.scriptOptions?.some((o) => o.where === "project" && o.what === "script-exact")).toBe(true);
+		});
+	});
 });

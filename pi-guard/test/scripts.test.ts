@@ -587,3 +587,186 @@ describe("V7 & V9: multi-scope precedence, conflicts, parseScriptEntry, inspectS
 		expect(describeScript(ok.entry!, env)).toContain("--flag");
 	});
 });
+
+describe("B4-B9 & B13: Codex review hardening regressions", () => {
+	test("B4: quoted ~/ operand resolves relative to cwd, not $HOME; unquoted ~/ resolves under $HOME", () => {
+		const homeScript = path.join(physHome, "tilde-home.sh");
+		fs.writeFileSync(homeScript, "echo from-home\n");
+		const cwdTildeDir = path.join(physRoot, "~");
+		fs.mkdirSync(cwdTildeDir, { recursive: true });
+		const cwdScript = path.join(cwdTildeDir, "tilde-home.sh");
+		fs.writeFileSync(cwdScript, "echo from-cwd\n");
+
+		const unquoted = extractScript(parseBash("bash ~/tilde-home.sh").commands[0], env);
+		expect(unquoted?.realPath).toBe(homeScript);
+
+		const quoted = extractScript(parseBash("bash '~/tilde-home.sh'").commands[0], env);
+		expect(quoted?.realPath).toBe(cwdScript);
+		expect(quoted?.realPath).not.toBe(homeScript);
+
+		// Pinning homeScript must NOT match quoted '~/tilde-home.sh'
+		const homeEntry = makeEntry("bash ~/tilde-home.sh", "global");
+		expect(matchScript(subj("bash '~/tilde-home.sh'"), [homeEntry], env).status).toBe("none");
+	});
+
+	test("B5: output redirect targeting the verified script (or symlink to it) fails closed as unverifiable", () => {
+		const file = writeFile("scripts/selfredir.sh", "echo ok\n");
+		const link = path.join(scriptsDir, "selfredir-link.sh");
+		fs.symlinkSync(file, link);
+		const entry = makeEntry("bash ./scripts/selfredir.sh", "project");
+
+		expect(matchScript(subj("bash ./scripts/selfredir.sh > ./scripts/selfredir.sh"), [entry], env).status).toBe("unverifiable");
+		expect(matchScript(subj("bash ./scripts/selfredir.sh >> ./scripts/selfredir-link.sh"), [entry], env).status).toBe("unverifiable");
+		expect(matchScript(subj("bash ./scripts/selfredir.sh <> ./scripts/selfredir.sh"), [entry], env).status).toBe("unverifiable");
+		// Redirecting to a separate ordinary file in project still allows
+		expect(matchScript(subj("bash ./scripts/selfredir.sh > ./scripts/out.log"), [entry], env).status).toBe("allow");
+	});
+
+	test("B6: background pinned script overlapping a later non-readonly writer before wait is unverifiable", () => {
+		writeFile("scripts/bgwait.sh", "echo bg\n");
+		const entry = makeEntry("bash ./scripts/bgwait.sh", "project");
+
+		const parsed = parseBash("bash ./scripts/bgwait.sh & touch out.txt; wait");
+		expect(parsed.detached).toBe(false);
+		expect(parsed.hasBackground).toBe(true);
+		const groups = commandGroups(parsed.commands);
+		expect(matchScript({ tool: "bash", cmd: groups[0][0] }, [entry], env, { parsed, groupIndex: 0, allGroups: groups }).status).toBe("unverifiable");
+	});
+
+	test("B7: symlink + .. redirect escape is resolved in filesystem order and rejected by project pathGlob", () => {
+		writeFile("scripts/redir-escape.sh", "echo escape\n");
+		const entry = makeEntry("bash ./scripts/redir-escape.sh", "project");
+		const nestedOut = path.join(outsideDir, "nested");
+		fs.mkdirSync(nestedOut, { recursive: true });
+		const sublink = path.join(physRoot, "sublink");
+		if (fs.existsSync(sublink)) fs.unlinkSync(sublink);
+		fs.symlinkSync(nestedOut, sublink);
+
+		// Lexically sublink/../escaped.txt collapses to <root>/escaped.txt,
+		// but kernel resolves it to <outsideDir>/escaped.txt (outside project root).
+		expect(matchScript(subj("bash ./scripts/redir-escape.sh > sublink/../escaped.txt"), [entry], env).status).toBe("none");
+		// Real directory + .. staying inside project still allows
+		expect(matchScript(subj("bash ./scripts/redir-escape.sh > scripts/../inside.txt"), [entry], env).status).toBe("allow");
+	});
+
+	test("B9: direct-script symlink retargeted into PROGRAM_DIRS still matches pin and returns unverifiable", () => {
+		const targetFile = writeFile("scripts/direct-target.sh", "#!/bin/sh\necho ok\n", 0o755);
+		const link = path.join(physRoot, "scripts", "direct-bin-link");
+		if (fs.existsSync(link)) fs.unlinkSync(link);
+		fs.symlinkSync(targetFile, link);
+		const entry = makeEntry("./scripts/direct-bin-link", "project");
+		expect(entry.invocationPath).toBe(link);
+
+		// Retarget symlink into /bin/sh (in PROGRAM_DIRS)
+		fs.unlinkSync(link);
+		fs.symlinkSync("/bin/sh", link);
+		const m = matchScript(subj("./scripts/direct-bin-link"), [entry], env);
+		expect(m.status).toBe("unverifiable");
+		if (m.status === "unverifiable") {
+			expect(m.entry?.invocationPath).toBe(link);
+		}
+		// New pins targeting PROGRAM_DIRS are still rejected by scriptPathPolicy
+		expect(scriptPathPolicy("/bin/sh", "global", env).ok).toBe(false);
+	});
+
+	test("B13: inspectScriptEntry returns unverifiable instead of throwing on ENOTDIR / unreadable parent", () => {
+		const parentDir = path.join(scriptsDir, "parent-dir");
+		fs.mkdirSync(parentDir, { recursive: true });
+		const nested = path.join(parentDir, "tool.sh");
+		fs.writeFileSync(nested, "echo ok\n");
+		const entry = makeEntry("bash ./scripts/parent-dir/tool.sh", "project");
+
+		// Replace parent directory with a regular file -> lstatSync throws ENOTDIR
+		fs.rmSync(parentDir, { recursive: true, force: true });
+		fs.writeFileSync(parentDir, "not a dir\n");
+		const st = inspectScriptEntry(entry, env);
+		expect(st.status).toBe("unverifiable");
+		expect(st.reason).toContain("not a directory");
+	});
+
+	test("B15: outer block/subshell redirect is resolved against the opening caller cwd, not inner cd cwd", () => {
+		const subDir = path.join(physRoot, "sub");
+		const logsDir = path.join(physRoot, "logs");
+		fs.mkdirSync(subDir, { recursive: true });
+		fs.mkdirSync(logsDir, { recursive: true });
+		const logLink = path.join(physRoot, "loglink");
+		if (fs.existsSync(logLink)) fs.unlinkSync(logLink);
+		fs.symlinkSync(logsDir, logLink);
+		writeFile("sub/inner.sh", "echo inner\n");
+		const entry = makeEntry("bash ./sub/inner.sh", "project");
+
+		// loglink exists only in physRoot (where bash opens the outer redirect), not in physRoot/sub.
+		const parsed = parseBash("{ cd sub && bash ./inner.sh; } > loglink/../out.log");
+		const groups = commandGroups(parsed.commands);
+		const scriptGroupIdx = groups.findIndex((g) => g[0].program === "bash");
+		expect(scriptGroupIdx).toBeGreaterThanOrEqual(0);
+		expect(
+			matchScript({ tool: "bash", cmd: groups[scriptGroupIdx][0] }, [entry], env, {
+				parsed,
+				groupIndex: scriptGroupIdx,
+				allGroups: groups,
+			}).status,
+		).toBe("allow");
+
+		// Conversely, an outer redirect symlink escaping outside project is still rejected
+		const nestedOut = path.join(outsideDir, "nested-b15");
+		fs.mkdirSync(nestedOut, { recursive: true });
+		const escLink = path.join(physRoot, "esclink");
+		if (fs.existsSync(escLink)) fs.unlinkSync(escLink);
+		fs.symlinkSync(nestedOut, escLink);
+		const escParsed = parseBash("{ cd sub && bash ./inner.sh; } > esclink/../outside.log");
+		const escGroups = commandGroups(escParsed.commands);
+		const escIdx = escGroups.findIndex((g) => g[0].program === "bash");
+		expect(
+			matchScript({ tool: "bash", cmd: escGroups[escIdx][0] }, [entry], env, {
+				parsed: escParsed,
+				groupIndex: escIdx,
+				allGroups: escGroups,
+			}).status,
+		).toBe("none");
+	});
+
+	test("B17: project pin matches --flag=value operands with .. staying inside project and rejects symlink escapes", () => {
+		const reportsDir = path.join(physRoot, "reports");
+		fs.mkdirSync(reportsDir, { recursive: true });
+		const nestedOut = path.join(outsideDir, "nested-opt");
+		fs.mkdirSync(nestedOut, { recursive: true });
+		const optLink = path.join(physRoot, "optlink");
+		if (fs.existsSync(optLink)) fs.unlinkSync(optLink);
+		fs.symlinkSync(nestedOut, optLink);
+
+		writeFile("scripts/opt-args.sh", "echo args\n");
+		const entry = makeEntry("bash ./scripts/opt-args.sh", "project", { allowArgs: true });
+
+		// Valid --output=reports/../result.txt resolves inside project root
+		expect(matchScript(subj("bash ./scripts/opt-args.sh --output=reports/../result.txt"), [entry], env).status).toBe("allow");
+		// Escaping --output=optlink/../escaped.txt resolves outside project root -> rejected
+		expect(matchScript(subj("bash ./scripts/opt-args.sh --output=optlink/../escaped.txt"), [entry], env).status).toBe("none");
+	});
+
+	test("B18: background script joined by unconditional top-level wait before later writer is allowed; uncertain joins stay unverifiable", () => {
+		writeFile("scripts/bgjoin.sh", "echo join\n");
+		const entry = makeEntry("bash ./scripts/bgjoin.sh", "project");
+
+		for (const cmd of [
+			"bash ./scripts/bgjoin.sh & wait; touch out.txt; wait",
+			"bash ./scripts/bgjoin.sh & wait && touch out.txt; wait",
+		]) {
+			const parsed = parseBash(cmd);
+			expect(parsed.detached).toBe(false);
+			const groups = commandGroups(parsed.commands);
+			expect(matchScript({ tool: "bash", cmd: groups[0][0] }, [entry], env, { parsed, groupIndex: 0, allGroups: groups }).status).toBe("allow");
+		}
+
+		for (const cmd of [
+			"bash ./scripts/bgjoin.sh & false && wait; touch out.txt; wait",
+			"bash ./scripts/bgjoin.sh & (wait); touch out.txt; wait",
+			"bash ./scripts/bgjoin.sh & wait %1; touch out.txt; wait",
+		]) {
+			const parsed = parseBash(cmd);
+			expect(parsed.detached).toBe(false);
+			const groups = commandGroups(parsed.commands);
+			expect(matchScript({ tool: "bash", cmd: groups[0][0] }, [entry], env, { parsed, groupIndex: 0, allGroups: groups }).status).toBe("unverifiable");
+		}
+	});
+});
