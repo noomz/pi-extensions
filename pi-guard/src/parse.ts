@@ -26,6 +26,8 @@ export interface Redirect {
 	target: string | null;
 	/** The target word as written, before cwd and `..` are resolved. */
 	word?: string;
+	/** Working directory in which this redirect is opened (when known); preserved across block/subshell `cd`. */
+	cwd?: string | null;
 	/** Heredoc text, only when the delimiter is quoted (no expansion) and the body is literal. */
 	body?: string;
 }
@@ -60,6 +62,10 @@ export interface SimpleCommand {
 	piped?: boolean;
 	/** Shared identifier for commands running concurrently inside the same pipeline. */
 	pipeId?: number;
+	/** Command runs inside a background (`&`) statement. */
+	background?: boolean;
+	/** Top-level background join epoch (incremented after each unconditional top-level bare `wait` when all background jobs are top-level and `wait` is unshadowed). */
+	bgEpoch?: number;
 	/**
 	 * For ssh, scp and rsync: words of args (by index) that are `user@` plus the address of a tart VM, written
 	 * `$(tart ip NAME)` or as a variable whose only assignment is that. The word carries TART_MARK where the address stood.
@@ -94,6 +100,8 @@ export interface ParseResult {
 	shellFeeders: string[];
 	/** Some job runs in the background (`x &`) and may still run after the call, which a trailing bare `wait` rules out. */
 	detached: boolean;
+	/** Any command in the call runs asynchronously in the background (`&`, `sudo -b`, or process substitution), even if a trailing `wait` joins it. */
+	hasBackground?: boolean;
 	/** True when a standard nested shell (`sh`, `bash`, `dash`) expanded a `-c` script. */
 	inlineShell?: boolean;
 }
@@ -219,6 +227,7 @@ class Walker {
 	backgrounds = 0;
 	inlineShell = false;
 	private nextPipeId = 1;
+	private bgEpoch = 0;
 	/** A function named wait, `enable` or `alias` may make a trailing `wait` return before the jobs end. */
 	waitShadowed = false;
 	private substProgs: string[] = [];
@@ -281,10 +290,17 @@ class Walker {
 		this.depth++;
 		const cds = this.cds;
 		st.hard = undefined;
+		const bgStart = s?.background ? this.commands.length : -1;
 		try {
 			this.stmtCmd(s, st);
 		} finally {
 			this.depth--;
+			if (bgStart >= 0) {
+				for (const c of this.commands.slice(bgStart)) c.background = true;
+			}
+			if (this.topStmts.has(s) && isBareWaitStmt(s)) {
+				this.bgEpoch++;
+			}
 		}
 		// A compound that ran a cd may fail anywhere inside it.
 		st.hard ??= this.cds === cds ? st.cwd : null;
@@ -320,6 +336,7 @@ class Walker {
 			if (r.n) redirect.fd = r.n.value;
 			return redirect;
 		});
+		const outerCwd = single(st.cwd);
 		switch (cmd.type) {
 			case "CallExpr":
 				if (this.topStmts.has(s) && !s.negated) this.noteTartAssign(cmd);
@@ -330,14 +347,14 @@ class Walker {
 				this.binary(cmd, st);
 				return;
 			case "Subshell":
-				this.wrapped(redirs, () => this.subshell(() => this.stmts(cmd.stmts ?? [], { cwd: st.cwd })));
+				this.wrapped(redirs, outerCwd, () => this.subshell(() => this.stmts(cmd.stmts ?? [], { cwd: st.cwd })));
 				st.hard = st.cwd;
 				return;
 			case "Block":
-				this.wrapped(redirs, () => this.stmts(cmd.stmts ?? [], st));
+				this.wrapped(redirs, outerCwd, () => this.stmts(cmd.stmts ?? [], st));
 				return;
 			case "TimeClause":
-				this.wrapped(redirs, () => cmd.stmt && this.stmt(cmd.stmt, st));
+				this.wrapped(redirs, outerCwd, () => cmd.stmt && this.stmt(cmd.stmt, st));
 				return;
 			case "IfClause":
 			case "ForClause":
@@ -348,7 +365,7 @@ class Walker {
 				else if (cmd.type === "ForClause") this.forClause(cmd, st);
 				else if (cmd.type === "WhileClause") this.repeat(st, (b) => this.stmts(cmd.do ?? [], { ...b, cwd: this.cond(cmd.cond, b) }));
 				else this.caseClause(cmd, st);
-				this.wrapSince(start, [], [], redirs);
+				this.wrapSince(start, [], [], redirs, [], outerCwd);
 				return;
 			}
 			case "FuncDecl":
@@ -542,11 +559,12 @@ class Walker {
 		this.calling.add(name);
 		const start = this.commands.length;
 		const cds = this.cds;
+		const outerCwd = single(st.cwd);
 		this.stmt(body, st);
 		this.calling.delete(name);
 		// A `return` after a cd may leave the shell anywhere.
 		if (this.cds !== cds) st.cwd = st.hard = null;
-		this.wrapSince(start, [], assigns, redirs);
+		this.wrapSince(start, [], assigns, redirs, [], outerCwd);
 	}
 
 	/** Bodies of declared functions no plain call reached, so hard-deny still sees them (`trap f EXIT`, `eval f`). */
@@ -555,21 +573,25 @@ class Walker {
 	}
 
 	/** Commands walked inside walk run under the redirects of the block, subshell or time around them. */
-	private wrapped(redirs: Redirect[], walk: () => void): void {
+	private wrapped(redirs: Redirect[], outerCwd: string | null, walk: () => void): void {
 		const start = this.commands.length;
 		walk();
-		this.wrapSince(start, [], [], redirs);
+		this.wrapSince(start, [], [], redirs, [], outerCwd);
 	}
 
 	/** Commands walked since start run under the outer wrappers, prefix and redirects. */
-	private wrapSince(start: number, via: string[], assigns: string[], redirs: Redirect[], wrapped: string[] = []): void {
+	private wrapSince(start: number, via: string[], assigns: string[], redirs: Redirect[], wrapped: string[] = [], outerCwd?: string | null): void {
 		const inner = this.commands.slice(start);
 		if (inner.length === 0 && redirs.some(opensFile)) this.unknown.push("redirect with no command");
 		for (const c of inner) {
 			c.via = [...via, ...c.via];
 			c.assigns = [...assigns, ...c.assigns];
 			if (wrapped.length) c.wrapperArgs = [...wrapped, ...(c.wrapperArgs ?? [])];
-			c.redirects = [...redirs, ...c.redirects];
+			const inherited =
+				outerCwd !== undefined
+					? redirs.map((r) => (r.cwd === undefined && r.word !== undefined && outerCwd !== c.cwd ? { ...r, cwd: outerCwd } : r))
+					: redirs;
+			c.redirects = [...inherited, ...c.redirects];
 			if (redirs.some((r) => r.target === null && isWriteRedirect(r))) c.dynamic = true;
 		}
 	}
@@ -805,6 +827,7 @@ class Walker {
 			...(dynamicIn ? { dynamicContext: true as const } : {}),
 			...(wrapped.length ? { wrapperArgs: wrapped } : {}),
 			...(textOnly && via.length === 0 ? { textOnly } : {}),
+			bgEpoch: this.bgEpoch,
 		};
 		(st.cwd?.length ? st.cwd : [null]).forEach((cwd, i) => this.commands.push(i === 0 ? { ...cmd, cwd } : { ...cmd, cwd, alt: true }));
 		if (program === "printf") this.printfVar(rest);
@@ -1264,8 +1287,8 @@ export function shellPreScriptArgs(args: readonly (string | null)[]): ShellPreSc
 		}
 		if (a.length > 1 && (a.startsWith("-") || a.startsWith("+"))) {
 			options.push(a);
-			// `-o <opt>`, `+o <opt>`, or short-flag cluster ending in `o` (e.g. `-eo pipefail`) takes the next word.
-			i += /^[-+][a-zA-Z]*o$/.test(a) ? 2 : 1;
+			// `-o <opt>`, `+o <opt>`, `-O <shopt>`, `+O <shopt>`, or short-flag clusters ending in `o`/`O` take the next word.
+			i += /^[-+][a-zA-Z]*[oO]$/.test(a) ? 2 : 1;
 			continue;
 		}
 		return { options, operand: a, operandIndex: i };
@@ -1292,6 +1315,21 @@ export function readsScriptFromStdin(c: SimpleCommand): boolean {
 	return positional[0] === "-";
 }
 
+/** Top-level statement that is a plain, unconditional bare `wait` with no arguments, assignments, or redirects. */
+function isBareWaitStmt(s: Node): boolean {
+	return (
+		!s?.background &&
+		!s?.negated &&
+		!(s?.redirs?.length) &&
+		s?.cmd?.type === "CallExpr" &&
+		!(s.cmd.assigns?.length) &&
+		s.cmd.args?.length === 1 &&
+		s.cmd.args[0].parts?.length === 1 &&
+		s.cmd.args[0].parts[0].type === "Lit" &&
+		s.cmd.args[0].parts[0].value === "wait"
+	);
+}
+
 /** Parse a bash command line. Never throws: parser errors give UNKNOWN. */
 export function parseCommand(text: string, cwd: string, env: Pick<Env, "home" | "cdpath">): ParseResult {
 	let file: Node;
@@ -1316,7 +1354,11 @@ export function parseCommand(text: string, cwd: string, env: Pick<Env, "home" | 
 	const last = stmts.at(-1);
 	const shadowed = w.waitShadowed || w.commands.some((c) => c.program === "enable" || c.program === "alias");
 	const waits = !shadowed && !last?.background && last?.cmd?.type === "CallExpr" && last.cmd.args?.length === 1 && last.cmd.args[0].parts?.length === 1 && last.cmd.args[0].parts[0].value === "wait";
-	const detached = w.backgrounds > 0 && !(waits && w.backgrounds === stmts.filter((s) => s.background).length);
+	const topBackgrounds = stmts.filter((s) => s.background).length;
+	const detached = w.backgrounds > 0 && !(waits && w.backgrounds === topBackgrounds);
+	if (w.backgrounds === 0 || shadowed || w.backgrounds !== topBackgrounds) {
+		for (const c of w.commands) delete c.bgEpoch;
+	}
 	return {
 		ok: w.unknown.length === 0,
 		budgetExhausted: w.budgetExhausted,
@@ -1324,6 +1366,7 @@ export function parseCommand(text: string, cwd: string, env: Pick<Env, "home" | 
 		unknown: w.unknown,
 		shellFeeders: w.feeders,
 		detached,
+		...(w.backgrounds > 0 ? { hasBackground: true } : {}),
 		...(w.inlineShell ? { inlineShell: true } : {}),
 	};
 }

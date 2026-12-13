@@ -181,6 +181,8 @@ describe("V2: nested shell standard-path guard, inlineShell, and option boundari
 		}
 		for (const cmd of [
 			"bash -o pipefail -c 'ls'",
+			"bash -O extglob -c 'ls'",
+			"bash +O globstar -c 'ls'",
 			"bash -e -c 'ls'",
 			"bash --rcfile /tmp/rc -c 'ls'",
 			"bash +e -c 'ls'",
@@ -212,6 +214,8 @@ describe("V2: nested shell standard-path guard, inlineShell, and option boundari
 			"bash -s arg1",
 			"bash -e -s arg1",
 			"bash -o pipefail -s arg1",
+			"bash -O extglob -s arg1",
+			"bash +O globstar -s",
 			"bash -es arg1",
 			"bash -",
 			"bash -- -",
@@ -224,5 +228,13 @@ describe("V2: nested shell standard-path guard, inlineShell, and option boundari
 			expect({ cmd, ok: r.ok }).toEqual({ cmd, ok: false });
 			expect(readsScriptFromStdin(r.commands[0])).toBe(true);
 		}
+	});
+
+	test("B6: tracks background jobs even when a trailing bare wait clears detached", () => {
+		const r = p("bash ./scripts/ok.sh & touch out.txt; wait");
+		expect(r.detached).toBe(false);
+		expect(r.hasBackground).toBe(true);
+		expect(r.commands[0].background).toBe(true);
+		expect(r.commands[1].background).toBeUndefined();
 	});
 });
