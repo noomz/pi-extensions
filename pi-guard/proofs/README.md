@@ -1,0 +1,74 @@
+# Dafny proofs
+
+The files in this directory are Dafny models of pi-guard's rule checks, with proofs that hold for every input. The property tests and the Z3 oracle only sample inputs. Nothing here runs in the extension.
+
+| File | Models | Verified |
+|---|---|---|
+| `Glob.dfy` | `globRe()`, `literalPrefix()` and `globContains()` in `src/rules.ts` | 13 |
+| `Rules.dfy` | `matches()`, `contains()` and `flagHits()` | 19 |
+| `Decide.dfy` | `checkS3()`, `prepareSave()` with the S2 check, and the verdict order of `analyse()` | 15 |
+
+## Run the proofs
+
+Install Dafny 4.11. Then run, from this directory:
+
+```sh
+dafny verify Glob.dfy
+dafny verify Rules.dfy
+dafny verify Decide.dfy
+```
+
+Each run prints `Dafny program verifier finished with N verified, 0 errors`. N is the count in the table. No CI job runs the proofs. Run them by hand after you change a modelled function.
+
+## What is proved
+
+A call is the feature record that `features()` in `test/z3/encode.ts` builds. In `Rules.dfy` it is the datatype `Call`. Facts from the effect table are free fields of `Call`. These facts are `dynamic`, `ambiguous`, `netTag`, `privileged`, `onceOnly`, `protW`, `remoteRO` and `pathProt`. So every theorem holds for each combination of them, including combinations that no parsed command produces.
+
+| Lemma | File | Statement |
+|---|---|---|
+| `ContainsSound` | `Glob.dfy` | If `Contains(a, b)` and `b` matches a path, then `a` matches that path. |
+| `ContainsSound` | `Rules.dfy` | If `Contains(a, b)` and rule `b` matches a call, then rule `a` matches the call. A saved rule is never wider than the rule shown on the card. |
+| `HardDenyNeverAllows` | `Decide.dfy` | A call that hard-deny or the secret-read monitor blocks is never allowed. |
+| `DenyPrecedence` | `Decide.dfy` | A call that a deny rule matches is never allowed. If its path resolves, it is denied. |
+| `AskPrecedence` | `Decide.dfy` | A call that an ask rule matches is never allowed. |
+| `SaveFacts` | `Decide.dfy` | A save leaves the store unchanged, or appends one allow rule. The shown rule contains the new rule (S2), and the new rule matches the approved call (S1). |
+| `SaveNeverWidens` | `Decide.dfy` | After a save, each subject of an allowed call was covered before, or the shown rule matches it. The one exception is a subject that only changes directory, on the shown rule's host. |
+| `S3Disjoint` | `Decide.dfy` | An allow rule that S3 accepts never matches a write to a protected path, a disk tool, or `dd`. If the rule takes extra arguments, it never matches a flag that hits a recursive or force option. The exception is `rm`, `chmod`, `chown`, `chgrp` and `find` under a confined path glob. |
+
+## What is assumed
+
+- The model is only as good as its match with the TS. `test/dafny.test.ts` compiles the models to JavaScript and compares them with the TS on generated cases. See [Check the TS against the model](#check-the-ts-against-the-model).
+- `Glob.Contains` leaves out the `..` check of `globContains()`. The check only makes the TS reject more, so soundness still holds for the TS.
+- `confined` is a parameter of `CheckS3`. The model does not compute it, so it can't prove that a confined glob keeps `rm -rf` away from paths outside it. Hard-deny still runs before any rule.
+- `RemoteReadonlyWrites` assumes that `remoteReadonly()` rejects every write. `test/host.test.ts` tests that. No lemma proves it.
+- The effect table itself is not proved. A wrong fact, such as a write tagged read-only, passes every proof.
+
+## Check the TS against the model
+
+A proof can pass while the TS differs from the model. `Glob.dfy` let `**` match a newline and passed, while the TS `**` did not match one. `test/dafny.test.ts` closes that gap:
+
+1. `test/dafny/build.ts` runs `dafny translate js` on `Decide.dfy`. It writes `test/dafny/build/model.cjs`, which git ignores.
+2. `test/dafny/model.ts` converts TS rules and features to the Dafny datatypes.
+3. The test compares `matches()`, `contains()`, `checkS3()`, `prepareSave()` and the deterministic verdict of `analyse()` with the model on generated cases.
+
+The test builds the model when it is missing or older than a `.dfy` file. It fails if no `dafny` binary is found. Set `DAFNY` to point at one. `bun test test` runs 2000 cases. `bun run test:dafny` runs 10000.
+
+The only allowed mismatch is the `..` case above, where the TS says false and the model says true. Any other mismatch fails the test.
+
+## Holes the proofs found
+
+Each hole is fixed in `src/`, with a regression test under `test/`.
+
+- `globContains("/x//**", "/x/foo")` returned true.
+- A `readonly` rule with tool `*` matched every edit and write.
+- `**` in a glob did not match a newline, while `*` and `?` did. So `globContains("/x/**", "/x/*")` was true, but `/x/a\nb` matched only `/x/*`.
+- Hard-deny and deny lists read flags by exact text. `rm --recur -f /`, `rm -r9 /` and `git push --force-w` got through. `flagHits()` in `src/effects.ts` now reads flags as getopt does.
+- `checkS3()` had no danger flags for `chgrp`. It also filtered danger flags with an exact match, so an allow list of `["-rf"]` kept `rm -rf /`.
+- An allow rule for `git push *` matched `git push origin +main` (force) and `git push origin :old` (delete). Allow rules now never match a push with a `+ref` or `:ref` refspec.
+- `?` in a glob read half of a character outside the Basic Multilingual Plane. The differential test found this one.
+
+## Change a model
+
+If a proof needs a model change, make the same change in the TS, in `Encoding.parts()` in `test/z3/encode.ts`, and in `src/rules-z3.md`, all in one commit. Then run `dafny verify` on each file, `bun run test:dafny` and `bun run test:z3`.
+
+Dafny constructor names clash across imported modules. That is why `Decision` uses `Allowed`, `Asked` and `Denied`.

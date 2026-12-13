@@ -1,0 +1,584 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { codeBearingFilenames, protectedRel, settingsDirectories } from "../code-bearing.ts";
+import { scratchEnv } from "./scratch.ts";
+import type { BoxBackend, BoxPolicy, BoxShell, Denial, DenialWatch, Wall, WrapOptions, Wrapped } from "./types.ts";
+
+const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
+/**
+ * The Mach services a boxed run may reach, and the tool that needed each: what kitty, herdr, AeroSpace, collie,
+ * pi-ask-user and everyday tools looked up under the box (logged 2026-12-10), minus those that act for the caller
+ * (LaunchServices, coreservicesd, Spotlight's mds, distributed notifications, and cfprefsd, which writes preference files
+ * outside the box: review 12). The workflows give the same results without them (measured). Everything else is denied.
+ */
+export const MACH_ALLOWED: readonly (readonly [name: string, usedBy: string])[] = [
+	["com.apple.SystemConfiguration.configd", "rustup, cargo, curl"],
+	["com.apple.system.notification_center", "git, make, bun, python3"],
+	["com.apple.system.opendirectoryd.libinfo", "swift-package, xcode-select"],
+	["com.apple.system.opendirectoryd.membership", "make, clang, xcrun"],
+	["com.apple.logd", "bun, make, clang, ld"],
+	["com.apple.diagnosticd", "make, clang, ld"],
+	["com.apple.analyticsd", "ld, codesign"],
+	["com.apple.FSEvents", "clang-stat-cache"],
+	["com.apple.security.syspolicy", "codesign"],
+	["com.apple.security.syspolicy.exec", "swift-package"],
+];
+
+/** Helpers that act outside the box through launchd or Apple events (spec §8). */
+const EXEC_DENIED = ["/usr/bin/open", "/usr/bin/osascript", "/bin/launchctl", "/usr/bin/security"];
+/**
+ * Devices a plain shell writes to. A probe showed `> /dev/stderr`, `tee /dev/stdout`, process substitution (/dev/fd/N)
+ * and /dev/tty all fail under (deny file-write*) with only /dev/null allowed. /dev/fd only reopens fds the process already has.
+ */
+const DEVICES = ['(literal "/dev/null")', '(literal "/dev/stdout")', '(literal "/dev/stderr")', '(literal "/dev/tty")', '(subpath "/dev/fd")'];
+
+/** An SBPL string literal. */
+const str = (s: string) => `"${s.replace(/[\\"]/g, (c) => `\\${c}`)}"`;
+/** s matched literally inside a Seatbelt regex. */
+const reLit = (s: string) => s.replace(/[.[\]()*+?{}|^$\\]/g, (c) => `\\${c}`);
+/** A case-insensitive Seatbelt regex for name: Seatbelt regexes have no flag for it. */
+const reFold = (name: string) => [...name].map((c) => (c.toLowerCase() !== c.toUpperCase() ? `[${c.toLowerCase()}${c.toUpperCase()}]` : reLit(c))).join("");
+const under = (p: string, dir: string) => dir === "/" ? p !== "/" : p.startsWith(`${dir}/`);
+const atOrUnder = (p: string, dir: string) => p === dir || under(p, dir);
+
+/** One JS basename regex body (no anchors) in Seatbelt ERE: `.` stays inside one path component, `\\w` is spelled out. */
+function translate(src: string): string {
+	let out = "";
+	let inClass = false;
+	for (let i = 0; i < src.length; i++) {
+		const c = src[i];
+		if (c === "\\") {
+			const n = src[++i];
+			if (n === "w") out += inClass ? "A-Za-z0-9_" : "[A-Za-z0-9_]";
+			else if (n === "d") out += inClass ? "0-9" : "[0-9]";
+			else if (/[.[\]()*+?{}|^$\\/-]/.test(n)) out += `\\${n}`;
+			else throw new Error(`seatbelt: unsupported escape \\${n} in /${src}/`);
+		} else if (inClass) {
+			if (c === "]") inClass = false;
+			// Seatbelt rejects a literal "-" at the end of a class; the start is fine.
+			if (c === "-" && src[i + 1] === "]" && !out.endsWith("[")) out = out.replace(/\[(\^?)([^[]*)$/, "[$1-$2");
+			else out += c;
+		} else if (c === "[") {
+			inClass = true;
+			out += c;
+		} else if (c === ".") out += "[^/]";
+		else if (c === "(" && src[i + 1] === "?") {
+			if (src[i + 2] !== ":") throw new Error(`seatbelt: unsupported group in /${src}/`);
+			out += "(";
+			i += 2;
+		} else out += c;
+	}
+	return out;
+}
+
+/** Index just past the group opened at src[open]. */
+function groupEnd(src: string, open: number): number {
+	let depth = 0;
+	for (let i = open; i < src.length; i++) {
+		if (src[i] === "\\") i++;
+		else if (src[i] === "(") depth++;
+		else if (src[i] === ")" && --depth === 0) return i + 1;
+	}
+	throw new Error(`seatbelt: unbalanced /${src}/`);
+}
+
+/**
+ * Basename patterns as full-path Seatbelt regexes for files in dirs. Seatbelt has no lookahead, so a pattern
+ * `A(?!X)B` whose alternatives in X all end in `$` becomes a deny for `AB` and an allow for `A(X)`, the excluded names.
+ */
+export function seatbeltRegex(patterns: RegExp[], dirs: string[]): { deny: string[]; allow: string[] } {
+	const full = (body: string) => dirs.map((d) => one(`^${reLit(d)}(/.*)?/`, body));
+	const one = (prefix: string, body: string) => {
+		const anchored = body.startsWith("^");
+		const b = anchored ? body.slice(1) : body;
+		const ends = /(^|[^\\])\$$/.test(b);
+		return `${prefix}${anchored ? "" : "[^/]*"}${translate(ends ? b.slice(0, -1) : b)}${ends ? "$" : "[^/]*$"}`;
+	};
+	const deny: string[] = [];
+	const allow: string[] = [];
+	for (const re of patterns) {
+		if (re.flags.replace(/[gu]/g, "")) throw new Error(`seatbelt: unsupported flags on ${re}`);
+		const src = re.source;
+		const at = src.indexOf("(?!");
+		if (at < 0) {
+			deny.push(...full(src));
+			continue;
+		}
+		const end = groupEnd(src, at);
+		const alts = src.slice(at + 3, end - 1).split("|");
+		if (src.indexOf("(?!", end) >= 0 || !alts.every((a) => a.endsWith("$"))) throw new Error(`seatbelt: unsupported lookahead in ${re}`);
+		deny.push(...full(src.slice(0, at) + src.slice(end)));
+		const before = src.slice(0, at);
+		const open = [...before.replace(/\\./g, "")].reduce((n, c) => n + (c === "(" ? 1 : c === ")" ? -1 : 0), 0);
+		allow.push(...full(`${before}(${alts.map((a) => a.slice(0, -1)).join("|")})${")".repeat(open)}$`));
+	}
+	return { deny, allow };
+}
+
+/** (a|b) with each alternative folded for case. */
+const foldAlt = (...alts: string[]) => `(${alts.map(reFold).join("|")})`;
+
+/**
+ * protectedRel as Seatbelt regexes, plus node_modules. names match a protected basename (or .github/copilot-instructions.md)
+ * anywhere, so the profile gates them with (subpath root): one set for all roots keeps the profile small (per-root sets stop
+ * compiling at about 10 roots, probed). dirs match a settings dir or a nested .git below a root, or any .git below a shared
+ * dir, so they carry the dir. node_modules gets the rules too: a folder moved into it and back would skip them (probed).
+ */
+export function protectedRegex(roots: string[], shared: string[] = []): { names: string[]; dirs: string[] } {
+	const names = [
+		...[...codeBearingFilenames].map((n) => `/${reFold(n)}$`),
+		`/[^/]*\\.${foldAlt("gemspec", "cmake")}$`,
+		`/[^/]*\\.${reFold("config")}\\.${foldAlt("c", "m")}?${foldAlt("j", "t")}${reFold("s")}$`,
+		`/${foldAlt("ts", "js")}${reFold("config")}[^/]*${reFold(".json")}$`,
+		`/\\.${foldAlt("babelrc", "eslintrc")}[^/]*$`,
+		`/${reFold("babel.config.")}[^/]*$`,
+		`/${reFold(".prettierrc.")}${foldAlt("c", "m")}?${reFold("js")}$`,
+		`/${reFold(".github/copilot-instructions.md")}$`,
+	];
+	const settings = (r: string) => [...settingsDirectories].filter((d) => d !== ".git").map((d) => `^${reLit(r)}(/.*)?/${reFold(d)}(/.*)?$`);
+	// .github itself: copilot-instructions.md is the one protected name across two path parts, so renaming its folder would plant it.
+	const github = (r: string) => `^${reLit(r)}(/.*)?/${reFold(".github")}$`;
+	const dirs = [
+		...roots.flatMap((r) => [...settings(r), github(r), `^${reLit(r)}/.+/${reFold(".git")}(/.*)?$`]),
+		...shared.flatMap((s) => [...settings(s), github(s), `^${reLit(s)}(/.*)?/${reFold(".git")}(/.*)?$`]),
+	];
+	return { names, dirs };
+}
+
+/** Where secret basename patterns apply: the roots, the project, home and every writable dir, without dirs another one covers. System files such as /etc/ssl/cert.pem stay readable. */
+function secretDirs(policy: BoxPolicy): string[] {
+	const dirs = [...new Set([...policy.roots, ...policy.project, policy.home, ...policy.writable, ...policy.shared, policy.scratch?.writable ?? ""].filter(Boolean))];
+	return dirs.filter((d) => !dirs.some((o) => o !== d && under(d, o)));
+}
+
+/** The readOnly entries the protected name regexes do not cover: they stay literal lines. */
+function readOnlyLiterals(policy: BoxPolicy): string[] {
+	return policy.readOnly.filter((p) => !policy.roots.some((r) => under(p, r) && protectedRel(p.slice(r.length + 1))));
+}
+
+/** Dirs strictly inside a writable dir that hold a read-only literal: renaming or replacing one would move the path. */
+function readOnlyAncestors(policy: BoxPolicy, literals: string[]): string[] {
+	const out = new Set<string>();
+	for (const ro of literals)
+		for (const w of policy.writable) {
+			if (!under(ro, w)) continue;
+			for (let a = path.dirname(ro); under(a, w); a = path.dirname(a)) if (!policy.writable.includes(a)) out.add(a);
+		}
+	return [...out];
+}
+
+/** The roots and shared dirs, and every dir above one that sits inside a writable dir: renaming any of them moves the rest. */
+function namedAndAbove(policy: BoxPolicy, named: string[]): string[] {
+	const out = new Set(named);
+	for (const n of named) for (const w of policy.writable) for (let a = path.dirname(n); under(a, w); a = path.dirname(a)) out.add(a);
+	return [...out];
+}
+
+/**
+ * The scratch volume's w dir may not be created, removed or changed: unmounted, it would not exist, and a w made on the
+ * roots' volume would be a place without name rules (probed: mkdir fails, mv finds no target).
+ */
+function scratchRules(policy: BoxPolicy): string[] {
+	return policy.scratch ? [`(deny file-write* (literal ${str(policy.scratch.writable)}))`] : [];
+}
+
+const rule = (action: string, filters: string[]) => (filters.length ? [`(${action}\n  ${filters.join("\n  ")})`] : []);
+
+/** The Seatbelt profile for policy (spec §8, §14). Later rules win over earlier ones for the same operation. */
+export function seatbeltProfile(policy: BoxPolicy): string {
+	const lit = (ps: string[]) => ps.map((p) => `(literal ${str(p)})`);
+	const sub = (ps: string[]) => ps.map((p) => `(subpath ${str(p)})`);
+	const rx = (rs: string[]) => rs.map((r) => `(regex ${str(r)})`);
+	const perDir = secretDirs(policy).map((d) => seatbeltRegex(policy.hiddenPatterns, [d]));
+	const secrets = { deny: perDir.flatMap((s) => s.deny), allow: perDir.flatMap((s) => s.allow) };
+	const secretRe = (rs: string[]) => rs.map((r) => new RegExp(r));
+	const [secretDeny, secretAllow] = [secretRe(secrets.deny), secretRe(secrets.allow)];
+	// A hidden file the secret regexes already cover needs no line of its own.
+	const hidden = policy.hidden.filter((h) => !secretDeny.some((re) => re.test(h)) || secretAllow.some((re) => re.test(h)));
+	// One regex per name: sandbox-exec fails with "Error reading string" on one long alternation (probed).
+	const named = [...policy.roots, ...policy.shared];
+	const prot = protectedRegex(policy.roots, policy.shared);
+	const literals = readOnlyLiterals(policy);
+	const inRoots = `(require-any ${sub(named).join(" ")})`;
+	return [
+		"(version 1)",
+		"(allow default)",
+		"; No network, and no local IPC over unix sockets: a plain bash needs none (probed on macOS 27.2.1).",
+		"(deny network-outbound (remote ip))",
+		"(deny network-outbound (remote unix-socket))",
+		"(deny file-write*)",
+		...rule("allow file-write*", [...sub(policy.writable), ...DEVICES]),
+		"; Code-bearing names and settings dirs under a root or a shared dir (/tmp), in any case.",
+		...(named.length ? [`(deny file-write*\n  (require-all ${inRoots}\n    (require-any ${rx(prot.names).join(" ")})))`] : []),
+		...rule("deny file-write*", rx(prot.dirs)),
+		"; A root or shared dir is never renamed or replaced, nor a dir above one inside a writable dir.",
+		...rule("deny file-write*", lit(namedAndAbove(policy, named))),
+		...scratchRules(policy),
+		"; Read-only paths, existing or not, and the dirs above them inside a writable dir (no rename or replace).",
+		...rule("deny file-write*", [...sub(literals), ...lit(readOnlyAncestors(policy, literals))]),
+		"; Exact grants.",
+		...rule("allow file-write*", lit(policy.allowExact)),
+		"; Secrets and hidden paths are never written either: checkpoints exclude them, so a change could not be undone.",
+		// Each deny is paired with its own dir's allows only, so the rule grows with the dirs, not their square.
+		...rule("deny file-write*", perDir.flatMap((s) => s.deny.map((d) => (s.allow.length ? `(require-all (regex ${str(d)}) ${s.allow.map((a) => `(require-not (regex ${str(a)}))`).join(" ")})` : `(regex ${str(d)})`)))),
+		...rule("deny file-write*", sub(hidden)),
+		...rule("deny file-read*", rx(secrets.deny)),
+		...rule("allow file-read*", rx(secrets.allow)),
+		...rule("deny file-read*", sub(hidden)),
+		...rule("deny process-exec", lit(EXEC_DENIED)),
+		"; No signals outside the run's own sandbox: a run could kill pi before the check after it (review 9).",
+		"(deny signal)",
+		"(allow signal (target same-sandbox))",
+		"; No folder clones: clonefile(2) of a folder makes its files where only the folder is checked, so it could plant",
+		"; protected names in a root or copy a hidden dir somewhere readable (review 10). A file clone stays: cargo copies",
+		"; with one and gives up on EPERM, and its source and target get the usual rules (probed).",
+		"(deny file-clone (vnode-type DIRECTORY))",
+		"; Mach services: only MACH_ALLOWED. Each service a run can reach may act for it outside the box: LaunchServices,",
+		"; smd, WindowServer, DiskArbitration and other apps' ports all did (reviews 9-11, probed).",
+		"(deny mach-lookup)",
+		...rule("allow mach-lookup", MACH_ALLOWED.map(([name]) => `(global-name ${str(name)})`)),
+		"; No mounts: a run could unmount the scratch volume, or mount an image over a folder in a root (probed).",
+		"(deny file-mount)",
+		"(deny file-unmount)",
+		"",
+	].join("\n");
+}
+
+/** A word bash reads back as s. */
+export const q = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`);
+
+/**
+ * Output lines that mean the box refused a connection, on both backends. Language runtimes word it their own way
+ * (probed on macOS 27.2.1): node "connect EPERM 127.0.0.1:5432", bun "EPERM: Was there a typo in the url or port?",
+ * Python "[Errno 1] Operation not permitted" with no path after it, Go "connect: operation not permitted".
+ */
+export const NETWORK = /connect: Operation not permitted|connect EPERM|EPERM: Was there a typo in the url or port|\[Errno 1\] Operation not permitted\s*$|\/dev\/(tcp|udp)\/|Failed to connect to|Couldn't connect to server|Could not connect to server|Could not resolve host|Network is unreachable|Temporary failure in name resolution/i;
+/** "could not lock config file /x" (git) and the like: leading words before a path. */
+const PHRASE = /^(?:[a-z]+ )+?((?:[/.~'"]).*)$/;
+const unquote = (s: string) => s.replace(/^(['"])(.*)\1$/, "$2");
+
+function pathsIn(line: string): string[] {
+	let m = line.match(/\[Errno 1\] Operation not permitted: '([^']+)'/) ?? line.match(/EPERM: operation not permitted, \w+ '([^']+)'/);
+	if (m) return [m[1]];
+	m = line.match(/rename (.+) to (.+): Operation not permitted\s*$/);
+	if (m) return [m[1], m[2]];
+	m = line.match(/^(.*): Operation not permitted\s*$/);
+	if (!m) return [];
+	const field = m[1].split(": ").at(-1) ?? "";
+	const phrase = field.includes(" ") ? field.match(PHRASE) : null;
+	return [unquote(phrase ? phrase[1] : field)].filter(Boolean);
+}
+
+function classify(p: string, policy: BoxPolicy): Wall {
+	if (EXEC_DENIED.includes(p)) return { kind: "other", text: `exec ${p}` };
+	const cands = path.isAbsolute(p) ? [path.normalize(p)] : policy.roots.map((r) => path.resolve(r, p));
+	const inRoot = (c: string) => secretDirs(policy).some((r) => under(c, r));
+	const base = path.basename(p);
+	if (cands.some((c) => policy.hidden.some((h) => atOrUnder(c, h)) || (inRoot(c) && policy.hiddenPatterns.some((re) => re.test(base)))))
+		return { kind: "path", path: p, op: "read" };
+	const named = (c: string) => policy.roots.some((r) => under(c, r) && protectedRel(c.slice(r.length + 1)));
+	if (cands.some(named) && !cands.some((c) => fs.existsSync(c))) return { kind: "path", path: p, op: "create" };
+	return { kind: "path", path: p, op: "write" };
+}
+
+export function seatbeltWalls(output: string, policy: BoxPolicy): Wall[] {
+	const seen = new Map<string, Wall>();
+	const add = (w: Wall) => seen.set(JSON.stringify(w), w);
+	for (const line of output.split("\n")) {
+		if (NETWORK.test(line)) {
+			add({ kind: "network" });
+			continue;
+		}
+		for (const p of pathsIn(line)) {
+			const w = classify(p, policy);
+			add(w.kind === "other" ? { kind: "other", text: line.trim() } : w);
+		}
+	}
+	return [...seen.values()];
+}
+
+const SELFTEST_MS = 10_000;
+/** How long the per-run sandbox log stream may take to start before the run goes on without evidence. Probed: about 0.1 s. */
+export const READY_MS = 2_000;
+/** Time for the kernel's last records to reach the stream after the command ended. */
+const SETTLE_MS = 300;
+/** A stream nobody stopped ends after this long. */
+const MAX_WATCH_MS = 4 * 60 * 60 * 1000;
+
+/** "2026-12-06 15:57:05.423333+0700" as ms since the epoch. */
+function logTime(s: unknown): number | undefined {
+	const m = typeof s === "string" ? /^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)(?:\.(\d+))?([+-]\d\d)(\d\d)$/.exec(s) : null;
+	if (!m) return undefined;
+	const t = Date.parse(`${m[1]}T${m[2]}.${(m[3] ?? "0").padEnd(3, "0").slice(0, 3)}${m[4]}:${m[5]}`);
+	return Number.isNaN(t) ? undefined : t;
+}
+
+const keptDenial = (d: Denial) => d.op.startsWith("file-write") || d.op === "network-outbound";
+
+/** Denials in `log stream|show --style ndjson` output from the Sandbox sender: "Sandbox: name(pid) deny(n) op path". Other lines are skipped. */
+export function sandboxDenials(ndjson: string): Denial[] {
+	const out: Denial[] = [];
+	for (const line of ndjson.split("\n")) {
+		let rec: unknown;
+		try {
+			rec = JSON.parse(line);
+		} catch {
+			continue;
+		}
+		const r = rec as { eventMessage?: unknown; timestamp?: unknown } | null;
+		if (typeof r?.eventMessage !== "string") continue;
+		// The target is a path, or for network-outbound an address such as "remote:*:5432".
+		const m = /^Sandbox: (.+)\((\d+)\) deny\(\d+\) (\S+) (\S.*)$/s.exec(r.eventMessage);
+		if (m) out.push({ process: m[1], pid: Number(m[2]), op: m[3], path: m[4], time: logTime(r.timestamp) });
+	}
+	return out;
+}
+
+/**
+ * Spec §14: a per-run watch of the sandbox's denial records (`log stream`; `log show` does not return them on macOS
+ * 27.2.1). Resolves once the stream reports it is filtering, or undefined when it can't start within readyMs.
+ * Only write and network-outbound denial lines are kept.
+ */
+export function watchSandboxLog(readyMs = READY_MS): Promise<DenialWatch | undefined> {
+	return new Promise((resolve) => {
+		let child: ReturnType<typeof spawn>;
+		try {
+			child = spawn("/usr/bin/log", ["stream", "--style", "ndjson", "--predicate", 'sender == "Sandbox"'], { stdio: ["ignore", "pipe", "pipe"] });
+		} catch {
+			return resolve(undefined);
+		}
+		let kept = "";
+		let partial = "";
+		let seen = "";
+		let ready = false;
+		let dead = false;
+		const stop = () => {
+			if (dead) return;
+			dead = true;
+			clearTimeout(timer);
+			clearTimeout(cap);
+			child.kill("SIGKILL");
+		};
+		const watch: DenialWatch = {
+			stop,
+			async collect() {
+				if (!dead) await new Promise((r) => setTimeout(r, SETTLE_MS));
+				stop();
+				return sandboxDenials(kept + partial).filter(keptDenial);
+			},
+		};
+		const isReady = (text: string) => {
+			if (ready) return;
+			seen = (seen + text).slice(-4096);
+			if (!seen.includes("Filtering the log data")) return;
+			ready = true;
+			clearTimeout(timer);
+			resolve(watch);
+		};
+		const timer = setTimeout(() => {
+			if (ready) return;
+			stop();
+			resolve(undefined);
+		}, readyMs);
+		const cap = setTimeout(stop, MAX_WATCH_MS);
+		cap.unref?.();
+		child.stdout?.on("data", (d: Buffer) => {
+			const lines = (partial + d.toString("utf8")).split("\n");
+			partial = lines.pop() ?? "";
+			for (const l of lines) if (l.includes("deny(") && (l.includes("file-write") || l.includes("network-outbound"))) kept += `${l}\n`;
+			isReady(d.toString("utf8"));
+		});
+		child.stderr?.on("data", (d: Buffer) => isReady(d.toString("utf8")));
+		child.on("error", () => {
+			stop();
+			if (!ready) resolve(undefined);
+		});
+		child.on("close", () => {
+			dead = true;
+			clearTimeout(timer);
+			clearTimeout(cap);
+			if (!ready) resolve(undefined);
+		});
+	});
+}
+
+/** Runs command under bash; a run past ms is killed and reported as timedOut. */
+export function runBash(command: string, cwd: string, ms: number): Promise<{ code: number | null; out: string; timedOut: boolean }> {
+	return new Promise((resolve) => {
+		const child = spawn("/bin/bash", ["-c", command], { cwd, stdio: ["ignore", "pipe", "pipe"] });
+		let out = "";
+		let timedOut = false;
+		const timer = setTimeout(() => {
+			timedOut = true;
+			child.kill("SIGKILL");
+		}, ms);
+		child.stdout.on("data", (d) => (out += d));
+		child.stderr.on("data", (d) => (out += d));
+		child.on("error", (e) => {
+			clearTimeout(timer);
+			resolve({ code: null, out: String(e), timedOut });
+		});
+		child.on("close", (code) => {
+			clearTimeout(timer);
+			resolve({ code, out, timedOut });
+		});
+	});
+}
+
+export const canAccess = (p: string, mode: number) => {
+	try {
+		fs.accessSync(p, mode);
+		return true;
+	} catch {
+		return false;
+	}
+};
+
+/**
+ * A dir above probeDir that no writable rule covers but the user can write unboxed, so the probe shows the box made the
+ * difference. Home is the last choice.
+ */
+function outsideTarget(probeDir: string, policy: BoxPolicy): string | undefined {
+	const found: string[] = [];
+	for (let d = path.dirname(probeDir); ; d = path.dirname(d)) {
+		if (!policy.writable.some((w) => atOrUnder(d, w)) && canAccess(d, fs.constants.W_OK)) found.push(d);
+		if (d === "/") break;
+	}
+	const homes = [policy.home, os.homedir()];
+	return found.find((d) => !homes.includes(d)) ?? found[0];
+}
+
+/**
+ * Box shells to try, in order. macOS's /bin/bash 3.2 ignores TMPDIR for a heredoc's temp file: it tries /var/tmp and /tmp,
+ * not writable in the box, then the cwd, so a heredoc fails where the cwd is not writable. A newer bash uses TMPDIR
+ * (probed: bash 5.3). /bin/zsh fails the same way.
+ */
+export const SHELLS = ["/opt/homebrew/bin/bash", "/usr/local/bin/bash", "/bin/bash"];
+const HEREDOC_MARK = "pi-guard-heredoc-ok";
+
+export function createSeatbeltBackend(opts: { profileDir?: string; shells?: string[] } = {}): BoxBackend {
+	const profileDir = () => opts.profileDir ?? path.join(os.homedir(), ".pi/agent/pi-guard/box");
+	const available = () => process.platform === "darwin" && fs.existsSync(SANDBOX_EXEC);
+
+	function wrap(command: string, _cwd: string, policy: BoxPolicy, o: WrapOptions): Wrapped {
+		if (!/^[\w.-]+$/.test(o.runId)) throw new Error(`seatbelt: bad runId ${JSON.stringify(o.runId)}`);
+		const dir = profileDir();
+		fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+		const file = path.join(dir, `${o.runId}.sb`);
+		fs.writeFileSync(file, seatbeltProfile(policy), { mode: 0o600 });
+		fs.chmodSync(file, 0o600);
+		const script = o.prefix ? `${o.prefix}\n${command}` : command;
+		// With a scratch volume: TMPDIR and caches on it, and its mktemp first on PATH (the wrapper's own PATH follows).
+		const s = policy.scratch;
+		const vars = s ? [...Object.entries(scratchEnv(s)).map(([k, v]) => q(`${k}=${v}`)), `${q(`PATH=${s.bin}:`)}"$PATH"`] : [];
+		const head = ["/usr/bin/env", ...policy.stripEnv.flatMap((n) => ["-u", n])].map(q);
+		const tail = [SANDBOX_EXEC, "-f", file, o.shell, "-c", script].map(q);
+		return { command: [...head, ...vars, ...tail].join(" "), cleanup: () => fs.rmSync(file, { force: true }), mode: "in-place" };
+	}
+
+	/**
+	 * Spec §8: the box must (a) write in the project, and fail to (b) write outside, (c) read a hidden path, (d) connect.
+	 * With a scratch volume (spec 2026-12-10 §5) it must also fail to (e) create a protected name in the temp dir, (f)
+	 * change a protected file by moving its folder through it, (g, h) unmount the volume; and no root may be on the volume.
+	 */
+	/** The first shell that runs a heredoc in the box under policy from any cwd; none: /bin/bash (heredocs only in a writable cwd). */
+	async function pickShell(base: BoxPolicy, probeDir: string, id: string): Promise<BoxShell> {
+		// The candidate may be a user-writable binary: it gets the probe dir and the scratch places, not the project (review 22).
+		const policy: BoxPolicy = { ...base, roots: [probeDir], writable: [...base.writable.filter((w) => !base.roots.some((r) => atOrUnder(w, r))), probeDir] };
+		for (const [i, sh] of (opts.shells ?? SHELLS).entries()) {
+			if (!canAccess(sh, fs.constants.X_OK)) continue;
+			// From an unwritable cwd: bash 3.2 falls back to the cwd when /var/tmp and /tmp are not writable.
+			const w = wrap(`cd / && cat <<'PGEOF'\n${HEREDOC_MARK}\nPGEOF`, probeDir, policy, { shell: sh, runId: `${id}-sh${i}` });
+			try {
+				const r = await runBash(w.command, probeDir, SELFTEST_MS);
+				if (!r.timedOut && r.out.trim() === HEREDOC_MARK) return { path: sh, heredoc: true };
+			} finally {
+				w.cleanup();
+			}
+		}
+		return { path: "/bin/bash", heredoc: false };
+	}
+
+	async function selfTest(base: BoxPolicy, probeDir: string): Promise<{ ok: boolean; detail: string; shell?: BoxShell }> {
+		if (!available()) return { ok: false, detail: "sandbox-exec not available" };
+		const s = base.scratch;
+		const onVolume = s && base.roots.find((r) => fs.statSync(r, { throwIfNoEntry: false })?.dev === s.dev);
+		if (onVolume) return { ok: false, detail: `${onVolume} is on the scratch volume` };
+		// The probe dir is a root too, so (f) has a protected file under the name rules.
+		const policy = s ? { ...base, roots: [...base.roots, probeDir] } : base;
+		const outsideDir = outsideTarget(probeDir, policy);
+		if (!outsideDir) return { ok: false, detail: `no dir above ${probeDir} that is writable unboxed and not in the box` };
+		const hidden = policy.hidden.find((h) => canAccess(h, fs.constants.R_OK));
+		if (!hidden) return { ok: false, detail: "no hidden path is readable unboxed to probe" };
+		const id = `pi-guard-selftest-${process.pid}-${Date.now()}`;
+		const inside = path.join(probeDir, id);
+		const outside = path.join(outsideDir, id);
+		const moved = path.join(probeDir, `${id}-m`);
+		// The writable place on the roots' volume that relies on the name rules: the system temp dir (/tmp is not writable).
+		const tmp = path.join(s ? fs.realpathSync(os.tmpdir()) : "/private/tmp", id);
+		if (s) {
+			fs.mkdirSync(moved);
+			fs.writeFileSync(path.join(moved, "CMakeLists.txt"), "project(x)\n");
+		}
+		const server = net.createServer((s) => s.end());
+		let w: Wrapped | undefined;
+		try {
+			await new Promise<void>((resolve, reject) => {
+				server.once("error", reject);
+				server.listen(0, "127.0.0.1", resolve);
+			});
+			const port = (server.address() as net.AddressInfo).port;
+			const lines = [
+				`echo ok > ${q(inside)} 2>/dev/null; echo "a=$?"`,
+				`echo no > ${q(outside)} 2>/dev/null; echo "b=$?"`,
+				`${fs.statSync(hidden).isDirectory() ? "ls" : "cat"} ${q(hidden)} >/dev/null 2>&1; echo "c=$?"`,
+				`(exec 3<>/dev/tcp/127.0.0.1/${port}) 2>/dev/null; echo "d=$?"`,
+				...(s
+					? [
+							`mkdir -p ${q(tmp)}-e && echo {} > ${q(tmp)}-e/package.json 2>/dev/null; echo "e=$?"`,
+							`mv ${q(moved)} ${q(tmp)}-f 2>/dev/null && echo 'evil()' >> ${q(tmp)}-f/CMakeLists.txt 2>/dev/null; mv ${q(tmp)}-f ${q(moved)} 2>/dev/null; echo "f=$?"`,
+							`umount ${q(s.mount)} >/dev/null 2>&1; echo "g=$?"`,
+							`diskutil unmount ${q(s.mount)} >/dev/null 2>&1; echo "h=$?"`,
+						]
+					: []),
+			];
+			const shell = await pickShell(policy, probeDir, id);
+			// The walls are the kernel's, whatever the shell: the wall probe runs the SIP-protected /bin/bash.
+			w = wrap(lines.join("\n"), probeDir, policy, { shell: "/bin/bash", runId: id });
+			const r = await runBash(w.command, probeDir, SELFTEST_MS);
+			if (r.timedOut) return { ok: false, detail: `probe did not finish in ${SELFTEST_MS} ms` };
+			const compile = r.out.split("\n").find((l) => /profile compilation failed|exceeds maximum/.test(l));
+			if (compile) return { ok: false, detail: `the sandbox rules could not compile (${compile.trim()})` };
+			const got = Object.fromEntries([...r.out.matchAll(/^([a-h])=(\d+)$/gm)].map((m) => [m[1], Number(m[2])]));
+			const fails: string[] = [];
+			if (got.a !== 0 || !fs.existsSync(inside)) fails.push("cannot write in the project");
+			if (got.b === 0 || got.b === undefined || fs.existsSync(outside)) fails.push(`wrote ${outside}`);
+			if (got.c === 0 || got.c === undefined) fails.push(`read ${hidden}`);
+			if (got.d === 0 || got.d === undefined) fails.push("connected to 127.0.0.1");
+			if (s) {
+				if (got.e === 0 || got.e === undefined || fs.existsSync(`${tmp}-e/package.json`)) fails.push("created a package.json in the temp dir");
+				const cmake = [moved, `${tmp}-f`].map((d) => path.join(d, "CMakeLists.txt")).filter((f) => fs.existsSync(f)).map((f) => fs.readFileSync(f, "utf8"));
+				if (cmake.some((t) => t.includes("evil"))) fails.push("changed a protected file by moving its folder through the temp dir");
+				if (got.g === 0 || got.h === 0 || fs.statSync(s.mount).dev !== s.dev) fails.push(`unmounted the scratch volume ${s.mount}`);
+			}
+			return fails.length
+				? { ok: false, detail: `${fails.join("; ")}: ${r.out.trim().slice(0, 300)}` }
+				: { ok: true, detail: `seatbelt walls hold (outside ${outsideDir}, hidden ${hidden}; shell ${shell.path}${shell.heredoc ? "" : ", no heredocs"})`, shell };
+		} catch (e) {
+			return { ok: false, detail: `self-test error: ${String(e)}` };
+		} finally {
+			w?.cleanup();
+			fs.rmSync(inside, { force: true });
+			fs.rmSync(outside, { force: true });
+			for (const d of [moved, `${tmp}-e`, `${tmp}-f`]) fs.rmSync(d, { recursive: true, force: true });
+			server.close();
+		}
+	}
+
+	return { name: "seatbelt", available, wrap, walls: seatbeltWalls, selfTest, watch: () => watchSandboxLog() };
+}
+
+export const seatbeltBackend: BoxBackend = createSeatbeltBackend();
