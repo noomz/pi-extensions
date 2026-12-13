@@ -472,6 +472,21 @@ export function resolveFilesystemPath(rawWord: string, cwd: string | null, env: 
 	return physical(cur);
 }
 
+/** Extract path operands (positional or `--flag=value`) that contain `..` segments. */
+export function dotDotOperands(args: readonly string[]): string[] {
+	const out: string[] = [];
+	for (const a of args) {
+		let v = a;
+		if (a.startsWith("-")) {
+			const eq = a.indexOf("=");
+			if (eq < 0) continue;
+			v = a.slice(eq + 1);
+		}
+		if (hasDotDot(v)) out.push(v);
+	}
+	return out;
+}
+
 function redirectFileTargets(c: SimpleCommand, env: Env): { op: string; write: boolean; resolved: string | null }[] {
 	const out: { op: string; write: boolean; resolved: string | null }[] = [];
 	for (const r of c.redirects) {
@@ -483,7 +498,8 @@ function redirectFileTargets(c: SimpleCommand, env: Env): { op: string; write: b
 			out.push({ op: r.op, write, resolved: null });
 			continue;
 		}
-		const resolved = r.word !== undefined ? resolveFilesystemPath(r.word, c.cwd, env) : physical(r.target);
+		const redirCwd = r.cwd !== undefined ? r.cwd : c.cwd;
+		const resolved = r.word !== undefined ? resolveFilesystemPath(r.word, redirCwd, env) : physical(r.target);
 		out.push({ op: r.op, write, resolved });
 	}
 	return out;
@@ -641,8 +657,27 @@ function entryMatchesTargetIdentity(entry: ScriptEntry, target: ScriptTarget): b
 	return false;
 }
 
-function groupIsPassive(group: readonly SimpleCommand[], env: Env): boolean {
-	return group.every((cmd) => onlySetsDir(cmd) || tagsOf(cmd, env).has("readonly"));
+function groupIsPassive(group: readonly SimpleCommand[], env: Env, targetCmd?: SimpleCommand): boolean {
+	return group.every((cmd) => {
+		if (onlySetsDir(cmd) || tagsOf(cmd, env).has("readonly")) return true;
+		if (
+			targetCmd &&
+			cmd.redirects.length > 0 &&
+			cmd.redirects.every((r) =>
+				targetCmd.redirects.some(
+					(tr) =>
+						tr.op === r.op &&
+						tr.fd === r.fd &&
+						tr.target === r.target &&
+						tr.word === r.word &&
+						(tr.cwd !== undefined ? tr.cwd : targetCmd.cwd) === (r.cwd !== undefined ? r.cwd : cmd.cwd),
+				),
+			)
+		) {
+			return onlySetsDir({ ...cmd, redirects: [] });
+		}
+		return false;
+	});
 }
 
 function groupIsBareWait(group: readonly SimpleCommand[]): boolean {
@@ -692,15 +727,24 @@ export function scriptCallInvalidReason(
 		if (idx < 0) return "could not locate script command group in compound call";
 		// Earlier groups in the call
 		for (let i = 0; i < idx; i++) {
-			if (!groupIsPassive(allGroups[i], env)) {
+			if (!groupIsPassive(allGroups[i], env, c)) {
 				return "an earlier non-readonly command in the same call could modify the script";
 			}
 		}
-		// Overlapping background jobs before a trailing `wait` (B6/V4)
-		if (c.background || opts?.parsed?.hasBackground) {
+		// Overlapping background jobs before a provable join point (B6, B18 / V4)
+		if (c.background) {
 			for (let j = 0; j < allGroups.length; j++) {
 				if (j === idx) continue;
+				if (c.bgEpoch !== undefined && allGroups[j].every((cmd) => cmd.bgEpoch !== undefined && cmd.bgEpoch !== c.bgEpoch)) continue;
 				if (!groupIsPassive(allGroups[j], env) && !groupIsBareWait(allGroups[j])) {
+					return "a concurrent background or overlapping non-readonly command in the same call could modify the script";
+				}
+			}
+		} else if (opts?.parsed?.hasBackground) {
+			for (let j = 0; j < allGroups.length; j++) {
+				if (j === idx) continue;
+				if (c.bgEpoch !== undefined && allGroups[j].every((cmd) => cmd.bgEpoch !== undefined && cmd.bgEpoch !== c.bgEpoch)) continue;
+				if (allGroups[j].some((cmd) => cmd.background) && !groupIsPassive(allGroups[j], env)) {
 					return "a concurrent background or overlapping non-readonly command in the same call could modify the script";
 				}
 			}
@@ -774,12 +818,10 @@ function checkV3CallSafety(c: SimpleCommand, entry: ScriptEntry, target: ScriptT
 		for (const rf of redirFiles) {
 			if (rf.resolved === null || !globMatch(entry.pathGlob, rf.resolved)) return false;
 		}
-		// Check any `..`-bearing script args in filesystem order as well
-		for (const a of target.scriptArgs) {
-			if (hasDotDot(a)) {
-				const argReal = resolveFilesystemPath(a, c.cwd, env);
-				if (argReal === null || !globMatch(entry.pathGlob, argReal)) return false;
-			}
+		// Check any `..`-bearing script path operands in filesystem order as well (B7, B17)
+		for (const op of dotDotOperands(target.scriptArgs)) {
+			const argReal = resolveFilesystemPath(op, c.cwd, env);
+			if (argReal === null || !globMatch(entry.pathGlob, argReal)) return false;
 		}
 		const touched = [...pathArgs(c, env), ...readTargets(c), ...writeTargets(c, env)];
 		for (const p of touched) {

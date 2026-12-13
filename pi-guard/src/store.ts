@@ -63,6 +63,13 @@ export interface GuardConfig {
 export interface FsLike {
 	readFile(p: string): string | undefined;
 	writeFile(p: string, data: string): void;
+	/** Delete a file if present (used to roll back files created during a failed multi-scope save). */
+	deleteFile?(p: string): void;
+	/**
+	 * Read an exact pre-transaction snapshot, distinguishing missing files (`exists: false`)
+	 * from I/O errors (thrown). Falls back to `readFile` when omitted on custom test FsLike objects.
+	 */
+	readSnapshot?(p: string): { exists: true; content: string } | { exists: false };
 }
 
 export const nodeFs: FsLike = {
@@ -73,11 +80,26 @@ export const nodeFs: FsLike = {
 			return undefined;
 		}
 	},
+	readSnapshot(p) {
+		try {
+			return { exists: true, content: fs.readFileSync(p, "utf8") };
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code === "ENOENT") return { exists: false };
+			throw err;
+		}
+	},
 	writeFile(p, data) {
 		fs.mkdirSync(path.dirname(p), { recursive: true });
 		const tmp = `${p}.tmp-${process.pid}`;
 		fs.writeFileSync(tmp, data);
 		fs.renameSync(tmp, p);
+	},
+	deleteFile(p) {
+		try {
+			fs.unlinkSync(p);
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+		}
 	},
 };
 
@@ -478,7 +500,13 @@ export class RuleStore {
 
 	private serializeScript(entry: ScriptEntry, scope: "project" | "global"): Record<string, unknown> {
 		const physRoot = physical(this.opts.env.root) ?? this.opts.env.root;
-		const fmtPath = (p: string) => (scope === "project" && p !== physRoot && within(p, physRoot) ? path.posix.relative(physRoot, p) : p);
+		const fmtPath = (p: string) => {
+			if (scope === "project" && p !== physRoot && within(p, physRoot)) {
+				const rel = path.posix.relative(physRoot, p);
+				return rel === "~" || rel.startsWith("~/") ? `./${rel}` : rel;
+			}
+			return p;
+		};
 		return {
 			path: fmtPath(entry.path),
 			...(entry.invocationPath !== undefined ? { invocationPath: fmtPath(entry.invocationPath) } : {}),
@@ -683,9 +711,23 @@ export class RuleStore {
 			if (sh === "project" || sh === "global") toPersist.add(sh);
 		}
 		const fileOfScope = (sc: ScriptScope) => (sc === "project" ? this.opts.projectFile : this.globalFile);
-		const prevFiles = new Map<ScriptScope, string | undefined>();
-		for (const sc of toPersist) {
-			prevFiles.set(sc, this.fs.readFile(fileOfScope(sc)));
+		type FileSnap = { exists: true; content: string } | { exists: false };
+		const prevFiles = new Map<ScriptScope, FileSnap>();
+		try {
+			for (const sc of toPersist) {
+				const filePath = fileOfScope(sc);
+				if (this.fs.readSnapshot) {
+					prevFiles.set(sc, this.fs.readSnapshot(filePath));
+				} else {
+					const raw = this.fs.readFile(filePath);
+					prevFiles.set(sc, raw !== undefined ? { exists: true, content: raw } : { exists: false });
+				}
+			}
+		} catch (e) {
+			this.sessionScripts = snapSession;
+			this.projectScripts = snapProject;
+			this.globalScripts = snapGlobal;
+			return { ok: false, kind: "persist", reason: `failed to snapshot ${scope} scripts before save: ${String(e)}`, warnings };
 		}
 		const persisted: ScriptScope[] = [];
 		try {
@@ -701,8 +743,14 @@ export class RuleStore {
 			for (const doneSc of persisted) {
 				try {
 					const prev = prevFiles.get(doneSc);
-					if (prev !== undefined) this.fs.writeFile(fileOfScope(doneSc), prev);
-					else this.persist(doneSc);
+					const filePath = fileOfScope(doneSc);
+					if (prev?.exists) {
+						this.fs.writeFile(filePath, prev.content);
+					} else if (this.fs.deleteFile) {
+						this.fs.deleteFile(filePath);
+					} else {
+						rollbackFailed.push(doneSc);
+					}
 				} catch {
 					rollbackFailed.push(doneSc);
 				}

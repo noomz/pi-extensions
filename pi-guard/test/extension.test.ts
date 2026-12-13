@@ -1898,6 +1898,43 @@ describe("extension wiring", () => {
 				fs.rmSync(projectRulesPath, { recursive: true, force: true });
 			}
 		});
+
+		test("B14: Allow once reverifies symlink invocationPath even when card offers no saved pin", async () => {
+			const ctx = mkCtx({ hasUI: true });
+			ctx.mode = "rpc";
+			await handlers.get("session_start")?.({}, ctx);
+
+			const scratchDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-b14-"));
+			const goodTarget = path.join(scratchDir, "good.sh");
+			const evilTarget = path.join(scratchDir, "evil.sh");
+			fs.writeFileSync(goodTarget, "echo good\n");
+			fs.writeFileSync(evilTarget, "echo evil\n");
+			const linkPath = path.join(ctx.cwd, "scripts", "b14-link.sh");
+			fs.mkdirSync(path.dirname(linkPath), { recursive: true });
+			if (fs.existsSync(linkPath)) fs.unlinkSync(linkPath);
+			fs.symlinkSync(goodTarget, linkPath);
+
+			let offeredOptions: string[] = [];
+			try {
+				Object.assign(ctx.ui, {
+					select: async (_title: string, options: string[]) => {
+						offeredOptions = options;
+						// Retarget symlink while approval card is open
+						fs.unlinkSync(linkPath);
+						fs.symlinkSync(evilTarget, linkPath);
+						return "Allow once";
+					},
+				});
+				const res = (await handlers.get("tool_call")?.(call("bash ./scripts/b14-link.sh", "b14-1"), ctx)) as { block?: boolean; reason?: string } | undefined;
+				// Scratch targets offer no saved pin options, only Allow once / Deny
+				expect(offeredOptions.some((o) => o.includes("allow script"))).toBe(false);
+				expect(res).toMatchObject({ block: true });
+				expect(res?.reason).toContain("retargeted");
+			} finally {
+				fs.rmSync(linkPath, { force: true });
+				fs.rmSync(scratchDir, { recursive: true, force: true });
+			}
+		});
 	});
 
 	test("the injected home owns the store", () => {

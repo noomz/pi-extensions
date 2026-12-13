@@ -572,9 +572,14 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					}
 				}
 			}
-			if (shownScripts.length === 0 && plan.scriptTarget) {
-				addShown({ path: plan.scriptTarget.path, sha256: plan.scriptTarget.sha256, runner: plan.scriptTarget.runner });
-			}
+		}
+		if (plan.scriptTarget) {
+			addShown({
+				path: plan.scriptTarget.path,
+				invocationPath: plan.scriptTarget.invocationPath,
+				sha256: plan.scriptTarget.sha256,
+				runner: plan.scriptTarget.runner,
+			});
 		}
 		counters.asking++;
 		refreshStatus(ctx);

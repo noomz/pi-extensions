@@ -267,7 +267,7 @@ export interface AskInput {
 	/** Changed/unverifiable script details (defaults to decision.scriptChange). */
 	scriptChange?: ScriptChangeInfo;
 	/** Recognized script target (defaults to plan.scriptTarget). */
-	scriptTarget?: { path: string; runner: string | null; sha256: Sha256Digest };
+	scriptTarget?: { path: string; invocationPath?: string; runner: string | null; sha256: Sha256Digest };
 	/** Saved script entries used to preview replacements and shadow clearing. */
 	savedScripts?: readonly ScriptEntry[];
 	/** Optional override returning higher-precedence mutable scopes shadowing a script target. */
@@ -318,7 +318,7 @@ export interface AskModel {
 	wallNote?: string[];
 	boxRefusal?: string;
 	scriptChange?: ScriptChangeInfo;
-	scriptTarget?: { path: string; runner: string | null; sha256: Sha256Digest };
+	scriptTarget?: { path: string; invocationPath?: string; runner: string | null; sha256: Sha256Digest };
 	scriptChangeLine?: string;
 }
 

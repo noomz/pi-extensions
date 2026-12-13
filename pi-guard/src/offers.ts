@@ -12,6 +12,7 @@ import { commandGroups, isWriteRedirect, type ParseResult, parseCommand } from "
 import { bashSubjects, REMOTE_ENV, remoteReadonly, remoteSetsDir } from "./remote.ts";
 import { matches, type Rule, type Subject, tildePath } from "./rules.ts";
 import {
+	dotDotOperands,
 	extractScript,
 	hashScript,
 	matchScript,
@@ -89,7 +90,12 @@ function scriptInProject(s: Extract<Subject, { tool: "bash" }>, env: Env, physRo
 		if (r.target?.startsWith("&")) continue;
 		if (isWriteRedirect(r) && (r.target === "/dev/null" || r.target === "/dev/stdout" || r.target === "/dev/stderr")) continue;
 		if (r.target === null) return false;
-		const real = r.word !== undefined ? resolveFilesystemPath(r.word, c.cwd, env) : physical(r.target);
+		const redirCwd = r.cwd !== undefined ? r.cwd : c.cwd;
+		const real = r.word !== undefined ? resolveFilesystemPath(r.word, redirCwd, env) : physical(r.target);
+		if (real === null || !within(real, physRoot)) return false;
+	}
+	for (const op of dotDotOperands(c.args)) {
+		const real = resolveFilesystemPath(op, c.cwd, env);
 		if (real === null || !within(real, physRoot)) return false;
 	}
 	return [c.cwd, ...pathArgs(c, env), ...readTargets(c), ...writeTargets(c, env)].every(ok);
@@ -121,8 +127,8 @@ export interface OfferPlan {
 	options: { where: Where; what: What; rules: Rule[] }[];
 	/** Valid (where, what) pairs for checksum-pinned script allowlists. */
 	scriptOptions?: ScriptOffer[];
-	/** Recognized primary script target (path, runner, current sha256) when eligible. */
-	scriptTarget?: { path: string; runner: string | null; sha256: Sha256Digest };
+	/** Recognized primary script target (path, optional symlink invocationPath, runner, current sha256) when eligible. */
+	scriptTarget?: { path: string; invocationPath?: string; runner: string | null; sha256: Sha256Digest };
 }
 
 export interface PlanOfferOptions {
@@ -221,7 +227,12 @@ export function planOffers(
 		}
 
 		const first = hashedItems[0];
-		plan.scriptTarget = { path: first.realPath, runner: first.target.runner, sha256: first.sha256 };
+		plan.scriptTarget = {
+			path: first.realPath,
+			...(first.target.invocationPath !== first.realPath ? { invocationPath: first.target.invocationPath } : {}),
+			runner: first.target.runner,
+			sha256: first.sha256,
+		};
 
 		const physRoot = physical(env.root) ?? env.root;
 		const scriptOptions: ScriptOffer[] = [];

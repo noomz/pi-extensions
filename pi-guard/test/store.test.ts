@@ -16,7 +16,13 @@ const ROOT = env.root;
 
 function memFs(init: Record<string, string> = {}): FsLike & { files: Record<string, string> } {
 	const files = { ...init };
-	return { files, readFile: (p) => files[p], writeFile: (p, d) => void (files[p] = d) };
+	return {
+		files,
+		readFile: (p) => files[p],
+		readSnapshot: (p) => (p in files ? { exists: true, content: files[p] } : { exists: false }),
+		writeFile: (p, d) => void (files[p] = d),
+		deleteFile: (p) => void delete files[p],
+	};
 }
 function mkStore(files: Record<string, string> = {}, trusted = true) {
 	const fs = memFs(files);
@@ -653,5 +659,94 @@ describe("checksum-pinned scripts store (V5, V6, V7, V9, I.store)", () => {
 		expect(store.globalScripts).toHaveLength(0);
 		expect(store.projectScripts).toHaveLength(1);
 		expect(files["/g/rules.json"]).toBe(globalBefore);
+	});
+
+	test("B16: project pin inside literal ~ directory serializes unambiguously and survives reload", () => {
+		const tildeScript = writeScript("~/report.sh", "#!/bin/sh\necho literal-tilde\n", 0o755);
+		const { s, cand } = candidateFor("'~/report.sh'");
+		expect(cand.path).toBe(tildeScript);
+
+		const mem = memFs();
+		const store = new RuleStore({
+			env: sEnv,
+			globalDir: "/g",
+			projectFile: `${sRoot}/.pi/pi-guard.json`,
+			trusted: () => true,
+			fs: mem,
+		});
+		store.load();
+		const res = store.saveScript("project", cand, cand, s, "'~/report.sh'");
+		expect(res.ok).toBe(true);
+
+		const raw = JSON.parse(mem.files[`${sRoot}/.pi/pi-guard.json`]);
+		expect(raw.scripts[0].path).toBe("./~/report.sh");
+
+		const reloaded = new RuleStore({
+			env: sEnv,
+			globalDir: "/g",
+			projectFile: `${sRoot}/.pi/pi-guard.json`,
+			trusted: () => true,
+			fs: mem,
+		});
+		reloaded.load();
+		expect(reloaded.warnings).toEqual([]);
+		expect(reloaded.projectScripts).toHaveLength(1);
+		expect(reloaded.projectScripts[0].path).toBe(tildeScript);
+	});
+
+	test("B19: rollback removes newly-created global file that was absent before failed save, and snapshot errors abort before writing", () => {
+		writeScript("scripts/rollback-absent.sh", "echo v1\n");
+		const { s, cand } = candidateFor("bash ./scripts/rollback-absent.sh");
+
+		const files: Record<string, string> = {};
+		let failProjectWrite = false;
+		let failSnapshot = false;
+		let writeCount = 0;
+		const flakeyFs: FsLike = {
+			readFile: (p) => files[p],
+			readSnapshot: (p) => {
+				if (failSnapshot) throw new Error("EIO: disk read failed");
+				return p in files ? { exists: true, content: files[p] } : { exists: false };
+			},
+			writeFile: (p, data) => {
+				writeCount++;
+				if (failProjectWrite && p === `${sRoot}/.pi/pi-guard.json`) {
+					throw new Error("EACCES: project rules read-only");
+				}
+				files[p] = data;
+			},
+			deleteFile: (p) => {
+				delete files[p];
+			},
+		};
+		const store = new RuleStore({
+			env: sEnv,
+			globalDir: "/g",
+			projectFile: `${sRoot}/.pi/pi-guard.json`,
+			trusted: () => true,
+			fs: flakeyFs,
+		});
+		store.load();
+
+		// Save project pin first; global file /g/rules.json is still absent
+		expect(store.saveScript("project", cand, cand, s, "bash ./scripts/rollback-absent.sh").ok).toBe(true);
+		expect("/g/rules.json" in files).toBe(false);
+
+		// Fail project write during global save -> newly-created /g/rules.json must be deleted on rollback
+		failProjectWrite = true;
+		const res = store.saveScript("global", cand, cand, s, "bash ./scripts/rollback-absent.sh");
+		expect(res.ok).toBe(false);
+		expect(res.kind).toBe("persist");
+		expect("/g/rules.json" in files).toBe(false);
+		expect(store.globalScripts).toHaveLength(0);
+		expect(store.projectScripts).toHaveLength(1);
+
+		// Snapshot read failure aborts before calling writeFile at all
+		const writesBefore = writeCount;
+		failSnapshot = true;
+		const snapRes = store.saveScript("global", cand, cand, s, "bash ./scripts/rollback-absent.sh");
+		expect(snapRes.ok).toBe(false);
+		expect(snapRes.kind).toBe("persist");
+		expect(writeCount).toBe(writesBefore);
 	});
 });
