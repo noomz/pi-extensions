@@ -211,6 +211,7 @@ describe("V4: compound, pipeline, loop, detached, pendingMutations, and reverse-
 		for (const cmd of [
 			"touch marker.txt && bash ./scripts/v4.sh",
 			"bash ./scripts/v4.sh | tee out.txt",
+			"{ bash ./scripts/v4.sh; ls; } | tee ./scripts/v4.sh",
 			"while true; do bash ./scripts/v4.sh; done",
 			"bash ./scripts/v4.sh &",
 		]) {

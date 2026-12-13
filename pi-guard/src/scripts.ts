@@ -593,12 +593,12 @@ function groupIsPassive(group: readonly SimpleCommand[], env: Env): boolean {
 	return group.every((cmd) => onlySetsDir(cmd) || tagsOf(cmd, env).has("readonly"));
 }
 
-function checkV4Invalidation(
+export function scriptCallInvalidReason(
 	c: SimpleCommand,
-	entry: ScriptEntry,
 	target: ScriptTarget,
 	env: Env,
 	opts?: {
+		entry?: Pick<ScriptEntry, "path" | "invocationPath">;
 		parsed?: ParseResult;
 		groupIndex?: number;
 		allGroups?: readonly SimpleCommand[][];
@@ -621,16 +621,27 @@ function checkV4Invalidation(
 				return "an earlier non-readonly command in the same call could modify the script";
 			}
 		}
-		// Later sibling groups in the same pipeline
-		for (let j = idx + 1; j < allGroups.length && allGroups[j].some((cmd) => cmd.piped); j++) {
-			if (!groupIsPassive(allGroups[j], env)) {
-				return "a concurrent non-readonly command in the same pipeline could modify the script";
+		// Concurrent sibling groups in the same pipeline (including compound left-hand stages)
+		if (c.pipeId !== undefined) {
+			for (let j = 0; j < allGroups.length; j++) {
+				if (j === idx) continue;
+				if (allGroups[j].some((cmd) => cmd.pipeId === c.pipeId) && !groupIsPassive(allGroups[j], env)) {
+					return "a concurrent non-readonly command in the same pipeline could modify the script";
+				}
+			}
+		} else {
+			for (let j = idx + 1; j < allGroups.length && allGroups[j].some((cmd) => cmd.piped); j++) {
+				if (!groupIsPassive(allGroups[j], env)) {
+					return "a concurrent non-readonly command in the same pipeline could modify the script";
+				}
 			}
 		}
 	}
 
 	if (opts?.pendingMutations && opts.pendingMutations.size > 0) {
-		const targetPaths = [target.realPath, target.invocationPath, entry.path, entry.invocationPath].filter((p): p is string => typeof p === "string");
+		const targetPaths = [target.realPath, target.invocationPath, opts.entry?.path, opts.entry?.invocationPath].filter(
+			(p): p is string => typeof p === "string",
+		);
 		for (const mut of opts.pendingMutations.values()) {
 			if (mut.kind === "bash") {
 				return "a non-readonly bash call is still in flight";
@@ -748,7 +759,7 @@ export function matchScript(
 	}
 
 	// Whole-call / pipeline / loop / detached / concurrent mutation checks (V4)
-	const v4Err = checkV4Invalidation(c, entry, target, env, opts);
+	const v4Err = scriptCallInvalidReason(c, target, env, { ...opts, entry });
 	if (v4Err) {
 		return { status: "unverifiable", entry, target, reason: v4Err };
 	}

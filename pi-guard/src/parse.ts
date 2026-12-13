@@ -58,6 +58,8 @@ export interface SimpleCommand {
 	wrapperArgs?: string[];
 	/** Stdin comes from a pipe. */
 	piped?: boolean;
+	/** Shared identifier for commands running concurrently inside the same pipeline. */
+	pipeId?: number;
 	/**
 	 * For ssh, scp and rsync: words of args (by index) that are `user@` plus the address of a tart VM, written
 	 * `$(tart ip NAME)` or as a variable whose only assignment is that. The word carries TART_MARK where the address stood.
@@ -216,6 +218,7 @@ class Walker {
 	feeders: string[] = [];
 	backgrounds = 0;
 	inlineShell = false;
+	private nextPipeId = 1;
 	/** A function named wait, `enable` or `alias` may make a trailing `wait` return before the jobs end. */
 	waitShadowed = false;
 	private substProgs: string[] = [];
@@ -591,11 +594,13 @@ class Walker {
 			st.hard = b.hard;
 		} else if (op === 13 || op === 14) {
 			// Pipe: each side runs in its own subshell.
+			const pipeId = this.nextPipeId++;
 			const leftStart = this.commands.length;
 			this.stmt(cmd.x, { cwd: st.cwd });
 			const rightStart = this.commands.length;
 			this.stmt(cmd.y, { cwd: st.cwd });
 			st.hard = st.cwd;
+			for (const c of this.commands.slice(leftStart)) c.pipeId = pipeId;
 			for (const c of this.commands.slice(rightStart)) c.piped = true;
 			const right = this.commands[rightStart];
 			if (right && readsScriptFromStdin(right)) {

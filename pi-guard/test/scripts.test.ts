@@ -437,6 +437,20 @@ describe("V4: compound calls, pipelines, loops, detached jobs, and pendingMutati
 			matchScript({ tool: "bash", cmd: pwGroups[0][0] }, [entry], env, { parsed: pipeWrite, groupIndex: 0, allGroups: pwGroups }).status,
 		).toBe("unverifiable");
 
+		// B2/V4: Compound left-hand pipeline stage with non-piped intermediate command -> still unverifiable
+		const compoundPipeWrite = parseBash("{ bash ./scripts/v4.sh; ls; } | tee ./scripts/v4.sh");
+		const cpwGroups = commandGroups(compoundPipeWrite.commands);
+		expect(
+			matchScript({ tool: "bash", cmd: cpwGroups[0][0] }, [entry], env, { parsed: compoundPipeWrite, groupIndex: 0, allGroups: cpwGroups }).status,
+		).toBe("unverifiable");
+
+		// B2/V4: Sequential later pipeline is NOT a sibling of an earlier standalone script
+		const laterPipe = parseBash("bash ./scripts/v4.sh; echo hi | tee out.txt");
+		const lpGroups = commandGroups(laterPipe.commands);
+		expect(
+			matchScript({ tool: "bash", cmd: lpGroups[0][0] }, [entry], env, { parsed: laterPipe, groupIndex: 0, allGroups: lpGroups }).status,
+		).toBe("allow");
+
 		// Passive sibling reader later in pipeline -> allowed
 		const pipeRead = parseBash("bash ./scripts/v4.sh | cat");
 		const prGroups = commandGroups(pipeRead.commands);

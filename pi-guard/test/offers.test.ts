@@ -337,4 +337,37 @@ describe("checksum-pinned script offers (V1, V3, V15)", () => {
 			expect(p.reason).toBe("includes a script and another command; approve once or run separately to allowlist the script");
 		});
 	});
+
+	test("B3/I.offers: project script with out-of-project input redirect (< /dev/null) still offers session and global scriptOptions", () => {
+		withTempProj(({ root, env: e }) => {
+			const scriptPath = path.join(root, "scripts", "stdin.sh");
+			fs.writeFileSync(scriptPath, "#!/usr/bin/env bash\necho ok\n");
+			const cmd = "bash ./scripts/stdin.sh < /dev/null";
+			const parsed = parseCommand(cmd, root, e);
+			const subjects: Subject[] = parsed.commands.map((c) => ({ tool: "bash", cmd: c }));
+			const p = planOffers(subjects, parsed, [], e, true);
+
+			expect(p.options).toEqual([]);
+			expect(p.scriptOptions?.some((o) => o.where === "session" && o.what === "script-exact")).toBe(true);
+			expect(p.scriptOptions?.some((o) => o.where === "session" && o.what === "script-args")).toBe(true);
+			expect(p.scriptOptions?.some((o) => o.where === "global" && o.what === "script-exact")).toBe(true);
+			expect(p.scriptOptions?.some((o) => o.where === "project")).toBe(false);
+		});
+	});
+
+	test("B2/V4: compound left-hand pipeline with concurrent writer offers Allow once only", () => {
+		withTempProj(({ root, env: e }) => {
+			const scriptPath = path.join(root, "scripts", "pipe.sh");
+			fs.writeFileSync(scriptPath, "#!/usr/bin/env bash\necho ok\n");
+			const teeAllow: Rule = { effect: "allow", tool: "bash", program: "tee", argv: [], extraArgs: true };
+			const cmd = "{ bash ./scripts/pipe.sh; ls; } | tee ./scripts/pipe.sh";
+			const parsed = parseCommand(cmd, root, e);
+			const subjects: Subject[] = parsed.commands.map((c) => ({ tool: "bash", cmd: c }));
+			const p = planOffers(subjects, parsed, [teeAllow], e, true);
+
+			expect(p.options).toEqual([]);
+			expect(p.scriptOptions).toEqual([]);
+			expect(p.reason).toContain("same pipeline");
+		});
+	});
 });

@@ -5,10 +5,10 @@
  */
 import path from "node:path";
 import { withCodeBearingSnapshot } from "./code-bearing.ts";
-import { ambiguousSubcommand, type Env, flagsOf, onlySetsDir, pathArgs, physical, positional, tagsOf, within, writeTargets } from "./effects.ts";
+import { ambiguousSubcommand, type Env, flagsOf, onlySetsDir, pathArgs, physical, positional, readTargets, tagsOf, within, writeTargets } from "./effects.ts";
 import { callEnv, gateOf } from "./gate.ts";
 import { dangerFlags } from "./harddeny.ts";
-import { commandGroups, type ParseResult, parseCommand, type SimpleCommand } from "./parse.ts";
+import { commandGroups, type ParseResult, parseCommand } from "./parse.ts";
 import { bashSubjects, REMOTE_ENV, remoteReadonly, remoteSetsDir } from "./remote.ts";
 import { matches, type Rule, type Subject, tildePath } from "./rules.ts";
 import {
@@ -17,6 +17,7 @@ import {
 	matchScript,
 	type PendingMutation,
 	prepareScriptSave,
+	scriptCallInvalidReason,
 	type ScriptCandidate,
 	type ScriptEntry,
 	type ScriptMatch,
@@ -78,12 +79,11 @@ function inProject(s: Subject, env: Env): boolean {
 function scriptInProject(s: Extract<Subject, { tool: "bash" }>, env: Env, physRoot: string): boolean {
 	const ok = (p: string | null) => {
 		if (p === null) return false;
-		if (within(p, env.root) || within(p, physRoot)) return true;
 		const real = physical(p);
 		return real !== null && within(real, physRoot);
 	};
 	const c = s.cmd;
-	return [c.cwd, ...pathArgs(c, env), ...writeTargets(c, env)].every(ok);
+	return [c.cwd, ...pathArgs(c, env), ...readTargets(c), ...writeTargets(c, env)].every(ok);
 }
 
 /** Candidate with the path scope of `where`, as save() will store it; or why not. */
@@ -121,51 +121,6 @@ export interface PlanOfferOptions {
 	scriptMatches?: readonly ScriptMatch[];
 	pendingMutations?: ReadonlyMap<string, PendingMutation>;
 	detachedWriterTainted?: boolean;
-}
-
-function groupIsPassive(group: readonly SimpleCommand[], env: Env): boolean {
-	return group.every((cmd) => onlySetsDir(cmd) || tagsOf(cmd, env).has("readonly"));
-}
-
-function scriptCallInvalidReason(
-	c: SimpleCommand,
-	target: ScriptTarget,
-	env: Env,
-	opts?: {
-		parsed?: ParseResult;
-		allGroups?: readonly SimpleCommand[][];
-		pendingMutations?: ReadonlyMap<string, PendingMutation>;
-		detachedWriterTainted?: boolean;
-	},
-): string | undefined {
-	if (opts?.parsed?.detached) return "call contains a detached background job";
-	if (opts?.detachedWriterTainted) return "a detached background writer ran earlier in this session";
-	if (c.mayRepeat) return "script runs inside a loop that may execute repeatedly";
-	if (opts?.allGroups && opts.allGroups.length > 1) {
-		const idx = opts.allGroups.findIndex((g) => g.includes(c));
-		if (idx < 0) return "could not locate script command group in compound call";
-		for (let i = 0; i < idx; i++) {
-			if (!groupIsPassive(opts.allGroups[i], env)) {
-				return "an earlier non-readonly command in the same call could modify the script";
-			}
-		}
-		for (let j = idx + 1; j < opts.allGroups.length && opts.allGroups[j].some((cmd) => cmd.piped); j++) {
-			if (!groupIsPassive(opts.allGroups[j], env)) {
-				return "a concurrent non-readonly command in the same pipeline could modify the script";
-			}
-		}
-	}
-	if (opts?.pendingMutations && opts.pendingMutations.size > 0) {
-		const targetPaths = [target.realPath, target.invocationPath].filter((p): p is string => typeof p === "string");
-		for (const mut of opts.pendingMutations.values()) {
-			if (mut.kind === "bash") return "a non-readonly bash call is still in flight";
-			const mutPaths = [mut.path, physical(mut.path)].filter((p): p is string => p !== null);
-			if (mutPaths.some((mp) => targetPaths.some((tp) => within(tp, mp)))) {
-				return `a concurrent file mutation to ${mut.path} is still in flight`;
-			}
-		}
-	}
-	return undefined;
 }
 
 export function planOffers(
