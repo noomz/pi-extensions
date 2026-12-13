@@ -154,7 +154,8 @@ const result = (c: { toolCallId: string; input: Input }, text = "", input = c.in
 });
 type Blocked = { block?: boolean; reason?: string } | undefined;
 const toolCall = (c: ReturnType<typeof call>, ctx = mkCtx()) => handlers.get("tool_call")?.(c, ctx) as Promise<Blocked>;
-const toolResult = (r: ReturnType<typeof result>, ctx = mkCtx()) => handlers.get("tool_result")?.(r, ctx) as Promise<{ content?: { text: string }[] } | undefined>;
+const toolResult = (r: ReturnType<typeof result>, ctx = mkCtx()) =>
+	handlers.get("tool_result")?.(r, ctx) as Promise<{ content?: { text: string }[]; structuredContent?: unknown } | undefined>;
 
 /** A fresh session: the branch starts empty. resume keeps it, as pi does on --continue. */
 async function start(config: Record<string, unknown> = { sandbox: "on", rules: ["bun test", "npm publish"] }, ctx = mkCtx(), resume = false) {
@@ -1105,5 +1106,80 @@ describe("a protected wall", () => {
 		const text = r?.content?.map((x) => x.text).join("\n") ?? "";
 		expect(text).toContain("pi-guard sandbox blocked: ");
 		expect(text).not.toContain("may have changed other files");
+	});
+});
+
+describe("checksum-pinned scripts and inline tips with sandbox", () => {
+	test("V10: script-allow follows sandbox when tainted; script-changed is never boxed and shows card", async () => {
+		const { createHash } = await import("node:crypto");
+		const dir = path.join(root, "scripts");
+		fs.mkdirSync(dir, { recursive: true });
+		const file = path.join(dir, "task.py");
+		const body = "print('ok')\n";
+		fs.writeFileSync(file, body);
+		const sha256 = `sha256:${createHash("sha256").update(body).digest("hex")}`;
+		try {
+			await start({
+				sandbox: "on",
+				scripts: [{ path: fs.realpathSync.native(file), sha256, runner: "python3", runnerFlags: [], allowArgs: false, exactArgs: [] }],
+			});
+			// Taint the session with a boxed run first.
+			const first = call(PY, "sb-taint");
+			expect(await toolCall(first)).toBeUndefined();
+			await toolResult(result(first));
+
+			// Matching pinned script follows the sandbox (followsBox) without prompting.
+			const run1 = call("python3 scripts/task.py", "sb-sc1");
+			const ctx1 = mkCtx();
+			expect(await toolCall(run1, ctx1)).toBeUndefined();
+			expect(ctx1.rendered.length).toBe(0);
+			expect(run1.input.command).toStartWith("FAKEBOX ");
+			expect(logOf("sb-sc1")[0].box).toMatchObject({ follows: true, from: "script-allow" });
+			await toolResult(result(run1));
+
+			// Modified pinned script is NEVER boxed (V10) and shows the [script changed] card.
+			fs.writeFileSync(file, "print('changed')\n");
+			const run2 = call("python3 scripts/task.py", "sb-sc2");
+			const ctx2 = mkCtx({ keys: ["n"] });
+			expect((await toolCall(run2, ctx2))?.block).toBe(true);
+			expect(ctx2.rendered.length).toBe(1);
+			expect(cardText(ctx2)).toContain("[script changed]");
+			expect(run2.input.command).toBe("python3 scripts/task.py");
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("V13: inlineResultTip composes after finishBox wall output and preserves structuredContent", async () => {
+		await start();
+		overlay = true;
+		try {
+			// First run hits an overlay-verified wall on package.json, recording needsOutside with kernel evidence.
+			const cmd = `${PY}\n# wall-inline-tip`;
+			const c1 = call(cmd, "it1");
+			expect(await toolCall(c1)).toBeUndefined();
+			fs.writeFileSync(path.join(uppers.at(-1) as string, "package.json"), "{}\n");
+			await toolResult(result(c1));
+
+			// Second run opens the wall card -> user approves once (`y`) -> re-boxed -> hits another wall on tool_result.
+			const c2 = call(cmd, "it2");
+			const approve = mkCtx({ keys: ["y"] });
+			expect(await toolCall(c2, approve)).toBeUndefined();
+			expect(approve.rendered.length).toBe(1);
+			expect(c2.input.command).toStartWith("FAKEBOX ");
+			fs.writeFileSync(path.join(uppers.at(-1) as string, "Makefile"), "all:\n");
+			const resEvent = result(c2, "ok", c2.input, 0);
+			const r2 = await toolResult(resEvent);
+			const joined = r2?.content?.map((x) => x.text).join("") ?? "";
+			const blockedIdx = joined.indexOf("pi-guard sandbox blocked:");
+			const tipIdx = joined.indexOf("[pi-guard tip]");
+			expect(blockedIdx).toBeGreaterThanOrEqual(0);
+			expect(tipIdx).toBeGreaterThan(blockedIdx);
+			expect(r2?.structuredContent).toBe(resEvent.structuredContent);
+		} finally {
+			overlay = false;
+			fs.rmSync(path.join(root, "package.json"), { force: true });
+			fs.rmSync(path.join(root, "Makefile"), { force: true });
+		}
 	});
 });

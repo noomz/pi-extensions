@@ -8,13 +8,25 @@ import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Component, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { analyse, type ClassifyFn, type Decision, DEFAULT_THRESHOLDS, decide, decidePaused, GATED_TOOLS, prepare, type Thresholds } from "../src/decide.ts";
-import { type Env, inProject, pathDirsOf, physical, scratchRoots, tagsOf, within, worktreesOf } from "../src/effects.ts";
+import { type Env, inProject, onlySetsDir, pathDirsOf, physical, scratchRoots, tagsOf, within, worktreesOf } from "../src/effects.ts";
 import { hasBinaryPatch, pushSummary, readGitDiff, readGitInfo, reviewTarget } from "../src/git-review.ts";
 import { observationOf, TraceMonitor } from "../src/monitor.ts";
 import { defaultWhat, type OfferPlan, planOffers, type Where } from "../src/offers.ts";
-import { describe, matches, parseRule, type Rule } from "../src/rules.ts";
+import { describe, matches, parseRule, type Rule, tildePath } from "../src/rules.ts";
 import { LOG_TYPE, type LogEntry, logEntries, logEntry, statsText, type UserChoice, userChoice } from "../src/log.ts";
-import { parseCommand, resolveIn, resolveToolPath } from "../src/parse.ts";
+import { type ParseResult, parseCommand, resolveIn, resolveToolPath } from "../src/parse.ts";
+import {
+	describeScript,
+	hashScript,
+	inspectScriptEntry,
+	type PendingMutation,
+	prepareScriptSave,
+	scriptContains,
+	type ScriptEntry,
+	type ScriptScope,
+	shortHash,
+} from "../src/scripts.ts";
+import { inlineBlockHint, inlineResultTip, isInlineCodeCall, SCRIPT_GUIDELINE, SuggestionTracker } from "../src/suggest.ts";
 import { originOwnerOf, untrustedSource } from "../src/provenance.ts";
 import { buildPolicy, forgetSecretScan, resetSecretScans } from "../src/box/policy.ts";
 import { gitPreflight } from "../src/box/git-preflight.ts";
@@ -54,6 +66,7 @@ import {
 	ruleText,
 	rulesRows,
 	rulesScreen,
+	scriptPickerRows,
 	type Screen,
 	statusText,
 	type ThemeLike,
@@ -103,6 +116,7 @@ interface GateLog {
 	askMs?: number;
 	error?: string;
 	box?: LogEntry["box"];
+	savedScripts?: ScriptEntry[];
 }
 
 /** The key guard's time source. Tests pass fake ones. */
@@ -227,6 +241,16 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	const redraw = new Map<string, () => void>();
 	/** Calls that were let through, so only their results count as read. */
 	const ran = new Set<string>();
+	/** In-flight mutating tool calls that could race script checksum verification (V4). */
+	const pendingMutations = new Map<string, PendingMutation>();
+	/** Paths of in-flight script-allowed calls (canonical path + optional symlink invocationPath) (V4). */
+	const activeScriptRuns = new Map<string, Set<string>>();
+	/** Sticky per-session flag: true once any allowed non-readonly detached bash call has run (V4). */
+	let detachedWriterTainted = false;
+	/** Tool calls for inline-code bash invocations approved via a prompt card, eligible for post-run tip (V13). */
+	const askedInline = new Set<string>();
+	/** Cooldown tracker for post-run inline-code script suggestions (V13). */
+	const suggester = new SuggestionTracker();
 	/** The OS sandbox (spec §5, §14): session state, and where its per-run files and checkpoints live. */
 	const box = new BoxState();
 	const boxDir = path.join(home, ".pi", "agent", "pi-guard", "box");
@@ -376,17 +400,71 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			ctx.modelRegistry.classify(model, { state: state as never, questions: questions as never }, { signal }) as ReturnType<ClassifyFn>;
 	}
 
+	function canonicalDisplayEnv(e: Env): Env {
+		return { ...e, root: physical(e.root) ?? e.root, home: physical(e.home) ?? e.home };
+	}
+
+	function activeScriptsSet(): Set<string> {
+		const out = new Set<string>();
+		for (const paths of activeScriptRuns.values()) {
+			for (const p of paths) out.add(p);
+		}
+		return out;
+	}
+
+	function isNonReadonlyBash(parsed: ParseResult | undefined, e: Env): boolean {
+		if (!parsed || !parsed.ok) return true;
+		return parsed.commands.some((c) => c.dynamic || (!onlySetsDir(c) && !tagsOf(c, e).has("readonly")));
+	}
+
+	function scriptRunPaths(entries: readonly ScriptEntry[]): Set<string> {
+		const out = new Set<string>();
+		for (const entry of entries) {
+			out.add(entry.path);
+			if (entry.invocationPath !== undefined) out.add(entry.invocationPath);
+		}
+		return out;
+	}
+
+	function formatScriptLine(entry: ScriptEntry, e: Env): string {
+		const displayEnv = canonicalDisplayEnv(e);
+		const disk = inspectScriptEntry(entry, e);
+		const scope = entry.source ?? entry.scope;
+		const runner = entry.runner ?? "direct";
+		const p = tildePath(entry.invocationPath ?? entry.path, displayEnv);
+		const argsMode = entry.allowArgs ? "any args" : entry.exactArgs?.length ? `exact args (${entry.exactArgs.join(" ")})` : "exact args";
+		const hits = entry.hits ?? 0;
+		const status =
+			disk.status === "changed" && disk.actualSha256
+				? `changed (now ${shortHash(disk.actualSha256)})`
+				: disk.status === "unverifiable" && disk.reason
+					? `unverifiable (${disk.reason})`
+					: disk.status;
+		return `[${scope}] ${runner} ${p} [${shortHash(entry.sha256)}] · ${argsMode} · ${hits}× · ${status}`;
+	}
+
 	/** Outside the TUI (RPC): a plain select with the same choices. */
-	async function selectFallback(ctx: ExtensionContext, label: string, d: Decision, plan: OfferPlan, folder?: TrustedDir): Promise<AskResult> {
+	async function selectFallback(ctx: ExtensionContext, label: string, d: Decision, plan: OfferPlan, e: Env, folder?: TrustedDir): Promise<AskResult> {
+		const displayEnv = canonicalDisplayEnv(e);
 		const options = ["Allow once"];
 		const byLabel = new Map<string, AskResult>();
 		for (const where of ["session", "project", "global"] as Where[]) {
 			const what = defaultWhat(plan, where);
 			const o = plan.options.find((x) => x.where === where && x.what === what);
-			if (!o || !what) continue;
-			const text = `${where === "session" ? "This session" : `Always (${where})`}: ${o.rules.map((r) => describe(r)).join(" + ")}`;
-			options.push(text);
-			byLabel.set(text, { kind: "save", where, what });
+			if (o && what) {
+				const text = `${where === "session" ? "This session" : `Always (${where})`}: ${o.rules.map((r) => describe(r)).join(" + ")}`;
+				options.push(text);
+				byLabel.set(text, { kind: "save", where, what });
+				continue;
+			}
+			const scriptOpts = (plan.scriptOptions ?? []).filter((x) => x.where === where);
+			for (const so of scriptOpts) {
+				const desc = so.entries.map((entry) => `${describeScript(entry, displayEnv)} [${shortHash(entry.sha256)}]`).join(" + ");
+				const modeLabel = so.what === "script-args" ? " (any args)" : "";
+				const text = `${where === "session" ? "This session" : `Always (${where})`}${modeLabel}: allow script ${desc}`;
+				options.push(text);
+				byLabel.set(text, { kind: "save-script", where, what: so.what });
+			}
 		}
 		if (folder) {
 			const text = `Trust folder — ${folderScope(folder)}`;
@@ -416,17 +494,23 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		netWall?: boolean,
 		/** Why an asked call could not run in the sandbox. */
 		boxRefusal?: string,
-	): Promise<{ allowed: boolean; tag?: string; user: UserChoice; askMs: number }> {
+	): Promise<{ allowed: boolean; tag?: string; user: UserChoice; askMs: number; blockReason?: string; savedScripts?: ScriptEntry[] }> {
 		const rules = st.all().map((r) => r.rule);
 		const tainted = d.stage === "monitor";
 		const offerEnv = mon.fileTrustEnv(e);
+		const savedScripts = st.allScripts();
 		const plan: OfferPlan = tainted
 			? { uncovered: [], options: [] }
 			: noOffers
 				? { uncovered: [], options: [], reason: `${noOffers}, so it is approved one call at a time` }
 				: d.stage === "provenance"
 					? { uncovered: [], options: [], reason: "it uses text a third party wrote, so it is approved one call at a time" }
-					: planOffers(d.subjects, d.parsed, rules, offerEnv, ctx.isProjectTrusted());
+					: planOffers(d.subjects, d.parsed, rules, offerEnv, ctx.isProjectTrusted(), {
+							scripts: savedScripts,
+							scriptMatches: d.scriptMatches,
+							pendingMutations,
+							detachedWriterTainted,
+						});
 		const [subject] = d.subjects;
 		const file = subject && subject.tool !== "bash" && !tainted && !d.provenance && d.envelopeReason !== "a saved ask rule matches" ? subject.path : undefined;
 		const parent = mon.mayUseFolderTrust && file && !inProject(file, e) ? trustedDir(path.dirname(file), e) : undefined;
@@ -442,6 +526,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			decision: commitPatch && hasBinaryPatch(commitPatch) ? { ...d, binaryPatch: true } : d,
 			plan,
 			saved: st.all(),
+			savedScripts,
+			shadowingScopes: (scope, targetKey) => st.shadowingScopes(scope, targetKey),
 			thresholds: thresholds(st),
 			trusted: ctx.isProjectTrusted(),
 			taint: mon.taint ? { what: mon.taint, file: mon.taintPath, stepsAgo: mon.stepsSinceTaint() } : undefined,
@@ -461,7 +547,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			if (ctx.mode === "tui") {
 				const state = new AskState(model, defaults);
 				r = await show<AskResult>(ctx, (w, t) => askScreen(model, state, w, t), (k) => state.handle(k), state, { ...keyClock, reads: (k) => state.reads(k) });
-			} else r = await selectFallback(ctx, label, d, plan, folder);
+			} else r = await selectFallback(ctx, label, d, plan, offerEnv, folder);
 		} finally {
 			counters.asking--;
 		}
@@ -492,6 +578,58 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			mon.vouch(d.provenance.arg);
 			pi.appendEntry<StateEntry>(STATE_TYPE, { vouch: d.provenance.arg });
 		}
+		if (r.kind === "save-script") {
+			const { where, what } = r;
+			const so = plan.scriptOptions?.find((x) => x.where === where && x.what === what);
+			if (!so || so.entries.length === 0) {
+				ctx.ui.notify("pi-guard: script allowlist option is no longer valid; the call was blocked.", "warning");
+				return { ...out, allowed: false, blockReason: "pi-guard: script allowlist option is no longer valid" };
+			}
+			// Atomic pre-validation across every target in the offer before mutating the store (V5).
+			for (const [i, cand] of so.entries.entries()) {
+				const subj = so.targets[i];
+				const hashed = hashScript(cand.path, { requireExecutableShebang: cand.runner === null });
+				if (!hashed.ok || hashed.sha256 !== cand.sha256) {
+					const why = !hashed.ok ? hashed.reason : `checksum changed (${shortHash(cand.sha256)} -> ${shortHash(hashed.sha256)})`;
+					ctx.ui.notify(`pi-guard: script verification failed after approval (${why}); the call was blocked.`, "warning");
+					return { ...out, allowed: false, blockReason: `pi-guard: script changed or became unverifiable while the approval card was open (${why})` };
+				}
+				const prep = prepareScriptSave(where as ScriptScope, cand, subj, offerEnv);
+				if (!prep.entry) {
+					const why = prep.reason ?? "script verification failed";
+					ctx.ui.notify(`pi-guard: script verification failed after approval (${why}); the call was blocked.`, "warning");
+					return { ...out, allowed: false, blockReason: `pi-guard: script changed or became unverifiable while the approval card was open (${why})` };
+				}
+				const { scope: _sc, ...asCand } = prep.entry;
+				if (!scriptContains(cand, asCand)) {
+					ctx.ui.notify("pi-guard: script allowlist did not match what was approved; the call was blocked.", "warning");
+					return { ...out, allowed: false, blockReason: "pi-guard: script allowlist failed S2 verification after approval" };
+				}
+			}
+			const newlySaved: ScriptEntry[] = [];
+			let persistFailed = false;
+			for (const [i, cand] of so.entries.entries()) {
+				const res = st.saveScript(where as ScriptScope, cand, cand, so.targets[i], label);
+				if (!res.ok) {
+					if (res.kind === "integrity") {
+						for (const s of newlySaved) st.removeScript(s);
+						ctx.ui.notify(`pi-guard: script verification failed after approval (${res.reason}); the call was blocked.`, "warning");
+						return { ...out, allowed: false, blockReason: `pi-guard: script changed or became unverifiable while the approval card was open (${res.reason})` };
+					}
+					persistFailed = true;
+					ctx.ui.notify(`pi-guard: not saved (${res.reason}); allowed once`, "warning");
+				} else if (res.saved) {
+					newlySaved.push(res.saved);
+				}
+				for (const w of res.warnings) ctx.ui.notify(`pi-guard: ${w}`, "info");
+			}
+			return {
+				...out,
+				allowed: true,
+				tag: persistFailed ? allowTag(d, st.all(), { where: "once" }) : allowTag(d, st.all(), { where, script: true }),
+				savedScripts: newlySaved,
+			};
+		}
 		if (r.kind === "save") {
 			const { where, what } = r;
 			const o = plan.options.find((x) => x.where === where && x.what === what);
@@ -512,9 +650,24 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		box.warming?.abort();
 	});
 
+	pi.on("before_agent_start", async (event, ctx) => {
+		if (paused) return;
+		const { store: st } = setup(ctx);
+		if (st.settings.suggestScripts === false) return;
+		const guidelines = event.systemPromptOptions?.promptGuidelines;
+		if (Array.isArray(guidelines) && !guidelines.includes(SCRIPT_GUIDELINE)) {
+			guidelines.push(SCRIPT_GUIDELINE);
+		}
+	});
+
 	pi.on("session_start", async (_event, ctx) => {
 		store = undefined;
 		paused = false;
+		pendingMutations.clear();
+		activeScriptRuns.clear();
+		detachedWriterTainted = false;
+		askedInline.clear();
+		suggester.reset();
 		counters.auto = counters.asking = counters.blocked = 0;
 		box.reset();
 		sweepBox(boxDir);
@@ -546,6 +699,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 
 	/** Every call pi ends emits this, also one another extension blocked: it leaves the in-flight set. */
 	pi.on("tool_execution_end", async (event) => {
+		pendingMutations.delete(event.toolCallId);
+		activeScriptRuns.delete(event.toolCallId);
+		askedInline.delete(event.toolCallId);
 		const run = box.boxed.get(event.toolCallId);
 		if (run) {
 			// Ended without a tool_result (aborted before it ran).
@@ -556,14 +712,21 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	});
 
 	pi.on("tool_result", async (event, ctx) => {
+		pendingMutations.delete(event.toolCallId);
+		activeScriptRuns.delete(event.toolCallId);
+		const wasAskedInline = askedInline.delete(event.toolCallId);
 		const input = event.input as Record<string, unknown>;
 		const run = box.boxed.get(event.toolCallId);
-		let out: { content: never } | undefined;
+		let baseContent: unknown = event.content;
+		let out: { content?: never; structuredContent?: never } | undefined;
 		if (run) {
 			// Restores input.command to the original before the monitor reads it below.
 			const res = await finishBox(boxDeps, event.toolCallId, run, { input, content: event.content, structuredContent: (event as { structuredContent?: unknown }).structuredContent }, (m) => ctx.hasUI && ctx.ui.notify(m, "warning"));
 			pi.appendEntry(LOG_TYPE, res.entry);
-			if (res.content) out = { content: res.content as never };
+			if (res.content) {
+				baseContent = res.content;
+				out = { content: res.content as never };
+			}
 		} else if ((event.toolName === "edit" || event.toolName === "write") && typeof input.path === "string") {
 			const p = resolveToolPath(input.path, ctx.cwd, home);
 			if (p) forgetSecretScan(p);
@@ -579,6 +742,17 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		const { store: st, monitor: mon, env: e } = setup(ctx);
 		if (GATED_TOOLS.has(event.toolName)) mon.noteWrote(event.toolCallId, observationOf(event.toolName, input, ctx.cwd, e));
 		observeResult(st, mon, e, ctx.cwd, event.toolName, input, textOf(event.content), () => recentUserMessages(ctx, 50));
+		if (wasAskedInline && !paused && st.settings.suggestScripts !== false && suggester.recordAskedInline()) {
+			const existing = Array.isArray(baseContent) ? baseContent : [];
+			const prevText = textOf(existing);
+			const sep = prevText && !prevText.endsWith("\n") ? "\n" : "";
+			const updatedContent = [...existing, { type: "text", text: `${sep}${inlineResultTip()}` }];
+			const structuredContent = (event as { structuredContent?: unknown }).structuredContent;
+			out = {
+				content: updatedContent as never,
+				...(structuredContent !== undefined ? { structuredContent: structuredContent as never } : {}),
+			};
+		}
 		return out;
 	});
 
@@ -607,6 +781,30 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			if (!result) {
 				ran.add(event.toolCallId);
 				box.inflight.add(event.toolCallId);
+				if (event.toolName === "edit" || event.toolName === "write") {
+					if (typeof original.path === "string") {
+						const resolved = resolveToolPath(original.path, ctx.cwd, e.home);
+						if (resolved) {
+							const parentPhys = physical(path.dirname(resolved));
+							const canonicalPath = physical(resolved) ?? (parentPhys ? path.posix.join(parentPhys, path.basename(resolved)) : resolved);
+							pendingMutations.set(event.toolCallId, { kind: "file", path: canonicalPath });
+						}
+					}
+				} else if (event.toolName === "bash") {
+					const origParsed = log.d?.parsed ?? prepare({ tool: "bash", input: original }, { env: e, cwd: ctx.cwd }).parsed;
+					if (isNonReadonlyBash(origParsed, e)) {
+						pendingMutations.set(event.toolCallId, { kind: "bash" });
+						if (origParsed?.detached === true) detachedWriterTainted = true;
+					}
+					const activePaths = new Set<string>();
+					if (log.d?.stage === "script-allow" && log.d.matchedScripts?.length) {
+						for (const p of scriptRunPaths(log.d.matchedScripts)) activePaths.add(p);
+					}
+					if (log.savedScripts?.length) {
+						for (const p of scriptRunPaths(log.savedScripts)) activePaths.add(p);
+					}
+					if (activePaths.size > 0) activeScriptRuns.set(event.toolCallId, activePaths);
+				}
 				mon.noteAllowed(event.toolCallId, observationOf(event.toolName, original, ctx.cwd, e), log.d?.stage === "builtin" || log.d?.stage === "folder-trust");
 				mon.noteKnown(JSON.stringify(original));
 			}
@@ -730,17 +928,39 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	): Promise<{ block: true; reason: string } | undefined> {
 		const agentsMd = readText(path.join(ctx.cwd, "AGENTS.md")) ?? readText(path.join(ctx.cwd, "CLAUDE.md"));
 		const rules = st.all().map((r) => r.rule);
+		const scripts = st.allScripts();
+		const activeScripts = activeScriptsSet();
+		const originalPrep = prepare({ tool, input }, { env: e, cwd: ctx.cwd });
 		/** Spec §6, §13: this exact command hit a wall in the box earlier this session. */
 		const wallRec = tool === "bash" && !paused && box.configured && typeof input.command === "string" ? box.needsOutside.get(input.command) : undefined;
 		const wallHistory = wallRec ? wallKinds(wallRec, e).map((kind) => ({ kind, ...st.wallHistory(wallRec.root, kind) })).filter((h) => h.allows || h.denies) : undefined;
 		const d =
-			(paused ? decidePaused({ tool, input }, { env: e, cwd: ctx.cwd, rules, monitor: mon, sandboxes: st.settings.sandboxes }) : undefined) ??
+			(paused
+				? decidePaused(
+						{ tool, input },
+						{
+							env: e,
+							cwd: ctx.cwd,
+							rules,
+							scripts,
+							pendingMutations,
+							activeScripts,
+							detachedWriterTainted,
+							monitor: mon,
+							sandboxes: st.settings.sandboxes,
+						},
+					)
+				: undefined) ??
 			(await decide(
 			{ tool, input },
 			{
 				env: e,
 				cwd: ctx.cwd,
 				rules,
+				scripts,
+				pendingMutations,
+				activeScripts,
+				detachedWriterTainted,
 				monitor: mon,
 				sandboxes: st.settings.sandboxes,
 				classify: classifierFor(ctx, st),
@@ -756,19 +976,22 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		));
 		log.d = d;
 		if (d.matched?.length) st.recordHits(d.matched);
-		const block = (reason: string) => {
+		if (d.matchedScripts?.length) st.recordScriptHits(d.matchedScripts);
+		const block = (reason: string, allowHint = true) => {
 			counters.blocked++;
 			refreshStatus(ctx);
-			return { block: true as const, reason };
+			const hint = allowHint && !paused && st.settings.suggestScripts !== false && isInlineCodeCall(originalPrep, e) ? `\n${inlineBlockHint()}` : "";
+			return { block: true as const, reason: `${reason}${hint}` };
 		};
 		let tag = allowTag(d, st.all());
-		if (d.stage === "hard-deny") return block(`■ blocked by pi-guard (hard rule): ${d.reason}. Hard rules never prompt; do this another way.`);
-		const targets = wallRec && reboxable(d, prepare({ tool, input }, { env: e, cwd: ctx.cwd }), box, e, ctx.cwd) ? verifiedTargets(wallRec, e) : undefined;
+		if (d.stage === "hard-deny") return block(`■ blocked by pi-guard (hard rule): ${d.reason}. Hard rules never prompt; do this another way.`, false);
+		const targets = wallRec && reboxable(d, originalPrep, box, e, ctx.cwd) ? verifiedTargets(wallRec, e) : undefined;
 		if (wallRec && targets) {
 			if (!ctx.hasUI) return block("pi-guard: needs approval and no UI is available (the sandboxed run hit a wall)");
 			const r = await wallGate(toolCallId, input, d, wallRec, targets, log, ctx, st, e);
 			if (r === "blocked by user") return block("pi-guard: blocked by user");
 			if (r !== "boxed") return block(`pi-guard: could not run it in the sandbox again (${r}); it did not run`);
+			if (d.inlineCode === true) askedInline.add(toolCallId);
 			if (d.parsed) mon.observe({ tool: "bash", parsed: d.parsed });
 			refreshStatus(ctx);
 			return undefined;
@@ -788,7 +1011,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			log.user = res.user;
 			log.askMs = res.askMs;
 			if (wallRec) for (const k of answerKinds(wallRec, e)) st.recordWallAnswer(wallRec.root, k, res.allowed);
-			if (!res.allowed) return block("pi-guard: blocked by user");
+			if (!res.allowed) return block(res.blockReason ?? "pi-guard: blocked by user");
+			if (res.savedScripts?.length) log.savedScripts = res.savedScripts;
+			if (d.inlineCode === true) askedInline.add(toolCallId);
 			tag = res.tag;
 		} else if (d.decision !== "allow") return block(`pi-guard: denied (${d.stage}): ${d.reason}`);
 		else counters.auto++;
@@ -826,7 +1051,17 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	async function testCommand(ctx: ExtensionContext, st: RuleStore, mon: TraceMonitor, e: Env, text: string): Promise<string> {
 		const m = text.trim().match(/^(edit|write)\s+(.+)$/);
 		const call = m ? { tool: m[1], input: { path: m[2] } } : { tool: "bash", input: { command: text } };
-		const a = analyse(call, { env: e, sandboxes: st.settings.sandboxes, cwd: ctx.cwd, rules: st.all().map((r) => r.rule), monitor: mon });
+		const a = analyse(call, {
+			env: e,
+			sandboxes: st.settings.sandboxes,
+			cwd: ctx.cwd,
+			rules: st.all().map((r) => r.rule),
+			scripts: st.allScripts(),
+			pendingMutations,
+			activeScripts: activeScriptsSet(),
+			detachedWriterTainted,
+			monitor: mon,
+		});
 		if (a.final) return `${text}\n→ ${a.final.decision} (${a.final.stage}): ${a.final.reason}`;
 		const p = a.pending as Decision;
 		return `${text}\n→ ask: ${p.reason}; Jev ${p.envelope ? "would be asked and may allow it" : `would be asked but can't allow it (${p.envelopeReason})`}`;
@@ -848,6 +1083,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		for (;;) {
 			const options = folderOptions(e, mon);
 			state.folderCount = options.length;
+			state.scriptCount = st.allScripts().length;
 			state.rows = rulesRows(st.all(), e, new Date());
 			const refusal = folderTrustRefusal(e);
 			state.notes = refusal ? [...st.warnings, refusal] : st.warnings;
@@ -862,6 +1098,19 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				const dir = options.find((option) => option.label === selected)?.dir;
 				if (dir && await ctx.ui.confirm("Revoke folder trust?", folderScope(dir))) {
 					message = revokeFolder(dir);
+				}
+			} else if (act.kind === "scripts") {
+				const rows = scriptPickerRows(st.allScripts(), e);
+				const selected = await ctx.ui.select("Saved scripts (select to revoke)", rows.map((row) => row.label));
+				const row = rows.find((item) => item.label === selected);
+				if (row) {
+					if (row.entry.source === "config") {
+						const r = st.removeScript(row.entry);
+						message = r.reason ?? `edit ${CONFIG_FILE} to change config scripts`;
+					} else if (await ctx.ui.confirm("Revoke script allowlist?", row.confirmText)) {
+						const r = st.removeScript(row.entry);
+						message = r.ok ? `revoked: ${row.confirmText}` : `not revoked: ${r.reason}`;
+					}
 				}
 			} else if (act.kind === "open") message = `config: ${CONFIG_FILE}\nglobal rules: ${st.globalFile}\nproject rules: ${path.join(ctx.cwd, ".pi", "pi-guard.json")}`;
 			else if (act.kind === "filter") state.filter = (await ctx.ui.input("Filter rules", state.filter || "text in the rule")) ?? state.filter;
@@ -930,9 +1179,38 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	}
 
 	const command = {
-		description: "pi-guard rules: open the manager, or `trust <path>` / `untrust <path>` / `reload` / `list` / `stats` / `rollback [diff] [n] [file]` / `box [on|off]`, or `off` / `on` to pause it for this session",
+		description: "pi-guard rules: open the manager, or `scripts` / `untrust-script <path>` / `trust <path>` / `untrust <path>` / `reload` / `list` / `stats` / `rollback [diff] [n] [file]` / `box [on|off]`, or `off` / `on` to pause it for this session",
 		handler: async (args: string, ctx: ExtensionContext) => {
 			const { store: st, monitor: mon, env: e } = setup(ctx);
+			if (args.trim() === "scripts") {
+				const scripts = st.allScripts();
+				if (scripts.length === 0) {
+					ctx.ui.notify("pi-guard: no saved scripts", "info");
+				} else {
+					ctx.ui.notify(scripts.map((entry) => formatScriptLine(entry, e)).join("\n"), "info");
+				}
+				return;
+			}
+			const untrustScript = /^untrust-script(?:\s+(.+))?$/u.exec(args.trim());
+			if (untrustScript) {
+				const raw = untrustScript[1]?.trim();
+				if (!raw) {
+					ctx.ui.notify("Usage: /guard untrust-script <path>", "warning");
+					return;
+				}
+				const resolved = resolveIn(ctx.cwd, raw, home) ?? raw;
+				const { removed, configSkipped } = st.removeScriptsByPath(resolved);
+				if (removed > 0 && configSkipped > 0) {
+					ctx.ui.notify(`pi-guard: removed ${removed} script pin${removed === 1 ? "" : "s"}; ${configSkipped} config script${configSkipped === 1 ? "" : "s"} skipped (edit ${CONFIG_FILE} to change config scripts)`, "warning");
+				} else if (removed > 0) {
+					ctx.ui.notify(`pi-guard: removed ${removed} script pin${removed === 1 ? "" : "s"} for ${raw}`, "info");
+				} else if (configSkipped > 0) {
+					ctx.ui.notify(`pi-guard: ${configSkipped} matching script${configSkipped === 1 ? "" : "s"} come from ${CONFIG_FILE}; edit that file to remove them`, "warning");
+				} else {
+					ctx.ui.notify(`pi-guard: no saved script matched ${raw}`, "info");
+				}
+				return;
+			}
 			const folderCommand = /^(trust|untrust)(?:\s+(.+))?$/u.exec(args.trim());
 			if (folderCommand) {
 				const p = folderCommand[2] && resolveIn(ctx.cwd, folderCommand[2], home);
@@ -1004,6 +1282,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			}
 			if (ctx.mode === "tui" && args.trim() !== "list") return manager(ctx);
 			const lines = st.all().map((r) => `[${r.source ?? r.scope}] ${describe(r.rule)}`);
+			lines.push(...st.allScripts().map((entry) => formatScriptLine(entry, e)));
 			lines.push(...folderOptions(e, mon).map((option) => option.description));
 			const refusal = folderTrustRefusal(e);
 			if (refusal) lines.push(refusal);
