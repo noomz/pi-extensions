@@ -1,0 +1,138 @@
+# SPEC: pi-guard decidable requests (per-unit decisions, exact grants, every door)
+
+Approach + rationale: `docs/superpowers/plans/2026-12-15-pi-guard-per-unit-decisions.md` (approved 2026-12-15; 8 Codex reviews, last APPROVE WITH CHANGES). Format: `FORMAT.md`. Ids continue `SPEC.md` (`V16`, `T7`, `B19`) and stay unique across both files. Names marked `?` are proposed, to confirm at build.
+
+## §G
+
+`pi-guard` prevents bad outcomes from prompt attack, model mistake, unknown bug, human mistake with human hands-off: `⊥` ask a question nobody can answer; undecidable request → refuse, not ask; `⊥` less protected than today.
+
+## §C
+
+- Repo package: `pi-guard/` (TypeScript ESM, Bun, `@earendil-works/pi-coding-agent`). Baseline commit `e460480`.
+- Verification (run from `pi-guard/`): every task ! `bunx tsc --noEmit` exits 0 AND its targeted `bun test ...` exits 0. Final task: `bunx tsc --noEmit && bun test test`. Dafny lemmas ! verified separately (`proofs/README.md`); `bun test test` does not verify them.
+- Each task that changes behaviour ! extends `test/props.test.ts`, `test/z3.test.ts`, `proofs/Decide.dfy` for its cited `§V` in the same task.
+- Two task kinds. Tightens (`T8`..`T12`): ship when proved. Removes questions (`T13`..`T16`): ship only after `T13` shadow shows `V17` holds.
+- Whole-request checks unchanged and first: `hard-deny`, monitor, deny/ask rules, provenance, script race, `script-changed`, git-review eligibility (`src/decide.ts:310-354`, `src/git-review.ts`).
+- Decisions (owner, 2026-12-15):
+  - `job_run` refused in guarded session until `pi-bg` supervises jobs.
+  - Card → box replacement already in force (Jev/fallback ask, boxable → boxed, no card); widening it = optional, decided on `T8` data.
+  - Learning = offer only; history `⊥` grant.
+  - Host = trust (kept answer), `⊥` containment.
+- Non-goals:
+  - Run part of a request.
+  - Tell agent any part of a refused request is approved.
+  - Weaken `hard-deny`, monitor, provenance.
+  - No-write box (parked).
+  - History as classifier input.
+- Known limits (document in `pi-guard/README.md`):
+  - Foreground program may leave children after tool returns (`extensions/guard.ts:775-785`, `README.md:270`); `V23` interim only until descendant supervision exists.
+  - Box read denial differs by backend (`src/box/seatbelt.ts:151-155,228-230`, `src/box/bwrap.ts:65-80`, `src/box/policy.ts:54-55,145-155`); non-secret-named sensitive data readable in box; rollback cannot restore `.env*`, `node_modules`, build output, files > 10 MB.
+  - Refusal may be final: no semantics-preserving readable form → work done by human or not at all.
+  - Pin covers entry file only (`SPEC.md` Known limits).
+- Side note, unchecked (first read of `claude-skills/SPEC-handoff-receipt.md` §G-§I only, 2026-12-15): compat with `handoff-receipt`. (a) its `I.auth.decision` = `allow | ask | deny` has no value for `refuse-undecidable` or contained-no-card; (b) its grant receipt is written at the card answer, while `V21` saves grants only after verified start; (c) `I.admit` ! admit any LLM-callable tool its pi extension registers (only `/receipts` command seen); (d) unknown whether its pi adapter reads `pi-guard` log entries, whose shape `T8` changes.
+- Open (resolve before the citing task starts): budget numbers (`T13` → `T14`); exact grant inside closed `Rule` boundary (`SPEC.md` `V14`) or beside it (`T9`); `pi-bg` supervision contract (`I.lifetime`).
+
+## §I
+
+### `I.record` (`pi-guard/src/log.ts`)
+
+- Per unit: `programs`, `cwd`, `host?`, `file?` (code it runs), `role` (`rule` | `readonly` | `needs`), matched rule id.
+- Per card: text shown, answer, `askMs`; `cancelled` ≠ `refused` (today both logged as denial: `src/ui.ts:808-811`, `src/log.ts:60-63`).
+- Per request: `owed` (`I.owed`), route, retry correlation id, saves actually written, terminal status (`ran` | `aborted` | `not-run`), why a box did not start, deferred checkpoint failure as own field.
+- `outcome: "block"` when a boxed call did not run (today `allow`).
+- Programs `⊥` deduplicated (today `src/log.ts:84`).
+
+### `I.request` (`pi-guard/src/request.ts` ?)
+
+- `Request = { text, tool, units: Unit[], cwd, lifetime: "returns" | "outlives", parsedOk }`.
+- `Unit` = one pipeline (shared `pipeId`) or one simple command, with resolved `cwd`, `host?`, `file?`; all `alt` copies of a command ∈ same unit.
+- Built from `ParseResult.commands` (`src/parse.ts:93-107`); `cwd` from the call's own input, `⊥` assumed `ctx.cwd` (`extensions/guard.ts:798,855,907,919,997`).
+
+### `I.owed` (`pi-guard/src/decide.ts`, `pi-guard/src/gate.ts`, `pi-guard/extensions/guard.ts`)
+
+- `Owed = { denied, review: "none" | "human" | "classifier" | "containment", containment, lifetimeOk }`, computed once on whole request, carried unchanged to run.
+- Sources ! include history and lifecycle, not only `decide.ts`: saved ask rule, provenance, `script-changed`, git change, irreversible / leaves machine, failed endpoint verification (`src/decide.ts:435-438`), monitor decision surfaced as card (`extensions/guard.ts:1071-1078`), follow-the-box and wall history (`src/box/run.ts:48-58`), whole-request classifier verdict.
+
+### `I.route` (`pi-guard/extensions/guard.ts`)
+
+- Lifecycle effects keyed on request, `⊥` on verdict stage: active-script registration (`:860-870`), scratch ownership (`:872`), follow-the-box / post-box cards (`src/box/run.ts:50-57`), cache write authority (`src/box/policy.ts:134,169`; take the lower), writer tracking.
+
+### `I.grant` (`pi-guard/src/rules.ts` or beside it ?, `pi-guard/src/offers.ts`, `pi-guard/src/store.ts`)
+
+- Exact grant matches: ordered args, flags with values, redirects with semantics (`>` ≠ `>>`), `cwd`, `host`. Unrepresentable (dynamic, unresolved) → no save offered.
+- Staged per request; committed in one step after verified start: rules, script pins, egress, wall grants, folder grants, provenance vouches.
+- Taint clear applies only to history the person reviewed.
+
+### `I.admit` (`pi-guard/src/decide.ts` `GATED_TOOLS`, `pi-guard/extensions/guard.ts:829-833`)
+
+- Admission by reviewed tool identity + capability. Unknown implementation → refuse. Built-in readers and bounded helpers (`read`, `grep`, `find`, `ls`) admitted. Built-in shell runner other than `bash` → gated or refused. Extension replacing a built-in by name ≠ the built-in.
+- `job_run` → refuse. Bash `cmd &`, `nohup`, `setsid`, `disown` → refuse. Trailing `wait` alone `⊥` proof of join (`sleep 60 & exit 0; wait`; `src/parse.ts:1353-1358`).
+
+### `I.lifetime` (`pi-bg`, outside this repo)
+
+- Supervised job ! provides: trusted start acknowledgement, what ran and actual `cwd`, end of job AND all descendants, recovery after restart. Absent today (`../pi-bg/src/index.ts:194-221`).
+
+### `I.budget` (`pi-guard/src/budget.ts` ?)
+
+- Fixed limits, same for every tool and host: total expanded commands, commands per pipeline, bytes shown incl. code the request runs. Independent of saved rules. Applies to requests that would otherwise be asked.
+- Over budget, `parsedOk === false`, opaque remote script, or unbounded unreadable code → `refuse-undecidable`.
+- Refusal message names an alternative only when semantics-preserving; `⊥` drop ssh options; `⊥` split pipeline; `⊥` script-wrapping hint (`src/suggest.ts`).
+
+### `I.card` (`pi-guard/src/ui.ts`, `pi-guard/src/context.ts`)
+
+- One unit per card, with place (`cwd`, `host`) and stated effect; covered units collapse to a count.
+- Classifier action = uncovered units, covered units as context; result ≤ whole-request verdict.
+- Agent-written file not containable → `⊥` run on card approval alone (`V25`).
+
+### `I.learn` (`pi-guard/src/offers.ts`, `pi-guard/src/store.ts`)
+
+- Repeat of a lossless-identical approved invocation (`I.grant` representation) → card offers exact kept answer; separate gesture from approve; states coverage; dismissed → not shown again.
+- Past explicit refusal of same invocation → `allow` becomes `ask`; resubmitted refused invocation asked once.
+- Local matching; per project, per session; nothing added to classifier input; agent not told why.
+
+### `I.shadow` (`pi-guard/src/log.ts`, `pi-guard/bench/`)
+
+- Logs proposed pipeline result beside actual: verdict, effective authority (read / write / reach), lifecycle effects. No action taken.
+
+## §V
+
+- `V17`: Never less protected. `∀` request denied at baseline `e460480` ! denied. `∀` review given at baseline ! kept, or replaced by kernel-enforced local containment with undo and no network, interactive session only, case named in `§C`. `∀` request blocked at baseline for lack of UI ! blocked. Compared as effective authority (read / write / reach), not verdict alone.
+- `V18`: Whole or nothing. `∀` request ! runs as submitted or not at all; `⊥` unit run, approved, or promised alone; any unit refused → request blocked, agent told which unit, nothing kept.
+- `V19`: Owed first, never dropped. `I.owed` computed on whole request before any route. Containment and coverage may remove a question; `⊥` remove denial or owed review. Whole-request classifier `deny` stands even if boxable. Whole-request `ask` `⊥` becomes `allow` by judging a part. Saved ask rule ! card even with zero uncovered units (`test/gate.test.ts:67`).
+- `V20`: A kept answer means what was shown. `∀` saved grant ! matches only invocations equal in ordered args, flag values, redirects, `cwd`, `host`; e.g. rule from `npm publish --dry-run` `⊥` matches `npm publish` (today matches: `src/rules.ts:146-149`). Unrepresentable → nothing saved.
+- `V21`: Authority provisional until run starts. `∀` request ! all kept answers saved in one step after verified start, or none; refused or aborted request saves nothing; observations between answer and start preserved (`extensions/guard.ts:613-616`, `src/monitor.ts:127-135`).
+- `V22`: No record of allowed without a run. Containment cannot be set up (incl. deferred checkpoint, `src/box/run.ts:253-268`) → abort + fresh gate; `⊥` release writable box without baseline; logged `block` / `not-run`; `⊥` double execution.
+- `V23`: Every door. `∀` tool call ! admitted per `I.admit` or refused; `⊥` pass-through of unknown tool. Identifiable unsupervised lifetime → refuse; `⊥` human exception. Interim guarantee only (see `§C` Known limits).
+- `V24`: Contained means enforced. Only kernel-enforced local box with undo and no network counts as containment; host, human declaration, past approval `⊥` containment; network-enabled run `⊥` contained.
+- `V25`: Reviewed code is the code that runs. Guard cannot guarantee reviewed bytes = executed bytes incl. imports → contain or refuse; `⊥` uncontained run justified by showing the file.
+- `V26`: Protection belongs to request, not route. `∀` lifecycle effect in `I.route` ! identical whichever stage allowed the request.
+- `V27`: `⊥` unanswerable question. `∀` request needing a human ! each card readable per `I.budget`; else `refuse-undecidable`. Budget independent of saved rules. Irreversible or outbound action ! readable card even when the human instructed it.
+- `V28`: Learning offers, never grants. History `⊥` turns `ask` → `allow`; `⊥` denies alone; `⊥` adds to classifier input. Kept answer only by person's separate gesture on a lossless repeat. Cancelled or unanswered card ≠ refusal.
+- `V29`: Narrowing preserves classifier ceiling. `∀` change that uncovers a previously covered command ! pre-change whole-request classifier verdict kept as ceiling; new text sent to external classifier listed.
+- `V30`: Record is sufficient. `I.record` fields let every `§V` above and the plan's success measures be checked from logs alone.
+
+## §T
+
+Order (record → model+proofs → tighten → shadow → remove questions → full gate): T8, T9, T10, T11, T12, T13, T14, T15, T16, T17, T18
+
+| id | status | task | cites |
+|---|---|---|---|
+| T8 | . | Extend `pi-guard/src/log.ts` + call sites in `extensions/guard.ts` per `I.record`; no behaviour change; `bun test test/ui.test.ts test/decide-scripts.test.ts test/extension.test.ts` | V22,V30,I.record |
+| T9 | . | Introduce `Request` / `Owed` (`I.request`, `I.owed`) with behaviour unchanged; state `V17`..`V29` in `test/props.test.ts`, `test/z3.test.ts`, `proofs/Decide.dfy`; resolve exact-grant placement vs `SPEC.md` `V14` | V17,V18,V19,V26,I.request,I.owed |
+| T10 | . | Make lifecycle effects route-independent (`I.route`), then narrow exact matching (`I.grant`), keeping pre-change classifier verdict as ceiling; regression test `npm publish --dry-run` rule vs `npm publish` | V20,V26,V29,I.route,I.grant |
+| T11 | . | Tool admission (`I.admit`): refuse `job_run`, unknown tools, unsupervised bash background forms; replace trailing-`wait` proof; document interim limit in `README.md` | V23,I.admit,I.lifetime |
+| T12 | . | Deferred checkpoint failure → abort + fresh gate; staged saves committed after verified start; tests: timeout, cancellation, no UI, no double run, intervening secret read | V21,V22,I.grant |
+| T13 | . | Shadow the full proposed pipeline (`I.shadow`) on live sessions for one week; bug = unexplained difference or more effective authority; set `I.budget` numbers from data | V17,V27,V30,I.shadow,I.budget |
+| T14 | . | `refuse-undecidable` outcome (`I.budget`): over budget, unparsed, opaque remote, unbounded unreadable code; semantics-preserving hints only | V18,V27,I.budget |
+| T15 | . | One unit per card; classifier on uncovered units under whole-request ceiling; agent-written uncontainable file → contain or refuse (`I.card`) | V19,V25,V27,I.card |
+| T16 | . | Repeat offer + refusal escalation (`I.learn`) | V20,V28,I.learn |
+| T17 | . | Optional, decide on `T8` data: widen box cases (nested repos, slow first checkpoint, harmless system reads); each case shows enforced, undoable containment and its read boundary; interactive only | V17,V24 |
+| T18 | . | Update `pi-guard/README.md`; run full verification (`bunx tsc --noEmit && bun test test`) + Dafny lemmas; confirm every `§V` end-to-end, no regression vs `SPEC.md` `V1`..`V16` | V17,V30 |
+
+## §B
+
+| id | date | cause | fix |
+|---|---|---|---|
+| B20 | 2026-12-15 | `matches()` in `src/rules.ts:146-149` treats an exact rule's saved flags as optional, so a rule saved from `npm publish --dry-run` also allows `npm publish` | Open: `V20`, `T10` |
+| B21 | 2026-12-15 | Boxed call behind an in-flight boxed run has its checkpoint deferred (`src/box/run.ts:233-268`); on failure it exits 125 after being logged `outcome: allow` (seen 4× in session `01a27802`, nested repo `.claude/worktrees/agent-a24e3e55b7dbd8338`) | Open: `V22`, `T8`, `T12` |
+| B22 | 2026-12-15 | `GATED_TOOLS` = `bash`, `edit`, `write` (`src/decide.ts:152`); `job_run` and other extension tools pass unchecked (15 ungated jobs in session `01a27802`) | Open: `V23`, `T11` |
