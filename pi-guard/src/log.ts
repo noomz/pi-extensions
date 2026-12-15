@@ -155,13 +155,20 @@ function scriptFile(s: Subject, env: Env): string | undefined {
 	}
 }
 
-/** One record per unit of the call, from the decision's subjects. Rules: the saved rules, to name the one covering a unit. */
+/**
+ * One record per unit of the call, from the decision's subjects. Rules: the saved rules. A subject an ask or deny rule
+ * matches is never covered; the covering rule is named from d.matched when the decision used one. A command on a host is
+ * never read-only here: whether the host is trusted is a rule's to say (decide.ts host-trust), so it is covered or needs.
+ */
 export function unitRecords(d: Decision, env: Env, rules: readonly Rule[]): UnitRecord[] {
 	const allow = rules.filter((r) => r.effect === "allow");
+	const held = rules.filter((r) => r.effect !== "allow");
+	const used = (d.matched ?? []).filter((r) => r.effect === "allow");
+	const cover = (s: Subject) => (held.some((r) => matches(r, s, env)) ? undefined : (used.find((r) => matches(r, s, env)) ?? allow.find((r) => matches(r, s, env))));
 	return unitGroups(d.subjects).map((group) => {
 		const first = group[0];
-		const covering = group.map((s) => allow.find((r) => matches(r, s, env)));
-		const readonly = group.every((s) => s.tool === "bash" && !s.cmd.dynamic && tagsOf(s.cmd, env).has("readonly"));
+		const covering = group.map(cover);
+		const readonly = group.every((s) => s.tool === "bash" && s.host === undefined && !s.cmd.dynamic && tagsOf(s.cmd, env).has("readonly"));
 		const role: UnitRecord["role"] = covering.every((r) => r) ? "rule" : readonly ? "readonly" : "needs";
 		const file = group.map((s) => scriptFile(s, env)).find((f) => f !== undefined);
 		const host = first.tool === "bash" ? first.host : undefined;
@@ -188,9 +195,11 @@ export function owedOf(d: Decision, o: { mustBox?: boolean; taint?: string | nul
 	if (d.scriptChange) sources.push("script-changed");
 	if (o.taint) sources.push("taint");
 	if (o.mustBox) sources.push("follows box");
+	// The monitor's verdict is "deny", but with a UI it is a card (extensions/guard.ts gate): review owed, not a denial.
+	const monitor = d.stage === "monitor";
 	const review: OwedRecord["review"] =
-		d.decision === "ask" ? "human" : d.decision === "deny" ? "none" : o.mustBox ? "containment" : d.jev ? "classifier" : "none";
-	return { denied: d.decision === "deny", review, sources };
+		d.decision === "ask" || monitor ? "human" : d.decision === "deny" ? "none" : o.mustBox ? "containment" : d.jev ? "classifier" : "none";
+	return { denied: d.decision === "deny" && !monitor, review, sources };
 }
 
 export function logEntry(a: {

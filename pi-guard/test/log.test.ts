@@ -6,7 +6,7 @@ import path from "node:path";
 import { type Decision, prepare } from "../src/decide.ts";
 import type { Env } from "../src/effects.ts";
 import { LOG_TYPE, logEntries, logEntry, owedOf, retryId, runEndEntry, statsText, unitRecords, userChoice } from "../src/log.ts";
-import { parseRule, type Rule } from "../src/rules.ts";
+import { describe as describeRule, parseRule, type Rule } from "../src/rules.ts";
 
 const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-log-")));
 const ROOT = path.join(TMP, "proj");
@@ -46,9 +46,15 @@ describe("units", () => {
 		const d: Decision = { decision: "ask", stage: "fallback", reason: "r", subjects: p.subjects, envelope: false };
 		expect(unitRecords(d, env, [])).toEqual([{ programs: ["edit"], cwd: null, file: target, role: "needs" }]);
 	});
-	test("a unit on a host records it", () => {
+	test("a unit on a host records it, and is not read-only without a rule that trusts the host", () => {
 		const units = unitRecords(decision("ssh build-mac ls"), env, []);
-		expect(units.some((u) => u.host === "build-mac")).toBe(true);
+		expect(units).toEqual([{ programs: ["ls"], cwd: expect.anything(), host: "build-mac", role: "needs" }]);
+	});
+	test("a subject an ask or deny rule matches is never covered; the rule decide used is the one named", () => {
+		expect(unitRecords(decision("pnpm test"), env, [rule("pnpm test"), { ...rule("pnpm *"), effect: "ask" }])[0].role).toBe("needs");
+		const used = rule("pnpm test *");
+		const units = unitRecords(decision("pnpm test", { matched: [used] }), env, [rule("pnpm test"), used]);
+		expect(units[0]).toMatchObject({ role: "rule", rule: describeRule(used) });
 	});
 });
 
@@ -57,6 +63,8 @@ describe("owed", () => {
 		expect(owedOf(decision("x"))).toEqual({ denied: false, review: "human", sources: ["fallback"] });
 		expect(owedOf(decision("x", { decision: "deny", stage: "deny-rule" }))).toMatchObject({ denied: true, review: "none" });
 		expect(owedOf(decision("x", { decision: "allow" }), { mustBox: true })).toMatchObject({ review: "containment", sources: ["fallback", "follows box"] });
+		// The monitor's verdict is deny, but it is shown as a card: review owed, not a denial.
+		expect(owedOf(decision("x", { decision: "deny", stage: "monitor" }))).toEqual({ denied: false, review: "human", sources: ["monitor"] });
 		expect(owedOf(decision("x", { forcedAsk: true, provenance: { arg: "a", source: "web" } }), { taint: ".env" }).sources).toEqual(["fallback", "saved ask rule", "provenance", "taint"]);
 	});
 });

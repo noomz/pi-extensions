@@ -406,10 +406,14 @@ describe("extension wiring", () => {
 		expect(log.get("r1")?.card).toMatchObject({ answer: "cancel", text: expect.any(String) });
 		expect(new Set(["r1", "r2", "r3"].map((id) => log.get(id)?.retry)).size).toBe(1);
 		expect(log.get("r4")?.retry).not.toBe(log.get("r1")?.retry);
-		expect(log.get("r3")).toMatchObject({ status: "ran", owed: { denied: false, review: "human" }, units: [{ programs: ["ls"], host: "build-mac", role: "readonly" }] });
+		expect(log.get("r3")).toMatchObject({ status: "ran", owed: { denied: false, review: "human" }, units: [{ programs: ["ls"], host: "build-mac", role: "needs" }] });
 		expect(log.get("r5")).toMatchObject({ status: "not-run", saved: [expect.stringMatching(/^session: /)] });
 		expect(log.get("r6")?.status).toBe("aborted");
 		expect(log.get("r1")?.status).toBeUndefined();
+		// A run the user stopped (Esc) gets its tool_result with the signal aborted: it started, and is logged aborted.
+		await handlers.get("tool_call")?.(call("ssh build-mac ls", "r7"), once);
+		await handlers.get("tool_result")?.({ toolName: "bash", toolCallId: "r7", input: { command: "ssh build-mac ls" }, content: [], isError: true }, { ...once, signal: AbortSignal.abort() });
+		expect(logEntries(entries).find((x) => x.toolCallId === "r7")).toMatchObject({ status: "aborted", outcome: "block" });
 	});
 
 	test("/guard rollback lists checkpoints, shows a diff and restores through the command handler", async () => {

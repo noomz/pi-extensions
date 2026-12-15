@@ -358,7 +358,7 @@ export async function finishBox(
 	run: BoxedRun,
 	event: { input: Record<string, unknown>; content: unknown; structuredContent?: unknown },
 	warn: (m: string) => void,
-): Promise<{ content?: unknown[]; entry: BoxResultEntry }> {
+): Promise<{ content?: unknown[]; entry: BoxResultEntry; notRun?: string }> {
 	const { state, backend } = deps;
 	const tampered = event.input.command !== run.wrapped;
 	if (tampered) warn("pi-guard: the sandboxed command was replaced before it ran (another extension's tool_call hook?). It may have run outside the sandbox.");
@@ -367,12 +367,19 @@ export async function finishBox(
 	const held: Wall[] = [];
 	const conflicts: string[] = [];
 	const walls: Wall[] = [];
+	/** Why the command itself never ran: the wrapper stopped before it (SPEC-decidable V22). */
+	let notRun: string | undefined;
 	try {
 		// Every in-place run with a scratch volume is walked, whatever its output says: a run could print another run's
 		// "waited" marker to look as if it never ran (review 9). First: the check below opens folders the run locked.
 		if (run.wrappedRun.mode === "in-place" && run.policy.scratch) held.push(...(await afterRun(run, deps)));
-		if (run.aborted) walls.push({ kind: "other", text: run.aborted.replace(/^pi-guard sandbox: /, "") });
-		else if (output.includes(waitedMarker(run.runId)) && exitCodeOf(event, output) === STOPPED_EXIT) walls.push({ kind: "other", text: "waited for earlier calls" });
+		if (run.aborted) {
+			notRun = run.aborted;
+			walls.push({ kind: "other", text: run.aborted.replace(/^pi-guard sandbox: /, "") });
+		} else if (output.includes(waitedMarker(run.runId)) && exitCodeOf(event, output) === STOPPED_EXIT) {
+			notRun = "waited for earlier calls";
+			walls.push({ kind: "other", text: "waited for earlier calls" });
+		}
 		else if (run.wrappedRun.mode === "overlay") {
 			for (const ov of run.wrappedRun.overlay ?? []) {
 				try {
@@ -423,7 +430,7 @@ export async function finishBox(
 			// The checkpoint before the run: a new one, or the root's newest when nothing changed since.
 			state.needsOutside.set(run.original, { walls, checkpointId: run.checkpoints[0]?.id ?? run.baseline.get(run.root), root: run.root, policy: run.policy });
 		}
-		return { content, entry: { type: "box-result", toolCallId, walls, held, conflicts, tampered } };
+		return { content, entry: { type: "box-result", toolCallId, walls, held, conflicts, tampered }, ...(notRun ? { notRun } : {}) };
 	} finally {
 		run.wrappedRun.cleanup();
 		state.boxed.delete(toolCallId);
