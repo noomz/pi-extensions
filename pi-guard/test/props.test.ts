@@ -7,7 +7,9 @@ import { describe, expect, test } from "bun:test";
 import path from "node:path";
 import fc from "fast-check";
 import { boxable } from "../src/box/boxable.ts";
-import { analyse, type Decision, prepare } from "../src/decide.ts";
+import { analyse, type Decision, owedOf, prepare } from "../src/decide.ts";
+import { buildRequest } from "../src/request.ts";
+import { commandGroups } from "../src/parse.ts";
 import { checkS3, hardDenyBash } from "../src/harddeny.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 import { planOffers } from "../src/offers.ts";
@@ -355,6 +357,103 @@ describe("sandbox (box) invariants", () => {
 			fc.property(command, (cmd) => {
 				const { d, prep } = run(cmd, []);
 				return !boxable(d, prep, { ...ctx, enabled: false }).ok;
+			}),
+			opts,
+		);
+	}, TIMEOUT);
+});
+
+describe("decidable requests (SPEC-decidable V18, V19)", () => {
+	const bash = (cmd: string) => ({ tool: "bash", input: { command: cmd } });
+	const verdictOf = (cmd: string, rules: Rule[] = [], taint = false) => {
+		const monitor = new TraceMonitor(env);
+		if (taint) monitor.observe({ tool: "read", path: `${env.home}/.ssh/id_ed25519` });
+		const deps = { env, cwd: env.root, rules, monitor };
+		const a = analyse(bash(cmd), deps);
+		const prep = prepare(bash(cmd), deps);
+		const d = (a.final ?? a.pending) as Decision;
+		return { d, prep, req: buildRequest(bash(cmd), prep, env.root) };
+	};
+	const RANK: Record<Decision["decision"], number> = { allow: 0, ask: 1, deny: 2 };
+	const calls = fc.oneof(command, simple.map((s) => `ssh build-mac '${s}'`), fc.tuple(simple, simple).map(([a, b]) => `${a} | ${b}`), fc.tuple(simple, simple).map(([a, b]) => `cd src && ${a}; ${b} &`));
+
+	test("V18: units partition the call: every parsed command, alt copies included, and every subject in exactly one unit, in order", () => {
+		const seen = { alts: 0, pipes: 0, remote: 0 };
+		fc.assert(
+			fc.property(calls, (cmd) => {
+				const { prep, req } = verdictOf(cmd);
+				const cmds = prep.parsed?.commands ?? [];
+				const flat = req.units.flatMap((u) => u.commands);
+				if (flat.length !== cmds.length || flat.some((c, i) => c !== cmds[i])) throw new Error(`${cmd}: units do not list the commands once, in order`);
+				for (const g of commandGroups(cmds)) {
+					if (g.length > 1) seen.alts++;
+					if (new Set(req.units.filter((u) => g.some((c) => u.commands.includes(c)))).size !== 1) throw new Error(`${cmd}: alt copies split across units`);
+				}
+				for (const u of req.units) {
+					const pipes = new Set(u.commands.map((c) => c.pipeId));
+					if (pipes.size === 1 && u.commands[0].pipeId !== undefined && u.commands.length > 1) seen.pipes++;
+					for (const other of req.units) if (other !== u && other.commands.some((c) => c.pipeId !== undefined && pipes.has(c.pipeId))) throw new Error(`${cmd}: a pipeline split across units`);
+				}
+				const owners = prep.subjects.filter((s) => s.tool === "bash").map((s) => req.units.filter((u) => u.subjects.includes(s)).length);
+				if (owners.some((n) => n !== 1)) throw new Error(`${cmd}: a subject in ${owners} units`);
+				if (req.units.some((u) => u.host)) seen.remote++;
+				return true;
+			}),
+			opts,
+		);
+		expect(seen.alts).toBeGreaterThan(0);
+		expect(seen.pipes).toBeGreaterThan(0);
+		expect(seen.remote).toBeGreaterThan(0);
+	}, TIMEOUT);
+
+	test("V18: a part never approves the whole: adding a statement never makes the call less strict than its first part", () => {
+		fc.assert(
+			fc.property(fc.oneof(command, simple), simple, fc.constantFrom("; ", " && ", " | "), (a, b, sep) => {
+				const one = verdictOf(a).d;
+				const both = verdictOf(`${a}${sep}${b}`).d;
+				if (RANK[both.decision] < RANK[one.decision]) throw new Error(explain(`${a}${sep}${b}`, both, `less strict than ${a} alone (${one.decision} ${one.stage})`));
+				return true;
+			}),
+			opts,
+		);
+	}, TIMEOUT);
+
+	test("V19: owed is computed on the whole request: a deny rule is a denial and an ask rule a review, whatever the monitor says, and no box takes either", () => {
+		const seen = { denied: 0, asked: 0, tainted: 0 };
+		fc.assert(
+			fc.property(calls, fc.constantFrom<"deny" | "ask">("deny", "ask"), fc.boolean(), (cmd, effect, taint) => {
+				const rules = rulesFor(cmd, "args").map((r) => ({ ...r, effect }) as Rule);
+				const { d, prep, req } = verdictOf(cmd, rules, taint);
+				const hit = rules.some((r) => [...prep.subjects, ...(prep.transports ?? [])].some((s) => matches(r, s, env)));
+				if (!hit) return true;
+				const owed = owedOf(d, req);
+				if (taint) seen.tainted++;
+				const v = boxable(d, prep, { env, cwd: env.root, enabled: true, needsOutside: () => false });
+				if (v.ok) throw new Error(explain(cmd, d, `${effect} rule matched but boxable`));
+				if (effect === "deny") {
+					seen.denied++;
+					if (!owed.denied || d.decision !== "deny" || d.stage === "monitor") throw new Error(explain(cmd, d, `deny rule matched, owed ${JSON.stringify(owed)}`));
+				} else if (!owed.denied) {
+					seen.asked++;
+					if (owed.review !== "human" || d.decision === "allow") throw new Error(explain(cmd, d, `ask rule matched, owed ${JSON.stringify(owed)}`));
+				}
+				return true;
+			}),
+			opts,
+		);
+		expect(seen.denied).toBeGreaterThan(0);
+		expect(seen.asked).toBeGreaterThan(0);
+		expect(seen.tainted).toBeGreaterThan(0);
+	}, TIMEOUT);
+
+	test("V19: owed never asks less than the verdict: a call not allowed owes a denial or a review", () => {
+		fc.assert(
+			fc.property(calls, fc.constantFrom(...WHATS), fc.boolean(), (cmd, what, taint) => {
+				const { d, req } = verdictOf(cmd, rulesFor(cmd, what), taint);
+				const owed = owedOf(d, req);
+				if (d.decision !== "allow" && !owed.denied && owed.review !== "human") throw new Error(explain(cmd, d, `owed ${JSON.stringify(owed)}`));
+				if (d.decision === "allow" && owed.denied) throw new Error(explain(cmd, d, "allowed but owed a denial"));
+				return true;
 			}),
 			opts,
 		);

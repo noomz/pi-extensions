@@ -6,7 +6,7 @@ The files in this directory are Dafny models of pi-guard's rule checks, with pro
 |---|---|---|
 | `Glob.dfy` | `globRe()`, `literalPrefix()` and `globContains()` in `src/rules.ts` | 13 |
 | `Rules.dfy` | `matches()`, `contains()` and `flagHits()` | 19 |
-| `Decide.dfy` | `checkS3()`, `prepareSave()` with the S2 check, and the verdict order of `analyse()` | 15 |
+| `Decide.dfy` | `checkS3()`, `prepareSave()` with the S2 check, the verdict order of `analyse()`, and `owedOf()` | 19 |
 
 ## Run the proofs
 
@@ -33,6 +33,10 @@ A call is the feature record that `features()` in `test/z3/encode.ts` builds. In
 | `AskPrecedence` | `Decide.dfy` | A call that an ask rule matches is never allowed. |
 | `SaveFacts` | `Decide.dfy` | A save leaves the store unchanged, or appends one allow rule. The shown rule contains the new rule (S2), and the new rule matches the approved call (S1). |
 | `SaveNeverWidens` | `Decide.dfy` | After a save, each subject of an allowed call was covered before, or the shown rule matches it. The one exception is a subject that only changes directory, on the shown rule's host. |
+| `OwedNeverDropped` | `Decide.dfy` | A call that is not allowed owes a denial or a human review (SPEC-decidable `V19`). |
+| `OwedDenialIsDecided` | `Decide.dfy` | An owed denial is a decided denial, and an allowed call owes nothing. |
+| `RulesOweFirst` | `Decide.dfy` | A deny rule owes a denial whatever the monitor says (`B23`); an ask rule owes at least a review. |
+| `WholeOrNothing` | `Decide.dfy` | A call that is not allowed stays not allowed when more subjects join it (SPEC-decidable `V18`). |
 | `S3Disjoint` | `Decide.dfy` | An allow rule that S3 accepts never matches a write to a protected path, a disk tool, or `dd`. If the rule takes extra arguments, it never matches a flag that hits a recursive or force option. The exception is `rm`, `chmod`, `chown`, `chgrp` and `find` under a confined path glob. |
 
 ## What is assumed

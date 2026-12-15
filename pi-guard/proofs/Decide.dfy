@@ -132,6 +132,61 @@ module Decide {
     ensures Decide(rules, q) != Allowed
   {}
 
+  // ---------------------------------------------------------------------------
+  // SPEC-decidable I.owed (owedOf() in decide.ts) on the facts Decide reads: what the whole request is owed before any
+  // route. review: a person must answer (a card, or blocked without a UI). A monitor verdict is shown as a card, so it
+  // owes a review; a deny rule answers before the monitor (B23), so it owes a denial.
+
+  datatype Owed = Owed(denied: bool, review: bool)
+
+  function OwedOf(rules: seq<Rule>, q: Req): Owed {
+    if q.unresolved then Owed(false, true)
+    else if q.hardDenied || HitBy(rules, q, Deny) then Owed(true, false)
+    else if q.monitorDenied then Owed(false, true)
+    else Owed(false, Decide(rules, q) != Allowed)
+  }
+
+  // V19: owed never asks less than the verdict. A call not allowed owes a denial or a review.
+  lemma OwedNeverDropped(rules: seq<Rule>, q: Req)
+    requires Decide(rules, q) != Allowed
+    ensures OwedOf(rules, q).denied || OwedOf(rules, q).review
+  {}
+
+  // V19: a denial owed is a denial decided; an allowed call owes nothing.
+  lemma OwedDenialIsDecided(rules: seq<Rule>, q: Req)
+    ensures OwedOf(rules, q).denied ==> Decide(rules, q) == Denied
+    ensures Decide(rules, q) == Allowed ==> OwedOf(rules, q) == Owed(false, false)
+  {}
+
+  // V19, B23: a saved deny rule is a denial owed, whatever the monitor says; a saved ask rule owes at least a review.
+  lemma RulesOweFirst(rules: seq<Rule>, q: Req)
+    ensures !q.unresolved && HitBy(rules, q, Deny) ==> OwedOf(rules, q).denied
+    ensures HitBy(rules, q, Ask) ==> OwedOf(rules, q).denied || OwedOf(rules, q).review
+  {
+    if HitBy(rules, q, Ask) { AskPrecedence(rules, q); OwedNeverDropped(rules, q); }
+  }
+
+  // V18: a part never approves the whole. A call that is not allowed stays not allowed when more subjects join it.
+  lemma WholeOrNothing(rules: seq<Rule>, q: Req, extra: seq<Subj>)
+    requires |q.subjects| > 0 && Decide(rules, q) != Allowed
+    ensures Decide(rules, q.(subjects := q.subjects + extra)) != Allowed
+  {
+    var w := q.(subjects := q.subjects + extra);
+    assert forall s :: s in q.subjects ==> s in w.subjects;
+    if HitBy(rules, q, Deny) {
+      var s, r :| s in q.subjects && r in rules && r.effect == Deny && Matches(r, s.c);
+      assert HitBy(rules, w, Deny);
+    }
+    if HitBy(rules, q, Ask) {
+      var s, r :| s in q.subjects && r in rules && r.effect == Ask && Matches(r, s.c);
+      assert HitBy(rules, w, Ask);
+    }
+    if !(forall s :: s in q.subjects ==> Covered(rules, s)) {
+      var s :| s in q.subjects && !Covered(rules, s);
+      assert s in w.subjects;
+    }
+  }
+
   // A save appends one allow rule R with S1 and S2.
   lemma SaveFacts(store: seq<Rule>, cand: Rule, shown: Rule, c0: Call, confined: bool, narrowToRoot: bool, rootGlob: string)
     ensures var s := Save(store, cand, shown, c0, confined, narrowToRoot, rootGlob);

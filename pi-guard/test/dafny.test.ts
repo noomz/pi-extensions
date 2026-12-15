@@ -27,7 +27,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
-import { analyse, type Call, prepare } from "../src/decide.ts";
+import { analyse, type Call, type Decision, owedOf, prepare } from "../src/decide.ts";
+import { buildRequest } from "../src/request.ts";
 import { type Env, flagHits, freshWorktree, inProject, onceOnly, onlySetsDir, positional, readableInputs, scratchFile, tagsOf, within, worktreesOf } from "../src/effects.ts";
 import { codeBearingWrite } from "../src/code-bearing.ts";
 import { forgeRead } from "../src/forge.ts";
@@ -436,6 +437,13 @@ const decisionAgrees =
 		tally("decision", (a.final?.stage ?? "pending") + " -> " + model, ts === model);
 		if (ts !== model)
 			throw new Error("ts " + ts + " (" + (a.final?.stage ?? "pending") + "), model " + model + "\n  call  " + JSON.stringify(call.input) + "\n  rules " + JSON.stringify(rules) + "\n  facts " + JSON.stringify({ ...q, subjects: q.subjects.map((s) => ({ ...s, f: undefined, call: s.f })) }));
+		// SPEC-decidable I.owed: owedOf() owes what Decide.OwedOf owes for the same facts.
+		const owed = owedOf((a.final ?? a.pending) as Decision, buildRequest(call, prep, env.root));
+		const tsOwed = { denied: owed.denied, review: owed.review === "human" };
+		const modelOwed = M.owed(rules, q);
+		const same = tsOwed.denied === modelOwed.denied && tsOwed.review === modelOwed.review;
+		tally("owed", (a.final?.stage ?? "pending") + " -> " + JSON.stringify(modelOwed), same);
+		if (!same) throw new Error("owed ts " + JSON.stringify(owed) + ", model " + JSON.stringify(modelOwed) + "\n  call  " + JSON.stringify(call.input) + "\n  rules " + JSON.stringify(rules));
 	};
 
 test("analyse() reaches the verdict Decide.Decide gives for the same facts", () => {

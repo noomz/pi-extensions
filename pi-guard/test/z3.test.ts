@@ -7,7 +7,11 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import fc from "fast-check";
 import { init, killThreads } from "z3-solver";
+import { boxable } from "../src/box/boxable.ts";
+import { analyse, type Call, type Decision, owedOf, prepare } from "../src/decide.ts";
 import type { Env } from "../src/effects.ts";
+import { TraceMonitor } from "../src/monitor.ts";
+import { buildRequest } from "../src/request.ts";
 import { DYN, parseCommand } from "../src/parse.ts";
 import { bashSubjects } from "../src/remote.ts";
 import { contains, matches, overlaps, type Rule, type Subject } from "../src/rules.ts";
@@ -101,6 +105,17 @@ function replay(m: Model): Subject[] {
 		if (s) out.push(s);
 	}
 	return out;
+}
+
+/** The calls replay() parses, as calls the whole pipeline can decide. */
+function replayCalls(m: Model): Call[] {
+	if (m.tool === 1 || m.tool === 2) return [{ tool: m.tool === 1 ? "edit" : "write", input: { path: String(m.path) } }];
+	const pos = Array.from({ length: Number(m.plen) }, (_, i) => String(m["p" + i]));
+	const flags = Array.from({ length: Number(m.flen) }, (_, i) => String(m["f" + i]));
+	return [[...pos, ...flags], [...flags, ...pos]].map((words) => {
+		const inner = (m.cwdNull ? "" : "cd " + shq(String(m.cwd)) + " && ") + [String(m.program), ...words].map(shq).join(" ");
+		return { tool: "bash", input: { command: m.hasHost ? "ssh " + String(m.host) + " " + shq(inner) : inner } };
+	});
 }
 
 // ---------------------------------------------------------------------------
@@ -245,4 +260,32 @@ test("overlaps(allow, deny/ask) is a sound over-approximation, as conflicts() us
 	);
 	console.log("overlaps: " + checked + " allow × deny/ask pairs checked; " + loose + " pairs TS calls overlapping that no call matches (over-approximation, allowed)");
 	if (found.length) throw new Error(report(found));
+}, TIMEOUT);
+test("V19 (SPEC-decidable): a call Z3 finds in both an allow rule and a deny or ask rule is owed a denial or a review, and no box takes it", async () => {
+	let witnessed = 0;
+	const failures: string[] = [];
+	const boxCtx = { env, cwd: env.root, enabled: true, needsOutside: () => false };
+	await fc.assert(
+		fc.asyncProperty(clash, async ([a, b]) => {
+			const enc = boundsFor([a, b]);
+			const m = await solve(enc, [enc.flagDomain(), enc.matches(a), enc.matches(b)]);
+			if (!m) return;
+			for (const call of replayCalls(m)) {
+				const deps = { env, cwd: env.root, rules: [a, b], monitor: new TraceMonitor(env) };
+				const prep = prepare(call, deps);
+				if (![...prep.subjects, ...(prep.transports ?? [])].some((s) => matches(b, s, env))) continue;
+				witnessed++;
+				const r = analyse(call, deps);
+				const d = (r.final ?? r.pending) as Decision;
+				const owed = owedOf(d, buildRequest(call, prep, env.root));
+				const owes = b.effect === "deny" && prep.unresolved === undefined ? owed.denied : owed.denied || owed.review === "human";
+				if (!owes || d.decision === "allow" || boxable(d, prep, boxCtx).ok)
+					failures.push(JSON.stringify(call.input) + " " + b.effect + " -> " + d.decision + " " + d.stage + " owed " + JSON.stringify(owed));
+			}
+		}),
+		{ numRuns: Math.ceil(runs / 4) },
+	);
+	console.log("owed: " + witnessed + " Z3 witnesses decided");
+	expect(witnessed).toBeGreaterThan(0);
+	expect(failures.slice(0, 8)).toEqual([]);
 }, TIMEOUT);
