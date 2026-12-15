@@ -898,7 +898,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					}
 					if (activePaths.size > 0) activeScriptRuns.set(event.toolCallId, activePaths);
 				}
-				mon.noteAllowed(event.toolCallId, observationOf(event.toolName, original, ctx.cwd, e), log.d !== undefined && lifecycleOf(log.d, e).cardFree);
+				mon.noteAllowed(event.toolCallId, observationOf(event.toolName, original, ctx.cwd, e), log.d !== undefined && lifecycleOf(log.d, mon.fileTrustEnv(e)).cardFree);
 				mon.noteKnown(JSON.stringify(original));
 			}
 			return result;

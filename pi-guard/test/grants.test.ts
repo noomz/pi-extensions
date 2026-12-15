@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { analyse, type Decision } from "../src/decide.ts";
+import { analyse, type Decision, decide } from "../src/decide.ts";
+import { logEntry } from "../src/log.ts";
 import { gateOf } from "../src/gate.ts";
 import { allowCovers, grantFor, keptExactly, unrepresentable } from "../src/grants.ts";
 import { TraceMonitor } from "../src/monitor.ts";
@@ -80,6 +81,18 @@ describe("V20: a grant keeps args in order with flag values, redirects, cwd and 
 		const r: Rule = { effect: "allow", tool: "bash", program: "npm", argv: ["publish"], extraArgs: false, flags: { allow: ["--registry"] } };
 		expect(keptExactly(r, subj("npm publish --registry=https://evil.example"))).toBe(false);
 	});
+	test("an old exact rule with no grant covers no environment prefix or earlier export (owner decision 2026-12-15)", () => {
+		const r: Rule = { effect: "allow", tool: "bash", program: "npm", argv: ["test"], extraArgs: false };
+		expect(covered(r, subj("npm test"))).toBe(true);
+		expect(covered(r, subj("NODE_OPTIONS=--require=./x.js npm test"))).toBe(false);
+		expect(covered(r, subj("export NODE_OPTIONS=--require=./x.js && npm test"))).toBe(false);
+	});
+	test("a grant from npm test covers no environment prefix either", () => {
+		const r = kept("npm test");
+		expect(covered(r, subj("npm test"))).toBe(true);
+		expect(covered(r, subj("NODE_OPTIONS=--require=./x.js npm test"))).toBe(false);
+		expect(covered(r, subj("export NODE_OPTIONS=--require=./x.js && npm test"))).toBe(false);
+	});
 	test("rules that take more arguments are not narrowed", () => {
 		const r = rule("npm test *");
 		expect(allowCovers(r, subj("npm test --watch"), env)).toBe(matches(r, subj("npm test --watch"), env));
@@ -143,5 +156,16 @@ describe("V29: narrowing keeps the classifier's input and lists what it now sees
 		const d = decide("cargo build", [old]);
 		const plan = planOffers(d.subjects, d.parsed, [old], env, true);
 		expect(plan.options.some((o) => o.what === "exact")).toBe(true);
+	});
+});
+
+describe("V29 after the classifier", () => {
+	test("disclosed survives decide(): the classifier's verdict keeps the list the log records", async () => {
+		const old: Rule = { effect: "allow", tool: "bash", program: "cargo", argv: ["build"], extraArgs: false, flags: { allow: ["--release"] } };
+		const classify = async () => ({ stopReason: "stop", answers: { decision: { type: "choice", choice: "ask", probabilities: { allow: 0.3, ask: 0.6, deny: 0.1 } } } });
+		const d = await decide({ tool: "bash", input: { command: "cargo build" } }, { env, cwd: ROOT, rules: [old], monitor: new TraceMonitor(env), classify: classify as never });
+		expect(d.stage).toBe("jev");
+		expect(d.disclosed).toEqual(["cargo build"]);
+		expect(logEntry({ tool: "bash", label: "cargo build", d, outcome: "block", ms: 1 }).disclosed).toEqual(["cargo build"]);
 	});
 });

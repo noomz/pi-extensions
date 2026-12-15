@@ -1693,6 +1693,26 @@ describe("extension wiring", () => {
 			await handlers.get("tool_result")?.({ toolName: "bash", toolCallId: "bt6", input: { command: "python3 scripts/batch.py" }, content: [], isError: false }, noUi);
 		});
 
+		test("SPEC-decidable V26: a pinned script in a request the classifier allows is active while it runs, as on script-allow", async () => {
+			writeScript("jev.py", "print('jev')\n");
+			const saveCtx = mkCtx({ hasUI: true, keys: ["s"] });
+			await handlers.get("session_start")?.({}, saveCtx);
+			expect(await handlers.get("tool_call")?.(call("python3 scripts/jev.py", "jv0"), saveCtx)).toBeUndefined();
+			await handlers.get("tool_result")?.({ toolName: "bash", toolCallId: "jv0", input: { command: "python3 scripts/jev.py" }, content: [], isError: false }, saveCtx);
+
+			const noUi = mkCtx({ hasUI: false });
+			const allow = async () => ({ stopReason: "stop", answers: { decision: { type: "choice", choice: "allow", probabilities: { allow: 0.97, ask: 0.02, deny: 0.01 } } } });
+			const jev = { ...noUi, modelRegistry: { findOfType: () => ({}), classify: allow } };
+			const mixed = "python3 scripts/jev.py && mkdir -p build";
+			expect(await handlers.get("tool_call")?.(call(mixed, "jv1"), jev)).toBeUndefined();
+			expect((entries.at(-1)?.data as { stage?: string })?.stage).toBe("jev");
+			// The script runs: a non-readonly bash call meanwhile is the V4 race, whichever route allowed the script.
+			const blocked = (await handlers.get("tool_call")?.(call("echo hi > out.txt", "jv2"), noUi)) as { block?: boolean };
+			expect(blocked?.block).toBe(true);
+			expect((entries.at(-1)?.data as { stage?: string })?.stage).toBe("script-changed");
+			await handlers.get("tool_result")?.({ toolName: "bash", toolCallId: "jv1", input: { command: mixed }, content: [], isError: false }, jev);
+		});
+
 		test("V11: before_agent_start injects SCRIPT_GUIDELINE unless paused or suggestScripts is false", async () => {
 			const ctx = mkCtx({ hasUI: true, keys: ["y"] });
 			await handlers.get("session_start")?.({}, ctx);

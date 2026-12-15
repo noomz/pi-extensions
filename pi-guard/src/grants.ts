@@ -64,6 +64,13 @@ const canon = (g: ExactGrant): ExactGrant => ({
 	...(g.host !== undefined ? { host: g.host } : {}),
 });
 
+/** s has what an exact rule saved before grants never saw: a flag =value, or an assignment or export reaching it. */
+export function legacyUnseen(s: Subject): boolean {
+	if (s.tool !== "bash") return false;
+	const c = s.cmd;
+	return c.assigns.length > 0 || c.envSet.length > 0 || c.args.some((a) => a.startsWith("-") && a.includes("="));
+}
+
 /** An allow rule that takes no further arguments: what the card calls "exact". */
 export const isExactRule = (r: Rule) => r.effect === "allow" && r.tool !== "edit" && r.tool !== "write" && !r.readonly && !r.extraArgs;
 
@@ -78,7 +85,8 @@ export const grantOf = (r: Rule): ExactGrant | undefined => grants.get(r);
 
 /**
  * Does the exact rule r keep s exactly? With a grant: s is its invocation. Without one (saved before grants, owner
- * decision 2026-12-15): s's flags are the rule's saved flags as a set, and none carries a =value the rule never saw.
+ * decisions 2026-12-15): s's flags are the rule's saved flags as a set, none carries a =value, and no assignment or
+ * earlier export reaches its environment (NODE_OPTIONS=... npm test), all of which the rule never saw.
  * Rules that take further arguments are not exact and pass.
  */
 export function keptExactly(r: Rule, s: Subject): boolean {
@@ -87,7 +95,7 @@ export function keptExactly(r: Rule, s: Subject): boolean {
 	if (g) return grantCovers(g, s);
 	const flags = flagsOf(s.cmd);
 	const saved = r.flags?.allow ?? [];
-	if (s.cmd.args.some((a) => a.startsWith("-") && a.includes("="))) return false;
+	if (legacyUnseen(s)) return false;
 	return flags.every((f) => saved.includes(f)) && saved.every((f) => flags.includes(f));
 }
 

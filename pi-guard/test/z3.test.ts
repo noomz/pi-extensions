@@ -10,7 +10,7 @@ import { init, killThreads } from "z3-solver";
 import { boxable } from "../src/box/boxable.ts";
 import { analyse, type Call, type Decision, owedOf, prepare } from "../src/decide.ts";
 import { type Env, flagsOf } from "../src/effects.ts";
-import { allowCovers } from "../src/grants.ts";
+import { allowCovers, legacyUnseen } from "../src/grants.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 import { buildRequest } from "../src/request.ts";
 import { DYN, parseCommand } from "../src/parse.ts";
@@ -310,7 +310,7 @@ test("V20 (SPEC-decidable): a call Z3 finds inside an exact allow rule is covere
 					witnessed++;
 					const saved = a.flags?.allow ?? [];
 					const flags = flagsOf(s.cmd);
-					const same = flags.every((f) => saved.includes(f)) && saved.every((f) => flags.includes(f)) && !s.cmd.args.some((x) => x.startsWith("-") && x.includes("="));
+					const same = flags.every((f) => saved.includes(f)) && saved.every((f) => flags.includes(f)) && !legacyUnseen(s);
 					const covered = allowCovers(a, s, env);
 					if (!covered) narrowed++;
 					if (covered !== same) failures.push(`${JSON.stringify(call.input)} flags ${JSON.stringify(flags)} rule ${JSON.stringify(saved)} covered ${covered}`);

@@ -31,8 +31,8 @@ export interface ModelSubj {
 	f: Features;
 	builtin: boolean;
 	onlySetsDir: boolean;
-	/** SPEC-decidable V20: some flag carries a =value (grants.ts keptExactly refuses it for an exact rule with no grant). */
-	flagValue?: boolean;
+	/** SPEC-decidable V20: grants.ts legacyUnseen, a =value or assignment an exact rule with no grant never saw. */
+	legacyUnseen?: boolean;
 }
 
 /** Decide.Req: the facts analyse() computes outside the rule language. */
@@ -124,7 +124,7 @@ export function loadModel() {
 
 	const toReq = (q: ModelReq) =>
 		Decide.Req.create_Req(
-			_dafny.Seq.of(...q.subjects.map((s) => Decide.Subj.create_Subj(toCall(s.f), s.builtin, s.onlySetsDir, s.flagValue === true))),
+			_dafny.Seq.of(...q.subjects.map((s) => Decide.Subj.create_Subj(toCall(s.f), s.builtin, s.onlySetsDir, s.legacyUnseen === true))),
 			q.unresolved,
 			q.hardDenied,
 			q.monitorDenied,

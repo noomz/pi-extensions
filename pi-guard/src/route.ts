@@ -2,6 +2,7 @@
  * SPEC-decidable I.route, V26: what the guard does around a run is a property of the request, never of the stage that
  * allowed it. Narrowing a kept answer (V20) moves calls between routes; nothing below may change when it does.
  */
+import { withCodeBearingSnapshot } from "./code-bearing.ts";
 import type { Decision } from "./decide.ts";
 import type { Env } from "./effects.ts";
 import { callEnv, gateOf } from "./gate.ts";
@@ -22,10 +23,11 @@ export interface Lifecycle {
 /** A boxed run never gets writable home build caches, whichever route allowed it (owner decision 2026-12-15). */
 export const BOX_CACHES = false;
 
+/** env: the env analyse() judged the call in, monitor.fileTrustEnv(env), so folder trust counts only where it decided. */
 export function lifecycleOf(d: Decision, env: Env): Lifecycle {
 	const active = new Set<ScriptEntry>(d.matchedScripts ?? []);
 	for (const m of d.scriptMatches ?? []) if (m.status === "allow") active.add(m.entry);
-	const own = callEnv(d.parsed, env);
+	const own = withCodeBearingSnapshot(callEnv(d.parsed, env));
 	const cardFree =
 		d.subjects.length > 0 &&
 		(d.parsed === undefined || d.parsed.ok) &&

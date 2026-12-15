@@ -10,8 +10,9 @@ module Decide {
 
   datatype Decision = Allowed | Asked | Denied
 
-  // flagValue (SPEC-decidable V20): some flag of the call carries a =value, which an exact rule without a grant never saw.
-  datatype Subj = Subj(c: Call, builtin: bool, onlySetsDir: bool, flagValue: bool)
+  // legacyUnseen (SPEC-decidable V20): the call has what an exact rule without a grant never saw: a flag =value, or an
+  // assignment or export reaching its environment.
+  datatype Subj = Subj(c: Call, builtin: bool, onlySetsDir: bool, legacyUnseen: bool)
 
   datatype Req = Req(
     subjects: seq<Subj>, unresolved: bool, hardDenied: bool, monitorDenied: bool,
@@ -199,7 +200,7 @@ module Decide {
 
   predicate KeptExactly(grants: map<Rule, Call>, r: Rule, s: Subj) {
     !IsExact(r) || s.c.tool != Bash ||
-    (if r in grants then s.c == grants[r] else Subset(s.c.flags, OrEmpty(r.allow)) && Subset(OrEmpty(r.allow), s.c.flags) && !s.flagValue)
+    (if r in grants then s.c == grants[r] else Subset(s.c.flags, OrEmpty(r.allow)) && Subset(OrEmpty(r.allow), s.c.flags) && !s.legacyUnseen)
   }
 
   predicate CoveredN(grants: map<Rule, Call>, rules: seq<Rule>, s: Subj) {
@@ -240,10 +241,11 @@ module Decide {
     ensures s.c == grants[r]
   {}
 
-  // V20 (owner decision 2026-12-15): an exact rule saved before grants keeps exactly its saved flags.
+  // V20 (owner decisions 2026-12-15): an exact rule saved before grants keeps exactly its saved flags, with no =value or
+  // environment assignment.
   lemma LegacyExactKeepsFlags(grants: map<Rule, Call>, r: Rule, s: Subj)
     requires r !in grants && IsExact(r) && s.c.tool == Bash && KeptExactly(grants, r, s)
-    ensures !s.flagValue && forall f :: f in s.c.flags <==> f in OrEmpty(r.allow)
+    ensures !s.legacyUnseen && forall f :: f in s.c.flags <==> f in OrEmpty(r.allow)
   {}
 
   // V19 under narrowing: a call not allowed still owes a denial or a review.

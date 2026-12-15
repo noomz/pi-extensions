@@ -43,3 +43,16 @@ describe("lifecycleOf", () => {
 		for (const stage of STAGES) expect(lifecycleOf({ ...decided("python3 x.py"), stage }, env).caches).toBe(false);
 	});
 });
+
+describe("lifecycleOf in the env analyse() used", () => {
+	const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "route-trust-")));
+	const notes = path.join(base, "home", "notes");
+	fs.mkdirSync(path.join(base, "proj"), { recursive: true });
+	fs.mkdirSync(notes, { recursive: true });
+	const trusting: Env = { root: path.join(base, "proj"), home: path.join(base, "home"), cdpath: false, trustedDirs: () => [{ path: notes }] };
+	const d: Decision = { decision: "allow", stage: "folder-trust", reason: "", subjects: [{ tool: "write", path: path.join(notes, "a.md") }], envelope: true };
+	test("a write in a trusted folder is card-free only while folder trust applies (monitor.fileTrustEnv)", () => {
+		expect(lifecycleOf(d, trusting).cardFree).toBe(true);
+		expect(lifecycleOf(d, { ...trusting, fileTrustDisabled: true, trustedDirs: undefined }).cardFree).toBe(false);
+	});
+});
