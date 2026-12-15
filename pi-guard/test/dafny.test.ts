@@ -28,6 +28,7 @@ import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
 import { analyse, type Call, type Decision, owedOf, prepare } from "../src/decide.ts";
+import { legacyUnseen } from "../src/grants.ts";
 import { buildRequest } from "../src/request.ts";
 import { type Env, flagHits, freshWorktree, inProject, onceOnly, onlySetsDir, positional, readableInputs, scratchFile, tagsOf, within, worktreesOf } from "../src/effects.ts";
 import { codeBearingWrite } from "../src/code-bearing.ts";
@@ -423,7 +424,7 @@ const decisionAgrees =
 				f: features(s, own),
 				builtin: builtinFact(s, own),
 				onlySetsDir: s.tool === "bash" && (s.host ? remoteSetsDir(s.cmd) : onlySetsDir(s.cmd)),
-				flagValue: s.tool === "bash" && s.cmd.args.some((x) => x.startsWith("-") && x.includes("=")),
+				legacyUnseen: legacyUnseen(s),
 			})),
 				// Transport subjects participate in HitBy; only expanded commands require allow coverage.
 				...(prep.transports ?? []).map(s => ({ f: features(s, own), builtin: true, onlySetsDir: false })),

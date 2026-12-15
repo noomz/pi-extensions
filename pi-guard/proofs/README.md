@@ -39,7 +39,7 @@ A call is the feature record that `features()` in `test/z3/encode.ts` builds. In
 | `WholeOrNothing` | `Decide.dfy` | A call that is not allowed stays not allowed when more subjects join it (SPEC-decidable `V18`). |
 | `NarrowingOnlyRemoves` | `Decide.dfy` | With exact rules narrowed (`DecideN`), every allowed call was allowed before, and denials are unchanged (SPEC-decidable `V20`, `V17`). |
 | `GrantCoversOnlyItself` | `Decide.dfy` | An exact rule with a grant covers only the call it was saved from. |
-| `LegacyExactKeepsFlags` | `Decide.dfy` | An exact rule saved before grants covers only calls whose flags are its saved flags as a set, with no `=value`. |
+| `LegacyExactKeepsFlags` | `Decide.dfy` | An exact rule saved before grants covers only calls whose flags are its saved flags as a set, with no `=value` and no environment assignment or export (`legacyUnseen`). |
 | `OwedNNeverDropped` | `Decide.dfy` | Under narrowing, a call that is not allowed still owes a denial or a review. |
 | `S3Disjoint` | `Decide.dfy` | An allow rule that S3 accepts never matches a write to a protected path, a disk tool, or `dd`. If the rule takes extra arguments, it never matches a flag that hits a recursive or force option. The exception is `rm`, `chmod`, `chown`, `chgrp` and `find` under a confined path glob. |
 
