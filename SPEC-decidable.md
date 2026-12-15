@@ -119,7 +119,7 @@ Order (record → model+proofs → tighten → shadow → remove questions → f
 | id | status | task | cites |
 |---|---|---|---|
 | T8 | x | Extend `pi-guard/src/log.ts` + call sites in `extensions/guard.ts` per `I.record`; no behaviour change; `bun test test/ui.test.ts test/decide-scripts.test.ts test/extension.test.ts` | V22,V30,I.record |
-| T9 | . | Introduce `Request` / `Owed` (`I.request`, `I.owed`) with behaviour unchanged; state `V17`..`V29` in `test/props.test.ts`, `test/z3.test.ts`, `proofs/Decide.dfy`; resolve exact-grant placement vs `SPEC.md` `V14` | V17,V18,V19,V26,I.request,I.owed |
+| T9 | . | Introduce `Request` / `Owed` (`I.request`, `I.owed`) with behaviour unchanged; log `owed` from `Owed`; state cited `V17` (baseline differential vs `e460480`), `V18`, `V19` in `test/props.test.ts`, `test/z3.test.ts`, `proofs/Decide.dfy`; `V20`..`V29` land with the task citing each (owner 2026-12-15); `V26` with `T10`; exact grant beside `Rule` (decided 2026-12-15) | V17,V18,V19,I.request,I.owed |
 | T10 | . | Make lifecycle effects route-independent (`I.route`), then narrow exact matching (`I.grant`), keeping pre-change classifier verdict as ceiling; regression test `npm publish --dry-run` rule vs `npm publish` | V20,V26,V29,I.route,I.grant |
 | T11 | . | Tool admission (`I.admit`): refuse `job_run`, unknown tools, unsupervised bash background forms; replace trailing-`wait` proof; document interim limit in `README.md` | V23,I.admit,I.lifetime |
 | T12 | . | Deferred checkpoint failure → abort + fresh gate; staged saves committed after verified start; tests: timeout, cancellation, no UI, no double run, intervening secret read | V21,V22,I.grant |
