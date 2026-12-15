@@ -8,7 +8,8 @@
  * only to a literal host with a trust rule, with options from a short list and no environment changes, and scp and
  * rsync may only send. A write runs only inside the project (but not its .git, .husky or .vscode), the temp dirs or
  * the user caches, and a write that may bring a whole tree runs only outside the project. A writer's options come from
- * a list per program, and any other option leaves the target unresolved. A job that may outlive the call asks.
+ * a list per program, and any other option leaves the target unresolved. A job that may outlive the call is refused before this runs
+ * (admit.ts lifetimeWhy, SPEC-decidable V23).
  */
 import os from "node:os";
 import path from "node:path";
@@ -432,32 +433,6 @@ function remoteCall(c: SimpleCommand, env: Env, trusted: (host: string) => boole
 /** The words after `git config` when it only reads. An optional scope, then one key for the get forms, or a bare list. */
 const GIT_CONFIG_READ = /^((--global|--local|--file=\S+|--file \S+) )?(--get(-all|-regexp)? \S+|-l|--list|get \S+|list)$/;
 
-/** The first word that is not an option. A value option before it (`-t service`) makes it the value, which reads as no listed verb. */
-const verb = (args: string[]) => args.find((a) => !a.startsWith("-"));
-
-/** Programs that can schedule code or start a process that runs after the pause, and the calls of each that only read. */
-const SCHEDULERS: Record<string, (args: string[]) => boolean> = {
-	crontab: (a) => a.length === 1 && a[0] === "-l",
-	at: (a) => a.length === 1 && a[0] === "-l",
-	batch: () => false,
-	"systemd-run": () => false,
-	systemctl: (a) => /^(status|show|cat|help|list-[\w-]+|is-[\w-]+)?$/.test(verb(a) ?? ""),
-	launchctl: (a) => /^(list|print[\w-]*|blame|version|help)$/.test(verb(a) ?? ""),
-	busctl: () => false,
-	gdbus: () => false,
-	"dbus-send": () => false,
-	loginctl: (a) => /^(list-[\w-]+|session-status|show-session|user-status|show-user|seat-status|show-seat|help)?$/.test(verb(a) ?? ""),
-	setsid: () => false,
-	disown: () => false,
-	// tmux takes any unique prefix of a command name and many spawn a shell, so only exact read verbs run. A word ending
-	// in ; chains another command, and a #() format runs one.
-	tmux: (a) => !a.some((x) => x.endsWith(";") || x.includes("#(")) && /^(ls|list-[\w-]+|has|has-session|capture-pane|capturep|display|display-message|show|show-options|info)$/.test(verb(a) ?? ""),
-	screen: (a) => a.length === 1 && /^-(ls|list)$/.test(a[0]),
-	"start-stop-daemon": () => false,
-	daemonize: () => false,
-	brew: (a) => !(a[0] === "services" && /^(start|run|restart)$/.test(a[1] ?? "")),
-};
-
 const REMOTE = new Set(["ssh", "scp", "rsync"]);
 const REMOTE_WORD = new RegExp(word("ssh|scp|rsync").source, "g");
 
@@ -468,7 +443,6 @@ export function offRisk(raw: string, parsed: ParseResult, env: Env, trusted: (ho
 	for (const [what, pattern] of DOWNLOADS) if (texts.some((t) => pattern.test(t))) return what;
 	if (parsed.shellFeeders.length) return "output fed to a shell";
 	if (parsed.unknown.includes("dynamic program name")) return "a program name built at run time";
-	if (parsed.detached || parsed.unknown.some((u) => u.includes("Coproc"))) return "starts a job that may outlive the call";
 	// The walker reads only a plain `sh|bash|dash -c` script, so a script it did not read may write or detach anywhere.
 	if (parsed.unknown.some((u) => u === "eval" || / -c(:|$)|^heredoc or stdin into |reading script from stdin|with dynamic script/.test(u))) return "a shell script the guard cannot read";
 	let accounted = 0;
@@ -480,14 +454,11 @@ export function offRisk(raw: string, parsed: ParseResult, env: Env, trusted: (ho
 		const remote = REMOTE.has(c.program) ? remoteCall(c, env, trusted) : undefined;
 		if (typeof remote === "string") return remote;
 		if (!(remote?.writes ?? writesOf(c, env)).every((t) => writable(t, env))) return "writes outside the project, the temp dirs and the caches, or may reach .git, .husky or .vscode";
-		if (SCHEDULERS[c.program] && !SCHEDULERS[c.program](c.args)) return "schedules a command or starts one that outlives the call";
-		if (c.via.includes("nohup")) return "starts a job that may outlive the call";
 		const action = c.program === "trap" ? c.args[c.args[0] === "--" ? 1 : 0] : undefined;
 		if (action !== undefined && !["", "-", "-p", "-l"].includes(action)) return "a shell script the guard cannot read";
 		if (c.program === "git") {
 			const vars = [...c.assigns, ...c.envSet];
 			if (gitGlobals(c).some((a) => a === "-c" || a.startsWith("--config-env")) || vars.some((v) => v.startsWith("GIT_CONFIG"))) return "git with config from the command line";
-			if (positional(c)[0] === "maintenance" && c.args[gitGlobals(c).length + 1] !== "run") return "schedules a command for later";
 			if (positional(c)[0] === "config" && !GIT_CONFIG_READ.test(c.args.slice(c.args.indexOf("config") + 1).join(" "))) return "writes git config";
 		}
 		if (!c.alt) accounted += remote?.words ?? 0;

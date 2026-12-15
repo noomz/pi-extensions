@@ -3,6 +3,7 @@
  * or one simple command, with every alt cwd copy of it; an edit or write is one unit. The guard decides the whole
  * request (V18); units are what a log, and later a card, names.
  */
+import { lifetimeWhy } from "./admit.ts";
 import type { Call, Prepared } from "./decide.ts";
 import { commandGroups, type SimpleCommand } from "./parse.ts";
 import type { Subject } from "./rules.ts";
@@ -24,7 +25,7 @@ export interface Request {
 	units: Unit[];
 	/** The directory the call starts in. Each unit's own cwd is resolved from the call's text. */
 	cwd: string;
-	/** "outlives": some job may run after the call returns. Any background job counts: a trailing wait is no proof (I.admit). */
+	/** "outlives": some job may run after the call returns (admit.ts lifetimeWhy, the predicate that refuses it). */
 	lifetime: "returns" | "outlives";
 	parsedOk: boolean;
 }
@@ -65,5 +66,5 @@ export function buildRequest(call: Call, prep: Prepared, cwd: string): Request {
 		units[i].subjects.push(s);
 		if (s.host !== undefined && units[i].host === undefined) units[i].host = s.host;
 	}
-	return { text, tool, units, cwd, lifetime: parsed.detached || parsed.hasBackground ? "outlives" : "returns", parsedOk: parsed.ok };
+	return { text, tool, units, cwd, lifetime: lifetimeWhy(prep) ? "outlives" : "returns", parsedOk: parsed.ok };
 }

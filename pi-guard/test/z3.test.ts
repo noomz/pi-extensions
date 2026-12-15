@@ -291,6 +291,38 @@ test("V19 (SPEC-decidable): a call Z3 finds in both an allow rule and a deny or 
 	expect(failures.slice(0, 8)).toEqual([]);
 }, TIMEOUT);
 
+test("V23 (SPEC-decidable): a call Z3 finds inside an allow rule is refused once it leaves a job running", async () => {
+	let witnessed = 0;
+	let allowedPlain = 0;
+	const failures: string[] = [];
+	const allow = rule.filter((r) => r.tool !== "edit" && r.tool !== "write").map((r) => ({ ...r, effect: "allow" }) as Rule);
+	await fc.assert(
+		fc.asyncProperty(allow, fc.nat(3), async (a, k) => {
+			const enc = boundsFor([a]);
+			const m = await solve(enc, [enc.flagDomain(), enc.matches(a)]);
+			if (!m) return;
+			for (const call of replayCalls(m)) {
+				if (call.tool !== "bash") continue;
+				const c = String(call.input.command);
+				const deps = { env, cwd: env.root, rules: [a], monitor: new TraceMonitor(env) };
+				const plain = analyse(call, deps);
+				if (plain.final?.decision === "allow") allowedPlain++;
+				const cmd = [`${c} &`, `nohup ${c}`, `${c} & wait`, `setsid ${c}`][k];
+				const r = analyse({ tool: "bash", input: { command: cmd } }, deps);
+				const d = (r.final ?? r.pending) as Decision;
+				if (d.stage === "hard-deny") continue;
+				witnessed++;
+				if (d.decision !== "deny" || d.stage !== "unsupervised") failures.push(JSON.stringify(cmd) + " -> " + d.decision + " " + d.stage);
+			}
+		}),
+		{ numRuns: Math.ceil(runs / 4) },
+	);
+	console.log("unsupervised: " + witnessed + " Z3 witnesses wrapped, " + allowedPlain + " allowed unwrapped");
+	expect(witnessed).toBeGreaterThan(0);
+	expect(allowedPlain).toBeGreaterThan(0);
+	expect(failures.slice(0, 8)).toEqual([]);
+}, TIMEOUT);
+
 test("V20 (SPEC-decidable): a call Z3 finds inside an exact allow rule is covered only when its flags are the rule's", async () => {
 	let witnessed = 0;
 	let narrowed = 0;

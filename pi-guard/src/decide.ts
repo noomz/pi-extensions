@@ -14,6 +14,7 @@ import { buildRichState, editDiff, type GitInfo, redact, RICH_QUESTIONS, type Ri
 import { commitSource, hasBinaryPatch, type GitReview, reviewTarget } from "./git-review.ts";
 import { hardDenyBash, hardDenyFile } from "./harddeny.ts";
 import type { TraceMonitor } from "./monitor.ts";
+import { lifetimeWhy } from "./admit.ts";
 import { offRisk, writableFile } from "./off.ts";
 import { commandGroups, type ParseResult, parseCommand, resolveToolPath } from "./parse.ts";
 import { bashSubjects, type Remote, REMOTE_ENV } from "./remote.ts";
@@ -89,6 +90,10 @@ export interface DecideDeps {
 export type Stage =
 	| "not-gated"
 	| "hard-deny"
+	/** SPEC-decidable V23: the call starts a job pi-guard cannot supervise (admit.ts). Refused, never carded or boxed. */
+	| "unsupervised"
+	/** SPEC-decidable V23: a tool call from a tool pi-guard has not reviewed (admit.ts). Refused in extensions/guard.ts. */
+	| "not-admitted"
 	| "monitor"
 	| "deny-rule"
 	| "provenance"
@@ -165,7 +170,7 @@ export interface Owed {
 	readonly review: Review;
 	/** The sandbox may pay the debt: an asked call the box can take, or an allowed call that must run boxed (review "containment"). */
 	readonly containment: boolean;
-	/** Nothing it starts outlives the call. Recorded only until I.admit refuses the other case (T11). */
+	/** Nothing it starts outlives the call (admit.ts lifetimeWhy). When false the call is refused: stage "unsupervised", or "hard-deny" if that came first (V23). */
 	readonly lifetimeOk: boolean;
 	readonly sources: readonly string[];
 }
@@ -249,6 +254,12 @@ function hardDeny(call: Call, prep: Prepared, env: Env): Decision | undefined {
 	return undefined;
 }
 
+/** SPEC-decidable V23: a job pi-guard cannot supervise is refused, whatever the rules, the classifier, the box or /guard off say. */
+function unsupervised(prep: Prepared): Decision | undefined {
+	const why = lifetimeWhy(prep);
+	return why ? { decision: "deny", stage: "unsupervised", reason: why, parsed: prep.parsed, subjects: prep.subjects, envelope: false } : undefined;
+}
+
 function denyRule(prep: Prepared, subjects: Subject[], rules: Rule[], env: Env): Decision | undefined {
 	const deny = rules.find(r => r.effect === "deny" && subjects.some(s => matches(r, s, env)));
 	if (deny) return { decision: "deny", stage: "deny-rule", reason: "denied by saved rule", parsed: prep.parsed, subjects: prep.subjects, envelope: false, matched: [deny] };
@@ -305,7 +316,8 @@ function matchSubjects(
 }
 
 /**
- * The decision while the user has paused the guard with /guard off. Hard-deny and saved deny rules still block.
+ * The decision while the user has paused the guard with /guard off. Hard-deny, an unsupervised job (V23) and saved deny
+ * rules still block.
  * Undefined sends the call through the normal pipeline. That happens for a path that cannot be resolved, which
  * hard-deny cannot check, for a call the session monitor would block, for changed/unverifiable pinned scripts or
  * mutations racing in-flight scripts, for an edit or write outside the project, the temp dirs and the caches,
@@ -322,7 +334,7 @@ export function decidePaused(
 	const { parsed } = prep;
 	const own = withCodeBearingSnapshot(callEnv(parsed, deps.monitor.fileTrustEnv(deps.env)));
 	const inline = parsed ? isInlineCodeCall(prep, own) : undefined;
-	const blocked = hardDeny(call, prep, deps.env) ?? denyRule(prep, restrictions, deps.rules, deps.env);
+	const blocked = hardDeny(call, prep, deps.env) ?? unsupervised(prep) ?? denyRule(prep, restrictions, deps.rules, deps.env);
 	if (blocked) return inline !== undefined ? { ...blocked, inlineCode: inline } : blocked;
 	if (racesActiveScripts(call, prep, deps.activeScripts, own)) return undefined;
 	if (call.tool === "bash") {
@@ -358,6 +370,8 @@ export function analyse(call: Call, deps: DecideDeps): Analysis {
 
 	const hd = hardDeny(call, prep, env);
 	if (hd) return { final: withInline(hd) };
+	const life = unsupervised(prep);
+	if (life) return { final: withInline(life) };
 	// Saved rules: deny > ask > allow. A deny rule answers before the monitor, whose verdict a person may answer on a card
 	// (B23: under taint a deny-rule call got that card).
 	const restrictions = [...prep.subjects, ...(prep.transports ?? [])];

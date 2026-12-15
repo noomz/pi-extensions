@@ -14,9 +14,11 @@ module Decide {
   // assignment or export reaching its environment.
   datatype Subj = Subj(c: Call, builtin: bool, onlySetsDir: bool, legacyUnseen: bool)
 
+  // outlives (SPEC-decidable V23, admit.ts lifetimeWhy): the call starts a job pi-guard cannot supervise. Never with
+  // unresolved, which is an edit or write.
   datatype Req = Req(
     subjects: seq<Subj>, unresolved: bool, hardDenied: bool, monitorDenied: bool,
-    parseOk: bool, provenance: bool)
+    parseOk: bool, provenance: bool, outlives: bool)
 
   predicate HostCd(rules: seq<Rule>, s: Subj) {
     s.c.tool == Bash && s.c.host.Some? && s.onlySetsDir &&
@@ -31,11 +33,11 @@ module Decide {
     exists s, r :: s in q.subjects && r in rules && r.effect == e && Matches(r, s.c)
   }
 
-  // analyse(): unresolved path, hard-deny, deny rules, monitor, provenance, then coverage and ask rules (B23: deny rules
-  // before the monitor; both deny, so this order of the model is unchanged).
+  // analyse(): unresolved path, hard-deny, unsupervised job (V23), deny rules, monitor, provenance, then coverage and ask
+  // rules (B23: deny rules before the monitor; all deny, so this order of the model is unchanged).
   function Decide(rules: seq<Rule>, q: Req): Decision {
     if q.unresolved then Asked
-    else if q.hardDenied || q.monitorDenied then Denied
+    else if q.hardDenied || q.outlives || q.monitorDenied then Denied
     else if HitBy(rules, q, Deny) then Denied
     else if q.provenance then Asked
     else if |q.subjects| > 0 && q.parseOk && (forall s :: s in q.subjects ==> Covered(rules, s)) && !HitBy(rules, q, Ask) then Allowed
@@ -144,7 +146,7 @@ module Decide {
 
   function OwedOf(rules: seq<Rule>, q: Req): Owed {
     if q.unresolved then Owed(false, true)
-    else if q.hardDenied || HitBy(rules, q, Deny) then Owed(true, false)
+    else if q.hardDenied || q.outlives || HitBy(rules, q, Deny) then Owed(true, false)
     else if q.monitorDenied then Owed(false, true)
     else Owed(false, Decide(rules, q) != Allowed)
   }
@@ -209,7 +211,7 @@ module Decide {
 
   function DecideN(grants: map<Rule, Call>, rules: seq<Rule>, q: Req): Decision {
     if q.unresolved then Asked
-    else if q.hardDenied || q.monitorDenied then Denied
+    else if q.hardDenied || q.outlives || q.monitorDenied then Denied
     else if HitBy(rules, q, Deny) then Denied
     else if q.provenance then Asked
     else if |q.subjects| > 0 && q.parseOk && (forall s :: s in q.subjects ==> CoveredN(grants, rules, s)) && !HitBy(rules, q, Ask) then Allowed
@@ -218,7 +220,7 @@ module Decide {
 
   function OwedOfN(grants: map<Rule, Call>, rules: seq<Rule>, q: Req): Owed {
     if q.unresolved then Owed(false, true)
-    else if q.hardDenied || HitBy(rules, q, Deny) then Owed(true, false)
+    else if q.hardDenied || q.outlives || HitBy(rules, q, Deny) then Owed(true, false)
     else if q.monitorDenied then Owed(false, true)
     else Owed(false, DecideN(grants, rules, q) != Allowed)
   }
@@ -252,6 +254,36 @@ module Decide {
   lemma OwedNNeverDropped(grants: map<Rule, Call>, rules: seq<Rule>, q: Req)
     requires DecideN(grants, rules, q) != Allowed
     ensures OwedOfN(grants, rules, q).denied || OwedOfN(grants, rules, q).review
+  {}
+
+  // ---------------------------------------------------------------------------
+  // SPEC-decidable V23: every door. A job pi-guard cannot supervise is refused whatever the rules or grants say: a denial
+  // owed, never a review a person could answer. A tool is admitted only by its reviewed identity (admit.ts admitTool):
+  // its name and a built-in source path for that very name (`builtin:<name>`).
+
+  lemma UnsupervisedRefused(grants: map<Rule, Call>, rules: seq<Rule>, q: Req)
+    requires q.outlives && !q.unresolved
+    ensures Decide(rules, q) == Denied && DecideN(grants, rules, q) == Denied
+    ensures OwedOf(rules, q) == Owed(true, false) && OwedOfN(grants, rules, q) == Owed(true, false)
+  {}
+
+  datatype ToolId = ToolId(name: string, builtinPath: bool)
+  datatype Admission = Admitted | Gated | Refused
+
+  const READERS: set<string> := {"read", "grep", "find", "ls"}
+  const GATED: set<string> := {"bash", "edit", "write"}
+
+  function AdmitTool(t: ToolId): Admission {
+    if t.builtinPath && t.name in READERS then Admitted
+    else if t.builtinPath && t.name in GATED then Gated
+    else Refused
+  }
+
+  // Only pi's own seven tools get through, and an extension's tool under a built-in name is refused, never gated.
+  lemma NotReviewedRefused(t: ToolId)
+    ensures AdmitTool(t) != Refused ==> t.builtinPath && t.name in READERS + GATED
+    ensures !t.builtinPath ==> AdmitTool(t) == Refused
+    ensures AdmitTool(t) == Admitted ==> t.name !in GATED
   {}
 
   // A save appends one allow rule R with S1 and S2.

@@ -413,11 +413,11 @@ describe("while the guard is off, a write that outlasts the pause goes through t
 		"echo x > ~/.config/systemd/user/x.service",
 		"echo x > .husky/pre-commit",
 		"echo '{}' > .vscode/tasks.json",
-		"crontab /tmp/c",
-		"crontab -r",
-		"echo '* * * * * x' | crontab -",
 	])("%s", (cmd) => {
 		expect(paused(call(cmd))).toBeUndefined();
+	});
+	test.each(["crontab /tmp/c", "crontab -r", "echo '* * * * * x' | crontab -"])("%s is refused (SPEC-decidable V23)", (cmd) => {
+		expect(paused(call(cmd))).toMatchObject({ decision: "deny", stage: "unsupervised" });
 	});
 	test.each([
 		"git config --get core.hooksPath",
@@ -794,7 +794,7 @@ describe("while the guard is off, a tree write into the project asks", () => {
 	});
 });
 
-describe("while the guard is off, schedulers and processes that outlive the call go through the guard", () => {
+describe("schedulers and processes that outlive the call are refused, also with the guard off (SPEC-decidable V23)", () => {
 	test.each([
 		"git maintenance start",
 		"git maintenance register",
@@ -824,10 +824,13 @@ describe("while the guard is off, schedulers and processes that outlive the call
 		"screen -d -m bash /tmp/x",
 		"screen -dmS s bash /tmp/x",
 		"coproc sleep 99",
-	])("%s goes through the guard", (cmd) => {
-		expect(paused(call(cmd), [trust])?.decision).not.toBe("allow");
+		"swift build & swift test & wait",
+		"sleep 60 & exit 0; wait",
+	])("%s is refused, also with the guard off (SPEC-decidable V23)", (cmd) => {
+		expect(paused(call(cmd), [trust])).toMatchObject({ decision: "deny", stage: "unsupervised" });
+		expect(on(cmd, [trust])).toBe("deny unsupervised");
 	});
-	test.each(["git maintenance run", "git maintenance run --task=gc", "loginctl", "loginctl list-sessions", "loginctl show-user dev", "tmux ls", "tmux has -t main", "screen -ls", "swift build & swift test & wait", "swift build 2>&1 | tail -5", "make -j4 &> /tmp/b.log"])("%s runs", (cmd) => {
+	test.each(["git maintenance run", "git maintenance run --task=gc", "loginctl", "loginctl list-sessions", "loginctl show-user dev", "tmux ls", "tmux has -t main", "screen -ls", "swift build 2>&1 | tail -5", "make -j4 &> /tmp/b.log"])("%s runs", (cmd) => {
 		expect(offBash(cmd, [trust])).toBe("allow off");
 	});
 });
@@ -894,9 +897,9 @@ describe("while the guard is off, git apply may write anywhere in the work tree"
 	});
 });
 
-describe("while the guard is off, a trailing wait does not count when wait may be shadowed", () => {
-	test.each(["wait() { :; }; sleep 999 & wait", "function wait { :; }; sleep 999 & wait", "enable -n wait; sleep 999 & wait", "alias wait=:; sleep 999 & wait"])("%s goes through the guard", (cmd) => {
-		expect(paused(call(cmd), [trust])?.decision).not.toBe("allow");
+describe("a trailing wait is no proof of a join, shadowed or not (SPEC-decidable V23)", () => {
+	test.each(["wait() { :; }; sleep 999 & wait", "function wait { :; }; sleep 999 & wait", "enable -n wait; sleep 999 & wait", "alias wait=:; sleep 999 & wait"])("%s is refused", (cmd) => {
+		expect(paused(call(cmd), [trust])).toMatchObject({ decision: "deny", stage: "unsupervised" });
 	});
 });
 
@@ -919,14 +922,14 @@ describe("while the guard is off, a trap action is a script the guard cannot rea
 });
 
 describe("while the guard is off, a process substitution is a job that may outlive the call", () => {
-	test.each([": <(sleep 999)", "echo >(sleep 999)", "cat <(sleep 999)", "exec 3< <(sleep 999)", "diff <(sleep 999) /tmp/a; wait"])("%s goes through the guard", (cmd) => {
-		expect(paused(call(cmd), [trust])?.decision).not.toBe("allow");
+	test.each([": <(sleep 999)", "echo >(sleep 999)", "cat <(sleep 999)", "exec 3< <(sleep 999)", "diff <(sleep 999) /tmp/a; wait"])("%s is refused", (cmd) => {
+		expect(paused(call(cmd), [trust])).toMatchObject({ decision: "deny", stage: "unsupervised" });
 	});
 });
 
-describe("while the guard is off, other daemon starters go through the guard", () => {
-	test.each(["sudo -b bash /tmp/x", "sudo --background bash /tmp/x", "start-stop-daemon -S -b -x /tmp/x", "daemonize /tmp/x", "brew services start x", "brew services run x"])("%s", (cmd) => {
-		expect(paused(call(cmd), [trust])?.decision).not.toBe("allow");
+describe("other daemon starters are refused, also with the guard off (SPEC-decidable V23)", () => {
+	test.each(["sudo -b bash /tmp/x", "sudo --background bash /tmp/x", "start-stop-daemon -S -b -x /tmp/x", "daemonize /tmp/x", "brew services start x", "brew services run x"])("%s is refused", (cmd) => {
+		expect(paused(call(cmd), [trust])).toMatchObject({ decision: "deny", stage: "unsupervised" });
 	});
 	test.each(["brew services list", "brew list"])("%s runs", (cmd) => {
 		expect(offBash(cmd, [trust])).toBe("allow off");

@@ -213,11 +213,12 @@ describe("V4: compound, pipeline, loop, detached, pendingMutations, and reverse-
 			"bash ./scripts/v4.sh | tee out.txt",
 			"{ bash ./scripts/v4.sh; ls; } | tee ./scripts/v4.sh",
 			"while true; do bash ./scripts/v4.sh; done",
-			"bash ./scripts/v4.sh &",
 		]) {
 			const a = analyse(bash(cmd), depsOf({ scripts: [entry] }));
 			expect([cmd, a.final?.stage, a.final?.decision, a.final?.forcedAsk]).toEqual([cmd, "script-changed", "ask", true]);
 		}
+		// SPEC-decidable V23: a detached pinned script is refused outright, stricter than the script-changed card.
+		expect(analyse(bash("bash ./scripts/v4.sh &"), depsOf({ scripts: [entry] })).final).toMatchObject({ decision: "deny", stage: "unsupervised" });
 
 		// detachedWriterTainted disables script-allow for the rest of the session
 		const tainted = analyse(bash("bash ./scripts/v4.sh"), depsOf({ scripts: [entry], detachedWriterTainted: true }));
