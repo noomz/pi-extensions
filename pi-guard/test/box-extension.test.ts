@@ -773,6 +773,7 @@ describe("boxing", () => {
 		await toolResult(result(bt));
 		expect(fs.readdirSync(boxDir).filter((f) => f.endsWith(".go"))).toEqual([]);
 		expect(await count()).toBe(before);
+		expect(logEntries(entries).find((x) => x.toolCallId === "ab2")).toMatchObject({ outcome: "block", status: "not-run" });
 	});
 
 	test("a boxed command that prints the wait marker itself still gets its overlay applied", async () => {
@@ -786,6 +787,7 @@ describe("boxing", () => {
 			await toolResult(result(c, "pi-guard sandbox: waited for earlier calls", c.input, 125));
 			expect(fs.readFileSync(path.join(root, "marker.txt"), "utf8")).toBe("landed\n");
 			expect(logOf("wm1").find((d) => d.type === "box-result")?.walls).toEqual([]);
+			expect(logEntries(entries).find((x) => x.toolCallId === "wm1")?.status).toBe("ran");
 		} finally {
 			overlay = false;
 			fs.rmSync(path.join(root, "marker.txt"), { force: true });
@@ -803,6 +805,8 @@ describe("boxing", () => {
 		expect(marker).toContain("run ");
 		const r = await toolResult(result(py, marker, py.input, 125));
 		expect(r?.content?.at(-1)?.text).toStartWith("\npi-guard sandbox blocked: waited for earlier calls");
+		expect(logEntries(entries).find((x) => x.toolCallId === "wt2")).toMatchObject({ outcome: "block", status: "not-run" });
+		expect(logEntries(entries).find((x) => x.toolCallId === "wt2")?.checkpointFailed).toBeUndefined();
 	});
 
 	test("box.from records the stage the box replaced", async () => {

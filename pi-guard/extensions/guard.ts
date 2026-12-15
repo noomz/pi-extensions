@@ -798,10 +798,12 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		const run = box.boxed.get(event.toolCallId);
 		let baseContent: unknown = event.content;
 		let out: { content?: never; structuredContent?: never } | undefined;
+		let notRun: string | undefined;
 		if (run) {
 			// Restores input.command to the original before the monitor reads it below.
 			const res = await finishBox(boxDeps, event.toolCallId, run, { input, content: event.content, structuredContent: (event as { structuredContent?: unknown }).structuredContent }, (m) => ctx.hasUI && ctx.ui.notify(m, "warning"));
 			pi.appendEntry(LOG_TYPE, res.entry);
+			notRun = res.notRun;
 			if (res.content) {
 				baseContent = res.content;
 				out = { content: res.content as never };
@@ -816,8 +818,12 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			const cmds = prepare({ tool: "bash", input }, { env: e, cwd: ctx.cwd }).parsed?.commands;
 			if (!cmds?.length || !cmds.every((c) => !c.dynamic && tagsOf(c, e).has("readonly"))) resetSecretScans();
 		}
-		// SPEC-decidable V22: a boxed run whose deferred checkpoint failed exited before its command: logged not-run.
-		if (allowedGated) pi.appendEntry(LOG_TYPE, runEndEntry(event.toolCallId, run?.aborted ? "not-run" : "ran", run?.aborted));
+		// SPEC-decidable V22: a boxed run whose wrapper stopped before its command (deferred checkpoint failed, release
+		// failed, gave up waiting) is logged not-run; a run the user stopped (Esc) started and is logged aborted.
+		if (allowedGated) {
+			const status = notRun ? "not-run" : ctx.signal?.aborted ? "aborted" : "ran";
+			pi.appendEntry(LOG_TYPE, runEndEntry(event.toolCallId, status, run?.aborted));
+		}
 		await box.finished(event.toolCallId);
 		if (!ran.delete(event.toolCallId)) return out;
 		const { store: st, monitor: mon, env: e } = setup(ctx);
