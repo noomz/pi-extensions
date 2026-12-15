@@ -6,7 +6,12 @@
 import { describe, expect, test } from "bun:test";
 import path from "node:path";
 import fc from "fast-check";
-import { boxable } from "../src/box/boxable.ts";
+import { boxable, cardedAfterBox } from "../src/box/boxable.ts";
+import { lifecycleOf } from "../src/route.ts";
+import { allowCovers, bindGrant, grantFor, keptExactly } from "../src/grants.ts";
+import { candidate } from "../src/offers.ts";
+import { callEnv, gateOf } from "../src/gate.ts";
+import { flagsOf } from "../src/effects.ts";
 import { analyse, type Decision, owedOf, prepare } from "../src/decide.ts";
 import { buildRequest } from "../src/request.ts";
 import { commandGroups } from "../src/parse.ts";
@@ -17,7 +22,7 @@ import { parseCommand, type SimpleCommand } from "../src/parse.ts";
 import { risky } from "../src/provenance.ts";
 import { bashSubjects } from "../src/remote.ts";
 import { contains, matches, type Rule, type Subject } from "../src/rules.ts";
-import { command, env, rulesFor, runs, simple, trust, WHATS } from "./gen.ts";
+import { command, env, redirect, rulesFor, runs, simple, trust, WHATS } from "./gen.ts";
 
 const opts = { numRuns: runs };
 const TIMEOUT = 120_000;
@@ -458,6 +463,89 @@ describe("decidable requests (SPEC-decidable V18, V19)", () => {
 			}),
 			opts,
 		);
+	}, TIMEOUT);
+
+test("V20: a kept exact answer covers only the invocation it was shown, and narrowing only removes coverage", () => {
+		const seen = { kept: 0, refused: 0 };
+		const variant = (a: string) => fc.oneof(fc.constant(a), fc.constant(a.split(" ").slice(0, -1).join(" ") || a), fc.constant(`${a} --dry-run`), redirect.map((r) => `${a}${r}`), simple);
+		fc.assert(
+			fc.property(simple.chain((a) => fc.tuple(fc.constant(a), variant(a))), fc.boolean(), ([a, b], withGrant) => {
+				const sa = bashSubjects(parseCommand(a, env.root, env)).subjects.at(-1);
+				const sb = bashSubjects(parseCommand(b, env.root, env)).subjects.at(-1);
+				if (sa?.tool !== "bash" || sb?.tool !== "bash") return true;
+				const r = candidate(sa, "exact", env);
+				if (!r) return true;
+				const g = grantFor(sa);
+				if (withGrant && g) bindGrant(r, g);
+				if (!allowCovers(r, sb, env)) {
+					if (matches(r, sb, env)) seen.refused++;
+					return true;
+				}
+				seen.kept++;
+				if (!matches(r, sb, env)) throw new Error(`${a} / ${b}: covered beyond the closed rule`);
+				if (withGrant && g && JSON.stringify(grantFor(sb)) !== JSON.stringify(g)) throw new Error(`${a} / ${b}: grant covers another invocation`);
+				const fa = new Set(flagsOf(sa.cmd));
+				const fb = new Set(flagsOf(sb.cmd));
+				if (fa.size !== fb.size || [...fa].some((f) => !fb.has(f))) throw new Error(`${a} / ${b}: exact rule covers other flags`);
+				return true;
+			}),
+			opts,
+		);
+		expect(seen.kept).toBeGreaterThan(0);
+		expect(seen.refused).toBeGreaterThan(0);
+	}, TIMEOUT);
+
+	test("V29: a command uncovered only by narrowing adds no near-miss rule and is listed as disclosed", () => {
+		let disclosed = 0;
+		fc.assert(
+			fc.property(calls.chain((r) => fc.tuple(fc.constant(r), fc.oneof(fc.constant(r.split(" ").filter((w) => !w.startsWith("-")).join(" ")), calls))), fc.constantFrom(...WHATS), ([ruleFrom, cmd], what) => {
+				const rules = rulesFor(ruleFrom, what);
+				const { d } = verdictOf(cmd, rules);
+				const own = callEnv(d.parsed, env);
+				const narrowed = d.subjects.filter((s) => s.tool === "bash" && !gateOf(s, rules, own).covered.ok && rules.some((r) => r.effect === "allow" && matches(r, s, own) && !keptExactly(r, s)));
+				if ((d.disclosed?.length ?? 0) > 0) disclosed++;
+				if (d.decision === "allow" || d.stage !== "fallback") return true;
+				// Before narrowing, only subjects no rule matched were uncovered; their same-program rules are the near misses then and now.
+				const before = d.subjects.filter((s) => s.tool === "bash" && !gateOf(s, rules, own).covered.ok && !narrowed.includes(s));
+				const want = rules.filter((r) => r.effect === "allow" && before.some((s) => s.tool === "bash" && r.program === s.cmd.program && r.host === s.host));
+				const got = d.nearMisses ?? [];
+				if (got.length !== want.length || got.some((r) => !want.includes(r))) throw new Error(explain(cmd, d, "near misses differ from before narrowing"));
+				if ((d.disclosed?.length ?? 0) !== narrowed.length) throw new Error(explain(cmd, d, `disclosed ${JSON.stringify(d.disclosed)} for ${narrowed.length} narrowed`));
+				return true;
+			}),
+			opts,
+		);
+		expect(disclosed).toBeGreaterThan(0);
+	}, TIMEOUT);
+
+	test("V26: lifecycle effects are the request's: the same whichever stage allowed it", () => {
+		const stages: Decision["stage"][] = ["builtin", "rule", "jev", "fallback", "script-allow", "folder-trust", "host-trust", "monitor"];
+		fc.assert(
+			fc.property(calls, fc.constantFrom(...WHATS), fc.boolean(), (cmd, what, taint) => {
+				const { d } = verdictOf(cmd, rulesFor(cmd, what), taint);
+				const want = JSON.stringify(lifecycleOf(d, env));
+				for (const stage of stages) if (JSON.stringify(lifecycleOf({ ...d, stage, decision: "allow" }, env)) !== want) throw new Error(explain(cmd, d, `lifecycle differs on ${stage}`));
+				return true;
+			}),
+			opts,
+		);
+	}, TIMEOUT);
+
+	test("V26: a request carded after a boxed run on the rule route is never boxed without a card on the ask route", () => {
+		let carded = 0;
+		fc.assert(
+			fc.property(calls, fc.constantFrom(...WHATS), (cmd, what) => {
+				const { d, prep } = verdictOf(cmd, rulesFor(cmd, what));
+				const allowed: Decision = { ...d, decision: "allow", stage: "rule" };
+				if (!cardedAfterBox(allowed, prep, env)) return true;
+				carded++;
+				const asked: Decision = { ...d, decision: "ask", stage: "fallback", forcedAsk: undefined };
+				if (boxable(asked, prep, { env, cwd: env.root, enabled: true, needsOutside: () => false }).ok) throw new Error(explain(cmd, d, "carded as allowed, boxed as asked"));
+				return true;
+			}),
+			opts,
+		);
+		expect(carded).toBeGreaterThan(0);
 	}, TIMEOUT);
 });
 

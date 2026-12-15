@@ -31,6 +31,8 @@ export interface ModelSubj {
 	f: Features;
 	builtin: boolean;
 	onlySetsDir: boolean;
+	/** SPEC-decidable V20: some flag carries a =value (grants.ts keptExactly refuses it for an exact rule with no grant). */
+	flagValue?: boolean;
 }
 
 /** Decide.Req: the facts analyse() computes outside the rule language. */
@@ -122,7 +124,7 @@ export function loadModel() {
 
 	const toReq = (q: ModelReq) =>
 		Decide.Req.create_Req(
-			_dafny.Seq.of(...q.subjects.map((s) => Decide.Subj.create_Subj(toCall(s.f), s.builtin, s.onlySetsDir))),
+			_dafny.Seq.of(...q.subjects.map((s) => Decide.Subj.create_Subj(toCall(s.f), s.builtin, s.onlySetsDir, s.flagValue === true))),
 			q.unresolved,
 			q.hardDenied,
 			q.monitorDenied,
@@ -140,11 +142,12 @@ export function loadModel() {
 		prepareSave: (cand: Rule, c0: Features, confined: boolean, narrowToRoot: boolean, rootGlob: string): Canon | null =>
 			unopt(D.PrepareSave(toRule(cand), toCall(c0), confined, narrowToRoot, str(rootGlob)), fromRule),
 		owed: (rules: Rule[], q: ModelReq): { denied: boolean; review: boolean } => {
-			const o = D.OwedOf(_dafny.Seq.of(...rules.map(toRule)), toReq(q));
+			// No grants in generated rules: an exact rule is narrowed as one saved before grants (SPEC-decidable V20).
+			const o = D.OwedOfN(_dafny.Map.Empty, _dafny.Seq.of(...rules.map(toRule)), toReq(q));
 			return { denied: o.dtor_denied, review: o.dtor_review };
 		},
 		decide: (rules: Rule[], q: ModelReq): Verdict => {
-			const d = D.Decide(_dafny.Seq.of(...rules.map(toRule)), toReq(q));
+			const d = D.DecideN(_dafny.Map.Empty, _dafny.Seq.of(...rules.map(toRule)), toReq(q));
 			return d.is_Allowed ? "Allowed" : d.is_Denied ? "Denied" : "Asked";
 		},
 	};

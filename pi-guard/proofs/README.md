@@ -6,7 +6,7 @@ The files in this directory are Dafny models of pi-guard's rule checks, with pro
 |---|---|---|
 | `Glob.dfy` | `globRe()`, `literalPrefix()` and `globContains()` in `src/rules.ts` | 13 |
 | `Rules.dfy` | `matches()`, `contains()` and `flagHits()` | 19 |
-| `Decide.dfy` | `checkS3()`, `prepareSave()` with the S2 check, the verdict order of `analyse()`, and `owedOf()` | 19 |
+| `Decide.dfy` | `checkS3()`, `prepareSave()` with the S2 check, the verdict order of `analyse()`, `owedOf()`, and the exact-rule narrowing of `keptExactly()` | 26 |
 
 ## Run the proofs
 
@@ -37,6 +37,10 @@ A call is the feature record that `features()` in `test/z3/encode.ts` builds. In
 | `OwedDenialIsDecided` | `Decide.dfy` | An owed denial is a decided denial, and an allowed call owes nothing. |
 | `RulesOweFirst` | `Decide.dfy` | A deny rule owes a denial whatever the monitor says (`B23`); an ask rule owes at least a review. |
 | `WholeOrNothing` | `Decide.dfy` | A call that is not allowed stays not allowed when more subjects join it (SPEC-decidable `V18`). |
+| `NarrowingOnlyRemoves` | `Decide.dfy` | With exact rules narrowed (`DecideN`), every allowed call was allowed before, and denials are unchanged (SPEC-decidable `V20`, `V17`). |
+| `GrantCoversOnlyItself` | `Decide.dfy` | An exact rule with a grant covers only the call it was saved from. |
+| `LegacyExactKeepsFlags` | `Decide.dfy` | An exact rule saved before grants covers only calls whose flags are its saved flags as a set, with no `=value`. |
+| `OwedNNeverDropped` | `Decide.dfy` | Under narrowing, a call that is not allowed still owes a denial or a review. |
 | `S3Disjoint` | `Decide.dfy` | An allow rule that S3 accepts never matches a write to a protected path, a disk tool, or `dd`. If the rule takes extra arguments, it never matches a flag that hits a recursive or force option. The exception is `rm`, `chmod`, `chown`, `chgrp` and `find` under a confined path glob. |
 
 ## What is assumed
@@ -53,7 +57,7 @@ A proof can pass while the TS differs from the model. `Glob.dfy` let `**` match 
 
 1. `test/dafny/build.ts` runs `dafny translate js` on `Decide.dfy`. It writes `test/dafny/build/model.cjs`, which git ignores.
 2. `test/dafny/model.ts` converts TS rules and features to the Dafny datatypes.
-3. The test compares `matches()`, `contains()`, `checkS3()`, `prepareSave()` and the deterministic verdict of `analyse()` with the model on generated cases.
+3. The test compares `matches()`, `contains()`, `checkS3()`, `prepareSave()` and the deterministic verdict of `analyse()` (against `DecideN`, with exact rules narrowed) with the model on generated cases.
 
 The test builds the model when it is missing or older than a `.dfy` file. It fails if no `dafny` binary is found. Set `DAFNY` to point at one. `bun test test` runs 2000 cases. `bun run test:dafny` runs 10000.
 

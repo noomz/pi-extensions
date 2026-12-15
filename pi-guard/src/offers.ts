@@ -7,6 +7,7 @@ import path from "node:path";
 import { withCodeBearingSnapshot } from "./code-bearing.ts";
 import { ambiguousSubcommand, type Env, flagsOf, onlySetsDir, pathArgs, physical, positional, readTargets, tagsOf, within, writeTargets } from "./effects.ts";
 import { callEnv, gateOf } from "./gate.ts";
+import { unrepresentable } from "./grants.ts";
 import { dangerFlags } from "./harddeny.ts";
 import { commandGroups, isWriteRedirect, type ParseResult, parseCommand } from "./parse.ts";
 import { bashSubjects, REMOTE_ENV, remoteReadonly, remoteSetsDir } from "./remote.ts";
@@ -64,6 +65,8 @@ export function candidate(s: Subject, what: What, env: Env): Rule | undefined {
 	const pos = positional(c);
 	const flags = flagsOf(c);
 	const net = tagsOf(c, env).has("net") ? { net: true } : {};
+	// SPEC-decidable I.grant: an exact answer that cannot be kept losslessly is not offered.
+	if (what === "exact" && unrepresentable(s) !== undefined) return undefined;
 	if (what === "exact") return { effect: "allow", tool: "bash", program: c.program, argv: pos, extraArgs: false, ...(flags.length ? { flags: { allow: flags } } : {}), ...net };
 	const prefix = subcommandPrefix(c.program, pos);
 	const argv = what === "args" ? prefix : prefix.slice(0, -1);

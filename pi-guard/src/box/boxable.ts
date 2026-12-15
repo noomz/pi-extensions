@@ -76,8 +76,3 @@ export function cardedAfterBox(d: Decision, prep: Prepared, env: Env): boolean {
 		return PROJECT_CODE.has(c.program) && (t.has("net") || t.has("push") || t.has("publish")) && !t.has("readonly");
 	});
 }
-
-/** A Jev verdict that really came from a classifier answer: the cache rule. A "stop" with no probabilities still gets stage "jev". */
-export function jevPassed(d: Decision): boolean {
-	return d.stage === "jev" && !!d.jev?.probabilities && d.decision !== "deny";
-}

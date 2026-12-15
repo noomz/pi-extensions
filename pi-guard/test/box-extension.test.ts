@@ -359,7 +359,7 @@ describe("boxing", () => {
 		expect(r2?.content?.map((x) => x.text).join("")).toContain("Operation not permitted\npi-guard sandbox blocked: ");
 	});
 
-	test("caches is true only for a jev decision with probabilities", async () => {
+	test("SPEC-decidable V26: home caches are never writable, even after a classifier answer", async () => {
 		const cacheDir = path.join(home, ".cache");
 		const caches = () => policies.at(-1)?.writable.includes(cacheDir);
 		await start();
@@ -372,7 +372,7 @@ describe("boxing", () => {
 		expect(await toolCall(c, ctx)).toBeUndefined();
 		expect(logOf("c2")[0].jev).toBeDefined();
 		expect(c.input.command).toStartWith("FAKEBOX ");
-		expect(caches()).toBe(true);
+		expect(caches()).toBe(false);
 	});
 
 	test("/guard box off: the next boxable call shows a card", async () => {

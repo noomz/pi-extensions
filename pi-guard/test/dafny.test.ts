@@ -347,7 +347,7 @@ test("prepareSave() agrees with Decide.PrepareSave", () => {
 }, TIMEOUT);
 
 // ---------------------------------------------------------------------------
-// analyse() vs Decide.Decide: the deterministic verdict only
+// analyse() vs Decide.DecideN (Decide with exact rules narrowed, SPEC-decidable V20): the deterministic verdict only
 // ---------------------------------------------------------------------------
 
 const CALL_PATHS = ["src/a.ts", ".env", "/tmp/a.ts", "~/.ssh/config", "~/.pi/agent/pi-guard.json", "~bob/x", "../other/x", "README.md", WIDE];
@@ -423,6 +423,7 @@ const decisionAgrees =
 				f: features(s, own),
 				builtin: builtinFact(s, own),
 				onlySetsDir: s.tool === "bash" && (s.host ? remoteSetsDir(s.cmd) : onlySetsDir(s.cmd)),
+				flagValue: s.tool === "bash" && s.cmd.args.some((x) => x.startsWith("-") && x.includes("=")),
 			})),
 				// Transport subjects participate in HitBy; only expanded commands require allow coverage.
 				...(prep.transports ?? []).map(s => ({ f: features(s, own), builtin: true, onlySetsDir: false })),

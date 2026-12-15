@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
-import { boxable, cardedAfterBox, followsBox, jevPassed } from "../src/box/boxable.ts";
+import { boxable, cardedAfterBox, followsBox } from "../src/box/boxable.ts";
 import type { BoxCtx } from "../src/box/types.ts";
 import { analyse, type Call, type Decision, prepare } from "../src/decide.ts";
 import { type Env, tagsOf } from "../src/effects.ts";
@@ -99,18 +99,6 @@ describe("boxable", () => {
 		const seen: string[] = [];
 		expect(why(PY, { needsOutside: (c) => (seen.push(c), true) })).toEqual({ ok: false, why: "needs-outside" });
 		expect(seen).toEqual([PY]);
-	});
-});
-
-describe("jevPassed", () => {
-	const { d } = run(bash(PY));
-	test("false for a jev stage without probabilities", () => expect(jevPassed({ ...d, stage: "jev", jev: { latencyMs: 1 } })).toBe(false));
-	test("false for a jev stage without jev info", () => expect(jevPassed({ ...d, stage: "jev" })).toBe(false));
-	test("true with probabilities", () => expect(jevPassed({ ...d, stage: "jev", jev: { latencyMs: 1, probabilities: { allow: 0.5 } } })).toBe(true));
-	test("false for a deny or another stage", () => {
-		const jev = { latencyMs: 1, probabilities: { deny: 0.9 } };
-		expect(jevPassed({ ...d, stage: "jev", decision: "deny", jev })).toBe(false);
-		expect(jevPassed({ ...d, stage: "fallback", jev })).toBe(false);
 	});
 });
 

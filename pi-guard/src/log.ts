@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { redact } from "./context.ts";
 import type { Decision, Owed, Stage, Verdict } from "./decide.ts";
 import { type Env, tagsOf } from "./effects.ts";
+import { allowCovers } from "./grants.ts";
 import { describe, matches, type Rule, type Subject } from "./rules.ts";
 import type { Request } from "./request.ts";
 import { extractScript } from "./scripts.ts";
@@ -73,6 +74,8 @@ export interface LogEntry {
 	card?: { text: string; answer: UserChoice; askMs: number };
 	/** What the whole request was owed, computed once before any route (decide.ts owedOf). */
 	owed?: Owed;
+	/** SPEC-decidable V29: commands sent to the classifier only because an exact rule no longer covers them. */
+	disclosed?: string[];
 	route?: Route;
 	/** Same for every retry of the same call text in the same cwd: tool, label and cwd hashed. */
 	retry?: string;
@@ -140,7 +143,7 @@ export function unitRecords(req: Request, d: Decision, env: Env, rules: readonly
 	const allow = rules.filter((r) => r.effect === "allow");
 	const held = rules.filter((r) => r.effect !== "allow");
 	const used = (d.matched ?? []).filter((r) => r.effect === "allow");
-	const cover = (s: Subject) => (held.some((r) => matches(r, s, env)) ? undefined : (used.find((r) => matches(r, s, env)) ?? allow.find((r) => matches(r, s, env))));
+	const cover = (s: Subject) => (held.some((r) => matches(r, s, env)) ? undefined : (used.find((r) => allowCovers(r, s, env)) ?? allow.find((r) => allowCovers(r, s, env))));
 	return req.units.filter((u) => u.subjects.length > 0).map((u) => {
 		const group = u.subjects;
 		const first = group[0];
@@ -214,6 +217,7 @@ export function logEntry(a: {
 		...(units?.length ? { units } : {}),
 		...(a.cardText !== undefined && a.user ? { card: { text: clip(redact(a.cardText)), answer: a.user, askMs: Math.round(a.askMs ?? 0) } } : {}),
 		...(a.owed ? { owed: a.owed } : {}),
+		...(d?.disclosed?.length ? { disclosed: d.disclosed.map((s) => clip(redact(s))) } : {}),
 		...(a.route ? { route: a.route } : {}),
 		...(a.cwd !== undefined ? { retry: retryId(a.tool, a.label, a.cwd) } : {}),
 		...(a.saved?.length ? { saved: a.saved.map((s) => clip(redact(s))) } : {}),
