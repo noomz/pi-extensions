@@ -139,6 +139,10 @@ export function loadModel() {
 		checkS3: (r: Rule, confined: boolean): Canon | null => unopt(D.CheckS3(toRule(r), confined), fromRule),
 		prepareSave: (cand: Rule, c0: Features, confined: boolean, narrowToRoot: boolean, rootGlob: string): Canon | null =>
 			unopt(D.PrepareSave(toRule(cand), toCall(c0), confined, narrowToRoot, str(rootGlob)), fromRule),
+		owed: (rules: Rule[], q: ModelReq): { denied: boolean; review: boolean } => {
+			const o = D.OwedOf(_dafny.Seq.of(...rules.map(toRule)), toReq(q));
+			return { denied: o.dtor_denied, review: o.dtor_review };
+		},
 		decide: (rules: Rule[], q: ModelReq): Verdict => {
 			const d = D.Decide(_dafny.Seq.of(...rules.map(toRule)), toReq(q));
 			return d.is_Allowed ? "Allowed" : d.is_Denied ? "Denied" : "Asked";

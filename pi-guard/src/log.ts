@@ -4,9 +4,10 @@
  */
 import { createHash } from "node:crypto";
 import { redact } from "./context.ts";
-import type { Decision, Stage, Verdict } from "./decide.ts";
+import type { Decision, Owed, Stage, Verdict } from "./decide.ts";
 import { type Env, tagsOf } from "./effects.ts";
 import { describe, matches, type Rule, type Subject } from "./rules.ts";
+import type { Request } from "./request.ts";
 import { extractScript } from "./scripts.ts";
 import type { Wall } from "./box/types.ts";
 import type { AskResult } from "./ui.ts";
@@ -28,16 +29,6 @@ export interface UnitRecord {
 	file?: string;
 	role: "rule" | "readonly" | "needs";
 	rule?: string;
-}
-
-/**
- * What the whole request was owed before any route, read from the Decision (until the Owed type of SPEC-decidable I.owed
- * exists): denied, the review the verdict asks for, and what made it so.
- */
-export interface OwedRecord {
-	denied: boolean;
-	review: "none" | "human" | "classifier" | "containment";
-	sources: string[];
 }
 
 /** The path a gated call took: refused before any card, allowed with no card, boxed, re-boxed after a wall card, or carded. */
@@ -80,7 +71,8 @@ export interface LogEntry {
 	units?: UnitRecord[];
 	/** The card shown: its reason text (redacted, clipped), the answer, and how long it was open. */
 	card?: { text: string; answer: UserChoice; askMs: number };
-	owed?: OwedRecord;
+	/** What the whole request was owed, computed once before any route (decide.ts owedOf). */
+	owed?: Owed;
 	route?: Route;
 	/** Same for every retry of the same call text in the same cwd: tool, label and cwd hashed. */
 	retry?: string;
@@ -128,22 +120,6 @@ export function retryId(tool: string, label: string, cwd: string): string {
 	return createHash("sha256").update(`${tool}\0${label}\0${cwd}`).digest("hex").slice(0, 12);
 }
 
-/** Subjects grouped into units: an alt copy joins the command before it, a command sharing a pipeId joins its pipeline. */
-function unitGroups(subjects: readonly Subject[]): Subject[][] {
-	const out: Subject[][] = [];
-	let prev: Subject | undefined;
-	for (const s of subjects) {
-		const joins =
-			s.tool === "bash" &&
-			prev?.tool === "bash" &&
-			(s.cmd.alt === true || (s.cmd.pipeId !== undefined && s.cmd.pipeId === prev.cmd.pipeId));
-		if (joins && out.length) out[out.length - 1].push(s);
-		else out.push([s]);
-		prev = s;
-	}
-	return out;
-}
-
 function scriptFile(s: Subject, env: Env): string | undefined {
 	if (s.tool !== "bash") return s.path;
 	if (s.host !== undefined) return undefined;
@@ -160,12 +136,13 @@ function scriptFile(s: Subject, env: Env): string | undefined {
  * matches is never covered; the covering rule is named from d.matched when the decision used one. A command on a host is
  * never read-only here: whether the host is trusted is a rule's to say (decide.ts host-trust), so it is covered or needs.
  */
-export function unitRecords(d: Decision, env: Env, rules: readonly Rule[]): UnitRecord[] {
+export function unitRecords(req: Request, d: Decision, env: Env, rules: readonly Rule[]): UnitRecord[] {
 	const allow = rules.filter((r) => r.effect === "allow");
 	const held = rules.filter((r) => r.effect !== "allow");
 	const used = (d.matched ?? []).filter((r) => r.effect === "allow");
 	const cover = (s: Subject) => (held.some((r) => matches(r, s, env)) ? undefined : (used.find((r) => matches(r, s, env)) ?? allow.find((r) => matches(r, s, env))));
-	return unitGroups(d.subjects).map((group) => {
+	return req.units.filter((u) => u.subjects.length > 0).map((u) => {
+		const group = u.subjects;
 		const first = group[0];
 		const covering = group.map(cover);
 		const readonly = group.every((s) => s.tool === "bash" && s.host === undefined && !s.cmd.dynamic && tagsOf(s.cmd, env).has("readonly"));
@@ -183,25 +160,6 @@ export function unitRecords(d: Decision, env: Env, rules: readonly Rule[]): Unit
 	});
 }
 
-/**
- * The review the decision asks of the whole request, before a box, wall card or saved rule decides the route. mustBox: an
- * allowed call that may only run in the sandbox (it follows an earlier boxed run).
- */
-export function owedOf(d: Decision, o: { mustBox?: boolean; taint?: string | null } = {}): OwedRecord {
-	const sources: string[] = [d.stage];
-	if (d.envelopeReason) sources.push(clip(redact(d.envelopeReason)));
-	if (d.forcedAsk) sources.push("saved ask rule");
-	if (d.provenance) sources.push("provenance");
-	if (d.scriptChange) sources.push("script-changed");
-	if (o.taint) sources.push("taint");
-	if (o.mustBox) sources.push("follows box");
-	// The monitor's verdict is "deny", but with a UI it is a card (extensions/guard.ts gate): review owed, not a denial.
-	const monitor = d.stage === "monitor";
-	const review: OwedRecord["review"] =
-		d.decision === "ask" || monitor ? "human" : d.decision === "deny" ? "none" : o.mustBox ? "containment" : d.jev ? "classifier" : "none";
-	return { denied: d.decision === "deny" && !monitor, review, sources };
-}
-
 export function logEntry(a: {
 	tool: string;
 	toolCallId?: string;
@@ -216,7 +174,9 @@ export function logEntry(a: {
 	taint?: string | null;
 	ms: number;
 	box?: LogEntry["box"];
-	/** With env and rules, the entry records the call's units. */
+	/** With a request, env and rules, the entry records the call's units. */
+	request?: Request;
+	owed?: Owed;
 	env?: Env;
 	rules?: readonly Rule[];
 	cwd?: string;
@@ -224,13 +184,12 @@ export function logEntry(a: {
 	route?: Route;
 	saved?: string[];
 	boxNot?: string;
-	mustBox?: boolean;
 }): LogEntry {
 	const { d } = a;
 	const programs = d?.parsed ? d.parsed.commands.map((c) => c.program) : undefined;
 	let units: UnitRecord[] | undefined;
 	try {
-		units = d && a.env ? unitRecords(d, a.env, a.rules ?? []) : undefined;
+		units = d && a.env && a.request ? unitRecords(a.request, d, a.env, a.rules ?? []) : undefined;
 	} catch {
 		// The record never breaks the gate: an entry without units.
 	}
@@ -254,7 +213,7 @@ export function logEntry(a: {
 		...(a.box ? { box: a.box } : {}),
 		...(units?.length ? { units } : {}),
 		...(a.cardText !== undefined && a.user ? { card: { text: clip(redact(a.cardText)), answer: a.user, askMs: Math.round(a.askMs ?? 0) } } : {}),
-		...(d ? { owed: owedOf(d, { mustBox: a.mustBox, taint: a.taint }) } : {}),
+		...(a.owed ? { owed: a.owed } : {}),
 		...(a.route ? { route: a.route } : {}),
 		...(a.cwd !== undefined ? { retry: retryId(a.tool, a.label, a.cwd) } : {}),
 		...(a.saved?.length ? { saved: a.saved.map((s) => clip(redact(s))) } : {}),

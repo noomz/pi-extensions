@@ -7,7 +7,8 @@ import os from "node:os";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Component, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
-import { analyse, type ClassifyFn, type Decision, DEFAULT_THRESHOLDS, decide, decidePaused, GATED_TOOLS, prepare, type Thresholds } from "../src/decide.ts";
+import { analyse, type ClassifyFn, type Decision, DEFAULT_THRESHOLDS, decide, decidePaused, GATED_TOOLS, type Owed, owedOf, prepare, type Thresholds } from "../src/decide.ts";
+import { buildRequest, type Request } from "../src/request.ts";
 import { type Env, inProject, onlySetsDir, pathDirsOf, physical, scratchRoots, tagsOf, within, worktreesOf } from "../src/effects.ts";
 import { hasBinaryPatch, pushSummary, readGitDiff, readGitInfo, reviewTarget } from "../src/git-review.ts";
 import { observationOf, TraceMonitor } from "../src/monitor.ts";
@@ -126,7 +127,9 @@ interface GateLog {
 	route?: Route;
 	saved?: string[];
 	boxNot?: string;
-	mustBox?: boolean;
+	request?: Request;
+	/** Computed once on the whole request before any route; never changed after (SPEC-decidable V19). */
+	owed?: Owed;
 }
 
 /** The key guard's time source. Tests pass fake ones. */
@@ -925,7 +928,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					route: log.route,
 					saved: log.saved,
 					boxNot: log.boxNot,
-					mustBox: log.mustBox,
+					request: log.request,
+					owed: log.owed,
 				}),
 			);
 		}
@@ -955,7 +959,6 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			log.boxNot = plan.why;
 			return `after a sandboxed run this call gets a card: ${plan.why}`;
 		}
-		if (plan.follows) log.mustBox = true;
 		const r = await boxRun(toolCallId, input, d, log, ctx, st, e, { follows: plan.follows, tag: plan.follows ? "boxed (follows)" : "boxed" });
 		if (r === "boxed") counters.auto++;
 		else log.boxNot = r;
@@ -1094,6 +1097,11 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			},
 		));
 		log.d = d;
+		// SPEC-decidable I.owed: the debt of the whole request, from the verdict and the box history, before any route.
+		const request = buildRequest({ tool, input }, originalPrep, ctx.cwd);
+		const boxPlan = tool === "bash" && !paused && box.configured && typeof input.command === "string" ? planBox(d, originalPrep, box, e, ctx.cwd) : undefined;
+		log.request = request;
+		log.owed = owedOf(d, request, { mustBox: boxPlan?.kind === "box" && boxPlan.follows, cardAfterBox: boxPlan?.kind === "card", wall: wallRec !== undefined, taint: mon.taint });
 		if (d.matched?.length) st.recordHits(d.matched);
 		if (d.matchedScripts?.length) st.recordScriptHits(d.matchedScripts);
 		const block = (reason: string, allowHint = true) => {

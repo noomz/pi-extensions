@@ -1,5 +1,5 @@
 /**
- * Decision pipeline: hard-deny -> trace monitor -> saved rules -> Jev (inside
+ * Decision pipeline: hard-deny -> saved deny rules -> trace monitor -> other saved rules -> Jev (inside
  * the envelope only) -> ask.
  *
  * Envelope: Jev may turn ask into allow only for calls that parsed fully, have
@@ -22,6 +22,7 @@ import { isInlineCodeCall } from "./suggest.ts";
 import { folderTrustRefusal } from "./trusted-dirs.ts";
 import { traceableArgs } from "./provenance.ts";
 import { matches, type Rule, type Subject } from "./rules.ts";
+import type { Request } from "./request.ts";
 
 export type Verdict = "allow" | "ask" | "deny";
 
@@ -150,6 +151,48 @@ export interface Decision {
 }
 
 export const GATED_TOOLS = new Set(["bash", "edit", "write"]);
+
+/** SPEC-decidable I.owed: what the whole request is owed, computed once before any route and carried unchanged. */
+export type Review = "none" | "human" | "classifier" | "containment";
+export interface Owed {
+	readonly denied: boolean;
+	readonly review: Review;
+	/** It may run only in the sandbox: it follows an earlier boxed run. */
+	readonly containment: boolean;
+	/** Nothing it starts outlives the call. Recorded only until I.admit refuses the other case (T11). */
+	readonly lifetimeOk: boolean;
+	readonly sources: readonly string[];
+}
+
+/**
+ * The verdict, saved rules, provenance, script pins and session history read as a debt the route must pay. History:
+ * mustBox (follows an earlier boxed run), cardAfterBox (an allowed call that gets a card after one), wall (this command hit
+ * a wall in the box), taint. The monitor's verdict is "deny", but a person answers it on a card: review owed, not a
+ * denial. A saved deny rule answers before the monitor (B23), so a monitor verdict never hides one.
+ */
+export function owedOf(d: Decision, req: Request, o: { mustBox?: boolean; cardAfterBox?: boolean; wall?: boolean; taint?: string | null } = {}): Owed {
+	const sources: string[] = [d.stage];
+	if (d.envelopeReason) sources.push(d.envelopeReason);
+	if (d.forcedAsk) sources.push("saved ask rule");
+	if (d.provenance) sources.push("provenance");
+	if (d.scriptChange) sources.push("script-changed");
+	if (o.taint) sources.push("taint");
+	if (o.mustBox) sources.push("follows box");
+	if (o.cardAfterBox) sources.push("card after box");
+	if (o.wall) sources.push("wall");
+	const monitor = d.stage === "monitor";
+	const denied = d.decision === "deny" && !monitor;
+	const review: Review = denied
+		? "none"
+		: d.decision === "ask" || monitor || o.cardAfterBox
+			? "human"
+			: o.mustBox
+				? "containment"
+				: d.jev
+					? "classifier"
+					: "none";
+	return Object.freeze({ denied, review, containment: !!o.mustBox, lifetimeOk: req.lifetime === "returns", sources: Object.freeze(sources) });
+}
 
 /** Deterministic part of the pipeline. `pending` means Jev (or a human) must decide. */
 export interface Analysis {

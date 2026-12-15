@@ -3,9 +3,10 @@ import { afterAll, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { type Decision, prepare } from "../src/decide.ts";
+import { type Decision, owedOf, prepare } from "../src/decide.ts";
 import type { Env } from "../src/effects.ts";
-import { LOG_TYPE, logEntries, logEntry, owedOf, retryId, runEndEntry, statsText, unitRecords, userChoice } from "../src/log.ts";
+import { LOG_TYPE, logEntries, logEntry, retryId, runEndEntry, statsText, unitRecords as unitRecordsOf, userChoice } from "../src/log.ts";
+import { buildRequest, type Request } from "../src/request.ts";
 import { describe as describeRule, parseRule, type Rule } from "../src/rules.ts";
 
 const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-log-")));
@@ -18,16 +19,21 @@ afterAll(() => fs.rmSync(TMP, { recursive: true, force: true }));
 
 const env: Env = { root: ROOT, home: HOME, cdpath: false };
 const rule = (text: string): Rule => parseRule(text, env).rule as Rule;
+const requests = new WeakMap<Decision, Request>();
 function decision(command: string, over: Partial<Decision> = {}): Decision {
 	const p = prepare({ tool: "bash", input: { command } }, { env, cwd: ROOT });
-	return { decision: "ask", stage: "fallback", reason: "needs a look", parsed: p.parsed, subjects: p.subjects, envelope: false, ...over };
+	const d: Decision = { decision: "ask", stage: "fallback", reason: "needs a look", parsed: p.parsed, subjects: p.subjects, envelope: false, ...over };
+	requests.set(d, buildRequest({ tool: "bash", input: { command } }, p, ROOT));
+	return d;
 }
+const req = (d: Decision) => requests.get(d) as Request;
+const unitRecords = (d: Decision, e: typeof env, rules: Rule[]) => unitRecordsOf(req(d), d, e, rules);
 const custom = (data: unknown) => ({ type: "custom", customType: LOG_TYPE, data });
 
 describe("units", () => {
 	test("a pipeline is one unit, a separate command another; programs keep repeats", () => {
 		const d = decision("ls | grep a | grep b; pnpm test");
-		const e = logEntry({ tool: "bash", label: "x", d, outcome: "allow", ms: 1, env, rules: [] });
+		const e = logEntry({ tool: "bash", label: "x", d, outcome: "allow", ms: 1, env, rules: [], request: req(d) });
 		expect(e.programs).toEqual(["ls", "grep", "grep", "pnpm"]);
 		expect(e.units?.map((u) => [u.programs, u.role])).toEqual([
 			[["ls", "grep", "grep"], "readonly"],
@@ -44,7 +50,7 @@ describe("units", () => {
 		const target = path.join(ROOT, "a.txt");
 		const p = prepare({ tool: "edit", input: { path: target } }, { env, cwd: ROOT });
 		const d: Decision = { decision: "ask", stage: "fallback", reason: "r", subjects: p.subjects, envelope: false };
-		expect(unitRecords(d, env, [])).toEqual([{ programs: ["edit"], cwd: null, file: target, role: "needs" }]);
+		expect(unitRecordsOf(buildRequest({ tool: "edit", input: { path: target } }, p, ROOT), d, env, [])).toEqual([{ programs: ["edit"], cwd: null, file: target, role: "needs" }]);
 	});
 	test("a unit on a host records it, and is not read-only without a rule that trusts the host", () => {
 		const units = unitRecords(decision("ssh build-mac ls"), env, []);
@@ -58,14 +64,24 @@ describe("units", () => {
 	});
 });
 
-describe("owed", () => {
-	test("from the decision, before any route", () => {
-		expect(owedOf(decision("x"))).toEqual({ denied: false, review: "human", sources: ["fallback"] });
-		expect(owedOf(decision("x", { decision: "deny", stage: "deny-rule" }))).toMatchObject({ denied: true, review: "none" });
-		expect(owedOf(decision("x", { decision: "allow" }), { mustBox: true })).toMatchObject({ review: "containment", sources: ["fallback", "follows box"] });
-		// The monitor's verdict is deny, but it is shown as a card: review owed, not a denial.
-		expect(owedOf(decision("x", { decision: "deny", stage: "monitor" }))).toEqual({ denied: false, review: "human", sources: ["monitor"] });
-		expect(owedOf(decision("x", { forcedAsk: true, provenance: { arg: "a", source: "web" } }), { taint: ".env" }).sources).toEqual(["fallback", "saved ask rule", "provenance", "taint"]);
+describe("owed (decide.ts owedOf over a Request)", () => {
+	const owed = (command: string, over: Partial<Decision> = {}, o: Parameters<typeof owedOf>[2] = {}) => {
+		const d = decision(command, over);
+		return owedOf(d, req(d), o);
+	};
+	test("from the decision and history, before any route; frozen", () => {
+		expect(owed("x")).toEqual({ denied: false, review: "human", containment: false, lifetimeOk: true, sources: ["fallback"] });
+		expect(owed("x", { decision: "deny", stage: "deny-rule" })).toMatchObject({ denied: true, review: "none" });
+		expect(owed("x", { decision: "allow" }, { mustBox: true })).toMatchObject({ review: "containment", containment: true, sources: ["fallback", "follows box"] });
+		expect(owed("x", { decision: "allow" }, { cardAfterBox: true })).toMatchObject({ denied: false, review: "human" });
+		expect(owed("x", { forcedAsk: true, provenance: { arg: "a", source: "web" } }, { taint: ".env", wall: true }).sources).toEqual(["fallback", "saved ask rule", "provenance", "taint", "wall"]);
+		expect(Object.isFrozen(owed("x"))).toBe(true);
+	});
+	test("the monitor's deny verdict is shown as a card: review owed, not a denial", () => {
+		expect(owed("x", { decision: "deny", stage: "monitor" })).toMatchObject({ denied: false, review: "human", sources: ["monitor"] });
+	});
+	test("a job left running outlives the call", () => {
+		expect(owed("sleep 60 &")).toMatchObject({ lifetimeOk: false });
 	});
 });
 
