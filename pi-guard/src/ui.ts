@@ -11,6 +11,7 @@ import { type Env, physical, positional, tagsOf, within } from "./effects.ts";
 import { examples, type OfferPlan, scriptExamples, type What, WHATS, type Where, WHERES } from "./offers.ts";
 import { remoteScript, REMOTE_ENV } from "./remote.ts";
 import { commandGroups, DYN, type SimpleCommand } from "./parse.ts";
+import { allowCovers } from "./grants.ts";
 import { conflicts, describeHuman, type Effect, matches, type Rule, ruleLabel, type Subject, tildePath, whereLabel } from "./rules.ts";
 import { describeScript, inspectScriptEntry, type ScriptDiskStatus, type ScriptEntry, type ScriptScope, type Sha256Digest, shortHash } from "./scripts.ts";
 import type { SavedRule, Scope } from "./store.ts";
@@ -625,7 +626,7 @@ export function buildAskModel(i: AskInput): AskModel {
 	let taintNote: string | undefined;
 	let diffSummary = i.taint && d.binaryPatch ? "binary contents were not scanned" : undefined;
 	if (tainted && i.taint) {
-		const paused = i.saved.find((s) => s.rule.effect === "allow" && d.subjects.some((x) => matches(s.rule, x, env)));
+		const paused = i.saved.find((s) => d.subjects.some((x) => allowCovers(s.rule, x, env)));
 		const file = i.taint.file ? (within(i.taint.file, env.root) ? i.taint.file.slice(env.root.length + 1) : tilde(i.taint.file, env)) : i.taint.what;
 		const ago = i.taint.stepsAgo <= 1 ? "just now" : `${i.taint.stepsAgo} steps ago`;
 		taintNote = `${paused ? `Your “always: ${ruleLabel(paused.rule, env)} (${scopeName(paused.source ?? paused.scope)})” rule is paused. ` : ""}This session read ${file} ${ago}, so anything that sends data out asks first.`;

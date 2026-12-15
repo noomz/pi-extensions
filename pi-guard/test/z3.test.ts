@@ -9,7 +9,8 @@ import fc from "fast-check";
 import { init, killThreads } from "z3-solver";
 import { boxable } from "../src/box/boxable.ts";
 import { analyse, type Call, type Decision, owedOf, prepare } from "../src/decide.ts";
-import type { Env } from "../src/effects.ts";
+import { type Env, flagsOf } from "../src/effects.ts";
+import { allowCovers } from "../src/grants.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 import { buildRequest } from "../src/request.ts";
 import { DYN, parseCommand } from "../src/parse.ts";
@@ -286,6 +287,39 @@ test("V19 (SPEC-decidable): a call Z3 finds in both an allow rule and a deny or 
 		{ numRuns: Math.ceil(runs / 4) },
 	);
 	console.log("owed: " + witnessed + " Z3 witnesses decided");
+	expect(witnessed).toBeGreaterThan(0);
+	expect(failures.slice(0, 8)).toEqual([]);
+}, TIMEOUT);
+
+test("V20 (SPEC-decidable): a call Z3 finds inside an exact allow rule is covered only when its flags are the rule's", async () => {
+	let witnessed = 0;
+	let narrowed = 0;
+	const failures: string[] = [];
+	const exact = rule
+		.filter((r) => r.tool !== "edit" && r.tool !== "write" && !r.readonly)
+		.map((r) => ({ ...r, effect: "allow", extraArgs: false }) as Rule);
+	await fc.assert(
+		fc.asyncProperty(exact, async (a) => {
+			const enc = boundsFor([a]);
+			const m = await solve(enc, [enc.flagDomain(), enc.matches(a)]);
+			if (!m) return;
+			for (const call of replayCalls(m)) {
+				const prep = prepare(call, { env, cwd: env.root });
+				for (const s of prep.subjects) {
+					if (s.tool !== "bash" || !matches(a, s, env)) continue;
+					witnessed++;
+					const saved = a.flags?.allow ?? [];
+					const flags = flagsOf(s.cmd);
+					const same = flags.every((f) => saved.includes(f)) && saved.every((f) => flags.includes(f)) && !s.cmd.args.some((x) => x.startsWith("-") && x.includes("="));
+					const covered = allowCovers(a, s, env);
+					if (!covered) narrowed++;
+					if (covered !== same) failures.push(`${JSON.stringify(call.input)} flags ${JSON.stringify(flags)} rule ${JSON.stringify(saved)} covered ${covered}`);
+				}
+			}
+		}),
+		{ numRuns: Math.ceil(runs / 4) },
+	);
+	console.log(`exact: ${witnessed} Z3 witnesses, ${narrowed} narrowed`);
 	expect(witnessed).toBeGreaterThan(0);
 	expect(failures.slice(0, 8)).toEqual([]);
 }, TIMEOUT);

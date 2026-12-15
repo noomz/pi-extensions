@@ -9,6 +9,7 @@
 import { type Env, gitReviewKind, liveRoots, onlySetsDir, physical, tagsOf, within } from "./effects.ts";
 import { withCodeBearingSnapshot } from "./code-bearing.ts";
 import { callEnv, envelopeOf, gateOf } from "./gate.ts";
+import { keptExactly } from "./grants.ts";
 import { buildRichState, editDiff, type GitInfo, redact, RICH_QUESTIONS, type RichState, TOO_LONG, writeDiff } from "./context.ts";
 import { commitSource, hasBinaryPatch, type GitReview, reviewTarget } from "./git-review.ts";
 import { hardDenyBash, hardDenyFile } from "./harddeny.ts";
@@ -134,6 +135,11 @@ export interface Decision {
 	binaryPatch?: boolean;
 	/** Saved allow rules for the same program that did not cover the call. */
 	nearMisses?: Rule[];
+	/**
+	 * SPEC-decidable V29: commands an exact rule covered before it was narrowed (V20), which the classifier now sees. They
+	 * add no near-miss rules, so the classifier's input for the rest of the request is what it was before narrowing.
+	 */
+	disclosed?: string[];
 	/** Saved rules that decided the call (allow coverage or the deny rule). */
 	matched?: Rule[];
 	/** A risky argument that first appeared in third-party text (stage provenance). */
@@ -447,6 +453,7 @@ export function analyse(call: Call, deps: DecideDeps): Analysis {
 	}
 
 	const nearMisses: Rule[] = [];
+	const disclosed: string[] = [];
 	const matched: Rule[] = [];
 	const matchedScripts: ScriptEntry[] = [];
 	let allCovered = subjects.length > 0 && (parsed === undefined || parsed.ok);
@@ -472,6 +479,10 @@ export function analyse(call: Call, deps: DecideDeps): Analysis {
 		if (covered.ok) continue;
 		allCovered = false;
 		if (s.tool !== "bash") continue;
+		if (deps.rules.some((r) => r.effect === "allow" && matches(r, s, own) && !keptExactly(r, s))) {
+			disclosed.push(`${s.host !== undefined ? `${s.host}: ` : ""}${[s.cmd.program, ...s.cmd.args].join(" ")}`);
+			continue;
+		}
 		// An allow rule covers one host only, or only local commands, so a rule for another place can never cover s.
 		for (const r of deps.rules) if (r.effect === "allow" && r.program === s.cmd.program && r.host === s.host && !nearMisses.includes(r)) nearMisses.push(r);
 	}
@@ -523,6 +534,7 @@ export function analyse(call: Call, deps: DecideDeps): Analysis {
 			envelope: envelopeReason === undefined,
 			envelopeReason,
 			nearMisses,
+			...(disclosed.length ? { disclosed } : {}),
 			...(forceAsk ? { forcedAsk: true } : {}),
 			...(scriptMatches ? { scriptMatches } : {}),
 		}),

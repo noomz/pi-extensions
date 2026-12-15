@@ -11,7 +11,8 @@ import { type Env, physical, within } from "../effects.ts";
 import type { BoxResultEntry } from "../log.ts";
 import { withStoreLock } from "../checkpoint/lock.ts";
 import { type Checkpoint, type CheckpointStore, hashRoot, type SnapResult } from "../checkpoint/store.ts";
-import { boxable, cardedAfterBox, followsBox, jevPassed } from "./boxable.ts";
+import { boxable, cardedAfterBox, followsBox } from "./boxable.ts";
+import { BOX_CACHES } from "../route.ts";
 import { closeWalk, pendingWalk, settleOrStuck, type Stamp, type Walk, walkRoots } from "./links.ts";
 import { protectedPresent, restoreMissing } from "./missing.ts";
 import { applyOverlay } from "./overlay.ts";
@@ -204,7 +205,7 @@ export async function startBox(
 	const s = state.scratch;
 	if (backend.name === "seatbelt" && !s) return fail("the sandbox's scratch volume is not attached");
 	if (s && fs.statSync(s.writable, { throwIfNoEntry: false })?.dev !== s.dev) return fail(`the sandbox's scratch volume is gone (${s.mount})`);
-	const policy = buildPolicy(a.env, { caches: jevPassed(a.d), allowExact: [...new Set(a.allowExact ?? [])], processEnv: process.env, roots: a.roots, scratch: s });
+	const policy = buildPolicy(a.env, { caches: BOX_CACHES, allowExact: [...new Set(a.allowExact ?? [])], processEnv: process.env, roots: a.roots, scratch: s });
 	// Without a shell that uses TMPDIR, a heredoc's temp file goes in the cwd (macOS bash 3.2): a card where that is not writable.
 	const cwdWritable = policy.roots.some((r) => within(physical(a.cwd) ?? a.cwd, r));
 	if (!state.shell.heredoc && !cwdWritable && a.command.includes("<<"))

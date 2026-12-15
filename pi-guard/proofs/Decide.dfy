@@ -10,7 +10,8 @@ module Decide {
 
   datatype Decision = Allowed | Asked | Denied
 
-  datatype Subj = Subj(c: Call, builtin: bool, onlySetsDir: bool)
+  // flagValue (SPEC-decidable V20): some flag of the call carries a =value, which an exact rule without a grant never saw.
+  datatype Subj = Subj(c: Call, builtin: bool, onlySetsDir: bool, flagValue: bool)
 
   datatype Req = Req(
     subjects: seq<Subj>, unresolved: bool, hardDenied: bool, monitorDenied: bool,
@@ -187,6 +188,69 @@ module Decide {
       assert s in w.subjects;
     }
   }
+
+  // ---------------------------------------------------------------------------
+  // SPEC-decidable V20: a kept answer means what was shown. grants.ts keptExactly() narrows an exact allow rule (no
+  // extra args) beside the closed rule language: with a grant, the call is its saved call; without one (saved before
+  // grants), the call's flags are the rule's saved flags as a set. Matches() and Rules.dfy are unchanged (SPEC.md V14).
+  // The model's flags are names, so flag values, redirects and assignments (kept by a real grant) are not modelled.
+
+  predicate IsExact(r: Rule) { r.effect == Allow && !r.readonly && !r.extraArgs && r.tool != REdit && r.tool != RWrite }
+
+  predicate KeptExactly(grants: map<Rule, Call>, r: Rule, s: Subj) {
+    !IsExact(r) || s.c.tool != Bash ||
+    (if r in grants then s.c == grants[r] else Subset(s.c.flags, OrEmpty(r.allow)) && Subset(OrEmpty(r.allow), s.c.flags) && !s.flagValue)
+  }
+
+  predicate CoveredN(grants: map<Rule, Call>, rules: seq<Rule>, s: Subj) {
+    s.builtin || HostCd(rules, s) || exists r :: r in rules && r.effect == Allow && Matches(r, s.c) && KeptExactly(grants, r, s)
+  }
+
+  function DecideN(grants: map<Rule, Call>, rules: seq<Rule>, q: Req): Decision {
+    if q.unresolved then Asked
+    else if q.hardDenied || q.monitorDenied then Denied
+    else if HitBy(rules, q, Deny) then Denied
+    else if q.provenance then Asked
+    else if |q.subjects| > 0 && q.parseOk && (forall s :: s in q.subjects ==> CoveredN(grants, rules, s)) && !HitBy(rules, q, Ask) then Allowed
+    else Asked
+  }
+
+  function OwedOfN(grants: map<Rule, Call>, rules: seq<Rule>, q: Req): Owed {
+    if q.unresolved then Owed(false, true)
+    else if q.hardDenied || HitBy(rules, q, Deny) then Owed(true, false)
+    else if q.monitorDenied then Owed(false, true)
+    else Owed(false, DecideN(grants, rules, q) != Allowed)
+  }
+
+  lemma CoveredNarrowed(grants: map<Rule, Call>, rules: seq<Rule>, s: Subj)
+    ensures CoveredN(grants, rules, s) ==> Covered(rules, s)
+  {}
+
+  // V20 + V17: narrowing only removes coverage. What is allowed narrowed was allowed before; denials are unchanged.
+  lemma NarrowingOnlyRemoves(grants: map<Rule, Call>, rules: seq<Rule>, q: Req)
+    ensures DecideN(grants, rules, q) == Allowed ==> Decide(rules, q) == Allowed
+    ensures DecideN(grants, rules, q) == Denied <==> Decide(rules, q) == Denied
+  {
+    forall s | s in q.subjects { CoveredNarrowed(grants, rules, s); }
+  }
+
+  // V20: a granted exact rule covers its saved call and nothing else.
+  lemma GrantCoversOnlyItself(grants: map<Rule, Call>, r: Rule, s: Subj)
+    requires r in grants && IsExact(r) && s.c.tool == Bash && KeptExactly(grants, r, s)
+    ensures s.c == grants[r]
+  {}
+
+  // V20 (owner decision 2026-12-15): an exact rule saved before grants keeps exactly its saved flags.
+  lemma LegacyExactKeepsFlags(grants: map<Rule, Call>, r: Rule, s: Subj)
+    requires r !in grants && IsExact(r) && s.c.tool == Bash && KeptExactly(grants, r, s)
+    ensures !s.flagValue && forall f :: f in s.c.flags <==> f in OrEmpty(r.allow)
+  {}
+
+  // V19 under narrowing: a call not allowed still owes a denial or a review.
+  lemma OwedNNeverDropped(grants: map<Rule, Call>, rules: seq<Rule>, q: Req)
+    requires DecideN(grants, rules, q) != Allowed
+    ensures OwedOfN(grants, rules, q).denied || OwedOfN(grants, rules, q).review
+  {}
 
   // A save appends one allow rule R with S1 and S2.
   lemma SaveFacts(store: seq<Rule>, cand: Rule, shown: Rule, c0: Call, confined: bool, narrowToRoot: bool, rootGlob: string)

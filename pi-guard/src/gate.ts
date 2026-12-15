@@ -11,7 +11,8 @@ import { callNames, type Env, freshWorktree, inProject, mayWriteScratch, onceOnl
 import { forgeRead } from "./forge.ts";
 import { commandGroups, type ParseResult } from "./parse.ts";
 import { REMOTE_ENV, remoteSetsDir } from "./remote.ts";
-import { matches, type Rule, type Subject } from "./rules.ts";
+import { allowCovers } from "./grants.ts";
+import type { Rule, Subject } from "./rules.ts";
 
 export interface Check {
 	ok: boolean;
@@ -41,7 +42,7 @@ export function gateOf(s: Subject, rules: Rule[], env: Env): Gate {
 		let covered: Covered = { ok: false, why: "no rule covers it", builtin: false };
 		if (review) covered.why = review.why;
 		else {
-			const rule = rules.find((r) => r.effect === "allow" && matches(r, s, env));
+			const rule = rules.find((r) => allowCovers(r, s, env));
 			const dir = env.trustedDirs?.(env).find((d) => trustedFile(s.path, d, env));
 			if (rule) covered = { ok: true, why: "covered by a saved rule", rule, builtin: false };
 			else if (dir) covered = { ok: true, why: `file in trusted folder ${dir.path}`, dir, builtin: false };
@@ -73,7 +74,7 @@ function coveredBash(s: Subject & { tool: "bash" }, tags: Set<Tag>, rules: Rule[
 		if (freshWorktree(s.cmd, env)) return { ok: true, why: "adds a worktree of the project in a new dir", builtin: true };
 	}
 	if (s.host && remoteSetsDir(s.cmd) && rules.some((r) => r.effect === "allow" && r.host === s.host)) return { ok: true, why: `cd on ${s.host}, which has a rule`, role: "dir", builtin: false };
-	const rule = rules.find((r) => r.effect === "allow" && matches(r, s, env));
+	const rule = rules.find((r) => allowCovers(r, s, env));
 	return rule ? { ok: true, why: "covered by a saved rule", rule, builtin: false } : { ok: false, why: "no rule covers it", builtin: false };
 }
 

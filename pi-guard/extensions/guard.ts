@@ -9,6 +9,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import type { Component, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { analyse, type ClassifyFn, type Decision, DEFAULT_THRESHOLDS, decide, decidePaused, GATED_TOOLS, type Owed, owedOf, prepare, type Thresholds } from "../src/decide.ts";
 import { buildRequest, type Request } from "../src/request.ts";
+import { lifecycleOf } from "../src/route.ts";
 import { type Env, inProject, onlySetsDir, pathDirsOf, physical, scratchRoots, tagsOf, within, worktreesOf } from "../src/effects.ts";
 import { hasBinaryPatch, pushSummary, readGitDiff, readGitInfo, reviewTarget } from "../src/git-review.ts";
 import { observationOf, TraceMonitor } from "../src/monitor.ts";
@@ -887,9 +888,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 						if (origParsed?.detached === true) detachedWriterTainted = true;
 					}
 					const activePaths = new Set<string>();
-					if (log.d?.stage === "script-allow" && log.d.matchedScripts?.length) {
-						for (const p of scriptRunPaths(log.d.matchedScripts)) activePaths.add(p);
-					}
+					// SPEC-decidable V26: every allowed pinned script the request runs is active, whichever route allowed it.
+					if (log.d) for (const p of scriptRunPaths(lifecycleOf(log.d, e).activeScripts)) activePaths.add(p);
 					if (log.savedScripts?.length) {
 						for (const p of scriptRunPaths(log.savedScripts)) activePaths.add(p);
 					}
@@ -898,7 +898,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					}
 					if (activePaths.size > 0) activeScriptRuns.set(event.toolCallId, activePaths);
 				}
-				mon.noteAllowed(event.toolCallId, observationOf(event.toolName, original, ctx.cwd, e), log.d?.stage === "builtin" || log.d?.stage === "folder-trust");
+				mon.noteAllowed(event.toolCallId, observationOf(event.toolName, original, ctx.cwd, e), log.d !== undefined && lifecycleOf(log.d, e).cardFree);
 				mon.noteKnown(JSON.stringify(original));
 			}
 			return result;

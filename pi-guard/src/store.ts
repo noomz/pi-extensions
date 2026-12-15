@@ -15,6 +15,7 @@ import type { ProvenanceConfig } from "./provenance.ts";
 import path from "node:path";
 import { ambiguousSubcommand, type Env, flagsOf, isGuardPath, isSecretPath, pathArgs, physical, positional, tagsOf, within, writeTargets } from "./effects.ts";
 import { gateOf } from "./gate.ts";
+import { bindGrant, type ExactGrant, grantFor, isExactRule, parseGrant, unrepresentable } from "./grants.ts";
 import { HIDDEN_DIRS } from "./box/policy.ts";
 import { checkS3, dangerFlags } from "./harddeny.ts";
 import { expandHome } from "./parse.ts";
@@ -38,6 +39,8 @@ export interface SavedRule {
 	shown?: Rule;
 	/** Display form of the approved call c0. */
 	approved?: string;
+	/** SPEC-decidable V20: the exact invocation an exact rule was saved from; the rule covers nothing else. */
+	grant?: ExactGrant;
 	savedAt?: string;
 	/** How many calls this rule decided, and when it last did. */
 	hits?: number;
@@ -371,11 +374,22 @@ export class RuleStore {
 			}
 			if (s3.narrowed) this.warnings.push(`${file}#${i}: ${s3.reason}`);
 			const meta = entry && typeof entry === "object" ? (entry as SavedRule) : undefined;
+			let grant: ExactGrant | undefined;
+			if (meta?.grant !== undefined) {
+				grant = parseGrant(meta.grant);
+				// A grant only narrows: one that is malformed, or on a rule that takes more arguments, drops the rule.
+				if (!grant || !isExactRule(s3.rule)) {
+					this.warnings.push(`${file}#${i}: rejected (malformed exact grant)`);
+					return;
+				}
+				bindGrant(s3.rule, grant);
+			}
 			rules.push({
 				rule: s3.rule,
 				scope,
 				shown: meta?.shown,
 				approved: meta?.approved,
+				...(grant ? { grant } : {}),
 				savedAt: meta?.savedAt,
 				...(typeof meta?.hits === "number" ? { hits: meta.hits } : {}),
 				...(typeof meta?.lastUsed === "string" ? { lastUsed: meta.lastUsed } : {}),
@@ -616,7 +630,11 @@ export class RuleStore {
 		const i = from?.indexOf(sr) ?? -1;
 		if (!from || i < 0) return { ok: false, reason: "rule not found", warnings };
 		from.splice(i, 1);
-		const moved: SavedRule = { ...sr, rule: next, scope, savedAt: new Date().toISOString() };
+		const { grant, ...rest } = sr;
+		// A move keeps the exact grant; an edited rule is the person's own text and loses it.
+		const keep = grant !== undefined && JSON.stringify(next) === JSON.stringify(sr.rule);
+		if (keep) bindGrant(next, grant);
+		const moved: SavedRule = { ...rest, rule: next, scope, ...(keep ? { grant } : {}), savedAt: new Date().toISOString() };
 		(this.listOf(scope) as SavedRule[]).push(moved);
 		this.persist(sr.scope);
 		if (scope !== sr.scope) this.persist(scope);
@@ -639,7 +657,14 @@ export class RuleStore {
 		for (const c of conflicts([rule, ...existing.filter((r) => r.effect !== "allow")])) {
 			warnings.push(`"${describe(c.deny)}" still takes precedence over the new rule`);
 		}
-		const saved: SavedRule = { rule, scope, shown, approved, savedAt: new Date().toISOString() };
+		// SPEC-decidable V20: an exact rule keeps the invocation it was saved from, or nothing is saved.
+		let grant: ExactGrant | undefined;
+		if (isExactRule(rule) && c0.tool === "bash") {
+			grant = grantFor(c0);
+			if (!grant) return { ok: false, reason: `cannot be kept exactly: ${unrepresentable(c0)}`, warnings };
+			bindGrant(rule, grant);
+		}
+		const saved: SavedRule = { rule, scope, shown, approved, ...(grant ? { grant } : {}), savedAt: new Date().toISOString() };
 		if (scope === "session") this.session.push(saved);
 		else {
 			if (scope === "project" && !this.opts.trusted()) return { ok: false, reason: "project is not trusted; use session or global", warnings };
