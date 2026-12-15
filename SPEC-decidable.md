@@ -18,6 +18,7 @@ Approach + rationale: `docs/superpowers/plans/2026-12-15-pi-guard-per-unit-decis
   - Card → box replacement already in force (Jev/fallback ask, boxable → boxed, no card); widening it = optional, decided on `T8` data.
   - Learning = offer only; history `⊥` grant.
   - Host = trust (kept answer), `⊥` containment.
+  - Exact grant = separate type beside `Rule` (like `ScriptEntry`); `Rule`, `matches`, `contains`, `overlaps`, `conflicts` in `pi-guard/src/rules.ts` + `proofs/*.dfy` stay closed (`SPEC.md` `V14`).
 - Non-goals:
   - Run part of a request.
   - Tell agent any part of a refused request is approved.
@@ -30,7 +31,7 @@ Approach + rationale: `docs/superpowers/plans/2026-12-15-pi-guard-per-unit-decis
   - Refusal may be final: no semantics-preserving readable form → work done by human or not at all.
   - Pin covers entry file only (`SPEC.md` Known limits).
 - Side note, unchecked (first read of `claude-skills/SPEC-handoff-receipt.md` §G-§I only, 2026-12-15): compat with `handoff-receipt`. (a) its `I.auth.decision` = `allow | ask | deny` has no value for `refuse-undecidable` or contained-no-card; (b) its grant receipt is written at the card answer, while `V21` saves grants only after verified start; (c) `I.admit` ! admit any LLM-callable tool its pi extension registers (only `/receipts` command seen); (d) unknown whether its pi adapter reads `pi-guard` log entries, whose shape `T8` changes.
-- Open (resolve before the citing task starts): budget numbers (`T13` → `T14`); exact grant inside closed `Rule` boundary (`SPEC.md` `V14`) or beside it (`T9`); `pi-bg` supervision contract (`I.lifetime`).
+- Open (resolve before the citing task starts): budget numbers (`T13` → `T14`); `pi-bg` supervision contract (`I.lifetime`).
 
 ## §I
 
@@ -57,7 +58,7 @@ Approach + rationale: `docs/superpowers/plans/2026-12-15-pi-guard-per-unit-decis
 
 - Lifecycle effects keyed on request, `⊥` on verdict stage: active-script registration (`:860-870`), scratch ownership (`:872`), follow-the-box / post-box cards (`src/box/run.ts:50-57`), cache write authority (`src/box/policy.ts:134,169`; take the lower), writer tracking.
 
-### `I.grant` (`pi-guard/src/rules.ts` or beside it ?, `pi-guard/src/offers.ts`, `pi-guard/src/store.ts`)
+### `I.grant` (`pi-guard/src/grants.ts` ?, beside `Rule`; `pi-guard/src/offers.ts`, `pi-guard/src/store.ts`)
 
 - Exact grant matches: ordered args, flags with values, redirects with semantics (`>` ≠ `>>`), `cwd`, `host`. Unrepresentable (dynamic, unresolved) → no save offered.
 - Staged per request; committed in one step after verified start: rules, script pins, egress, wall grants, folder grants, provenance vouches.
