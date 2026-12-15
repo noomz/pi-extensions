@@ -1,0 +1,113 @@
+/** SPEC-decidable I.record: the decision log's per-unit, per-card and per-request fields (T8). */
+import { afterAll, describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { type Decision, prepare } from "../src/decide.ts";
+import type { Env } from "../src/effects.ts";
+import { LOG_TYPE, logEntries, logEntry, owedOf, retryId, runEndEntry, statsText, unitRecords, userChoice } from "../src/log.ts";
+import { parseRule, type Rule } from "../src/rules.ts";
+
+const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-log-")));
+const ROOT = path.join(TMP, "proj");
+const HOME = path.join(TMP, "home");
+fs.mkdirSync(path.join(ROOT, "scripts"), { recursive: true });
+fs.mkdirSync(HOME, { recursive: true });
+fs.writeFileSync(path.join(ROOT, "scripts", "build.sh"), "#!/bin/sh\necho hi\n");
+afterAll(() => fs.rmSync(TMP, { recursive: true, force: true }));
+
+const env: Env = { root: ROOT, home: HOME, cdpath: false };
+const rule = (text: string): Rule => parseRule(text, env).rule as Rule;
+function decision(command: string, over: Partial<Decision> = {}): Decision {
+	const p = prepare({ tool: "bash", input: { command } }, { env, cwd: ROOT });
+	return { decision: "ask", stage: "fallback", reason: "needs a look", parsed: p.parsed, subjects: p.subjects, envelope: false, ...over };
+}
+const custom = (data: unknown) => ({ type: "custom", customType: LOG_TYPE, data });
+
+describe("units", () => {
+	test("a pipeline is one unit, a separate command another; programs keep repeats", () => {
+		const d = decision("ls | grep a | grep b; pnpm test");
+		const e = logEntry({ tool: "bash", label: "x", d, outcome: "allow", ms: 1, env, rules: [] });
+		expect(e.programs).toEqual(["ls", "grep", "grep", "pnpm"]);
+		expect(e.units?.map((u) => [u.programs, u.role])).toEqual([
+			[["ls", "grep", "grep"], "readonly"],
+			[["pnpm"], "needs"],
+		]);
+		expect(e.units?.[0].cwd).toBe(ROOT);
+	});
+	test("a unit every command of which a saved allow rule covers names the rule", () => {
+		const units = unitRecords(decision("pnpm test"), env, [rule("pnpm test")]);
+		expect(units).toEqual([{ programs: ["pnpm"], cwd: ROOT, role: "rule", rule: expect.stringContaining("pnpm test") }]);
+	});
+	test("a unit records the script file it runs; an edit records its file", () => {
+		expect(unitRecords(decision("sh ./scripts/build.sh"), env, [])[0].file).toBe(path.join(ROOT, "scripts", "build.sh"));
+		const target = path.join(ROOT, "a.txt");
+		const p = prepare({ tool: "edit", input: { path: target } }, { env, cwd: ROOT });
+		const d: Decision = { decision: "ask", stage: "fallback", reason: "r", subjects: p.subjects, envelope: false };
+		expect(unitRecords(d, env, [])).toEqual([{ programs: ["edit"], cwd: null, file: target, role: "needs" }]);
+	});
+	test("a unit on a host records it", () => {
+		const units = unitRecords(decision("ssh build-mac ls"), env, []);
+		expect(units.some((u) => u.host === "build-mac")).toBe(true);
+	});
+});
+
+describe("owed", () => {
+	test("from the decision, before any route", () => {
+		expect(owedOf(decision("x"))).toEqual({ denied: false, review: "human", sources: ["fallback"] });
+		expect(owedOf(decision("x", { decision: "deny", stage: "deny-rule" }))).toMatchObject({ denied: true, review: "none" });
+		expect(owedOf(decision("x", { decision: "allow" }), { mustBox: true })).toMatchObject({ review: "containment", sources: ["fallback", "follows box"] });
+		expect(owedOf(decision("x", { forcedAsk: true, provenance: { arg: "a", source: "web" } }), { taint: ".env" }).sources).toEqual(["fallback", "saved ask rule", "provenance", "taint"]);
+	});
+});
+
+describe("card and request fields", () => {
+	test("cancelled is not refused", () => {
+		expect(userChoice(undefined)).toBe("cancel");
+		expect(userChoice({ kind: "deny", cancelled: true })).toBe("cancel");
+		expect(userChoice({ kind: "deny" })).toBe("deny");
+	});
+	test("card text is redacted; route, retry, saved and boxNot recorded", () => {
+		const e = logEntry({
+			tool: "bash",
+			label: "pnpm test",
+			d: decision("pnpm test"),
+			outcome: "allow",
+			user: "session",
+			askMs: 12.4,
+			ms: 20,
+			cwd: ROOT,
+			cardText: "token ghp_abcdefghijklmnopqrstuvwxyz0123456789 in args",
+			route: "card",
+			saved: ["session: pnpm test"],
+			boxNot: "stage",
+		});
+		expect(e.card).toEqual({ text: expect.not.stringContaining("ghp_abcdefghijklmnopqrstuvwxyz0123456789"), answer: "session", askMs: 12 });
+		expect(e).toMatchObject({ route: "card", saved: ["session: pnpm test"], boxNot: "stage", retry: retryId("bash", "pnpm test", ROOT) });
+	});
+	test("retry id: same text and cwd, same id", () => {
+		expect(retryId("bash", "ls", "/a")).toBe(retryId("bash", "ls", "/a"));
+		expect(retryId("bash", "ls", "/a")).not.toBe(retryId("bash", "ls", "/b"));
+		expect(retryId("bash", "ls", "/a")).toMatch(/^[0-9a-f]{12}$/);
+	});
+});
+
+describe("run-end (SPEC-decidable V22)", () => {
+	const allowed = (id: string) => logEntry({ tool: "bash", toolCallId: id, label: "pnpm test", d: decision("pnpm test", { decision: "allow" }), outcome: "allow", ms: 1 });
+	test("an allowed call that did not run reads block, with its own checkpoint field", () => {
+		const branch = [custom(allowed("a")), custom(allowed("b")), custom(runEndEntry("a", "not-run", "pi-guard sandbox: checkpoint too-slow; the command did not run")), custom(runEndEntry("b", "ran"))];
+		const [a, b] = logEntries(branch);
+		expect(a).toMatchObject({ outcome: "block", status: "not-run", checkpointFailed: expect.stringContaining("too-slow") });
+		expect(b).toMatchObject({ outcome: "allow", status: "ran" });
+		expect(b.checkpointFailed).toBeUndefined();
+		expect(statsText(logEntries(branch))).toStartWith("pi-guard: 2 gated calls · 1 auto · 0 asked (0%) · 1 blocked");
+	});
+	test("a call aborted after it started reads block", () => {
+		const [a] = logEntries([custom(allowed("c")), custom(runEndEntry("c", "aborted"))]);
+		expect(a).toMatchObject({ outcome: "block", status: "aborted" });
+	});
+	test("an entry with no run-end is unchanged; run-end has no v, so it is not a gated call", () => {
+		const e = allowed("d");
+		expect(logEntries([custom(e), custom(runEndEntry("zz", "ran"))])).toEqual([e]);
+	});
+});

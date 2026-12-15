@@ -620,9 +620,10 @@ describe("card focus from the keyboard", () => {
 });
 
 describe("ask card keys", () => {
-	test("enter / y allow once; n / esc deny", () => {
+	test("enter / y allow once; n denies; esc cancels (blocked like deny, logged apart)", () => {
 		for (const k of ["\r", "y"]) expect(mainSample().state.handle(keyName(k))).toEqual({ kind: "once" });
-		for (const k of ["n", "\x1b"]) expect(mainSample().state.handle(keyName(k))).toEqual({ kind: "deny" });
+		expect(mainSample().state.handle(keyName("n"))).toEqual({ kind: "deny" });
+		expect(mainSample().state.handle(keyName("\x1b"))).toEqual({ kind: "deny", cancelled: true });
 	});
 	test("s saves for this session with the default WHAT", () => {
 		expect(mainSample().state.handle("s")).toEqual({ kind: "save", where: "session", what: "exact" });
@@ -785,7 +786,7 @@ describe("wall card", () => {
 		expect(new WallState("once").handle("y")).toBe("once");
 		expect(new WallState("once").handle("a")).toBe("always");
 		expect(new WallState("once").handle("n")).toBe("deny");
-		expect(new WallState("once").handle("escape")).toBe("deny");
+		expect(new WallState("once").handle("escape")).toBe("cancel");
 		expect(new WallState("once").handle("enter")).toBe("once");
 		expect(new WallState("always").handle("enter")).toBe("always");
 		const s = new WallState("once");

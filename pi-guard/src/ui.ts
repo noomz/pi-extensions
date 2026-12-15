@@ -681,7 +681,8 @@ export type AskResult =
 	| { kind: "once" }
 	| { kind: "save"; where: Where; what: What }
 	| { kind: "save-script"; where: Where; what: "script-exact" | "script-args" }
-	| { kind: "deny" }
+	/** cancelled: the card was dismissed (Escape, no answer), not refused; blocked the same way, logged apart. */
+	| { kind: "deny"; cancelled?: true }
 	| { kind: "clear" }
 	| { kind: "egress"; host: string };
 export type View = "main" | "remember" | "details";
@@ -808,7 +809,7 @@ export class AskState {
 		if (k === "n") return { kind: "deny" };
 		if (k === "escape") {
 			if (this.view === "details") this.view = "main";
-			else return { kind: "deny" };
+			else return { kind: "deny", cancelled: true };
 			return undefined;
 		}
 		if (m.tainted) {
@@ -1084,7 +1085,8 @@ export function offScreen(st: OffState, width: number, t: ThemeLike): Screen {
 // Wall card (spec §13): a boxed run hit a wall on a code-bearing or git control path
 // ---------------------------------------------------------------------------
 
-export type WallChoice = "once" | "always" | "deny";
+/** cancel: dismissed without an answer; blocked like deny, logged apart. */
+export type WallChoice = "once" | "always" | "deny" | "cancel";
 
 export interface WallInput {
 	command: string;
@@ -1161,7 +1163,8 @@ export class WallState {
 		if (k === "enter") return this.handle(this.buttons[this.focus].id);
 		if (k === "y") return "once";
 		if (k === "a") return this.always ? "always" : undefined;
-		if (k === "n" || k === "escape") return "deny";
+		if (k === "n") return "deny";
+		if (k === "escape") return "cancel";
 		return undefined;
 	}
 	click(id: string): WallChoice | undefined {
