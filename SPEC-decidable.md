@@ -12,7 +12,7 @@ Approach + rationale: `docs/superpowers/plans/2026-12-15-pi-guard-per-unit-decis
 - Verification (run from `pi-guard/`): every task ! `bunx tsc --noEmit` exits 0 AND its targeted `bun test ...` exits 0. Final task: `bunx tsc --noEmit && bun test test`. Dafny lemmas ! verified separately (`proofs/README.md`); `bun test test` does not verify them.
 - Each task that changes behaviour ! extends `test/props.test.ts`, `test/z3.test.ts`, `proofs/Decide.dfy` for its cited `§V` in the same task.
 - Two task kinds. Tightens (`T8`..`T12`): ship when proved. Removes questions (`T13`..`T16`): ship only after `T13` shadow shows `V17` holds.
-- Whole-request checks unchanged and first: `hard-deny`, monitor, deny/ask rules, provenance, script race, `script-changed`, git-review eligibility (`src/decide.ts:310-354`, `src/git-review.ts`).
+- Whole-request checks unchanged and first: `hard-deny`, deny rules, monitor (`B23`), ask rules, provenance, script race, `script-changed`, git-review eligibility (`src/decide.ts:310-354`, `src/git-review.ts`).
 - Decisions (owner, 2026-12-15):
   - `job_run` refused in guarded session until `pi-bg` supervises jobs.
   - Card → box replacement already in force (Jev/fallback ask, boxable → boxed, no card); widening it = optional, decided on `T8` data.
