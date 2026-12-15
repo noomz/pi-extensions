@@ -309,15 +309,15 @@ export function analyse(call: Call, deps: DecideDeps): Analysis {
 
 	const hd = hardDeny(call, prep, env);
 	if (hd) return { final: withInline(hd) };
+	// Saved rules: deny > ask > allow. A deny rule answers before the monitor, whose verdict a person may answer on a card
+	// (B23: under taint a deny-rule call got that card).
+	const restrictions = [...prep.subjects, ...(prep.transports ?? [])];
+	const denied = denyRule(prep, restrictions, deps.rules, env);
+	if (denied) return { final: withInline(denied) };
 	if (parsed) {
 		const mon = deps.monitor.check({ tool: "bash", parsed });
 		if (mon) return { final: withInline({ decision: "deny", stage: "monitor", reason: mon, parsed, subjects, envelope: false }) };
 	}
-
-	// Saved rules: deny > ask > allow.
-	const restrictions = [...prep.subjects, ...(prep.transports ?? [])];
-	const denied = denyRule(prep, restrictions, deps.rules, env);
-	if (denied) return { final: withInline(denied) };
 	const forceAsk = restrictions.some((s) => deps.rules.some((r) => r.effect === "ask" && matches(r, s, env)));
 
 	const scriptMatches = matchSubjects(prep, deps.scripts, own, deps);
