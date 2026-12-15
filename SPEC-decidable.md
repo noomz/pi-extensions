@@ -19,6 +19,8 @@ Approach + rationale: `docs/superpowers/plans/2026-12-15-pi-guard-per-unit-decis
   - Learning = offer only; history `⊥` grant.
   - Host = trust (kept answer), `⊥` containment.
   - Exact grant = separate type beside `Rule` (like `ScriptEntry`); `Rule`, `matches`, `contains`, `overlaps`, `conflicts` in `pi-guard/src/rules.ts` + `proofs/*.dfy` stay closed (`SPEC.md` `V14`).
+  - Exact `Rule` saved before grants (no `SavedRule.grant`) → narrowed in decide, `rules.ts` untouched: `pi-guard/src/grants.ts` `keptExactly` ! call flags = saved flags as set, `⊥` `=value`, `⊥` env assignment or earlier export (`legacyUnseen`).
+  - Box home build caches (`~/.cache`, `~/Library/Caches`, ...) `⊥` writable, whichever route allowed the run (take the lower, `V26`; `src/route.ts` `BOX_CACHES`).
 - Non-goals:
   - Run part of a request.
   - Tell agent any part of a refused request is approved.
@@ -30,6 +32,9 @@ Approach + rationale: `docs/superpowers/plans/2026-12-15-pi-guard-per-unit-decis
   - Box read denial differs by backend (`src/box/seatbelt.ts:151-155,228-230`, `src/box/bwrap.ts:65-80`, `src/box/policy.ts:54-55,145-155`); non-secret-named sensitive data readable in box; rollback cannot restore `.env*`, `node_modules`, build output, files > 10 MB.
   - Refusal may be final: no semantics-preserving readable form → work done by human or not at all.
   - Pin covers entry file only (`SPEC.md` Known limits).
+  - Exact `Rule` saved before grants `⊥` checks `cwd`, redirects, flag order; only a fresh exact save (`ExactGrant`) keeps them.
+  - Exact save for command whose alt copies run in two `cwd`s keeps one `cwd` → identical request asks again (safe; UX follow-up).
+  - Pre-existing: `planOffers` dedupes rules by JSON, `extensions/guard.ts` save loop pairs `rules[i]` with `plan.uncovered[i]` → for `a; a; b` rule `b` paired with `a`, S1 refuses save (fails closed).
 - Side note, unchecked (first read of `claude-skills/SPEC-handoff-receipt.md` §G-§I only, 2026-12-15): compat with `handoff-receipt`. (a) its `I.auth.decision` = `allow | ask | deny` has no value for `refuse-undecidable` or contained-no-card; (b) its grant receipt is written at the card answer, while `V21` saves grants only after verified start; (c) `I.admit` ! admit any LLM-callable tool its pi extension registers (only `/receipts` command seen); (d) unknown whether its pi adapter reads `pi-guard` log entries, whose shape `T8` changes.
 - Open (resolve before the citing task starts): budget numbers (`T13` → `T14`); `pi-bg` supervision contract (`I.lifetime`).
 
@@ -134,7 +139,7 @@ Order (record → model+proofs → tighten → shadow → remove questions → f
 
 | id | date | cause | fix |
 |---|---|---|---|
-| B20 | 2026-12-15 | `matches()` in `src/rules.ts:146-149` treats an exact rule's saved flags as optional, so a rule saved from `npm publish --dry-run` also allows `npm publish` | Open: `V20`, `T10` |
+| B20 | 2026-12-15 | `matches()` in `src/rules.ts:146-149` treats an exact rule's saved flags as optional, so a rule saved from `npm publish --dry-run` also allows `npm publish` | Fixed `T10` (`bc94281`, `6f13c30`): `pi-guard/src/grants.ts` `ExactGrant` beside `Rule` + `allowCovers` at every allow-coverage site; regression `test/grants.test.ts`; `V20` |
 | B21 | 2026-12-15 | Boxed call behind an in-flight boxed run has its checkpoint deferred (`src/box/run.ts:233-268`); on failure it exits 125 after being logged `outcome: allow` (seen 4× in session `01a27802`, nested repo `.claude/worktrees/agent-a24e3e55b7dbd8338`) | Open: `V22`, `T8`, `T12` |
 | B22 | 2026-12-15 | `GATED_TOOLS` = `bash`, `edit`, `write` (`src/decide.ts:152`); `job_run` and other extension tools pass unchecked (15 ungated jobs in session `01a27802`) | Open: `V23`, `T11` |
 | B23 | 2026-12-15 | `analyse()` checked the monitor before saved deny rules (`src/decide.ts`); under taint a deny-rule call got stage `monitor`, which `extensions/guard.ts` `gate()` shows as an approvable card, so a person could allow what their deny rule forbids | Deny rules before monitor in `analyse()` (as `decidePaused` already does) + `test/deny-before-monitor.test.ts`; `V19` |
