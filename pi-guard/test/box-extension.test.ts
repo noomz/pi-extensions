@@ -11,6 +11,7 @@ import type { Scratch } from "../src/box/scratch.ts";
 import type { BoxBackend, BoxPolicy, Wall } from "../src/box/types.ts";
 import { CheckpointStore } from "../src/checkpoint/store.ts";
 import { KEY_SETTLE_MS } from "../src/ui.ts";
+import { logEntries } from "../src/log.ts";
 
 const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-box-home-")));
 const root = path.join(home, "proj");
@@ -614,6 +615,10 @@ describe("boxing", () => {
 		const r = await toolResult(result(py, "pi-guard sandbox: checkpoint too-slow; the command did not run"));
 		expect(r?.content?.at(-1)?.text).toStartWith("\npi-guard sandbox blocked: checkpoint too-slow");
 		expect(logOf("r2").find((d) => d.type === "box-result")?.walls).toEqual([{ kind: "other", text: "checkpoint too-slow; the command did not run" }]);
+		// SPEC-decidable V22: the merged record says the call did not run, with the checkpoint failure as its own field.
+		const merged = logEntries(entries);
+		expect(merged.find((x) => x.toolCallId === "r2")).toMatchObject({ stage: "box", outcome: "block", status: "not-run", checkpointFailed: expect.stringContaining("checkpoint too-slow") });
+		expect(merged.find((x) => x.toolCallId === "r1")).toMatchObject({ outcome: "allow", status: "ran" });
 		expect(fs.readdirSync(boxDir).filter((f) => f.endsWith(".go"))).toEqual([]);
 	});
 

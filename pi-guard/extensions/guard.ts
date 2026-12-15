@@ -13,7 +13,8 @@ import { hasBinaryPatch, pushSummary, readGitDiff, readGitInfo, reviewTarget } f
 import { observationOf, TraceMonitor } from "../src/monitor.ts";
 import { defaultWhat, type OfferPlan, planOffers, type Where } from "../src/offers.ts";
 import { describe, matches, parseRule, type Rule, tildePath } from "../src/rules.ts";
-import { LOG_TYPE, type LogEntry, logEntries, logEntry, statsText, type UserChoice, userChoice } from "../src/log.ts";
+import { LOG_TYPE, type LogEntry, logEntries, logEntry, type Route, runEndEntry, statsText, type UserChoice, userChoice } from "../src/log.ts";
+import { boxable } from "../src/box/boxable.ts";
 import { type ParseResult, parseCommand, resolveIn, resolveToolPath } from "../src/parse.ts";
 import {
 	describeScript,
@@ -119,6 +120,13 @@ interface GateLog {
 	box?: LogEntry["box"];
 	savedScripts?: ScriptEntry[];
 	verifiedScriptPaths?: string[];
+	/** The saved rules the decision read, for the units' roles. */
+	rules?: Rule[];
+	cardText?: string;
+	route?: Route;
+	saved?: string[];
+	boxNot?: string;
+	mustBox?: boolean;
 }
 
 /** The key guard's time source. Tests pass fake ones. */
@@ -476,7 +484,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		options.push("Deny");
 		const choice = await ctx.ui.select(`pi-guard: ${label}\n\n${d.reason}`, options);
 		if (choice === "Allow once") return { kind: "once" };
-		return (choice && byLabel.get(choice)) || { kind: "deny" };
+		if (choice === undefined) return { kind: "deny", cancelled: true };
+		return byLabel.get(choice) || { kind: "deny" };
 	}
 
 	/** Ask the user. Returns whether to allow, the transcript tag, the choice and how long the card was open. */
@@ -496,7 +505,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		netWall?: boolean,
 		/** Why an asked call could not run in the sandbox. */
 		boxRefusal?: string,
-	): Promise<{ allowed: boolean; tag?: string; user: UserChoice; askMs: number; blockReason?: string; savedScripts?: ScriptEntry[]; verifiedScriptPaths?: string[] }> {
+	): Promise<{ allowed: boolean; tag?: string; user: UserChoice; askMs: number; blockReason?: string; savedScripts?: ScriptEntry[]; verifiedScriptPaths?: string[]; saved?: string[] }> {
 		const rules = st.all().map((r) => r.rule);
 		const tainted = d.stage === "monitor";
 		const offerEnv = mon.fileTrustEnv(e);
@@ -603,23 +612,25 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				ctx.ui.notify(folderTrustRefusal(current.env) ?? "pi-guard: folder trust could not be saved for this file. The call was blocked.", "warning");
 				return { ...out, allowed: false };
 			}
-			return { ...out, allowed: true, tag: "you · trusted folder" };
+			return { ...out, allowed: true, tag: "you · trusted folder", saved: [`folder ${folderScope(r.dir)}`] };
 		}
 		if (r.kind === "egress") {
 			mon.allowEgress(r.host);
 			pi.appendEntry<StateEntry>(STATE_TYPE, { egress: r.host });
-			return { ...out, allowed: true, tag: `you · ${r.host} this session` };
+			return { ...out, allowed: true, tag: `you · ${r.host} this session`, saved: [`egress ${r.host} (session)`] };
 		}
 		if (r.kind === "clear") {
 			mon.reset();
 			pi.appendEntry<StateEntry>(STATE_TYPE, { clear: "secret" });
-			return { ...out, allowed: true, tag: "you · once" };
+			return { ...out, allowed: true, tag: "you · once", saved: ["clear secret taint"] };
 		}
 		if (d.provenance) {
 			// The user checked this value: later calls with it are judged by the rules again.
 			mon.vouch(d.provenance.arg);
 			pi.appendEntry<StateEntry>(STATE_TYPE, { vouch: d.provenance.arg });
 		}
+		/** Kept answers actually written, for the log. */
+		const kept: string[] = d.provenance ? [`vouch ${d.provenance.arg}`] : [];
 		if (r.kind === "save-script") {
 			const { where, what } = r;
 			const so = plan.scriptOptions?.find((x) => x.where === where && x.what === what);
@@ -672,6 +683,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				tag: persistFailed ? allowTag(d, st.all(), { where: "once" }) : allowTag(d, st.all(), { where, script: true }),
 				savedScripts: newlySaved,
 				verifiedScriptPaths: verifiedPaths,
+				saved: [...kept, ...newlySaved.map((s) => `${s.scope}: script ${describeScript(s, offerEnv)} [${shortHash(s.sha256)}]`)],
 			};
 		}
 		if (r.kind === "save") {
@@ -681,9 +693,10 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				// The shown rule is G; the saved rule must be contained in it (S2).
 				const res = st.save(where as Scope, rule, rule, plan.uncovered[i], label);
 				if (!res.ok) ctx.ui.notify(`pi-guard: not saved (${res.reason}); allowed once`, "warning");
+				else kept.push(`${where}: ${describe(rule)}`);
 				for (const w of res.warnings) ctx.ui.notify(`pi-guard: ${w}`, "info");
 			}
-			return { ...out, allowed: true, tag: allowTag(d, st.all(), { where }) };
+			return { ...out, allowed: true, tag: allowTag(d, st.all(), { where }), saved: kept };
 		}
 		// Allow once: reverify any displayed script digest and invocation identity before running (B10, B11).
 		if (shownScripts.length > 0) {
@@ -700,9 +713,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					return { ...out, allowed: false, blockReason: `pi-guard: script changed or became unverifiable while the approval card was open (${why})` };
 				}
 			}
-			return { ...out, allowed: true, tag: allowTag(d, st.all(), { where: "once" }), verifiedScriptPaths: [...scriptRunPaths(shownScripts)] };
+			return { ...out, allowed: true, tag: allowTag(d, st.all(), { where: "once" }), verifiedScriptPaths: [...scriptRunPaths(shownScripts)], saved: kept };
 		}
-		return { ...out, allowed: true, tag: allowTag(d, st.all(), { where: "once" }) };
+		return { ...out, allowed: true, tag: allowTag(d, st.all(), { where: "once" }), saved: kept };
 	}
 
 	// Spec 2026-12-11 warm-up §D5: a checkpoint still being made in the background stops with the session (its git is
@@ -760,6 +773,10 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 
 	/** Every call pi ends emits this, also one another extension blocked: it leaves the in-flight set. */
 	pi.on("tool_execution_end", async (event) => {
+		// An allowed gated call that ends without a tool_result never ran to its end: started (durationMs) and stopped, or not started.
+		if (ran.delete(event.toolCallId) && GATED_TOOLS.has(event.toolName)) {
+			pi.appendEntry(LOG_TYPE, runEndEntry(event.toolCallId, (event as { durationMs?: number }).durationMs !== undefined ? "aborted" : "not-run"));
+		}
 		pendingMutations.delete(event.toolCallId);
 		activeScriptRuns.delete(event.toolCallId);
 		askedInline.delete(event.toolCallId);
@@ -776,6 +793,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		pendingMutations.delete(event.toolCallId);
 		activeScriptRuns.delete(event.toolCallId);
 		const wasAskedInline = askedInline.delete(event.toolCallId);
+		const allowedGated = ran.has(event.toolCallId) && GATED_TOOLS.has(event.toolName);
 		const input = event.input as Record<string, unknown>;
 		const run = box.boxed.get(event.toolCallId);
 		let baseContent: unknown = event.content;
@@ -798,6 +816,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			const cmds = prepare({ tool: "bash", input }, { env: e, cwd: ctx.cwd }).parsed?.commands;
 			if (!cmds?.length || !cmds.every((c) => !c.dynamic && tagsOf(c, e).has("readonly"))) resetSecretScans();
 		}
+		// SPEC-decidable V22: a boxed run whose deferred checkpoint failed exited before its command: logged not-run.
+		if (allowedGated) pi.appendEntry(LOG_TYPE, runEndEntry(event.toolCallId, run?.aborted ? "not-run" : "ran", run?.aborted));
 		await box.finished(event.toolCallId);
 		if (!ran.delete(event.toolCallId)) return out;
 		const { store: st, monitor: mon, env: e } = setup(ctx);
@@ -892,6 +912,14 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					error: log.error,
 					taint: mon.taint,
 					ms: performance.now() - started,
+					env: e,
+					rules: log.rules,
+					cwd: ctx.cwd,
+					cardText: log.cardText,
+					route: log.route,
+					saved: log.saved,
+					boxNot: log.boxNot,
+					mustBox: log.mustBox,
 				}),
 			);
 		}
@@ -903,13 +931,29 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	 * Paused, or with sandbox unset, it does nothing.
 	 */
 	async function boxGate(tool: string, toolCallId: string, input: Record<string, unknown>, d: Decision, log: GateLog, ctx: ExtensionContext, st: RuleStore, e: Env): Promise<"boxed" | string | undefined> {
-		if (tool !== "bash" || paused || !box.configured || typeof input.command !== "string") return undefined;
-		const plan = planBox(d, prepare({ tool, input }, { env: e, cwd: ctx.cwd }), box, e, ctx.cwd);
-		if (!plan) return undefined;
-		if (plan.kind === "card") return `after a sandboxed run this call gets a card: ${plan.why}`;
+		if (tool !== "bash" || typeof input.command !== "string") return undefined;
+		if (paused || !box.configured) {
+			if (d.decision === "ask") log.boxNot = paused ? "paused" : "sandbox not configured";
+			return undefined;
+		}
+		const prep = prepare({ tool, input }, { env: e, cwd: ctx.cwd });
+		const plan = planBox(d, prep, box, e, ctx.cwd);
+		if (!plan) {
+			if (d.decision === "ask") {
+				const v = boxable(d, prep, { env: e, cwd: ctx.cwd, enabled: box.enabled, needsOutside: (c) => box.needsOutside.has(c) });
+				if (!v.ok) log.boxNot = v.why;
+			}
+			return undefined;
+		}
+		if (plan.kind === "card") {
+			log.boxNot = plan.why;
+			return `after a sandboxed run this call gets a card: ${plan.why}`;
+		}
+		if (plan.follows) log.mustBox = true;
 		const r = await boxRun(toolCallId, input, d, log, ctx, st, e, { follows: plan.follows, tag: plan.follows ? "boxed (follows)" : "boxed" });
 		if (r === "boxed") counters.auto++;
-		else return plan.follows ? `after a sandboxed run this call must run in the sandbox, and it can't: ${r}` : `not sandboxed: ${r}`;
+		else log.boxNot = r;
+		if (r !== "boxed") return plan.follows ? `after a sandboxed run this call must run in the sandbox, and it can't: ${r}` : `not sandboxed: ${r}`;
 		return "boxed";
 	}
 
@@ -956,22 +1000,26 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				const ordered = model.focus === "always" ? [labels[1], labels[0], labels[2]] : labels;
 				const about = [model.title, ...model.others, ...(model.checkpointLine ? [model.checkpointLine] : []), ...model.historyLines];
 				const pick = await ctx.ui.select(`pi-guard: ${about.join("\n")}`, ordered.map(([l]) => l));
-				choice = ordered.find(([l]) => l === pick)?.[1] ?? "deny";
+				choice = ordered.find(([l]) => l === pick)?.[1] ?? (pick === undefined ? "cancel" : "deny");
 			}
 		} finally {
 			counters.asking--;
 		}
 		log.askMs = performance.now() - shown;
+		log.cardText = model.title;
 		// A git hook or git config path is never saved for good, whatever the answer said.
 		if (choice === "always" && !model.always) choice = "once";
 		const allowed = choice === "once" || choice === "always";
-		log.user = choice === "once" ? "box-once" : choice === "always" ? "box-always" : "deny";
+		log.user = choice === "once" ? "box-once" : choice === "always" ? "box-always" : choice === "cancel" ? "cancel" : "deny";
 		for (const k of kinds) st.recordWallAnswer(rec.root, k, allowed);
 		if (!allowed) return "blocked by user";
 		const paths = targets.map((t) => t.path);
 		// Saved under the run root holding the path (the innermost), where the next run into that repo reads its grants.
 		const owner = (p: string) => rec.policy.roots.filter((r) => within(p, r)).sort((a, b) => b.length - a.length)[0] ?? rec.root;
-		if (choice === "always") for (const p of paths) st.grantBoxWrite(owner(p), p);
+		if (choice === "always") {
+			for (const p of paths) st.grantBoxWrite(owner(p), p);
+			log.saved = paths.map((p) => `box grant ${p}`);
+		}
 		// finishBox records the command again if the new run hits a wall.
 		box.needsOutside.delete(command);
 		const r = await boxRun(toolCallId, input, d, log, ctx, st, e, { follows: d.decision === "allow", extra: paths, tag: choice === "always" ? "you · box always" : "you · box once" });
@@ -992,6 +1040,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	): Promise<{ block: true; reason: string } | undefined> {
 		const agentsMd = readText(path.join(ctx.cwd, "AGENTS.md")) ?? readText(path.join(ctx.cwd, "CLAUDE.md"));
 		const rules = st.all().map((r) => r.rule);
+		log.rules = rules;
 		const scripts = st.allScripts();
 		const activeScripts = activeScriptsSet();
 		const originalPrep = prepare({ tool, input }, { env: e, cwd: ctx.cwd });
@@ -1048,9 +1097,11 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			return { block: true as const, reason: `${reason}${hint}` };
 		};
 		let tag = allowTag(d, st.all());
+		log.route = "block";
 		if (d.stage === "hard-deny") return block(`■ blocked by pi-guard (hard rule): ${d.reason}. Hard rules never prompt; do this another way.`, false);
 		const targets = wallRec && reboxable(d, originalPrep, box, e, ctx.cwd) ? verifiedTargets(wallRec, e) : undefined;
 		if (wallRec && targets) {
+			log.route = "wall";
 			if (!ctx.hasUI) return block("pi-guard: needs approval and no UI is available (the sandboxed run hit a wall)");
 			const r = await wallGate(toolCallId, input, d, wallRec, targets, log, ctx, st, e);
 			if (r === "blocked by user") return block("pi-guard: blocked by user");
@@ -1062,6 +1113,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		}
 		const boxed = await boxGate(tool, toolCallId, input, d, log, ctx, st, e);
 		if (boxed === "boxed") {
+			log.route = "box";
 			if (d.parsed) mon.observe({ tool: "bash", parsed: d.parsed });
 			refreshStatus(ctx);
 			return undefined;
@@ -1070,10 +1122,13 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		const shown: Decision = !boxed ? d : d.decision === "allow" ? { ...d, decision: "ask", reason: `${boxed}. ${d.reason}` } : { ...d, reason: `${d.reason} (${boxed})` };
 		if (shown.decision === "ask" || (d.stage === "monitor" && ctx.hasUI)) {
 			if (!ctx.hasUI) return block(`pi-guard: needs approval and no UI is available (${shown.reason})`);
+			log.route = "card";
+			log.cardText = shown.reason;
 			const wallNote = wallRec ? [`Blocked in the sandbox: ${describeWalls(wallRec.walls)}`, ...(wallRec.checkpointId ? [`checkpoint ${wallRec.checkpointId.slice(0, 8)} was taken before the sandboxed attempt; /guard rollback undoes it`] : [])] : undefined;
 			const res = await ask(ctx, tool, label, shown, st, mon, e, boxed && d.decision === "allow" ? boxed : undefined, wallNote, wallRec?.walls.some((w) => w.kind === "network"), boxed && d.decision !== "allow" ? boxed : undefined);
 			log.user = res.user;
 			log.askMs = res.askMs;
+			if (res.saved?.length) log.saved = res.saved;
 			if (wallRec) for (const k of answerKinds(wallRec, e)) st.recordWallAnswer(wallRec.root, k, res.allowed);
 			if (!res.allowed) return block(res.blockReason ?? "pi-guard: blocked by user");
 			if (res.savedScripts?.length) log.savedScripts = res.savedScripts;
@@ -1081,7 +1136,10 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			if (d.inlineCode === true) askedInline.add(toolCallId);
 			tag = res.tag;
 		} else if (d.decision !== "allow") return block(`pi-guard: denied (${d.stage}): ${d.reason}`);
-		else counters.auto++;
+		else {
+			log.route = "auto";
+			counters.auto++;
+		}
 		if (tag) {
 			tags.set(toolCallId, tag);
 			redraw.get(toolCallId)?.();
