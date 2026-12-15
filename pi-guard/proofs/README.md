@@ -6,7 +6,7 @@ The files in this directory are Dafny models of pi-guard's rule checks, with pro
 |---|---|---|
 | `Glob.dfy` | `globRe()`, `literalPrefix()` and `globContains()` in `src/rules.ts` | 13 |
 | `Rules.dfy` | `matches()`, `contains()` and `flagHits()` | 19 |
-| `Decide.dfy` | `checkS3()`, `prepareSave()` with the S2 check, the verdict order of `analyse()`, `owedOf()`, and the exact-rule narrowing of `keptExactly()` | 26 |
+| `Decide.dfy` | `checkS3()`, `prepareSave()` with the S2 check, the verdict order of `analyse()`, `owedOf()`, the exact-rule narrowing of `keptExactly()`, and tool admission (`admitTool()`) | 28 |
 
 ## Run the proofs
 
@@ -41,6 +41,8 @@ A call is the feature record that `features()` in `test/z3/encode.ts` builds. In
 | `GrantCoversOnlyItself` | `Decide.dfy` | An exact rule with a grant covers only the call it was saved from. |
 | `LegacyExactKeepsFlags` | `Decide.dfy` | An exact rule saved before grants covers only calls whose flags are its saved flags as a set, with no `=value` and no environment assignment or export (`legacyUnseen`). |
 | `OwedNNeverDropped` | `Decide.dfy` | Under narrowing, a call that is not allowed still owes a denial or a review. |
+| `UnsupervisedRefused` | `Decide.dfy` | A call that leaves a job running (`outlives`, from `lifetimeWhy()` in `src/admit.ts`) is denied whatever the rules or grants say, and owes a denial, never a review (SPEC-decidable `V23`). |
+| `NotReviewedRefused` | `Decide.dfy` | Only pi's own `read`, `grep`, `find`, `ls` (admitted) and `bash`, `edit`, `write` (gated) get through `AdmitTool`; a tool without its built-in source path is refused, never gated. |
 | `S3Disjoint` | `Decide.dfy` | An allow rule that S3 accepts never matches a write to a protected path, a disk tool, or `dd`. If the rule takes extra arguments, it never matches a flag that hits a recursive or force option. The exception is `rm`, `chmod`, `chown`, `chgrp` and `find` under a confined path glob. |
 
 ## What is assumed

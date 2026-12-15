@@ -12,7 +12,7 @@ import { allowCovers, bindGrant, grantFor, keptExactly } from "../src/grants.ts"
 import { candidate } from "../src/offers.ts";
 import { callEnv, gateOf } from "../src/gate.ts";
 import { flagsOf } from "../src/effects.ts";
-import { analyse, type Decision, owedOf, prepare } from "../src/decide.ts";
+import { analyse, type Decision, decidePaused, owedOf, prepare } from "../src/decide.ts";
 import { buildRequest } from "../src/request.ts";
 import { commandGroups } from "../src/parse.ts";
 import { checkS3, hardDenyBash } from "../src/harddeny.ts";
@@ -463,6 +463,48 @@ describe("decidable requests (SPEC-decidable V18, V19)", () => {
 			}),
 			opts,
 		);
+	}, TIMEOUT);
+
+test("V23: a job that outlives the call is refused whatever the rules, the taint, the box or /guard off say", () => {
+		const seen = { refused: 0, coveredAlone: 0 };
+		const forms = (c: string) => [`${c} &`, `${c} & wait`, `nohup ${c}`, `setsid ${c}`, `${c}; sleep 1 & exit 0; wait`, `${c} & disown`, `cd src && ${c} &`];
+		fc.assert(
+			fc.property(fc.oneof(command, simple), fc.constantFrom(...WHATS), fc.nat(6), fc.boolean(), (c, what, k, taint) => {
+				// Rules that cover the command alone: the wrapped call must still be refused.
+				const rules = rulesFor(c, what);
+				if (verdictOf(c, rules, taint).d.decision === "allow") seen.coveredAlone++;
+				const cmd = forms(c)[k];
+				const { d, prep, req } = verdictOf(cmd, rules, taint);
+				if (d.stage === "hard-deny") return true;
+				const owed = owedOf(d, req);
+				if (d.decision !== "deny" || d.stage !== "unsupervised" || !owed.denied || owed.review !== "none" || owed.lifetimeOk) throw new Error(explain(cmd, d, `owed ${JSON.stringify(owed)}`));
+				if (boxable(d, prep, { env, cwd: env.root, enabled: true, needsOutside: () => false }).ok) throw new Error(explain(cmd, d, "boxable"));
+				const off = decidePaused(bash(cmd), { env, cwd: env.root, rules, monitor: new TraceMonitor(env) });
+				if (off?.decision !== "deny") throw new Error(explain(cmd, d, `/guard off gives ${off?.decision} ${off?.stage}`));
+				seen.refused++;
+				return true;
+			}),
+			opts,
+		);
+		expect(seen.refused).toBeGreaterThan(0);
+		expect(seen.coveredAlone).toBeGreaterThan(0);
+	}, TIMEOUT);
+
+	test("V23: the refusal and the record read one predicate: stage unsupervised exactly when the request outlives the call", () => {
+		const seen = { outlives: 0, returns: 0 };
+		fc.assert(
+			fc.property(calls, fc.constantFrom(...WHATS), (cmd, what) => {
+				const { d, req } = verdictOf(cmd, rulesFor(cmd, what));
+				if (d.stage === "hard-deny") return true;
+				const outlives = req.lifetime === "outlives";
+				if (outlives !== (d.stage === "unsupervised")) throw new Error(explain(cmd, d, `lifetime ${req.lifetime}`));
+				seen[outlives ? "outlives" : "returns"]++;
+				return true;
+			}),
+			opts,
+		);
+		expect(seen.outlives).toBeGreaterThan(0);
+		expect(seen.returns).toBeGreaterThan(0);
 	}, TIMEOUT);
 
 test("V20: a kept exact answer covers only the invocation it was shown, and narrowing only removes coverage", () => {

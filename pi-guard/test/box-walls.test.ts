@@ -4,6 +4,7 @@
  * evidence (applyOverlay's held list) and whose in-place mode gives only output text.
  */
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import { getAllTools } from "./builtin-tools.ts";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -245,6 +246,7 @@ const pi = {
 	on: (name: string, h: Handler) => void handlers.set(name, h),
 	registerCommand: () => {},
 	registerToolRenderer: () => {},
+	getAllTools,
 	exec: async () => ({ code: 1, stdout: "", stderr: "" }),
 	appendEntry: (customType: string, data: unknown) => void entries.push({ type: "custom", customType, data }),
 };

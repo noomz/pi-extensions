@@ -24,7 +24,7 @@ describe("sh/bash -c with a fixed script is read as nested commands", () => {
 	});
 
 	test("the widget remote build heredoc is covered by swift build/test rules on build-mac once the cwd is certain", () => {
-		const body = (pre: string) => `ssh -T build-mac /bin/bash <<'SH'\n${pre}nohup /bin/bash -c 'swift build && swift test' > build.log 2>&1 < /dev/null &\nSH`;
+		const body = (pre: string, job = "/bin/bash -c 'swift build && swift test' > build.log 2>&1 < /dev/null") => `ssh -T build-mac /bin/bash <<'SH'\n${pre}${job}\nSH`;
 		const withSetE = body("set -euo pipefail\ncd /tmp/widget-build\n");
 		const withAnd = body("cd /tmp/widget-build && ");
 		const plain = body("cd /tmp/widget-build\n");
@@ -33,6 +33,9 @@ describe("sh/bash -c with a fixed script is read as nested commands", () => {
 		expect(verdict(withSetE, swiftOn.slice(0, 1))).not.toStartWith("allow");
 		// cd may fail without set -e, so build.log could land anywhere: still asks.
 		expect(verdict(plain, swiftOn)).not.toStartWith("allow");
+		// SPEC-decidable V23: left running on the host, the same build is a job pi-guard cannot supervise. Refused, rules or not.
+		const detached = body("set -euo pipefail\ncd /tmp/widget-build\n", "nohup /bin/bash -c 'swift build && swift test' > build.log 2>&1 < /dev/null &");
+		expect(verdict(detached, swiftOn)).toBe("deny unsupervised");
 	});
 
 	test("set -e forms", () => {
@@ -68,6 +71,9 @@ describe("saved rules never grant root", () => {
 		expect(verdict(cmd, [parseRule("pnpm test *", env, { pathGlob: `${env.root}/**` }).rule as Rule])).not.toStartWith("allow");
 	});
 	test("without a wrapper the rule still applies", () => {
-		expect(verdict("nohup pnpm test", [parseRule("pnpm test *", env, { pathGlob: `${env.root}/**` }).rule as Rule])).toBe("allow rule");
+		expect(verdict("time pnpm test", [parseRule("pnpm test *", env, { pathGlob: `${env.root}/**` }).rule as Rule])).toBe("allow rule");
+	});
+	test("nohup is refused whatever the rules say (SPEC-decidable V23)", () => {
+		expect(verdict("nohup pnpm test", [parseRule("pnpm test *", env, { pathGlob: `${env.root}/**` }).rule as Rule])).toBe("deny unsupervised");
 	});
 });

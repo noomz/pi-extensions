@@ -15,6 +15,7 @@ import { hasBinaryPatch, pushSummary, readGitDiff, readGitInfo, reviewTarget } f
 import { observationOf, TraceMonitor } from "../src/monitor.ts";
 import { defaultWhat, type OfferPlan, planOffers, type Where } from "../src/offers.ts";
 import { describe, matches, parseRule, type Rule, tildePath } from "../src/rules.ts";
+import { admitTool, type ToolIdentity, toolSource } from "../src/admit.ts";
 import { LOG_TYPE, type LogEntry, logEntries, logEntry, type Route, runEndEntry, statsText, type UserChoice, userChoice } from "../src/log.ts";
 import { boxable } from "../src/box/boxable.ts";
 import { type ParseResult, parseCommand, resolveIn, resolveToolPath } from "../src/parse.ts";
@@ -458,6 +459,15 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	}
 
 	/** Outside the TUI (RPC): a plain select with the same choices. */
+	/** pi's registry entry for a tool name, or undefined (unknown name, or a pi without getAllTools: refused, I.admit). */
+	function toolIdentity(name: string): ToolIdentity | undefined {
+		try {
+			return pi.getAllTools().find((t) => t.name === name);
+		} catch {
+			return undefined;
+		}
+	}
+
 	async function selectFallback(ctx: ExtensionContext, label: string, d: Decision, plan: OfferPlan, e: Env, folder?: TrustedDir): Promise<AskResult> {
 		const displayEnv = canonicalDisplayEnv(e);
 		const options = ["Allow once"];
@@ -850,13 +860,36 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	pi.on("tool_call", async (event, ctx) => {
 		const { store: st, monitor: mon, env: e } = setup(ctx);
 		const input = event.input as Record<string, unknown>;
+		// SPEC-decidable I.admit, V23: a call is admitted by the reviewed identity of its tool, or refused. No card, and no
+		// answer, /guard off or saved rule changes that. Looked up per call: tools register late (MCP).
+		const identity = toolIdentity(event.toolName);
+		const admission = admitTool(event.toolName, identity);
+		if (admission.kind === "refuse") {
+			counters.blocked++;
+			refreshStatus(ctx);
+			pi.appendEntry(
+				LOG_TYPE,
+				logEntry({
+					tool: event.toolName,
+					toolCallId: event.toolCallId,
+					label: `${event.toolName} ${toolSource(identity)} ${JSON.stringify(input) ?? ""}`,
+					d: { decision: "deny", stage: "not-admitted", reason: admission.reason, subjects: [], envelope: false },
+					outcome: "block",
+					taint: mon.taint,
+					ms: 0,
+					cwd: ctx.cwd,
+					route: "block",
+				}),
+			);
+			return { block: true, reason: `■ refused by pi-guard (tool not admitted): ${admission.reason}.` };
+		}
 		if (event.toolName === "read") {
 			const p = typeof input.path === "string" ? (resolveToolPath(input.path, ctx.cwd, e.home) ?? undefined) : undefined;
 			const before = mon.taint;
 			mon.observe({ tool: "read", path: p });
 			if (mon.taint !== before) refreshStatus(ctx);
 		}
-		if (!GATED_TOOLS.has(event.toolName)) {
+		if (admission.kind === "admit") {
 			ran.add(event.toolCallId);
 			mon.noteKnown(JSON.stringify(input));
 			return undefined;
@@ -1113,6 +1146,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		let tag = allowTag(d, st.all());
 		log.route = "block";
 		if (d.stage === "hard-deny") return block(`■ blocked by pi-guard (hard rule): ${d.reason}. Hard rules never prompt; do this another way.`, false);
+		// SPEC-decidable V23: before the wall and the box, which would otherwise take it. No card: no answer makes it supervised.
+		if (d.stage === "unsupervised") return block(`■ refused by pi-guard (unsupervised job): ${d.reason}. pi-guard cannot supervise a job that outlives the call, and no answer changes that. Run it in the foreground, or ask the person to start a long-lived job`, false);
 		const targets = wallRec && reboxable(d, originalPrep, box, e, ctx.cwd) ? verifiedTargets(wallRec, e) : undefined;
 		if (wallRec && targets) {
 			log.route = "wall";

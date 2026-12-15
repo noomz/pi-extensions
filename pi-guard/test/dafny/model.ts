@@ -43,6 +43,8 @@ export interface ModelReq {
 	monitorDenied: boolean;
 	parseOk: boolean;
 	provenance: boolean;
+	/** SPEC-decidable V23: admit.ts lifetimeWhy names a job the call leaves running. */
+	outlives: boolean;
 }
 
 export type Verdict = "Allowed" | "Asked" | "Denied";
@@ -130,6 +132,7 @@ export function loadModel() {
 			q.monitorDenied,
 			q.parseOk,
 			q.provenance,
+			q.outlives,
 		);
 
 	return {

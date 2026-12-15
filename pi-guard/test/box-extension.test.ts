@@ -3,6 +3,7 @@
  * a fake backend whose wrap returns "FAKEBOX <original>", a real checkpoint store and a temp home.
  */
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import { getAllTools } from "./builtin-tools.ts";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -81,6 +82,7 @@ const pi = {
 	on: (name: string, h: Handler) => void handlers.set(name, h),
 	registerCommand: (name: string, c: never) => void commands.set(name, c),
 	registerToolRenderer: () => {},
+	getAllTools,
 	exec: async () => ({ code: 1, stdout: "", stderr: "" }),
 	appendEntry: (customType: string, data: unknown) => void entries.push({ type: "custom", customType, data }),
 };
@@ -1084,6 +1086,25 @@ describe("git preflight", () => {
 		await start(undefined, mkCtx({ cwd: gm }));
 		const c = call("git merge srcb", "gp2");
 		expect(await toolCall(c, mkCtx({ cwd: gm }))).toBeUndefined();
+		expect(c.input.command).toStartWith("FAKEBOX ");
+	});
+});
+
+describe("SPEC-decidable V23: a job that outlives the call is refused before the box", () => {
+	test.each([`${PY}\nsleep 5 &`, "bun test & wait", "nohup bun test"])("%s is refused, not boxed, with no card", async (cmd) => {
+		await start();
+		const c = call(cmd, "bg1");
+		const ctx = mkCtx();
+		const r = await toolCall(c, ctx);
+		expect(r?.block).toBe(true);
+		expect(r?.reason).toContain("unsupervised job");
+		expect(c.input.command).toBe(cmd);
+		expect(ctx.rendered).toEqual([]);
+	});
+	test("the same command in the foreground is boxed", async () => {
+		await start();
+		const c = call(PY, "bg2");
+		expect(await toolCall(c)).toBeUndefined();
 		expect(c.input.command).toStartWith("FAKEBOX ");
 	});
 });

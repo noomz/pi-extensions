@@ -27,6 +27,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
+import { lifetimeWhy } from "../src/admit.ts";
 import { analyse, type Call, type Decision, owedOf, prepare } from "../src/decide.ts";
 import { legacyUnseen } from "../src/grants.ts";
 import { buildRequest } from "../src/request.ts";
@@ -434,6 +435,7 @@ const decisionAgrees =
 			monitorDenied: parsed !== undefined && !!monitor.check({ tool: "bash", parsed }),
 			parseOk: parsed === undefined || parsed.ok,
 			provenance: subjects.some((s) => !!monitor.cameFrom(traceableArgs(s, env))),
+			outlives: lifetimeWhy(prep) !== undefined,
 		};
 		const model = M.decide(rules, q);
 		tally("decision", (a.final?.stage ?? "pending") + " -> " + model, ts === model);
