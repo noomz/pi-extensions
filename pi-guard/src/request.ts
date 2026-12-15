@@ -14,6 +14,8 @@ export interface Unit {
 	subjects: Subject[];
 	cwd: string | null;
 	host?: string;
+	/** A subject whose command the parse does not list: kept in a unit of its own, never dropped. */
+	orphan?: true;
 }
 
 export interface Request {
@@ -22,7 +24,7 @@ export interface Request {
 	units: Unit[];
 	/** The directory the call starts in. Each unit's own cwd is resolved from the call's text. */
 	cwd: string;
-	/** "outlives": some job is left running in the background after the call returns. */
+	/** "outlives": some job may run after the call returns. Any background job counts: a trailing wait is no proof (I.admit). */
 	lifetime: "returns" | "outlives";
 	parsedOk: boolean;
 }
@@ -56,9 +58,12 @@ export function buildRequest(call: Call, prep: Prepared, cwd: string): Request {
 	for (const s of prep.subjects) {
 		if (s.tool !== "bash") continue;
 		const i = at.get(s.outer ?? s.cmd);
-		if (i === undefined) throw new Error(`subject ${s.cmd.program} has no parsed command`);
+		if (i === undefined) {
+			units.push({ commands: [], subjects: [s], cwd: s.cmd.cwd, ...(s.host !== undefined ? { host: s.host } : {}), orphan: true });
+			continue;
+		}
 		units[i].subjects.push(s);
 		if (s.host !== undefined && units[i].host === undefined) units[i].host = s.host;
 	}
-	return { text, tool, units, cwd, lifetime: parsed.detached ? "outlives" : "returns", parsedOk: parsed.ok };
+	return { text, tool, units, cwd, lifetime: parsed.detached || parsed.hasBackground ? "outlives" : "returns", parsedOk: parsed.ok };
 }

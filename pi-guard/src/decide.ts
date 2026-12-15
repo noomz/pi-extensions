@@ -157,7 +157,7 @@ export type Review = "none" | "human" | "classifier" | "containment";
 export interface Owed {
 	readonly denied: boolean;
 	readonly review: Review;
-	/** It may run only in the sandbox: it follows an earlier boxed run. */
+	/** The sandbox may pay the debt: an asked call the box can take, or an allowed call that must run boxed (review "containment"). */
 	readonly containment: boolean;
 	/** Nothing it starts outlives the call. Recorded only until I.admit refuses the other case (T11). */
 	readonly lifetimeOk: boolean;
@@ -170,7 +170,7 @@ export interface Owed {
  * a wall in the box), taint. The monitor's verdict is "deny", but a person answers it on a card: review owed, not a
  * denial. A saved deny rule answers before the monitor (B23), so a monitor verdict never hides one.
  */
-export function owedOf(d: Decision, req: Request, o: { mustBox?: boolean; cardAfterBox?: boolean; wall?: boolean; taint?: string | null } = {}): Owed {
+export function owedOf(d: Decision, req: Request, o: { mustBox?: boolean; boxable?: boolean; cardAfterBox?: boolean; wall?: boolean; taint?: string | null } = {}): Owed {
 	const sources: string[] = [d.stage];
 	if (d.envelopeReason) sources.push(d.envelopeReason);
 	if (d.forcedAsk) sources.push("saved ask rule");
@@ -191,7 +191,7 @@ export function owedOf(d: Decision, req: Request, o: { mustBox?: boolean; cardAf
 				: d.jev
 					? "classifier"
 					: "none";
-	return Object.freeze({ denied, review, containment: !!o.mustBox, lifetimeOk: req.lifetime === "returns", sources: Object.freeze(sources) });
+	return Object.freeze({ denied, review, containment: !denied && (!!o.mustBox || !!o.boxable), lifetimeOk: req.lifetime === "returns", sources: Object.freeze(sources) });
 }
 
 /** Deterministic part of the pipeline. `pending` means Jev (or a human) must decide. */

@@ -82,6 +82,13 @@ describe("owed (decide.ts owedOf over a Request)", () => {
 	});
 	test("a job left running outlives the call", () => {
 		expect(owed("sleep 60 &")).toMatchObject({ lifetimeOk: false });
+		// A trailing wait is no proof the job ends (I.admit).
+		expect(owed("sleep 60 & wait")).toMatchObject({ lifetimeOk: false });
+		expect(owed("ls")).toMatchObject({ lifetimeOk: true });
+	});
+	test("containment: the box may pay an asked call's review; never a denial", () => {
+		expect(owed("x", {}, { boxable: true })).toMatchObject({ review: "human", containment: true });
+		expect(owed("x", { decision: "deny", stage: "deny-rule" }, { boxable: true })).toMatchObject({ denied: true, containment: false });
 	});
 });
 

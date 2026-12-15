@@ -1101,7 +1101,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		const request = buildRequest({ tool, input }, originalPrep, ctx.cwd);
 		const boxPlan = tool === "bash" && !paused && box.configured && typeof input.command === "string" ? planBox(d, originalPrep, box, e, ctx.cwd) : undefined;
 		log.request = request;
-		log.owed = owedOf(d, request, { mustBox: boxPlan?.kind === "box" && boxPlan.follows, cardAfterBox: boxPlan?.kind === "card", wall: wallRec !== undefined, taint: mon.taint });
+		log.owed = owedOf(d, request, { mustBox: boxPlan?.kind === "box" && boxPlan.follows, boxable: boxPlan?.kind === "box", cardAfterBox: boxPlan?.kind === "card", wall: wallRec !== undefined, taint: mon.taint });
 		if (d.matched?.length) st.recordHits(d.matched);
 		if (d.matchedScripts?.length) st.recordScriptHits(d.matchedScripts);
 		const block = (reason: string, allowHint = true) => {

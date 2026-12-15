@@ -394,6 +394,7 @@ describe("decidable requests (SPEC-decidable V18, V19)", () => {
 					if (pipes.size === 1 && u.commands[0].pipeId !== undefined && u.commands.length > 1) seen.pipes++;
 					for (const other of req.units) if (other !== u && other.commands.some((c) => c.pipeId !== undefined && pipes.has(c.pipeId))) throw new Error(`${cmd}: a pipeline split across units`);
 				}
+				if (req.units.some((u) => u.orphan)) throw new Error(`${cmd}: a subject with no parsed command`);
 				const owners = prep.subjects.filter((s) => s.tool === "bash").map((s) => req.units.filter((u) => u.subjects.includes(s)).length);
 				if (owners.some((n) => n !== 1)) throw new Error(`${cmd}: a subject in ${owners} units`);
 				if (req.units.some((u) => u.host)) seen.remote++;

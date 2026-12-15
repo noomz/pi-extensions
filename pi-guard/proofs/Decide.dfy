@@ -29,7 +29,8 @@ module Decide {
     exists s, r :: s in q.subjects && r in rules && r.effect == e && Matches(r, s.c)
   }
 
-  // analyse(): unresolved path, hard-deny, monitor, deny rules, provenance, then coverage and ask rules.
+  // analyse(): unresolved path, hard-deny, deny rules, monitor, provenance, then coverage and ask rules (B23: deny rules
+  // before the monitor; both deny, so this order of the model is unchanged).
   function Decide(rules: seq<Rule>, q: Req): Decision {
     if q.unresolved then Asked
     else if q.hardDenied || q.monitorDenied then Denied

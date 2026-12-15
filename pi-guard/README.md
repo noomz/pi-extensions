@@ -82,7 +82,7 @@ See [`bench/RESULTS.md`](bench/RESULTS.md) for details.
 pi-guard checks a call in layers, from cheap and certain to slower and probabilistic. Each call stops at the first layer that settles it.
 
 ```
-parse → hard-deny → session monitor → saved restrictions and provenance → coverage → Jev → ask
+parse → hard-deny → saved deny rules → session monitor → other saved restrictions and provenance → coverage → Jev → ask
 ```
 
 | Layer | Method | Guarantee |
