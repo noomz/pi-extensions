@@ -655,6 +655,30 @@ describe("wall cards", () => {
 		await toolCall(plain);
 		expect(plain.input.command).toStartWith("FAKEBOX ");
 	});
+	test.each(["ps aux", "pgrep -l tart", "herdr pane list"])("%s never runs in the box: it goes straight to a card (feedback F1, F4)", async (cmd) => {
+		await start();
+		const n = policies.length;
+		const c = call(cmd, `host-${cmd}`);
+		const ctx = mkCtx({ keys: ["n"] });
+		await toolCall(c, ctx);
+		expect(c.input.command.startsWith("FAKEBOX ")).toBe(false);
+		expect(policies.length).toBe(n);
+		expect(ctx.rendered.length).toBe(1);
+	});
+	test("a rule-allowed ps after a boxed run gets a card instead of the box (V17: no unboxed run without a person)", async () => {
+		await start();
+		fs.writeFileSync(configFile, JSON.stringify({ sandbox: "on", rules: ["bun test", "ps aux"] }));
+		await handlers.get("session_start")?.({}, mkCtx());
+		const first = call(`${PY}\n# taint`, "host-t1");
+		await toolCall(first);
+		expect(first.input.command).toStartWith("FAKEBOX ");
+		await toolResult(result(first));
+		const c = call("ps aux", "host-t2");
+		const ctx = mkCtx({ keys: ["n"] });
+		await toolCall(c, ctx);
+		expect(c.input.command.startsWith("FAKEBOX ")).toBe(false);
+		expect(ctx.rendered.length).toBe(1);
+	});
 	test("the watch is stopped when pi ends a boxed call without a result", async () => {
 		await start();
 		denials = () => [];

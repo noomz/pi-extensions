@@ -11,7 +11,7 @@ import { type Env, physical, within } from "../effects.ts";
 import type { BoxResultEntry } from "../log.ts";
 import { withStoreLock } from "../checkpoint/lock.ts";
 import { type Checkpoint, type CheckpointStore, hashRoot, type SnapResult } from "../checkpoint/store.ts";
-import { boxable, cardedAfterBox, followsBox } from "./boxable.ts";
+import { boxable, cardedAfterBox, followsBox, hostOnly } from "./boxable.ts";
 import { BOX_CACHES } from "../route.ts";
 import { closeWalk, pendingWalk, settleOrStuck, type Stamp, type Walk, walkRoots } from "./links.ts";
 import { protectedPresent, restoreMissing } from "./missing.ts";
@@ -57,8 +57,8 @@ export function planBox(d: Decision, prep: Prepared, state: BoxState, env: Env, 
 	if (state.needsOutside.has(prep.command)) return { kind: "card", why: "it hit a wall in the sandbox before" };
 	if (cardedAfterBox(d, prep, env)) return { kind: "card", why: "it may run project code that an earlier sandboxed run changed" };
 	if (!followsBox(d, prep, env)) return undefined;
-	// Feedback F2, F4: a call related to an earlier walled one would hit the same wall.
-	const why = state.related(prep.parsed?.commands);
+	// Feedback F2, F4: a call that cannot work in the box, or is related to an earlier walled one, would hit a wall.
+	const why = hostOnly(prep) ?? state.related(prep.parsed?.commands);
 	return why ? { kind: "card", why } : { kind: "box", follows: true };
 }
 

@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { analyse } from "../src/decide.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 import { parseRule, type Rule } from "../src/rules.ts";
+import { onceOnly, tagsOf } from "../src/effects.ts";
+import { parseCommand } from "../src/parse.ts";
 
 const env = { root: "/home/dev/proj", home: "/home/dev", cdpath: false };
 const trust = parseRule("trust build-mac", env).rule as Rule;
@@ -285,4 +287,55 @@ describe("a statement that is only a redirect (review 28)", () => {
 	test.each(["> ~/.zshrc; ls", "> package.json; ls", "ls; >> ~/.bashrc"])("%s is not read-only", (command) => {
 		expect(verdict(command)).not.toBe("allow builtin");
 	});
+});
+
+
+describe("herdr and ps (feedback F1, F4, 2026-12-16)", () => {
+	const tags = (command: string) => {
+		const c = parseCommand(command, env.root, env).commands[0];
+		const t = tagsOf(c, env);
+		return { t: [...t].sort(), once: onceOnly(c, t) };
+	};
+	test.each([
+		"herdr pane list",
+		"herdr pane list --workspace w1",
+		"herdr pane get p1",
+		"herdr pane current",
+		"herdr pane layout --current",
+		"herdr pane process-info --pane p1",
+		"herdr pane neighbor --current --direction left",
+		"herdr pane edges",
+		"herdr agent list",
+		"herdr agent get a1",
+		"herdr status",
+		"herdr status server",
+		"ps aux",
+		"ps -ax -o pid,comm,args",
+		"ps -p 123",
+		"pgrep -l tart",
+		"pgrep -fl 'tart run'",
+	])("%s stays a question (V17), with no tag: the box sends it to a card", (c) => {
+		expect(verdict(c)).toBe("ask fallback");
+		expect(tags(c)).toEqual({ t: [], once: undefined });
+	});
+	test.each(["herdr pane list --remote oma", "herdr --session x pane list", "herdr"])("%s is not a list", (c) => expect(tags(c).t).toEqual(["remote-exec"]));
+	test.each(["herdr agent read p1", "herdr pane read p1 --lines 50", "herdr pane wait-output p1 --match ok", "herdr agent wait a1"])(
+		"%s shows another pane's screen: net (not boxed, never auto-allowed), a session rule may cover it",
+		(c) => expect(tags(c)).toEqual({ t: ["net"], once: undefined }),
+	);
+	test.each([
+		"herdr agent prompt p1 hi",
+		"herdr agent send-keys a1 Enter",
+		"herdr pane send-text p1 ls",
+		"herdr pane run p1 ls",
+		"herdr pane split --direction right",
+		"herdr pane close p1",
+		"herdr agent start x --kind pi --pane p1",
+		"herdr server stop",
+		"herdr update",
+		"herdr workspace list",
+		"herdr --machine oma pane list",
+	])("%s acts in another pane or the server: remote-exec, once only", (c) =>
+		expect(tags(c)).toEqual({ t: ["remote-exec"], once: "acts in another herdr pane or on the herdr server" }),
+	);
 });

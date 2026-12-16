@@ -18,6 +18,21 @@ const localSshQuery = (c: SimpleCommand) => c.program === "ssh" && c.args.some((
 const remoteCall = (d: Decision, prep: Prepared, env: Env) =>
 	!!prep.remotes?.length || !!prep.transports?.some((s) => s.tool !== "bash" || !localSshQuery(s.cmd)) || d.subjects.some((s) => s.tool === "bash" && s.host !== undefined) || commandsOf(prep).some((c) => tagsOf(c, env).has("remote-exec"));
 
+/**
+ * Programs that cannot work in the box, so a boxed run only wastes a try (feedback F1, F4, 2026-12-16): ps is setuid,
+ * which the kernel refuses to exec in a sandbox; pgrep needs sysmond, a Mach service the box denies; herdr dials its
+ * server's socket, which the box must not reach (the server types into other panes). They stay questions (V17).
+ */
+const HOST_ONLY: Record<string, string> = {
+	ps: "ps is a setuid program, which cannot run in the sandbox",
+	pgrep: "pgrep needs a system service the sandbox denies",
+	herdr: "herdr needs its server's socket, which the sandbox refuses",
+};
+export function hostOnly(prep: Prepared): string | undefined {
+	const c = commandsOf(prep).find((x) => HOST_ONLY[x.program]);
+	return c && HOST_ONLY[c.program];
+}
+
 const inRoot = (cwd: string, env: Env) => [env.root, ...(env.roots ?? []), ...(env.worktrees ?? [])].some((r) => within(cwd, r));
 
 /** Spec §5: may this decision's ask run in the box instead of showing a card? */
@@ -31,6 +46,7 @@ export function boxable(d: Decision, prep: Prepared, ctx: BoxCtx): BoxVerdict {
 	if (remoteCall(d, prep, ctx.env)) return no("remote");
 	// A call that did not parse is boxable on purpose: it has no tags to read, and the box is what contains it.
 	if (commandsOf(prep).some((c) => tagsOf(c, ctx.env).has("net"))) return no("net");
+	if (hostOnly(prep)) return no("host-only");
 	if (!inRoot(ctx.cwd, ctx.env)) return no("outside-root");
 	if (ctx.needsOutside(prep.command)) return no("needs-outside");
 	return { ok: true };

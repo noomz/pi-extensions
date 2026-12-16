@@ -683,6 +683,7 @@ export function tagsOf(c: SimpleCommand, env: Env): Set<Tag> {
 		if (c.program === "npm" && sub === "run" && pos[1] === "publish") tags.add("publish");
 	}
 	if (RUNNERS_NET.has(c.program)) tags.add("net");
+	if (c.program === "herdr" && herdrKind(c) === "screen") tags.add("net");
 	// brew bundle installs what the project's Brewfile lists; terraform fetches providers and modules and calls cloud APIs.
 	if (c.program === "brew" && sub === "bundle") tags.add("net");
 	if (c.program === "terraform" && TERRAFORM_NET_SUB.has(sub)) tags.add("net");
@@ -969,6 +970,23 @@ function tartList(args: string[]): boolean {
 }
 
 /** `tart ip NAME` with no option: a lookup of the VM's address. */
+/**
+ * herdr's CLI talks to the herdr server over its unix socket (feedback F1, 2026-12-16). The sandbox must not reach it:
+ * the server types into other panes, so a boxed call with the socket could run anything outside the box. Lists and
+ * status only read. A pane's screen may show secrets: a card, which a session rule may cover. Everything else acts in
+ * another pane or on the server, and so does any call naming another machine or session (--machine, --remote, --session).
+ * Lists and status stay questions (V17): the box sends them to a card (boxable.ts hostOnly), which a saved rule answers.
+ */
+const HERDR_READ = new Map([["pane", ["list", "current", "get", "layout", "process-info", "neighbor", "edges"]], ["agent", ["list", "get"]], ["status", ["", "server", "client"]]]);
+const HERDR_SCREEN = new Map([["pane", ["read", "wait-output"]], ["agent", ["read", "wait"]]]);
+export function herdrKind(c: SimpleCommand): "read" | "screen" | "act" {
+	if (c.args.some((a) => /^--(machine|remote|session)(=|$)/.test(a)) || c.args[0]?.startsWith("-")) return "act";
+	const [group = "", verb = ""] = c.args;
+	if (HERDR_READ.get(group)?.includes(verb)) return "read";
+	if (HERDR_SCREEN.get(group)?.includes(verb)) return "screen";
+	return "act";
+}
+
 export function tartIp(args: string[]): boolean {
 	return args.length === 2 && args[0] === "ip" && TART_VM.test(args[1]);
 }
@@ -1166,7 +1184,7 @@ export function onceOnly(c: SimpleCommand, tags: Set<Tag>): string | undefined {
 	if (tags.has("runs-written")) return "runs a file the agent wrote to a scratch dir";
 	if (unverifiedGitWrite(c)) return "the git write destination is unverified";
 	if (gitReviewKind(c)) return "each git diff needs review";
-	if (tags.has("remote-exec")) return "runs a command on another machine";
+	if (tags.has("remote-exec")) return c.program === "herdr" ? "acts in another herdr pane or on the herdr server" : "runs a command on another machine";
 	if (REMOTE_COPY.has(c.program) && tags.has("net")) return "copies files to or from another machine";
 	return undefined;
 }
@@ -1244,6 +1262,7 @@ export function remoteExec(c: SimpleCommand): boolean {
 		const rest = c.args.filter((a, i) => !a.startsWith("-") && c.args[i - 1] !== "-p" && c.args[i - 1] !== "--port");
 		return rest.length > 1;
 	}
+	if (p === "herdr") return herdrKind(c) === "act";
 	if (p === "docker" || p === "podman") return pos.some((a) => a === "exec" || a === "run");
 	if (p === "kubectl" || p === "oc") return pos.some((a) => a === "exec" || a === "run" || a === "debug" || a === "attach");
 	if (p === "gcloud") return pos.includes("ssh") && (flags.includes("--command") || c.args.includes("--"));
