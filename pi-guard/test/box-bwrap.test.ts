@@ -195,6 +195,10 @@ describe("seccomp filter", () => {
 describe("bwrap walls", () => {
 	const b = createBwrapBackend({ workDir: path.join(top, "walls") });
 	const p: BoxPolicy = { ...empty, roots: ["/w"], writable: ["/w"], readOnly: ["/w/.git/hooks"], hidden: ["/h/.ssh", "/w/.env"], hiddenPatterns: SECRET_BASENAME };
+	test("an EPERM naming no path (herdr's unix socket under the seccomp filter) is an unknown wall (feedback F1)", () => {
+		const line = 'Error: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }';
+		expect(b.walls(line, p)).toEqual([{ kind: "other", text: line, unknown: true }]);
+	});
 	test("reads read-only-fs, hidden-read and network walls from tool output", () => {
 		const out = [
 			"touch: cannot touch '/h/evil': Read-only file system",

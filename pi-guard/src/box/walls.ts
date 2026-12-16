@@ -95,6 +95,17 @@ export function denialEvidence(denials: Denial[], candidates: string[], start: n
 	return candidates.filter((c) => seen.has(canon(c)));
 }
 
+/**
+ * Spec §14: what the sandbox log says a run was refused, for an EPERM line in its output that names no path: a refused
+ * connect is a network wall, a refused write a text wall. Text only, never a grant target: the log can hold other runs'
+ * records from the same window. Device writes (dtrace's helper, which every process tries) are skipped.
+ */
+export function logWalls(denials: Denial[], start: number, end: number): Wall[] {
+	const inRun = denials.filter((d) => d.time !== undefined && d.time >= start && d.time <= end);
+	const writes = new Set(inRun.filter((d) => d.op.startsWith("file-write") && !d.path.startsWith("/dev/")).map((d) => d.path));
+	return [...(inRun.some((d) => d.op === "network-outbound") ? [{ kind: "network" } as const] : []), ...[...writes].map((p): Wall => ({ kind: "other", text: `write ${p} (sandbox log)` }))];
+}
+
 /** Spec §6: the kernel refused an outbound connection inside the run's window [start, end], by any process. */
 export function networkDenied(denials: Denial[], start: number, end: number): boolean {
 	return denials.some((d) => d.op === "network-outbound" && d.time !== undefined && d.time >= start && d.time <= end);

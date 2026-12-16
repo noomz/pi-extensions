@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { applyOverlay } from "./overlay.ts";
 import { seccompFilter } from "./seccomp.ts";
-import { canAccess, NETWORK, q, runBash } from "./seatbelt.ts";
+import { canAccess, NETWORK, q, runBash, UNKNOWN_EPERM } from "./seatbelt.ts";
 import type { BoxBackend, BoxPolicy, Wall, WrapOptions, Wrapped } from "./types.ts";
 
 const BWRAP = "/usr/bin/bwrap";
@@ -137,7 +137,10 @@ export function bwrapWalls(output: string, policy: BoxPolicy): Wall[] {
 			continue;
 		}
 		const e = errorIn(line);
-		if (!e) continue;
+		if (!e) {
+			if (UNKNOWN_EPERM.test(line)) add({ kind: "other", text: line.trim(), unknown: true });
+			continue;
+		}
 		if (e.errno === "rofs") {
 			add({ kind: "path", path: e.path, op: "write" });
 			continue;
