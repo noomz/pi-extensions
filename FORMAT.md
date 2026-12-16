@@ -6,7 +6,7 @@ Reference for `SPEC.md` used by `/spec`, `/build`, `/check`, and `/backprop`.
 
 Single-file layout at repo root (`SPEC.md`). Switch to split layout (`spec/C.<area>.md`, `spec/T.done.md`, `spec/B.md`) only if `SPEC.md` exceeds 45 KB.
 
-A separate feature may live in its own root file `SPEC-<topic>.md` with the same sections. Its `V`, `T` and `B` ids continue from the highest id in any spec file, so every id stays unique across files. Current files: `SPEC.md` (checksum-pinned scripts, `V1`-`V16`, `T1`-`T7`, `B1`-`B19`), `SPEC-decidable.md` (`V17`-`V30`, `T8`-`T18`, `B20`-`B22`).
+A separate feature may live in its own root file `SPEC-<topic>.md` with the same sections. Its `V`, `T` and `B` ids continue from the highest id in any spec file, so every id stays unique across files. Current files: `SPEC.md` (checksum-pinned scripts, `V1`-`V16`, `T1`-`T7`, `B1`-`B19`), `SPEC-decidable.md` (`V17`-`V31`, `T8`-`T19`, `B20`-`B24`).
 
 ## Sections
 

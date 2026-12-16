@@ -27,6 +27,7 @@ Approach + rationale: `docs/superpowers/plans/2026-12-15-pi-guard-per-unit-decis
   - Tool not built-in (`sourceInfo.path` ≠ `builtin:<name>`) → refused until reviewed: MCP tools, `codemode`, `tool_search`, `powershell`, `pi-bg` `job_*`, any extension tool (`pi-guard/src/admit.ts` `admitTool`).
   - Every identifiable lifetime form refused, `/guard off` too: `&`, `nohup`, `setsid`, `disown`, coproc, `sudo -b`, process substitution, same forms in plain ssh script (`lifetimeWhy`).
   - Service / session / scheduler verbs (2026-12-16, `serviceKind`): start or schedule → refused; stop / reload / remove → normal pipeline; unclassified verb, every `busctl` / `gdbus` / `dbus-send` → forced card (no rule, Jev, box); `/guard off` → stop + unclassified via normal pipeline.
+  - Tool admission also by attested package (2026-12-16, `B24`): tool whose pi-assigned `sourceInfo` (pi sets it, `⊥` agent / extension) names package in `I.admit` table, `scope: "user"`, `origin: "package"`, `path` = `<agent dir>/npm/node_modules/<pkg>/index.ts` → admitted in role table gives its name. Package already runs in pi process → admitting its reviewed tools grants `⊥` authority beyond loading it. Per-version hash rejected (upkeep, `⊥` gain in-process).
 - Non-goals:
   - Run part of a request.
   - Tell agent any part of a refused request is approved.
@@ -47,6 +48,9 @@ Approach + rationale: `docs/superpowers/plans/2026-12-15-pi-guard-per-unit-decis
   - Card-time store / monitor rebuilt before `tool_result` (`setup()` on cwd change) → staged answers dropped with warning, `⊥` written into stale store (`T12`).
   - Folder grant that cannot be written: approved call runs once, grant `⊥` kept, warning at run end (before `T12`: call blocked at card).
   - Pre-existing: `planOffers` dedupes rules by JSON, `extensions/guard.ts` save loop pairs `rules[i]` with `plan.uncovered[i]` → for `a; a; b` rule `b` paired with `a`, S1 refuses save (fails closed).
+  - Hostile update to attested package not caught (runs in pi process anyway; `V31`).
+  - `pi-better-sandbox` sandbox On → pi-guard box nested in its `sandbox-exec`: untested on macOS.
+  - `job_run` refused until `pi-bg` provides `I.lifetime`; `~/.pi/agent/AGENTS.md` (Mac, oma) still sends agent to `job_run` → must say foreground `bash`.
 - Side note, unchecked (first read of `claude-skills/SPEC-handoff-receipt.md` §G-§I only, 2026-12-15): compat with `handoff-receipt`. (a) its `I.auth.decision` = `allow | ask | deny` has no value for `refuse-undecidable` or contained-no-card; (b) its grant receipt is written at the card answer, while `V21` saves grants only after verified start; (c) `I.admit` ! admit any LLM-callable tool its pi extension registers (only `/receipts` command seen); (d) unknown whether its pi adapter reads `pi-guard` log entries, whose shape `T8` changes.
 - Open (resolve before the citing task starts): budget numbers (`T13` → `T14`). [`I.lifetime` resolved 2026-12-15: absent today → `job_run` refused, see Decisions]
 
@@ -85,6 +89,7 @@ Approach + rationale: `docs/superpowers/plans/2026-12-15-pi-guard-per-unit-decis
 
 - Admission by reviewed tool identity + capability. Unknown implementation → refuse. Built-in readers and bounded helpers (`read`, `grep`, `find`, `ls`) admitted. Built-in shell runner other than `bash` → gated or refused. Extension replacing a built-in by name ≠ the built-in.
 - `job_run` → refuse. Bash `cmd &`, `nohup`, `setsid`, `disown` → refuse. Trailing `wait` alone `⊥` proof of join (`sleep 60 & exit 0; wait`; `src/parse.ts:1353-1358`).
+- Attested packages (`V31`): `pi-better-sandbox` — `source` `^npm:pi-better-sandbox(@\S+)?$`, `scope: "user"`, `origin: "package"`, `path` = `<agent dir>/npm/node_modules/pi-better-sandbox/index.ts`. `read` → admitted reader; `bash`, `edit`, `write` → gated as built-in (same decide / gate / box / record path); `run_application` (use `bash`), `process_list` (use `bash ps`), `apply_patch`, any other name → refused. Any fact mismatch (other path, `scope: "project"`, other source, `origin` ≠ `package`) → refused as unknown tool.
 
 ### `I.lifetime` (`pi-bg`, outside this repo)
 
@@ -128,10 +133,11 @@ Approach + rationale: `docs/superpowers/plans/2026-12-15-pi-guard-per-unit-decis
 - `V28`: Learning offers, never grants. History `⊥` turns `ask` → `allow`; `⊥` denies alone; `⊥` adds to classifier input. Kept answer only by person's separate gesture on a lossless repeat. Cancelled or unanswered card ≠ refusal.
 - `V29`: Narrowing preserves classifier ceiling. `∀` change that uncovers a previously covered command ! pre-change whole-request classifier verdict kept as ceiling; new text sent to external classifier listed.
 - `V30`: Record is sufficient. `I.record` fields let every `§V` above and the plan's success measures be checked from logs alone.
+- `V31`: Attested admission. `∀` tool not built-in ! admitted only when every pi-assigned `sourceInfo` fact matches `I.admit` attested entry (`source` pattern, `scope`, `origin`, `path`); role from table; gated role ! same decide / gate / box / record path as built-in of that name, `⊥` check skipped; unlisted name or any mismatch → refused (`V23` unchanged).
 
 ## §T
 
-Order (record → model+proofs → tighten → shadow → remove questions → full gate): T8, T9, T10, T11, T12, T13, T14, T15, T16, T17, T18
+Order (record → model+proofs → tighten → shadow → remove questions → full gate): T8, T9, T10, T11, T12, T19, T13, T14, T15, T16, T17, T18
 
 | id | status | task | cites |
 |---|---|---|---|
@@ -146,6 +152,7 @@ Order (record → model+proofs → tighten → shadow → remove questions → f
 | T16 | . | Repeat offer + refusal escalation (`I.learn`) | V20,V28,I.learn |
 | T17 | . | Optional, decide on `T8` data: widen box cases (nested repos, slow first checkpoint, harmless system reads); each case shows enforced, undoable containment and its read boundary; interactive only | V17,V24 |
 | T18 | . | Update `pi-guard/README.md`; run full verification (`bunx tsc --noEmit && bun test test`) + Dafny lemmas; confirm every `§V` end-to-end, no regression vs `SPEC.md` `V1`..`V16` | V17,V30 |
+| T19 | . | Attested-package admission (`B24`): `pi-guard/src/admit.ts` table + match all four pi-assigned facts; `extensions/guard.ts` passes full `sourceInfo` + agent dir; tests `test/admit.test.ts`: real Mac / oma `sourceInfo` admitted in role; other path, `scope: "project"`, other source, `origin: "top-level"` refused; `run_application`, `process_list`, `apply_patch` refused; gated replacement goes through gate like built-in (`test/extension.test.ts`) | V23,V31,I.admit |
 
 ## §B
 
@@ -155,3 +162,4 @@ Order (record → model+proofs → tighten → shadow → remove questions → f
 | B21 | 2026-12-15 | Boxed call behind an in-flight boxed run has its checkpoint deferred (`src/box/run.ts:233-268`); on failure it exits 125 after being logged `outcome: allow` (seen 4× in session `01a27802`, nested repo `.claude/worktrees/agent-a24e3e55b7dbd8338`) | Fixed `T12` (`747c63e`): wrapper stopped before command (release failed, gave up waiting, stopped while waiting: `waits && !released`) → `not-run`; `finishBox` records `⊥` wall, so retry gated afresh (before: wall record → retry carded); kept answers written only when call ran (`pi-guard/src/keep.ts`); regression `test/box-extension.test.ts`, `test/keep.test.ts`; `V21`, `V22` |
 | B22 | 2026-12-15 | `GATED_TOOLS` = `bash`, `edit`, `write` (`src/decide.ts:152`); `job_run` and other extension tools pass unchecked (15 ungated jobs in session `01a27802`) | Fixed `T11` (`2bc9a45`, `3ae914f`): `pi-guard/src/admit.ts` `admitTool` admits by name + built-in source, refuses rest incl. `job_run`; `lifetimeWhy` refuses unsupervised jobs; regression `test/admit.test.ts`; `V23` |
 | B23 | 2026-12-15 | `analyse()` checked the monitor before saved deny rules (`src/decide.ts`); under taint a deny-rule call got stage `monitor`, which `extensions/guard.ts` `gate()` shows as an approvable card, so a person could allow what their deny rule forbids | Deny rules before monitor in `analyse()` (as `decidePaused` already does) + `test/deny-before-monitor.test.ts`; `V19` |
+| B24 | 2026-12-16 | `admitTool` (`src/admit.ts`) admits only `builtin:<name>`; `pi-better-sandbox` registers `read`/`write`/`edit`/`bash`/`run_application`/`process_list` under same names (first registration wins, pi 1.10.0 `runner.js:418-427`) → after install of `61be076` every call refused, `⊥` card, pi unusable Mac + oma (session `01a27da5`, 07:51); baseline gated by name | Pending `T19` (`V31`, `I.admit`); live probe 2026-12-16 `getAllTools()`: `source` `npm:pi-better-sandbox` (oma `@0.14.0`), `scope` `user`, `origin` `package` |
