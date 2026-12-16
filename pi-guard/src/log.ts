@@ -10,6 +10,7 @@ import { allowCovers } from "./grants.ts";
 import { describe, matches, type Rule, type Subject } from "./rules.ts";
 import type { Request } from "./request.ts";
 import { extractScript } from "./scripts.ts";
+import { type ShadowInput, type ShadowRecord, shadowOf } from "./shadow.ts";
 import type { Wall } from "./box/types.ts";
 import type { AskResult } from "./ui.ts";
 
@@ -87,6 +88,8 @@ export interface LogEntry {
 	status?: RunStatus;
 	/** A box checkpoint that failed after the call was allowed (deferred, same batch): the command did not run. */
 	checkpointFailed?: string;
+	/** SPEC-decidable I.shadow (T13): what the proposed pipeline would have done; absent when it could not be computed. */
+	shadow?: ShadowRecord;
 }
 
 /** Logged when an allowed gated call ends, under the same toolCallId. Has no `v`; logEntries merges it into the LogEntry. */
@@ -190,6 +193,8 @@ export function logEntry(a: {
 	cardText?: string;
 	route?: Route;
 	boxNot?: string;
+	/** SPEC-decidable I.shadow: with request, owed, env and route, the entry carries the proposed pipeline's result. */
+	shadow?: Pick<ShadowInput, "input" | "seen" | "sizeOf">;
 }): LogEntry {
 	const { d } = a;
 	const programs = d?.parsed ? d.parsed.commands.map((c) => c.program) : undefined;
@@ -198,6 +203,18 @@ export function logEntry(a: {
 		units = d && a.env && a.request ? unitRecords(a.request, d, a.env, a.rules ?? []) : undefined;
 	} catch {
 		// The record never breaks the gate: an entry without units.
+	}
+	let shadow: ShadowRecord | undefined;
+	try {
+		if (a.shadow && a.request && a.owed && a.env && a.route) {
+			const env = a.env;
+			const subjects = a.request.units.flatMap((u) => u.subjects);
+			const codeFiles = subjects.filter((s) => s.tool === "bash").map((s) => scriptFile(s, env)).filter((f): f is string => f !== undefined);
+			const roles = units?.map((u) => u.role) ?? a.request.units.map(() => "needs" as const);
+			shadow = shadowOf({ ...a.shadow, req: a.request, owed: a.owed, env, route: a.route, outcome: a.outcome, boxRoots: a.box?.roots, roles, codeFiles });
+		}
+	} catch {
+		// Shadow only: an entry without it, never a changed gate (I.shadow: no action taken).
 	}
 	const label = redact(a.label);
 	return {
@@ -224,6 +241,7 @@ export function logEntry(a: {
 		...(a.route ? { route: a.route } : {}),
 		...(a.cwd !== undefined ? { retry: retryId(a.tool, a.label, a.cwd) } : {}),
 		...(a.boxNot ? { boxNot: clip(redact(a.boxNot)) } : {}),
+		...(shadow ? { shadow } : {}),
 	};
 }
 
