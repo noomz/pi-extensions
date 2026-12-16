@@ -58,6 +58,8 @@ export class TraceMonitor {
 	/** Allowed calls observed so far, and the count when the taint happened. */
 	steps = 0;
 	taintStep = 0;
+	/** Secret reads observed so far, counted also while the session is tainted (SPEC-decidable V21). */
+	secretReads = 0;
 
 	/** First third-party source the session read, or null. */
 	untrusted: { source: string; step: number } | null = null;
@@ -126,25 +128,37 @@ export class TraceMonitor {
 	/** Record an allowed call. Call at preflight time, after the decision. */
 	observe(o: Observation): void {
 		this.steps++;
-		if (this.taint) return;
+		let seen: { taint: string; path: string } | undefined;
 		if (o.tool === "read" && o.path) {
 			const secret = secretTarget(o.path, this.env);
-			if (secret) {
-				this.taint = `read ${secret}`;
-				this.taintPath = secret;
-			}
+			if (secret) seen = { taint: `read ${secret}`, path: secret };
 		}
-		if (o.tool === "bash" && o.parsed) {
+		if (!seen && o.tool === "bash" && o.parsed) {
 			for (const c of o.parsed.commands) {
 				const secret = [...pathArgs(c, this.env), ...c.redirects.map(r => r.target)].map(p => secretTarget(p, this.env)).find(Boolean) ?? credentialThroughParent(c, this.env);
 				if (secret) {
-					this.taint = `${c.program} ${c.args.join(" ")}`.slice(0, 160);
-					this.taintPath = secret;
+					seen = { taint: `${c.program} ${c.args.join(" ")}`.slice(0, 160), path: secret };
 					break;
 				}
 			}
 		}
-		if (this.taint) this.taintStep = this.steps;
+		if (!seen) return;
+		// Counted while tainted too: a clear the person gave before this read must not erase it (clearIfNoReadSince).
+		this.secretReads++;
+		if (this.taint) return;
+		this.taint = seen.taint;
+		this.taintPath = seen.path;
+		this.taintStep = this.steps;
+	}
+
+	/**
+	 * SPEC-decidable V21: a taint clear the person gave on a card applies only to the history they reviewed. mark is
+	 * secretReads when the card was shown; a secret read since then keeps the taint. True when the taint was cleared.
+	 */
+	clearIfNoReadSince(mark: number): boolean {
+		if (this.secretReads !== mark) return false;
+		this.reset();
+		return true;
 	}
 
 	/** The scratch places a call writes, as real paths: the dirs a write tool makes, then the files. */

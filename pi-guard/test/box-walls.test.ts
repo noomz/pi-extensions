@@ -387,8 +387,10 @@ describe("wall cards", () => {
 		expect(await toolCall(again, mkCtx({ keys: ["a"] }))).toBeUndefined();
 		expect(again.input.command).toStartWith("FAKEBOX ");
 		expect(policies.at(-1)?.allowExact).toEqual([MAKEFILE]);
-		expect(saved().box?.grants).toEqual([{ root, path: MAKEFILE }]);
+		// SPEC-decidable V21: the grant is kept once the re-boxed run has run.
+		expect(saved().box?.grants ?? []).toEqual([]);
 		await toolResult(result(again));
+		expect(saved().box?.grants).toEqual([{ root, path: MAKEFILE }]);
 		await toolCall(call(`${PY}\n# later`, "a3"));
 		expect(policies.at(-1)?.allowExact).toEqual([MAKEFILE]);
 		// A new session reads the grant from the global rules file.

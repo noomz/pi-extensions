@@ -154,6 +154,9 @@ function click(c: Comp, text: string): void {
 }
 
 const call = (command: string, id = "c1") => ({ toolName: "bash", toolCallId: id, input: { command } });
+/** The call ran to its end: SPEC-decidable V21 writes what its card kept only now. */
+const finish = (c: { toolName: string; toolCallId: string; input: Record<string, unknown> }, ctx: unknown) =>
+	handlers.get("tool_result")?.({ ...c, content: [{ type: "text", text: "" }], isError: false }, ctx);
 
 beforeAll(async () => {
 	const mod = await import("../extensions/guard.ts");
@@ -181,6 +184,7 @@ describe("extension wiring", () => {
 		await handlers.get("session_start")?.({}, ctx);
 		expect(await handlers.get("tool_call")?.(call("pnpm test", "a1"), ctx)).toBeUndefined();
 		expect(rendered[0].join("\n")).toContain("◆ pi-guard  wants to run");
+		await finish(call("pnpm test", "a1"), ctx);
 		// Second call: covered by the session rule, no prompt.
 		const quiet = mkCtx({ hasUI: true, keys: [], rendered: [] });
 		expect(await handlers.get("tool_call")?.(call("pnpm test", "a2"), quiet)).toBeUndefined();
@@ -210,6 +214,9 @@ describe("extension wiring", () => {
 		expect(String(ctx.status.get("pi-guard"))).toContain("secret read");
 		expect(await handlers.get("tool_call")?.(call("git push origin feat", "p1"), ctx)).toBeUndefined();
 		expect(rendered[0].join("\n")).toContain("wants to send data out");
+		// SPEC-decidable V21: the clear is kept once the call has run, not at the answer.
+		expect(String(ctx.status.get("pi-guard"))).toContain("secret read");
+		await finish(call("git push origin feat", "p1"), ctx);
 		expect(String(ctx.status.get("pi-guard"))).toContain("● guard");
 	});
 
@@ -239,6 +246,7 @@ describe("extension wiring", () => {
 		const ctx = mkCtx({ hasUI: true, drive: (c) => click(c, "This session") });
 		await handlers.get("session_start")?.({}, ctx);
 		expect(await handlers.get("tool_call")?.(call("pnpm lint", "m1"), ctx)).toBeUndefined();
+		await finish(call("pnpm lint", "m1"), ctx);
 		const quiet = mkCtx({ hasUI: true, rendered: [] });
 		expect(await handlers.get("tool_call")?.(call("pnpm lint", "m2"), quiet)).toBeUndefined();
 		expect(String(quiet.status.get("pi-guard"))).toContain("1 auto");
@@ -268,6 +276,7 @@ describe("extension wiring", () => {
 		expect(screens[0].join("\n")).toContain("WHERE");
 		expect(screens[1].find((l) => l.includes("until pi exits"))).toContain("● until pi exits");
 		expect(fs.existsSync(path.join(root, ".pi", "pi-guard.json"))).toBe(false);
+		await finish(call("pnpm build", "m4"), ctx);
 		const quiet = mkCtx({ hasUI: true });
 		expect(await handlers.get("tool_call")?.(call("pnpm build", "m5"), quiet)).toBeUndefined();
 		const r = resolver?.("bash", () => ({ renderCall: () => ({ render: () => ["$ pnpm build"], invalidate() {} }) })) as {
@@ -286,6 +295,8 @@ describe("extension wiring", () => {
 		});
 		await handlers.get("session_start")?.({}, ctx);
 		expect(await handlers.get("tool_call")?.(call("pnpm format", "m9"), ctx)).toBeUndefined();
+		expect(fs.existsSync(path.join(root, ".pi", "pi-guard.json"))).toBe(false);
+		await finish(call("pnpm format", "m9"), ctx);
 		expect(fs.existsSync(path.join(root, ".pi", "pi-guard.json"))).toBe(true);
 	});
 
@@ -324,7 +335,9 @@ describe("extension wiring", () => {
 		const ctx = mkCtx({ hasUI: true, drive: (c) => click(c, "This session") });
 		await handlers.get("session_start")?.({}, ctx);
 		await handlers.get("tool_call")?.(call("pnpm lint", "m7"), ctx);
+		await finish(call("pnpm lint", "m7"), ctx);
 		await handlers.get("tool_call")?.(call("pnpm build", "m8"), ctx);
+		await finish(call("pnpm build", "m8"), ctx);
 		const mgr = mkCtx({
 			hasUI: true,
 			drive: (c, _tui, n) => {
@@ -409,13 +422,69 @@ describe("extension wiring", () => {
 		expect(new Set(["r1", "r2", "r3"].map((id) => log.get(id)?.retry)).size).toBe(1);
 		expect(log.get("r4")?.retry).not.toBe(log.get("r1")?.retry);
 		expect(log.get("r3")).toMatchObject({ status: "ran", owed: { denied: false, review: "human" }, units: [{ programs: ["ls"], host: "build-mac", role: "needs" }] });
-		expect(log.get("r5")).toMatchObject({ status: "not-run", saved: [expect.stringMatching(/^session: /)] });
+		// SPEC-decidable V21: r5 never started, so its session rule was not kept.
+		expect(log.get("r5")).toMatchObject({ status: "not-run" });
+		expect(log.get("r5")?.saved).toBeUndefined();
 		expect(log.get("r6")?.status).toBe("aborted");
 		expect(log.get("r1")?.status).toBeUndefined();
 		// A run the user stopped (Esc) gets its tool_result with the signal aborted: it started, and is logged aborted.
 		await handlers.get("tool_call")?.(call("ssh build-mac ls", "r7"), once);
 		await handlers.get("tool_result")?.({ toolName: "bash", toolCallId: "r7", input: { command: "ssh build-mac ls" }, content: [], isError: true }, { ...once, signal: AbortSignal.abort() });
 		expect(logEntries(entries).find((x) => x.toolCallId === "r7")).toMatchObject({ status: "aborted", outcome: "block" });
+	});
+
+	describe("SPEC-decidable V21: kept answers are written once the call has run", () => {
+		const covered = async (cmd: string, id: string) => (await handlers.get("tool_call")?.(call(cmd, id), mkCtx({ hasUI: false }))) === undefined;
+
+		test("cancellation: a call that never started, or was stopped, keeps nothing its card granted; one that ran keeps it once", async () => {
+			entries.length = 0;
+			const save = mkCtx({ hasUI: true, keys: ["s"] });
+			await handlers.get("session_start")?.({}, save);
+			// Ended with no result and no start (another extension blocked it, or the batch was aborted).
+			expect(await handlers.get("tool_call")?.(call("pnpm lint", "k1"), save)).toBeUndefined();
+			await handlers.get("tool_execution_end")?.({ toolName: "bash", toolCallId: "k1", result: {}, isError: true }, save);
+			expect(await covered("pnpm lint", "k1b")).toBe(false);
+			// Started and stopped (Esc), no result.
+			await handlers.get("tool_call")?.(call("pnpm lint", "k2"), save);
+			await handlers.get("tool_execution_end")?.({ toolName: "bash", toolCallId: "k2", result: {}, isError: true, durationMs: 4 }, save);
+			expect(await covered("pnpm lint", "k2b")).toBe(false);
+			// A result with the signal aborted: started and stopped. An aborted request keeps nothing.
+			await handlers.get("tool_call")?.(call("pnpm lint", "k3"), save);
+			await handlers.get("tool_result")?.({ ...call("pnpm lint", "k3"), content: [], isError: true }, { ...save, signal: AbortSignal.abort() });
+			expect(await covered("pnpm lint", "k3b")).toBe(false);
+			// It ran: kept, and written once although pi also ends it after the result.
+			await handlers.get("tool_call")?.(call("pnpm lint", "k4"), save);
+			await finish(call("pnpm lint", "k4"), save);
+			await handlers.get("tool_execution_end")?.({ toolName: "bash", toolCallId: "k4", result: {}, isError: false, durationMs: 4 }, save);
+			expect(await covered("pnpm lint", "k4b")).toBe(true);
+			const ends = entries.map((x) => x.data as { type?: string; toolCallId?: string; saved?: string[] }).filter((x) => x.type === "run-end" && x.toolCallId === "k4");
+			expect(ends).toEqual([expect.objectContaining({ status: "ran", saved: [expect.stringMatching(/^session: /)] })]);
+		});
+
+		test("a store set up again while the call ran (cwd change) gets nothing written into the old one", async () => {
+			const save = mkCtx({ hasUI: true, keys: ["s"] });
+			await handlers.get("session_start")?.({}, save);
+			expect(await handlers.get("tool_call")?.(call("pnpm lint", "id1"), save)).toBeUndefined();
+			const notes: string[] = [];
+			const other = { ...save, cwd: fs.mkdtempSync(path.join(home, "other-cwd-")), ui: { ...save.ui, notify: (m: string) => void notes.push(m) } };
+			await finish(call("pnpm lint", "id1"), other);
+			expect(notes.some((n) => n.includes("set up again"))).toBe(true);
+			expect(await covered("pnpm lint", "id2")).toBe(false);
+		});
+
+		test("intervening secret read: a clear given on the card does not erase a secret read made before the call ran", async () => {
+			const ctx = mkCtx({ hasUI: true, keys: ["u"] });
+			await handlers.get("session_start")?.({}, ctx);
+			await handlers.get("tool_call")?.({ toolName: "read", toolCallId: "s1", input: { path: ".env" } }, ctx);
+			const before = entries.length;
+			expect(await handlers.get("tool_call")?.(call("git push origin feat", "s2"), ctx)).toBeUndefined();
+			// Same batch: pi runs every tool_call hook before any tool, so this read lands between the answer and s2's start.
+			await handlers.get("tool_call")?.({ toolName: "read", toolCallId: "s3", input: { path: ".env.local" } }, ctx);
+			await finish(call("git push origin feat", "s2"), ctx);
+			expect(String(ctx.status.get("pi-guard"))).toContain("secret read");
+			expect(entries.slice(before).some((x) => x.customType === "pi-guard-state")).toBe(false);
+			expect(((await handlers.get("tool_call")?.(call("git push origin feat", "s4"), mkCtx({ hasUI: false }))) as { block?: boolean })?.block).toBe(true);
+		});
 	});
 
 	test("/guard rollback lists checkpoints, shows a diff and restores through the command handler", async () => {
@@ -473,6 +542,7 @@ describe("extension wiring", () => {
 		await handlers.get("session_start")?.({}, ctx);
 		expect(await handlers.get("tool_call")?.(call("ssh build-mac 'tail -5 /tmp/a.log'", "h1"), ctx)).toBeUndefined();
 		expect(screens[0].join("\n")).toContain("read-only commands");
+		await finish(call("ssh build-mac 'tail -5 /tmp/a.log'", "h1"), ctx);
 		const saved = JSON.parse(fs.readFileSync(path.join(home, ".pi", "agent", "pi-guard", "rules.json"), "utf8"));
 		expect(saved.rules.map((r: { rule: unknown }) => r.rule)).toContainEqual({ effect: "allow", tool: "bash", host: "build-mac", readonly: true });
 		const quiet = mkCtx({ hasUI: true, rendered: [] });
@@ -490,6 +560,7 @@ describe("extension wiring", () => {
 		await handlers.get("session_start")?.({}, ctx);
 		// A saved session rule for curl.
 		await handlers.get("tool_call")?.(call("curl -s https://example.org/a.txt -o out.txt", "p0"), ctx);
+		await finish(call("curl -s https://example.org/a.txt -o out.txt", "p0"), ctx);
 		// A web tool pi-guard has not reviewed is refused (SPEC-decidable V23), so it never ran: its result is ignored.
 		expect(((await handlers.get("tool_call")?.({ toolName: "fetch_content", toolCallId: "never", input: {} }, ctx)) as { block?: boolean })?.block).toBe(true);
 		await handlers.get("tool_result")?.({ toolName: "fetch_content", toolCallId: "never", input: {}, content: [{ type: "text", text: page }], isError: false }, ctx);
@@ -520,11 +591,15 @@ describe("extension wiring", () => {
 		// Allow once on the provenance card vouches for the URL (recorded for later rebuilds).
 		await handlers.get("session_start")?.({}, ctx);
 		await handlers.get("tool_call")?.(call("curl -s https://example.org/a.txt -o out.txt", "p5"), mkCtx({ hasUI: true, keys: ["s"] }));
+		await finish(call("curl -s https://example.org/a.txt -o out.txt", "p5"), ctx);
 		await handlers.get("tool_call")?.({ toolName: "read", toolCallId: "w2", input: dl }, ctx);
 		await handlers.get("tool_result")?.({ toolName: "read", toolCallId: "w2", input: dl, content: [{ type: "text", text: page }], isError: false }, ctx);
 		const shown: string[][] = [];
 		expect(await handlers.get("tool_call")?.(call(cmd, "p6"), mkCtx({ hasUI: true, keys: ["y"], rendered: shown }))).toBeUndefined();
 		expect(shown[0].join("\n")).toContain("third party");
+		// SPEC-decidable V21: the vouch is kept once the call has run.
+		expect(entries.some((x) => x.customType === "pi-guard-state" && JSON.stringify(x.data).includes("get.evil.example"))).toBe(false);
+		await finish(call(cmd, "p6"), ctx);
 		expect(entries.some((x) => x.customType === "pi-guard-state" && JSON.stringify(x.data).includes("get.evil.example"))).toBe(true);
 		expect(await handlers.get("tool_call")?.(call(cmd, "p7"), mkCtx({ hasUI: true, rendered: [] }))).toBeUndefined();
 	});
@@ -1469,6 +1544,7 @@ describe("extension wiring", () => {
 			expect(screen).toContain("and its subfolders");
 			expect(screen.replaceAll(" ", "")).toContain(fs.realpathSync(dir).replaceAll(" ", ""));
 			expect(screen).toContain("across all projects and sessions until revoked");
+			await finish({ toolName: "edit", toolCallId: "folder-edit", input: { path: file } }, card);
 			const ctx = mkCtx({ hasUI: false });
 			ctx.cwd = folder(path.join(home, "second project"));
 			await handlers.get("session_start")!({}, ctx);
@@ -1525,22 +1601,27 @@ describe("extension wiring", () => {
 			await guard("untrust " + dir, ctx);
 		});
 
-		test("a failed save on the card blocks the call", async () => {
+		test("a folder grant that cannot be saved: the approved call runs once, a warning says nothing was kept (V21)", async () => {
 			const dir = folder(path.join(home, "save failure"));
 			const file = path.join(dir, "data.txt");
 			fs.writeFileSync(file, "existing");
-			const ctx = mkCtx({ hasUI: true, keys: ["f"] });
+			const notes: string[] = [];
+			const base = mkCtx({ hasUI: true, keys: ["f"] });
+			const ctx = { ...base, ui: { ...base.ui, notify: (m: string) => void notes.push(m) } };
 			await handlers.get("session_start")!({}, ctx);
 			const backup = globalDir + "-test-backup";
 			folder(globalDir);
 			fs.renameSync(globalDir, backup);
 			try {
 				fs.writeFileSync(globalDir, "not a directory");
-				expect(await edit(file, ctx)).toHaveProperty("block", true);
+				expect(await edit(file, ctx)).toBeUndefined();
+				await finish({ toolName: "edit", toolCallId: "folder-edit", input: { path: file } }, ctx);
+				expect(notes.some((n) => n.includes("not saved") && n.includes("nothing from that answer was kept"))).toBe(true);
 			} finally {
 				fs.unlinkSync(globalDir);
 				fs.renameSync(backup, globalDir);
 			}
+			expect(await edit(file, mkCtx({ hasUI: false }))).toHaveProperty("block", true);
 		});
 
 		test("a hand-edited grant, a replaced folder and a branch entry cannot grant trust", async () => {
@@ -1654,7 +1735,7 @@ describe("extension wiring", () => {
 			await handlers.get("tool_result")?.({ toolName: "bash", toolCallId: "sc5", input: { command: "python3 scripts/build.py --fast" }, content: [{ type: "text", text: "v2\n" }], isError: false }, quiet);
 		});
 
-		test("V5: mid-card tamper blocks save-script atomically; persist failure warns and allows once", async () => {
+		test("V5: mid-card tamper blocks save-script atomically; persist failure at the run's end warns and keeps nothing", async () => {
 			const file = writeScript("tamper.py", "print('clean')\n");
 			const notes: string[] = [];
 			const base = mkCtx({
@@ -1693,9 +1774,12 @@ describe("extension wiring", () => {
 			});
 			const pCtx = { ...pBase, ui: { ...pBase.ui, notify: (m: string) => void persistNotes.push(m) } };
 			expect(await handlers.get("tool_call")?.(call("python3 scripts/persist.py", "tp2"), pCtx)).toBeUndefined();
-			expect(persistNotes.some((n) => n.includes("not saved") && n.includes("allowed once"))).toBe(true);
-			expect(renderTag("tp2").endsWith("you · once")).toBe(true);
+			// SPEC-decidable V21: the pin is written at the run's end, so the failure shows there.
+			expect(persistNotes.some((n) => n.includes("not saved"))).toBe(false);
 			await handlers.get("tool_result")?.({ toolName: "bash", toolCallId: "tp2", input: { command: "python3 scripts/persist.py" }, content: [], isError: false }, pCtx);
+			expect(persistNotes.some((n) => n.includes("not saved") && n.includes("nothing from that answer was kept"))).toBe(true);
+			const { logEntries } = await import("../src/log.ts");
+			expect(logEntries(entries).find((x) => x.toolCallId === "tp2")?.saved).toBeUndefined();
 		});
 
 		test("V4: concurrent tool-batch races fail closed in both orders; a detached writer is refused (V23) and never taints the session", async () => {

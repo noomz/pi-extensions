@@ -568,9 +568,18 @@ export class RuleStore {
 	}
 
 	/** Spec §13 "Always in this project": p becomes writable in the box for root. Only exact absolute paths are kept. */
-	grantBoxWrite(root: string, p: string): void {
-		if (!this.grantable(root, p) || this.box.grants.some((g) => g.root === root && g.path === p)) return;
+	grantBoxWrite(root: string, p: string): boolean {
+		if (!this.grantable(root, p) || this.box.grants.some((g) => g.root === root && g.path === p)) return false;
 		this.box.grants.push({ root, path: p });
+		this.persistBox();
+		return true;
+	}
+
+	/** Takes back a grant grantBoxWrite added (SPEC-decidable V21: kept answers are written all or none). */
+	revokeBoxWrite(root: string, p: string): void {
+		const i = this.box.grants.findIndex((g) => g.root === root && g.path === p);
+		if (i < 0) return;
+		this.box.grants.splice(i, 1);
 		this.persistBox();
 	}
 

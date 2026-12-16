@@ -374,4 +374,50 @@ module Decide {
       }
     }
   }
+
+  // ---------------------------------------------------------------------------
+  // SPEC-decidable V21, V22 (keep.ts commitKeeps, box/run.ts finishBox, extensions/guard.ts tool_result). A kept answer
+  // is staged at the card and written in one step only when the call ran; a call whose wrapper stopped before the command
+  // (release failed, gave up waiting, stopped while it waited for its go-file) is not-run, never ran.
+
+  datatype RunStatus = Ran | Aborted | NotRun
+
+  // finishBox's notRun, then tool_result's signal: what the guard saw of the call's end.
+  function StatusOf(releaseFailed: bool, gaveUp: bool, waits: bool, released: bool, stopped: bool): RunStatus {
+    if releaseFailed || gaveUp || (waits && !released) then NotRun
+    else if stopped then Aborted
+    else Ran
+  }
+
+  // A boxed run that waited is reported as started only after its go-file said go, and only if nothing stopped it.
+  lemma NotRunNeverStarted(releaseFailed: bool, gaveUp: bool, waits: bool, released: bool, stopped: bool)
+    ensures waits && !released ==> StatusOf(releaseFailed, gaveUp, waits, released, stopped) == NotRun
+    ensures StatusOf(releaseFailed, gaveUp, waits, released, stopped) == Ran ==>
+      !releaseFailed && !gaveUp && (!waits || released) && !stopped
+  {}
+
+  // commitKeeps over the rule store: ok[i] says whether the i-th staged write works.
+  function Commit(store: seq<Rule>, staged: seq<Rule>, ok: seq<bool>, status: RunStatus): seq<Rule>
+    requires |ok| == |staged|
+  {
+    if status == Ran && forall i :: 0 <= i < |ok| ==> ok[i] then store + staged else store
+  }
+
+  // Whole or nothing, and nothing unless it ran: a refused, aborted or not-run request leaves the store as it was.
+  lemma KeptOnlyAfterRun(store: seq<Rule>, staged: seq<Rule>, ok: seq<bool>, status: RunStatus)
+    requires |ok| == |staged|
+    ensures status != Ran ==> Commit(store, staged, ok, status) == store
+    ensures Commit(store, staged, ok, status) == store || Commit(store, staged, ok, status) == store + staged
+    ensures (exists i :: 0 <= i < |ok| && !ok[i]) ==> Commit(store, staged, ok, status) == store
+  {}
+
+  // TraceMonitor.clearIfNoReadSince: mark is the secret-read count when the card was shown, readsNow the count at commit.
+  function ClearCommit(tainted: bool, mark: nat, readsNow: nat): bool {
+    if readsNow == mark then false else tainted
+  }
+
+  // A clear applies only to the history the person reviewed: a secret read after the card keeps the taint.
+  lemma ClearKeepsLaterRead(tainted: bool, mark: nat, readsNow: nat)
+    ensures readsNow != mark ==> ClearCommit(tainted, mark, readsNow) == tainted
+  {}
 }
