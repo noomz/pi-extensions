@@ -238,7 +238,7 @@ describe("seatbelt walls", () => {
 		const prog = path.join(top, "suid-prog");
 		write(prog, "#!/bin/sh\n");
 		fs.chmodSync(prog, 0o4755);
-		expect(b.walls(`/opt/homebrew/bin/bash: line 1: ${prog}: Operation not permitted`, p)).toEqual([{ kind: "other", text: `exec ${prog}: setuid programs cannot run in the sandbox` }]);
+		expect(b.walls(`/opt/homebrew/bin/bash: line 1: ${prog}: Operation not permitted`, p)).toEqual([{ kind: "other", text: `exec ${prog}: setuid programs cannot run in the sandbox`, by: "suid-prog" }]);
 	});
 	test("a Python permission error on a path stays a path wall; a refused connection is no wall on macOS", () => {
 		expect(b.walls("PermissionError: [Errno 1] Operation not permitted: '/w/.git/hooks/pre-commit'", p)).toEqual([{ kind: "path", path: "/w/.git/hooks/pre-commit", op: "write" }]);

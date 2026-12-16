@@ -1038,7 +1038,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		const plan = planBox(d, prep, box, e, ctx.cwd);
 		if (!plan) {
 			if (d.decision === "ask") {
-				const v = boxable(d, prep, { env: e, cwd: ctx.cwd, enabled: box.enabled, needsOutside: (c) => box.needsOutside.has(c) });
+				const v = boxable(d, prep, { env: e, cwd: ctx.cwd, enabled: box.enabled, needsOutside: (c) => box.needsOutside.has(c) || box.related(prep.parsed?.commands) !== undefined });
 				if (!v.ok) log.boxNot = v.why;
 			}
 			return undefined;

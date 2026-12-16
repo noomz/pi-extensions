@@ -292,7 +292,7 @@ function isSugid(p: string): boolean {
 
 function classify(p: string, policy: BoxPolicy): Wall {
 	if (EXEC_DENIED.includes(p)) return { kind: "other", text: `exec ${p}` };
-	if (path.isAbsolute(p) && isSugid(p)) return { kind: "other", text: `exec ${p}: setuid programs cannot run in the sandbox` };
+	if (path.isAbsolute(p) && isSugid(p)) return { kind: "other", text: `exec ${p}: setuid programs cannot run in the sandbox`, by: path.basename(p) };
 	const cands = path.isAbsolute(p) ? [path.normalize(p)] : policy.roots.map((r) => path.resolve(r, p));
 	const inRoot = (c: string) => secretDirs(policy).some((r) => under(c, r));
 	const base = path.basename(p);
