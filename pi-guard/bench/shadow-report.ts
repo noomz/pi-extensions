@@ -18,6 +18,8 @@ import type { Measure } from "../src/shadow.ts";
 export interface Report {
 	calls: number;
 	shadowed: number;
+	/** Entries without a shadow, by stage: builds before T13, tools refused before any request (not-admitted), guard errors. */
+	unshadowed: Map<string, number>;
 	routes: Map<string, number>;
 	changes: Map<string, number>;
 	why: Map<string, number>;
@@ -31,12 +33,15 @@ const inc = (m: Map<string, number>, k: string) => m.set(k, (m.get(k) ?? 0) + 1)
 const auth = (a: { read: string; write: string; reach: string }) => `read ${a.read} · write ${a.write} · reach ${a.reach}`;
 
 export function summarize(sessions: { session: string; entries: readonly LogEntry[] }[]): Report {
-	const r: Report = { calls: 0, shadowed: 0, routes: new Map(), changes: new Map(), why: new Map(), offers: 0, looser: [], asked: [] };
+	const r: Report = { calls: 0, shadowed: 0, unshadowed: new Map(), routes: new Map(), changes: new Map(), why: new Map(), offers: 0, looser: [], asked: [] };
 	for (const { session, entries } of sessions) {
 		for (const e of entries) {
 			r.calls++;
 			const s = e.shadow;
-			if (!s) continue;
+			if (!s) {
+				inc(r.unshadowed, e.error ? "guard error" : e.stage);
+				continue;
+			}
 			r.shadowed++;
 			inc(r.routes, `${e.route ?? "?"} → ${s.route}`);
 			inc(r.changes, s.change);
@@ -56,8 +61,9 @@ export function pct(sorted: readonly number[], p: number): number {
 }
 
 export function reportText(r: Report, window: string): string {
-	const lines = [`pi-guard shadow report, sessions ${window}`, `gated calls ${r.calls}, with shadow ${r.shadowed} (rest from builds before T13)`];
+	const lines = [`pi-guard shadow report, sessions ${window}`, `gated calls ${r.calls}, with shadow ${r.shadowed}`];
 	const list = (m: Map<string, number>) => [...m].sort((a, b) => b[1] - a[1]).map(([k, n]) => `  ${k}: ${n}`);
+	if (r.unshadowed.size) lines.push("without shadow, by stage (builds before T13, not-admitted, guard errors):", ...list(r.unshadowed));
 	lines.push("route today → proposed:", ...list(r.routes));
 	lines.push("change in effective authority:", ...list(r.changes));
 	if (r.why.size) lines.push("why the proposal differs:", ...list(r.why));

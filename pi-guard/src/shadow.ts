@@ -166,15 +166,16 @@ export function shadowOf(i: ShadowInput): ShadowRecord {
 	let route: ProposedRoute;
 	if (i.owed.denied) route = "deny";
 	else if (!i.owed.lifetimeOk) route = "refuse";
-	else if (i.route === "block" || i.outcome === "block") route = "block";
-	else if (i.route === "box" || i.route === "wall") route = "box";
-	else if (i.route === "auto") {
-		route = i.seen === "refused" ? "card" : "run";
-		if (route === "card") why.push("refused before");
-	} else {
+	else if (i.route === "card") {
+		// Whatever the answer: a refused card is the population I.budget and the plan's first success measure count.
 		const u = undecidableWhy(i, codeUnread);
 		route = u.length ? "refuse-undecidable" : "card";
 		why.push(...u);
+	} else if (i.route === "block" || i.outcome === "block") route = "block";
+	else if (i.route === "box" || i.route === "wall") route = "box";
+	else {
+		route = i.seen === "refused" ? "card" : "run";
+		if (route === "card") why.push("refused before");
 	}
 	// A proposed card is answered as today's was; a card that replaces a run is at most what the run had.
 	const proposed = route === "card" || route === "run" ? actual : authorityOf(i, route, "allow");

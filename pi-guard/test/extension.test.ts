@@ -2161,7 +2161,7 @@ describe("shadow (SPEC-decidable I.shadow, T13): proposed pipeline beside what w
 		expect(data.map((d) => [d.toolCallId, d.outcome, d.user, d.shadow?.route, d.shadow?.change, d.shadow?.offer])).toEqual([
 			["sh1", "allow", "once", "card", "same", undefined],
 			["sh2", "allow", "once", "card", "same", true],
-			["sh3", "block", "deny", "block", "same", undefined],
+			["sh3", "block", "deny", "card", "same", undefined],
 			["sh4", "block", undefined, "deny", "same", undefined],
 		]);
 		expect(data[0].shadow?.actual).toEqual({ read: "host", write: "host", reach: "remote" });

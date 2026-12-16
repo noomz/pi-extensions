@@ -91,6 +91,10 @@ describe("proposed route (plan order: owed, lifetime, then today's route with T1
 		expect(shadowOf({ req, owed, env, route: "card", outcome: "allow", roles: ["needs"], codeFiles: [] })).toMatchObject({ route: "refuse", change: "tighter" });
 		expect(shadow("pnpm test", { route: "box", outcome: "block", boxRoots: [ROOT] })).toMatchObject({ route: "block", change: "same" });
 	});
+	test("a refused card stays a card (and is checked for undecidable), so it counts in the budget population", () => {
+		expect(shadow("pnpm test", { route: "card", outcome: "block" })).toMatchObject({ route: "card", change: "same", cards: 1, actual: { read: "none", write: "none", reach: "none" } });
+		expect(shadow("docker exec box1 ls", { route: "card", outcome: "block" })).toMatchObject({ route: "refuse-undecidable", change: "same" });
+	});
 	test("box stays box, a covered run stays a run, nothing becomes looser", () => {
 		expect(shadow("pnpm test", { route: "box", outcome: "allow", boxRoots: [ROOT] })).toMatchObject({ route: "box", change: "same" });
 		expect(shadow("ls", { route: "auto", outcome: "allow" }, { decision: "allow" })).toMatchObject({ route: "run", change: "same" });
@@ -152,6 +156,7 @@ describe("bench/shadow-report.ts: the T13 reader", () => {
 		const looser = { ...card, shadow: { ...card.shadow!, change: "looser" as const, proposed: { read: "host" as const, write: "host" as const, reach: "net" as const } } };
 		const r = summarize([{ session: "s1.jsonl", entries: [card, old, looser] }]);
 		expect([r.calls, r.shadowed, r.looser.length, r.asked.length]).toEqual([3, 2, 1, 2]);
+		expect([...r.unshadowed]).toEqual([["fallback", 1]]);
 		expect(r.routes.get("card → card")).toBe(2);
 		const text = reportText(r, "w");
 		expect(text).toContain("LOOSER (bug unless a named box replacement, V17): 1");
