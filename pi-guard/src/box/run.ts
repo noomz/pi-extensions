@@ -20,7 +20,8 @@ import { buildPolicy, forgetSecretScan, forgetSecretScansUnder } from "./policy.
 import { workDirs } from "./roots.ts";
 import { type BoxedRun, type BoxState, goFile, STOPPED_EXIT, WAIT_S, waitedMarker, waitPrelude, writeGo } from "./state.ts";
 import type { BoxBackend, BoxPolicy, Wall } from "./types.ts";
-import { denialEvidence, logWalls, networkDenied, wallTarget } from "./walls.ts";
+import { denialEvidence, logWalls, networkDenied, verifiedTargets, wallTarget } from "./walls.ts";
+import { relatedKeys } from "./related.ts";
 
 export interface BoxDeps {
 	backend: BoxBackend | undefined;
@@ -49,14 +50,16 @@ export type BoxPlan = { kind: "box"; follows: boolean } | { kind: "card"; why: s
 export function planBox(d: Decision, prep: Prepared, state: BoxState, env: Env, cwd: string): BoxPlan {
 	if (prep.command === undefined) return undefined;
 	if (d.decision === "ask") {
-		const v = boxable(d, prep, { env, cwd, enabled: state.enabled, needsOutside: (c) => state.needsOutside.has(c) });
+		const v = boxable(d, prep, { env, cwd, enabled: state.enabled, needsOutside: (c) => state.needsOutside.has(c) || state.related(prep.parsed?.commands) !== undefined });
 		return v.ok ? { kind: "box", follows: false } : undefined;
 	}
 	if (d.decision !== "allow" || !state.tainted) return undefined;
 	if (state.needsOutside.has(prep.command)) return { kind: "card", why: "it hit a wall in the sandbox before" };
 	if (cardedAfterBox(d, prep, env)) return { kind: "card", why: "it may run project code that an earlier sandboxed run changed" };
-	if (followsBox(d, prep, env)) return { kind: "box", follows: true };
-	return undefined;
+	if (!followsBox(d, prep, env)) return undefined;
+	// Feedback F2, F4: a call related to an earlier walled one would hit the same wall.
+	const why = state.related(prep.parsed?.commands);
+	return why ? { kind: "card", why } : { kind: "box", follows: true };
 }
 
 /** Spec §13: a call that hit a wall may run in the box again (wall card) when it would be boxed but for the wall. */
@@ -236,6 +239,7 @@ export async function startBox(
 	};
 	const run: BoxedRun = {
 		original: a.command,
+		commands: a.d.parsed?.commands ?? [],
 		wrapped: before.size ? waitPrelude(go, WAIT_S, waitedMarker(runId)) + w.command : w.command,
 		root: policy.roots[0] ?? a.env.root,
 		checkpoints: snap?.ok ? snap.checkpoints : [],
@@ -299,7 +303,7 @@ export function notRunLine(why: string): string {
 
 /** With protectedHit, the run may have stopped halfway (trial 01a2637e: a git merge left the tree half-merged). */
 export function blockedLine(walls: Wall[], o: { protectedHit?: boolean; checkpointId?: string } = {}): string {
-	const line = `pi-guard sandbox blocked: ${describeWalls(walls)}. If this is needed, run the same command again and pi-guard will ask the user.`;
+	const line = `pi-guard sandbox blocked: ${describeWalls(walls)}. If this is needed, run the same command again, or the part that failed, and pi-guard will ask the user.`;
 	if (!o.protectedHit) return line;
 	const partial = " The command may have changed other files before it stopped";
 	const checkpoint = o.checkpointId ? `; checkpoint ${o.checkpointId.slice(0, 8)} holds the state before it (/guard rollback).` : ".";
@@ -451,7 +455,12 @@ export async function finishBox(
 			const partial = hitRoot && { protectedHit: true, checkpointId: run.checkpoints.find((c) => c.root === hitRoot)?.id ?? run.baseline.get(hitRoot) };
 			content = [...(Array.isArray(event.content) ? event.content : []), { type: "text", text: sep + blockedLine(walls, partial || undefined) }];
 			// The checkpoint before the run: a new one, or the root's newest when nothing changed since.
-			state.needsOutside.set(run.original, { walls, checkpointId: run.checkpoints[0]?.id ?? run.baseline.get(run.root), root: run.root, policy: run.policy });
+			const rec = { walls, checkpointId: run.checkpoints[0]?.id ?? run.baseline.get(run.root), root: run.root, policy: run.policy };
+			state.needsOutside.set(run.original, rec);
+			const keys = relatedKeys(walls, run.commands, denials, run.startedAt, end, run.policy.roots);
+			// A wall the wall card can grant in the box keeps that card: a plain card would offer to run it unboxed instead.
+			if (!verifiedTargets(rec, run.env)) for (const k of keys.units) state.wallUnits.add(k);
+			for (const p of keys.programs) state.wallPrograms.add(p);
 		}
 		return { content, entry: { type: "box-result", toolCallId, walls, held, conflicts, tampered }, ...(notRun ? { notRun } : {}) };
 	} finally {

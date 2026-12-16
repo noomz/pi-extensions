@@ -52,8 +52,8 @@ export type Wall =
 	| { kind: "network" }
 	/** evidence: the kernel's own record of the attempt (applyOverlay's held list, or the macOS sandbox log). Output text never sets it. */
 	| { kind: "path"; path: string; op: "write" | "create" | "read"; evidence?: "overlay" | "sandbox-log" }
-	/** unknown: an EPERM line naming no path; the sandbox log says what it was, and replaces it (spec §14). */
-	| { kind: "other"; text: string; unknown?: true };
+	/** unknown: an EPERM line naming no path; the sandbox log says what it was, and replaces it (spec §14). by: the program it refused. */
+	| { kind: "other"; text: string; unknown?: true; by?: string };
 
 export interface Wrapped {
 	/** The shell string to run in place of the original command. */

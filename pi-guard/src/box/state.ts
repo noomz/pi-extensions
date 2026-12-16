@@ -6,6 +6,8 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Checkpoint } from "../checkpoint/store.ts";
 import type { Env } from "../effects.ts";
+import type { SimpleCommand } from "../parse.ts";
+import { unitKeys } from "./related.ts";
 import type { Stamp } from "./links.ts";
 import type { Scratch } from "./scratch.ts";
 import { type BoxPolicy, type BoxShell, DEFAULT_SHELL, type DenialWatch, type Wall, type Wrapped } from "./types.ts";
@@ -13,6 +15,8 @@ import { type BoxPolicy, type BoxShell, DEFAULT_SHELL, type DenialWatch, type Wa
 export interface BoxedRun {
 	/** The command the agent wrote. */
 	original: string;
+	/** Its parsed commands, for the related-call keys (related.ts). */
+	commands: SimpleCommand[];
 	/** What input.command was set to: the backend's wrapper, after the wait prelude when the run waits. */
 	wrapped: string;
 	/** The first writable root, for the wall record. */
@@ -83,6 +87,9 @@ export class BoxState {
 	boxed = new Map<string, BoxedRun>();
 	/** By original command text: these hit a wall, so the next identical call gets a card. */
 	needsOutside = new Map<string, WallRecord>();
+	/** Feedback F2, F4: units and programs of calls that hit a wall (related.ts); a later call with one gets a plain card. */
+	readonly wallUnits = new Set<string>();
+	readonly wallPrograms = new Set<string>();
 	/** Every root a run was boxed to this session: /guard rollback offers their checkpoints. */
 	boxedRoots = new Set<string>();
 	/** Gated calls pi-guard let through whose result has not arrived. */
@@ -108,11 +115,21 @@ export class BoxState {
 		for (const run of this.boxed.values()) run.watch?.stop();
 		this.boxed.clear();
 		this.needsOutside.clear();
+		this.wallUnits.clear();
+		this.wallPrograms.clear();
 		this.boxedRoots.clear();
 		this.inflight.clear();
 		this.waiting.clear();
 		this.note = undefined;
 		this.shell = DEFAULT_SHELL;
+	}
+
+	/** Why commands are related to an earlier walled call (a unit or a program it shares), or undefined. */
+	related(commands: SimpleCommand[] | undefined): string | undefined {
+		if (!commands?.length) return undefined;
+		if (unitKeys(commands).some((k) => this.wallUnits.has(k))) return "part of it hit a wall in the sandbox before";
+		const p = commands.find((c) => this.wallPrograms.has(c.program))?.program;
+		return p ? `${p} hit a wall in the sandbox before` : undefined;
 	}
 
 	/** Runs release once every id in before has finished. */

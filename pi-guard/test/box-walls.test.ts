@@ -391,7 +391,7 @@ describe("wall cards", () => {
 		expect(log?.user).toBe("box-once");
 		await toolResult(result(again));
 		// The next boxed run of another command has no grant.
-		await toolCall(call(`${PY}\n# other`, "o3"));
+		await toolCall(call("python3 - <<'PY'\nopen('c.txt','w').write('b')\nPY", "o3"));
 		expect(policies.at(-1)?.allowExact).toEqual([]);
 	});
 
@@ -607,6 +607,53 @@ describe("wall cards", () => {
 		} finally {
 			denials = undefined;
 		}
+	});
+	const failedResult = (c: ReturnType<typeof call>, out: string) => ({ ...result(c, out), structuredContent: { output: out, exit_code: 1 }, isError: true }) as never;
+	test("a walled call's part, run alone, gets a plain card, not the box; another command is still boxed (feedback F2)", async () => {
+		await start();
+		const c = call(`${PY}\n# f2\nmkdir -p sub/.github`, "rel1");
+		await toolCall(c);
+		expect(c.input.command).toStartWith("FAKEBOX ");
+		await toolResult(failedResult(c, "mkdir: sub/.github: Operation not permitted"));
+		const n = policies.length;
+		const again = call("mkdir -p sub/.github", "rel2");
+		const ctx = mkCtx({ keys: ["n"] });
+		await toolCall(again, ctx);
+		expect(again.input.command.startsWith("FAKEBOX ")).toBe(false);
+		expect(policies.length).toBe(n);
+		expect(ctx.rendered.length).toBe(1);
+		expect(text(ctx.rendered[0]).includes("The sandboxed run tried to")).toBe(false);
+		const other = call("python3 - <<'PY'\nopen('f2.txt','w').write('b')\nPY", "rel3");
+		await toolCall(other);
+		expect(other.input.command).toStartWith("FAKEBOX ");
+	});
+	test("a wall the wall card can grant leaves no unit key: the part run alone is boxed again", async () => {
+		await start();
+		const cmd = `${PY}\n# grantable`;
+		await hitMakefileWall(cmd, "rel7");
+		const part = call(PY, "rel8");
+		await toolCall(part);
+		expect(part.input.command).toStartWith("FAKEBOX ");
+	});
+	test("a program the log saw refused gets a plain card on its next, different call (feedback F4)", async () => {
+		await start();
+		denials = (s) => [{ process: "tart", pid: 9, op: "file-write*", path: "/Users/x/.tart/vms/mac_jr", time: s }];
+		try {
+			const c = call("tart get mac_jr", "rel4");
+			await toolCall(c);
+			expect(c.input.command).toStartWith("FAKEBOX ");
+			await toolResult(failedResult(c, "Error: Os { kind: PermissionDenied }"));
+		} finally {
+			denials = undefined;
+		}
+		const next = call("tart exec mac_jr sw_vers", "rel5");
+		const ctx = mkCtx({ keys: ["n"] });
+		await toolCall(next, ctx);
+		expect(next.input.command.startsWith("FAKEBOX ")).toBe(false);
+		expect(ctx.rendered.length).toBe(1);
+		const plain = call("python3 - <<'PY'\nopen('f4.txt','w').write('b')\nPY", "rel6");
+		await toolCall(plain);
+		expect(plain.input.command).toStartWith("FAKEBOX ");
 	});
 	test("the watch is stopped when pi ends a boxed call without a result", async () => {
 		await start();

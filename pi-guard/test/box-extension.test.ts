@@ -340,7 +340,7 @@ describe("boxing", () => {
 		const text = r?.content?.map((x) => x.text).join("\n") ?? "";
 		expect(text).toContain("pi-guard sandbox blocked: ");
 		expect(text).toContain("/Users/x/.zshrc");
-		expect(text).toContain("run the same command again and pi-guard will ask the user");
+		expect(text).toContain("run the same command again, or the part that failed, and pi-guard will ask the user");
 		const again = call(cmd, "w2");
 		const ctx = mkCtx();
 		await toolCall(again, ctx);
@@ -355,7 +355,7 @@ describe("boxing", () => {
 		const r = await toolResult(result(c, "touch: /Users/x/.zprofile: Operation not permitted", c.input, 1));
 		// pi shows the text blocks joined with nothing between them.
 		expect(r?.content?.map((x) => x.text).join("")).toContain("Command exited with code 1\npi-guard sandbox blocked: ");
-		const d = call(`${PY}\ntouch ~/.zlogin`, "nl2");
+		const d = call("python3 - <<'PY'\nopen('nl2.txt','w').write('b')\nPY\ntouch ~/.zlogin", "nl2");
 		await toolCall(d);
 		const r2 = await toolResult(result(d, "touch: /Users/x/.zlogin: Operation not permitted\n"));
 		expect(r2?.content?.map((x) => x.text).join("")).toContain("Operation not permitted\npi-guard sandbox blocked: ");
@@ -733,7 +733,7 @@ describe("boxing", () => {
 		const b = path.join(root, "walled-b.txt");
 		const saved = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "pi-bash-")), "out.log");
 		fs.writeFileSync(saved, `start\ntouch: ${b}: Operation not permitted\nend\n`);
-		const c2 = call(`${PY}\n# full output 2`, "fo2");
+		const c2 = call("python3 - <<'PY'\nopen('fo2.txt','w').write('b')\nPY", "fo2");
 		await toolCall(c2);
 		const r2 = await toolResult({ ...result(c2, "end"), structuredContent: { output: "start\n[... 900 bytes omitted ...]\nend", truncated: true, full_output_path: saved, exit_code: 1 } } as never);
 		expect(r2?.content?.at(-1)?.text).toContain(`pi-guard sandbox blocked: write ${b}`);
