@@ -17,7 +17,7 @@ import { defaultWhat, type OfferPlan, planOffers, type Where } from "../src/offe
 import { describe, matches, parseRule, type Rule, tildePath } from "../src/rules.ts";
 import { admitTool, type ToolIdentity, toolSource } from "../src/admit.ts";
 import { commitKeeps, type Keep } from "../src/keep.ts";
-import { LOG_TYPE, type LogEntry, logEntries, logEntry, type Route, runEndEntry, statsText, type UserChoice, userChoice } from "../src/log.ts";
+import { LOG_TYPE, type LogEntry, logEntries, logEntry, retryId, type Route, runEndEntry, statsText, type UserChoice, userChoice } from "../src/log.ts";
 import { boxable } from "../src/box/boxable.ts";
 import { type ParseResult, parseCommand, resolveIn, resolveToolPath } from "../src/parse.ts";
 import {
@@ -259,6 +259,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	const ran = new Set<string>();
 	/** In-flight mutating tool calls that could race script checksum verification (V4). */
 	const pendingMutations = new Map<string, PendingMutation>();
+	/** SPEC-decidable I.shadow / I.learn: the last card answer per call (retryId) this session; a cancel is no answer (V28). */
+	const answered = new Map<string, "approved" | "refused">();
 	/** Paths of in-flight script-allowed calls (canonical path + optional symlink invocationPath) (V4). */
 	const activeScriptRuns = new Map<string, Set<string>>();
 	/** Sticky per-session flag: true once any allowed non-readonly detached bash call has run (V4). */
@@ -785,6 +787,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		pendingMutations.clear();
 		activeScriptRuns.clear();
 		staged.clear();
+		answered.clear();
 		detachedWriterTainted = false;
 		askedInline.clear();
 		suggester.reset();
@@ -988,6 +991,10 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			throw err;
 		} finally {
 			const outcome = result || log.error ? "block" : "allow";
+			const rid = retryId(event.toolName, label, ctx.cwd);
+			const seen = answered.get(rid);
+			if (log.user === "deny") answered.set(rid, "refused");
+			else if (log.user && log.user !== "cancel") answered.set(rid, "approved");
 			pi.appendEntry(
 				LOG_TYPE,
 				logEntry({
@@ -1010,6 +1017,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					boxNot: log.boxNot,
 					request: log.request,
 					owed: log.owed,
+					shadow: { input: original, ...(seen ? { seen } : {}) },
 				}),
 			);
 		}
