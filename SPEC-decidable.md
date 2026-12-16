@@ -21,6 +21,11 @@ Approach + rationale: `docs/superpowers/plans/2026-12-15-pi-guard-per-unit-decis
   - Exact grant = separate type beside `Rule` (like `ScriptEntry`); `Rule`, `matches`, `contains`, `overlaps`, `conflicts` in `pi-guard/src/rules.ts` + `proofs/*.dfy` stay closed (`SPEC.md` `V14`).
   - Exact `Rule` saved before grants (no `SavedRule.grant`) → narrowed in decide, `rules.ts` untouched: `pi-guard/src/grants.ts` `keptExactly` ! call flags = saved flags as set, `⊥` `=value`, `⊥` env assignment or earlier export (`legacyUnseen`).
   - Box home build caches (`~/.cache`, `~/Library/Caches`, ...) `⊥` writable, whichever route allowed the run (take the lower, `V26`; `src/route.ts` `BOX_CACHES`).
+  - `I.lifetime` absent today (`pi-bg` records wrapper exit only) → `job_run` refused; contract needed only to admit it later (`T11`).
+  - Every bash `&` refused; trailing `wait` `⊥` proof of join, exception dropped (`T11`).
+  - Tool not built-in (`sourceInfo.path` ≠ `builtin:<name>`) → refused until reviewed: MCP tools, `codemode`, `tool_search`, `powershell`, `pi-bg` `job_*`, any extension tool (`pi-guard/src/admit.ts` `admitTool`).
+  - Every identifiable lifetime form refused, `/guard off` too: `&`, `nohup`, `setsid`, `disown`, coproc, `sudo -b`, process substitution, same forms in plain ssh script (`lifetimeWhy`).
+  - Service / session / scheduler verbs (2026-12-16, `serviceKind`): start or schedule → refused; stop / reload / remove → normal pipeline; unclassified verb, every `busctl` / `gdbus` / `dbus-send` → forced card (no rule, Jev, box); `/guard off` → stop + unclassified via normal pipeline.
 - Non-goals:
   - Run part of a request.
   - Tell agent any part of a refused request is approved.
@@ -34,9 +39,12 @@ Approach + rationale: `docs/superpowers/plans/2026-12-15-pi-guard-per-unit-decis
   - Pin covers entry file only (`SPEC.md` Known limits).
   - Exact `Rule` saved before grants `⊥` checks `cwd`, redirects, flag order; only a fresh exact save (`ExactGrant`) keeps them.
   - Exact save for command whose alt copies run in two `cwd`s keeps one `cwd` → identical request asks again (safe; UX follow-up).
+  - `V23` refusal covers forms named from parse only: unreadable script (`bash -lc`, `zsh -c`, `eval`) containing `&` → card, not refusal.
+  - Self-daemonizing foreground program (forking dev server, leftover watcher) outlives call uncaught until descendant supervision.
+  - `busctl` / `gdbus` / `dbus-send` card can start a unit (`StartUnit`) if person approves; card is the only guard there.
   - Pre-existing: `planOffers` dedupes rules by JSON, `extensions/guard.ts` save loop pairs `rules[i]` with `plan.uncovered[i]` → for `a; a; b` rule `b` paired with `a`, S1 refuses save (fails closed).
 - Side note, unchecked (first read of `claude-skills/SPEC-handoff-receipt.md` §G-§I only, 2026-12-15): compat with `handoff-receipt`. (a) its `I.auth.decision` = `allow | ask | deny` has no value for `refuse-undecidable` or contained-no-card; (b) its grant receipt is written at the card answer, while `V21` saves grants only after verified start; (c) `I.admit` ! admit any LLM-callable tool its pi extension registers (only `/receipts` command seen); (d) unknown whether its pi adapter reads `pi-guard` log entries, whose shape `T8` changes.
-- Open (resolve before the citing task starts): budget numbers (`T13` → `T14`); `pi-bg` supervision contract (`I.lifetime`).
+- Open (resolve before the citing task starts): budget numbers (`T13` → `T14`). [`I.lifetime` resolved 2026-12-15: absent today → `job_run` refused, see Decisions]
 
 ## §I
 
@@ -141,5 +149,5 @@ Order (record → model+proofs → tighten → shadow → remove questions → f
 |---|---|---|---|
 | B20 | 2026-12-15 | `matches()` in `src/rules.ts:146-149` treats an exact rule's saved flags as optional, so a rule saved from `npm publish --dry-run` also allows `npm publish` | Fixed `T10` (`bc94281`, `6f13c30`): `pi-guard/src/grants.ts` `ExactGrant` beside `Rule` + `allowCovers` at every allow-coverage site; regression `test/grants.test.ts`; `V20` |
 | B21 | 2026-12-15 | Boxed call behind an in-flight boxed run has its checkpoint deferred (`src/box/run.ts:233-268`); on failure it exits 125 after being logged `outcome: allow` (seen 4× in session `01a27802`, nested repo `.claude/worktrees/agent-a24e3e55b7dbd8338`) | Open: `V22`, `T8`, `T12` |
-| B22 | 2026-12-15 | `GATED_TOOLS` = `bash`, `edit`, `write` (`src/decide.ts:152`); `job_run` and other extension tools pass unchecked (15 ungated jobs in session `01a27802`) | Open: `V23`, `T11` |
+| B22 | 2026-12-15 | `GATED_TOOLS` = `bash`, `edit`, `write` (`src/decide.ts:152`); `job_run` and other extension tools pass unchecked (15 ungated jobs in session `01a27802`) | Fixed `T11` (`2bc9a45`, `3ae914f`): `pi-guard/src/admit.ts` `admitTool` admits by name + built-in source, refuses rest incl. `job_run`; `lifetimeWhy` refuses unsupervised jobs; regression `test/admit.test.ts`; `V23` |
 | B23 | 2026-12-15 | `analyse()` checked the monitor before saved deny rules (`src/decide.ts`); under taint a deny-rule call got stage `monitor`, which `extensions/guard.ts` `gate()` shows as an approvable card, so a person could allow what their deny rule forbids | Deny rules before monitor in `analyse()` (as `decidePaused` already does) + `test/deny-before-monitor.test.ts`; `V19` |
