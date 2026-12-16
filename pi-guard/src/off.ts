@@ -13,6 +13,7 @@
  */
 import os from "node:os";
 import path from "node:path";
+import { serviceKind } from "./admit.ts";
 import { type Env, GIT_WORKTREE_WRITERS, gitGlobals, gitWorktreeTargets, netByTable, positional, redirectTargets, tagsOf, within, writeTargets } from "./effects.ts";
 import { DYN, type ParseResult, resolveIn, type SimpleCommand } from "./parse.ts";
 
@@ -450,6 +451,8 @@ export function offRisk(raw: string, parsed: ParseResult, env: Env, trusted: (ho
 		if (/[{}\\]/.test(c.argv0)) return "a program name built at run time";
 		if ((c.program === "eval" || c.program === "source" || c.program === ".") && c.args.some((a) => a.includes(DYN))) return `${c.program} of a run-time value`;
 		if (netByTable(c)) return `${c.program} reaches the network`;
+		// A start was refused before this runs (V23); a stop or an unclassified verb goes through the normal pipeline.
+		if (serviceKind(c) !== "none") return `${c.program} controls services or sessions`;
 		if (tagsOf(c, env).has("secret-read")) return "reads a secret";
 		const remote = REMOTE.has(c.program) ? remoteCall(c, env, trusted) : undefined;
 		if (typeof remote === "string") return remote;

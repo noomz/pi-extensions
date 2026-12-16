@@ -8,13 +8,13 @@
  */
 import { type Env, gitReviewKind, liveRoots, onlySetsDir, physical, tagsOf, within } from "./effects.ts";
 import { withCodeBearingSnapshot } from "./code-bearing.ts";
-import { callEnv, envelopeOf, gateOf } from "./gate.ts";
+import { ASK_RULE_ENVELOPE, callEnv, envelopeOf, gateOf } from "./gate.ts";
 import { keptExactly } from "./grants.ts";
 import { buildRichState, editDiff, type GitInfo, redact, RICH_QUESTIONS, type RichState, TOO_LONG, writeDiff } from "./context.ts";
 import { commitSource, hasBinaryPatch, type GitReview, reviewTarget } from "./git-review.ts";
 import { hardDenyBash, hardDenyFile } from "./harddeny.ts";
 import type { TraceMonitor } from "./monitor.ts";
-import { lifetimeWhy } from "./admit.ts";
+import { lifetimeWhy, serviceCardWhy } from "./admit.ts";
 import { offRisk, writableFile } from "./off.ts";
 import { commandGroups, type ParseResult, parseCommand, resolveToolPath } from "./parse.ts";
 import { bashSubjects, type Remote, REMOTE_ENV } from "./remote.ts";
@@ -184,7 +184,7 @@ export interface Owed {
 export function owedOf(d: Decision, req: Request, o: { mustBox?: boolean; boxable?: boolean; cardAfterBox?: boolean; wall?: boolean; taint?: string | null } = {}): Owed {
 	const sources: string[] = [d.stage];
 	if (d.envelopeReason) sources.push(d.envelopeReason);
-	if (d.forcedAsk) sources.push("saved ask rule");
+	if (d.forcedAsk) sources.push(d.envelopeReason !== undefined && d.envelopeReason !== ASK_RULE_ENVELOPE ? "service verb" : "saved ask rule");
 	if (d.provenance) sources.push("provenance");
 	if (d.scriptChange) sources.push("script-changed");
 	if (o.taint) sources.push("taint");
@@ -381,7 +381,10 @@ export function analyse(call: Call, deps: DecideDeps): Analysis {
 		const mon = deps.monitor.check({ tool: "bash", parsed });
 		if (mon) return { final: withInline({ decision: "deny", stage: "monitor", reason: mon, parsed, subjects, envelope: false }) };
 	}
-	const forceAsk = restrictions.some((s) => deps.rules.some((r) => r.effect === "ask" && matches(r, s, env)));
+	const askRule = restrictions.some((s) => deps.rules.some((r) => r.effect === "ask" && matches(r, s, env)));
+	// A service verb pi-guard does not classify (admit.ts serviceKind "card") takes the ask-rule path: card, no rule, Jev or box.
+	const serviceCard = serviceCardWhy(prep);
+	const forceAsk = askRule || serviceCard !== undefined;
 
 	const scriptMatches = matchSubjects(prep, deps.scripts, own, deps);
 
@@ -537,12 +540,12 @@ export function analyse(call: Call, deps: DecideDeps): Analysis {
 			),
 		};
 	}
-	const envelopeReason = envelopeOf(prep, own, forceAsk);
+	const envelopeReason = envelopeOf(prep, own, askRule || serviceCard);
 	return {
 		pending: withInline({
 			decision: "ask",
 			stage: "fallback",
-			reason: (!parsed && folderTrustRefusal(env)) || "no rule covers this call",
+			reason: (!parsed && folderTrustRefusal(env)) || (!askRule && serviceCard) || "no rule covers this call",
 			parsed,
 			subjects,
 			envelope: envelopeReason === undefined,

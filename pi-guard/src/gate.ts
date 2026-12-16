@@ -104,8 +104,11 @@ export function callEnv(parsed: ParseResult | undefined, env: Env): Env {
 }
 
 /** Why Jev may not allow the call, or undefined when every subject is inside its envelope. */
-export function envelopeOf(prep: Prepared, outer: Env, forceAsk = false): string | undefined {
-	if (forceAsk) return "a saved ask rule matches";
+export const ASK_RULE_ENVELOPE = "a saved ask rule matches";
+
+/** forced: true for a saved ask rule, or the reason another check forces a card. */
+export function envelopeOf(prep: Prepared, outer: Env, forced: boolean | string = false): string | undefined {
+	if (forced) return forced === true ? ASK_RULE_ENVELOPE : forced;
 	const { parsed } = prep;
 	const env = callEnv(parsed, outer);
 	if (parsed) {
