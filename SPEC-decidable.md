@@ -152,7 +152,7 @@ Order (record → model+proofs → tighten → shadow → remove questions → f
 | T16 | . | Repeat offer + refusal escalation (`I.learn`) | V20,V28,I.learn |
 | T17 | . | Optional, decide on `T8` data: widen box cases (nested repos, slow first checkpoint, harmless system reads); each case shows enforced, undoable containment and its read boundary; interactive only | V17,V24 |
 | T18 | . | Update `pi-guard/README.md`; run full verification (`bunx tsc --noEmit && bun test test`) + Dafny lemmas; confirm every `§V` end-to-end, no regression vs `SPEC.md` `V1`..`V16` | V17,V30 |
-| T19 | . | Attested-package admission (`B24`): `pi-guard/src/admit.ts` table + match all four pi-assigned facts; `extensions/guard.ts` passes full `sourceInfo` + agent dir; tests `test/admit.test.ts`: real Mac / oma `sourceInfo` admitted in role; other path, `scope: "project"`, other source, `origin: "top-level"` refused; `run_application`, `process_list`, `apply_patch` refused; gated replacement goes through gate like built-in (`test/extension.test.ts`) | V23,V31,I.admit |
+| T19 | x | Attested-package admission (`B24`): `pi-guard/src/admit.ts` table + match all four pi-assigned facts; `extensions/guard.ts` passes full `sourceInfo` + agent dir; tests `test/admit.test.ts`: real Mac / oma `sourceInfo` admitted in role; other path, `scope: "project"`, other source, `origin: "top-level"` refused; `run_application`, `process_list`, `apply_patch` refused; gated replacement goes through gate like built-in (`test/extension.test.ts`) | V23,V31,I.admit |
 
 ## §B
 

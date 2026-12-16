@@ -8,6 +8,7 @@
  * background job, a detached session or a scheduled command runs on unchecked. A trailing `wait` is no proof of a join
  * (`sleep 60 & exit 0; wait` never reaches it). Interim: a foreground program's own children are not tracked yet.
  */
+import path from "node:path";
 import { gitGlobals, positional } from "./effects.ts";
 import type { ParseResult, SimpleCommand } from "./parse.ts";
 
@@ -20,7 +21,45 @@ const BUILTIN_PREFIX = "builtin:";
 /** What pi's tool registry says about a tool (`pi.getAllTools()`), or undefined when it lists none by that name. */
 export interface ToolIdentity {
 	name: string;
-	sourceInfo?: { path?: string; source?: string };
+	sourceInfo?: { path?: string; source?: string; scope?: string; origin?: string };
+}
+
+type ReaderName = "read" | "grep" | "find" | "ls";
+type GatedName = "bash" | "edit" | "write";
+
+/**
+ * SPEC-decidable I.admit, V31 (owner decision 2026-12-16): a reviewed package whose tools replace pi's built-ins. pi itself
+ * records where a tool was loaded from (sourceInfo); neither the agent nor an extension sets it. A tool is attested only
+ * when every recorded fact matches: source, scope "user", origin "package", and the package's entry file in the agent
+ * dir. Its role is the built-in role of the same name, never a new one: a reader is admitted, a gated tool goes through
+ * the same gate as pi's own. A package already runs in pi's process, so this grants nothing beyond loading it.
+ */
+export interface AttestedPackage {
+	pkg: string;
+	source: RegExp;
+	admit: readonly ReaderName[];
+	gate: readonly GatedName[];
+	/** Its other tools are refused; the hint names the built-in way to do the same. */
+	refuse: Readonly<Record<string, string>>;
+}
+
+export const ATTESTED: readonly AttestedPackage[] = [
+	{
+		// Reviewed 0.14.0 and 0.16.2 (2026-12-16): read/write/edit/bash are pi's create*ToolDefinition with only the operations
+		// swapped (shared-task-sandbox.ts); with its sandbox Off, bash is pi's createLocalBashOperations.
+		pkg: "pi-better-sandbox",
+		source: /^npm:pi-better-sandbox(@\S+)?$/,
+		admit: ["read"],
+		gate: ["bash", "edit", "write"],
+		refuse: { run_application: "use bash", process_list: "use bash ps", apply_patch: "use edit" },
+	},
+];
+
+/** The attested package a tool comes from, or undefined unless every pi-recorded fact matches (V31). */
+export function attestedOf(info: ToolIdentity | undefined, agentDir: string | undefined): AttestedPackage | undefined {
+	const s = info?.sourceInfo;
+	if (!s || !agentDir || s.scope !== "user" || s.origin !== "package" || !s.source || !s.path) return undefined;
+	return ATTESTED.find((p) => p.source.test(s.source as string) && s.path === path.join(agentDir, "npm", "node_modules", p.pkg, "index.ts"));
 }
 
 export type Admission = { kind: "admit" } | { kind: "gate" } | { kind: "refuse"; reason: string };
@@ -30,11 +69,21 @@ export function toolSource(info: ToolIdentity | undefined): string {
 	return info?.sourceInfo?.path || "unknown";
 }
 
-/** I.admit: built-in readers are admitted, the built-in bash, edit and write are gated, everything else is refused. */
-export function admitTool(name: string, info: ToolIdentity | undefined): Admission {
+/**
+ * I.admit: built-in readers are admitted, the built-in bash, edit and write are gated, an attested package's tools take the
+ * built-in role of their name (V31), everything else is refused. agentDir: pi's agent dir (~/.pi/agent).
+ */
+export function admitTool(name: string, info: ToolIdentity | undefined, agentDir?: string): Admission {
 	const builtin = info?.name === name && info.sourceInfo?.source === "builtin" && info.sourceInfo.path === `${BUILTIN_PREFIX}${name}`;
 	if (builtin && BUILTIN_READERS.has(name)) return { kind: "admit" };
 	if (builtin && BUILTIN_GATED.has(name)) return { kind: "gate" };
+	const pkg = info?.name === name ? attestedOf(info, agentDir) : undefined;
+	if (pkg) {
+		if ((pkg.admit as readonly string[]).includes(name) && BUILTIN_READERS.has(name)) return { kind: "admit" };
+		if ((pkg.gate as readonly string[]).includes(name) && BUILTIN_GATED.has(name)) return { kind: "gate" };
+		const hint = pkg.refuse[name];
+		return { kind: "refuse", reason: `${name} (from ${pkg.pkg}) is not one of its tools pi-guard reviewed${hint ? `; ${hint}` : ""}` };
+	}
 	if (name === "job_run")
 		return {
 			kind: "refuse",

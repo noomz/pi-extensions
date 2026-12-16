@@ -18,6 +18,7 @@ import { commandGroups } from "../src/parse.ts";
 import { checkS3, hardDenyBash } from "../src/harddeny.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 import { commitKeeps, type Keep } from "../src/keep.ts";
+import { admitTool } from "../src/admit.ts";
 import type { RunStatus } from "../src/log.ts";
 import { planOffers } from "../src/offers.ts";
 import { parseCommand, type SimpleCommand } from "../src/parse.ts";
@@ -653,3 +654,28 @@ test("V21: a taint clear given on a card applies only to the history the card sh
 	expect(seen.cleared).toBeGreaterThan(0);
 	expect(seen.kept).toBeGreaterThan(0);
 }, TIMEOUT);
+
+test("V31: a tool not built-in is admitted only when every pi-recorded fact matches, and only in its built-in role", () => {
+	const AGENT = "/home/dev/.pi/agent";
+	const GOOD = { path: `${AGENT}/npm/node_modules/pi-better-sandbox/index.ts`, source: "npm:pi-better-sandbox", scope: "user", origin: "package" };
+	const field = <T>(good: T, bad: T[]) => fc.oneof(fc.constant({ v: good, ok: true }), fc.constantFrom(...bad).map((v) => ({ v, ok: false })));
+	fc.assert(
+		fc.property(
+			fc.constantFrom("read", "grep", "find", "ls", "bash", "edit", "write", "run_application", "process_list", "apply_patch", "job_run"),
+			field(GOOD.path, ["builtin:bash", "/tmp/evil/index.ts", "/home/dev/proj/node_modules/pi-better-sandbox/index.ts"]),
+			fc.oneof(fc.constantFrom("npm:pi-better-sandbox", "npm:pi-better-sandbox@0.14.0").map((v) => ({ v, ok: true })), fc.constantFrom("builtin", "local", "npm:pi-better-sandboxx", "npm:evil").map((v) => ({ v, ok: false }))),
+			field(GOOD.scope, ["project", "temporary"]),
+			field(GOOD.origin, ["top-level"]),
+			(name, p, s, sc, o) => {
+				const a = admitTool(name, { name, sourceInfo: { path: p.v, source: s.v, scope: sc.v, origin: o.v } }, AGENT);
+				const builtinShape = s.v === "builtin" && p.v === `builtin:${name}`;
+				const attested = p.ok && s.ok && sc.ok && o.ok;
+				if (!attested && !builtinShape) expect(a.kind).toBe("refuse");
+				if (a.kind === "admit") expect(["read", "grep", "find", "ls"]).toContain(name);
+				if (a.kind === "gate") expect(["bash", "edit", "write"]).toContain(name);
+				if (attested) expect(a.kind).toBe(name === "read" ? "admit" : ["bash", "edit", "write"].includes(name) ? "gate" : "refuse");
+			},
+		),
+		{ numRuns: 2000 },
+	);
+});

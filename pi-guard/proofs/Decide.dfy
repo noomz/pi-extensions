@@ -259,7 +259,8 @@ module Decide {
   // ---------------------------------------------------------------------------
   // SPEC-decidable V23: every door. A job pi-guard cannot supervise is refused whatever the rules or grants say: a denial
   // owed, never a review a person could answer. A tool is admitted only by its reviewed identity (admit.ts admitTool):
-  // its name and a built-in source path for that very name (`builtin:<name>`).
+  // its name and a built-in source path for that very name (`builtin:<name>`), or (V31) every fact pi records for it
+  // matching a reviewed package (attested: source, scope user, origin package, entry path), in the built-in role of its name.
 
   lemma UnsupervisedRefused(grants: map<Rule, Call>, rules: seq<Rule>, q: Req)
     requires q.outlives && !q.unresolved
@@ -267,23 +268,38 @@ module Decide {
     ensures OwedOf(rules, q) == Owed(true, false) && OwedOfN(grants, rules, q) == Owed(true, false)
   {}
 
-  datatype ToolId = ToolId(name: string, builtinPath: bool)
+  datatype ToolId = ToolId(name: string, builtinPath: bool, attested: bool)
   datatype Admission = Admitted | Gated | Refused
 
   const READERS: set<string> := {"read", "grep", "find", "ls"}
   const GATED: set<string> := {"bash", "edit", "write"}
+  // The attested table's roles (admit.ts ATTESTED): subsets of the built-in roles, never a new one.
+  const ATT_READERS: set<string> := {"read"}
+  const ATT_GATED: set<string> := {"bash", "edit", "write"}
 
   function AdmitTool(t: ToolId): Admission {
     if t.builtinPath && t.name in READERS then Admitted
     else if t.builtinPath && t.name in GATED then Gated
+    else if t.attested && t.name in ATT_READERS && t.name in READERS then Admitted
+    else if t.attested && t.name in ATT_GATED && t.name in GATED then Gated
     else Refused
   }
 
-  // Only pi's own seven tools get through, and an extension's tool under a built-in name is refused, never gated.
+  // Only pi's own seven tools and an attested package's tools of those names get through; an extension's tool under a
+  // built-in name that is not attested is refused, never gated.
   lemma NotReviewedRefused(t: ToolId)
-    ensures AdmitTool(t) != Refused ==> t.builtinPath && t.name in READERS + GATED
-    ensures !t.builtinPath ==> AdmitTool(t) == Refused
+    ensures AdmitTool(t) != Refused ==> (t.builtinPath || t.attested) && t.name in READERS + GATED
+    ensures !t.builtinPath && !t.attested ==> AdmitTool(t) == Refused
     ensures AdmitTool(t) == Admitted ==> t.name !in GATED
+  {}
+
+  // V31: an attested tool takes the built-in role of its name, and nothing outside the table: a gated name is gated (the
+  // same gate as pi's own), an unlisted name (run_application, process_list) is refused.
+  lemma AttestedOnlyInRole(t: ToolId)
+    requires t.attested && !t.builtinPath
+    ensures AdmitTool(t) == Gated <==> t.name in ATT_GATED
+    ensures AdmitTool(t) == Admitted <==> t.name in ATT_READERS
+    ensures t.name !in ATT_READERS + ATT_GATED ==> AdmitTool(t) == Refused
   {}
 
   // A save appends one allow rule R with S1 and S2.

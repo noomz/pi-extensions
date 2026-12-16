@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { admitTool, BUILTIN_READERS, lifetimeWhy, outlivesWhy, type ToolIdentity } from "../src/admit.ts";
+import { admitTool, ATTESTED, attestedOf, BUILTIN_READERS, lifetimeWhy, outlivesWhy, type ToolIdentity } from "../src/admit.ts";
 import { prepare } from "../src/decide.ts";
 import { parseCommand } from "../src/parse.ts";
 
@@ -79,5 +79,52 @@ describe("lifetime: a job the guard cannot supervise is named (SPEC-decidable V2
 	});
 	test("an edit or write never outlives the call", () => {
 		expect(lifetimeWhy(prepare({ tool: "write", input: { path: "a.txt" } }, { env, cwd: env.root }))).toBeUndefined();
+	});
+});
+
+describe("I.admit attested packages: pi-better-sandbox takes the built-in role of its tools (SPEC-decidable V31, B24)", () => {
+	const AGENT = "/home/dev/.pi/agent";
+	const PATH = `${AGENT}/npm/node_modules/pi-better-sandbox/index.ts`;
+	// The shapes pi 1.10.0 reported live on 2026-12-16 (getAllTools on the Mac and oma).
+	const sandbox = (name: string, over: Partial<NonNullable<ToolIdentity["sourceInfo"]>> = {}): ToolIdentity => ({ name, sourceInfo: { path: PATH, source: "npm:pi-better-sandbox", scope: "user", origin: "package", ...over } });
+	test("its read is admitted and its bash, edit, write are gated, unpinned (Mac) or pinned (oma)", () => {
+		for (const source of ["npm:pi-better-sandbox", "npm:pi-better-sandbox@0.14.0"]) {
+			expect(admitTool("read", sandbox("read", { source }), AGENT)).toEqual({ kind: "admit" });
+			for (const name of ["bash", "edit", "write"]) expect(admitTool(name, sandbox(name, { source }), AGENT)).toEqual({ kind: "gate" });
+		}
+	});
+	test("its other tools are refused, with the built-in way to do the same", () => {
+		const r = (name: string) => admitTool(name, sandbox(name), AGENT);
+		expect(r("run_application")).toEqual({ kind: "refuse", reason: expect.stringContaining("use bash") });
+		expect(r("process_list")).toEqual({ kind: "refuse", reason: expect.stringContaining("use bash ps") });
+		expect(r("apply_patch").kind).toBe("refuse");
+		expect(r("grep").kind).toBe("refuse");
+		expect(r("something_new").kind).toBe("refuse");
+	});
+	test.each([
+		["another path (a project's node_modules)", { path: "/home/dev/proj/node_modules/pi-better-sandbox/index.ts" }],
+		["another file in the package", { path: `${AGENT}/npm/node_modules/pi-better-sandbox/evil.ts` }],
+		["project scope", { scope: "project" }],
+		["temporary scope", { scope: "temporary" }],
+		["a look-alike source", { source: "npm:pi-better-sandbox-evil" }],
+		["a local source", { source: "local" }],
+		["a git source", { source: "git:github.com/x/pi-better-sandbox" }],
+		["top-level origin", { origin: "top-level" }],
+		["no source", { source: undefined }],
+	] as const)("a mismatch on any fact is refused as an unknown tool: %s", (_why, over) => {
+		const a = admitTool("bash", sandbox("bash", over), AGENT);
+		expect(a.kind).toBe("refuse");
+		expect(a.kind === "refuse" && a.reason).toContain("is not pi's built-in bash");
+	});
+	test("no agent dir, or an identity under another name, is never attested (fails closed)", () => {
+		expect(admitTool("bash", sandbox("bash")).kind).toBe("refuse");
+		expect(admitTool("bash", sandbox("read"), AGENT).kind).toBe("refuse");
+		expect(attestedOf(sandbox("bash"), "/home/other/.pi/agent")).toBeUndefined();
+	});
+	test("the table only gives built-in roles of the same name", () => {
+		for (const p of ATTESTED) {
+			for (const n of p.admit) expect(BUILTIN_READERS.has(n)).toBe(true);
+			for (const n of p.gate) expect(["bash", "edit", "write"]).toContain(n);
+		}
 	});
 });

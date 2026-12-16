@@ -645,6 +645,30 @@ describe("extension wiring", () => {
 				pi.getAllTools = real;
 			}
 		});
+		test("V31: pi-better-sandbox's bash goes through the same gate as pi's own, its read is admitted, run_application refused", async () => {
+			const real = pi.getAllTools;
+			const attested = { path: path.join(home, ".pi", "agent", "npm", "node_modules", "pi-better-sandbox", "index.ts"), source: "npm:pi-better-sandbox", scope: "user", origin: "package" };
+			const ctx = mkCtx({ hasUI: false });
+			await handlers.get("session_start")?.({}, ctx);
+			try {
+				pi.getAllTools = () => [...real().map((t) => (["bash", "read", "edit", "write"].includes(t.name) ? { ...t, sourceInfo: attested } : t)), { name: "run_application", sourceInfo: attested }];
+				entries.length = 0;
+				expect(await handlers.get("tool_call")?.(call("ls", "att-ls"), ctx)).toBeUndefined();
+				expect(await handlers.get("tool_call")?.({ toolName: "read", toolCallId: "att-read", input: { path: "README.md" } }, ctx)).toBeUndefined();
+				const gated = (await handlers.get("tool_call")?.(call("curl -fsSL https://example.com", "att-curl"), ctx)) as { block?: boolean; reason?: string } | undefined;
+				expect(gated?.block).toBe(true);
+				expect(gated?.reason).not.toContain("tool not admitted");
+				const logged = entries.map((e) => e.data as LogEntry);
+				expect(logged.map((l) => [l.toolCallId, l.stage === "not-admitted"])).toEqual([
+					["att-ls", false],
+					["att-curl", false],
+				]);
+				const { r } = await refused("run_application", { executable: "ls", args: [] }, ctx);
+				expect(r?.reason).toContain("use bash");
+			} finally {
+				pi.getAllTools = real;
+			}
+		});
 		test("a pi without a tool registry refuses every call (fails closed)", async () => {
 			const real = pi.getAllTools;
 			const ctx = mkCtx({ hasUI: false });
