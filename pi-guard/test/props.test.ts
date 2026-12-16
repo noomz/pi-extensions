@@ -17,6 +17,8 @@ import { buildRequest } from "../src/request.ts";
 import { commandGroups } from "../src/parse.ts";
 import { checkS3, hardDenyBash } from "../src/harddeny.ts";
 import { TraceMonitor } from "../src/monitor.ts";
+import { commitKeeps, type Keep } from "../src/keep.ts";
+import type { RunStatus } from "../src/log.ts";
 import { planOffers } from "../src/offers.ts";
 import { parseCommand, type SimpleCommand } from "../src/parse.ts";
 import { risky } from "../src/provenance.ts";
@@ -601,3 +603,53 @@ test("oracle sanity: it flags what it should", () => {
 	expect(privateRead(c("cat .github/ci.yml"), env.root)).toBeUndefined();
 	expect(privateRead(c("grep -r foo /tmp"), env.root)).toBe("recursive read");
 });
+
+// ---------------------------------------------------------------------------
+// SPEC-decidable V21: authority is provisional until the run starts.
+
+test("V21: kept answers are written all or none, and none unless the call ran", () => {
+	const seen = { kept: 0, failed: 0, notRan: 0 };
+	fc.assert(
+		fc.property(fc.constantFrom<RunStatus>("ran", "aborted", "not-run"), fc.array(fc.boolean(), { maxLength: 6 }), (status, oks) => {
+			const store: number[] = [];
+			const keeps: Keep[] = oks.map((ok, i) => ({
+				what: `k${i}`,
+				write: () => (ok ? (store.push(i), { ok: true as const, undo: () => void store.splice(store.indexOf(i), 1) }) : { ok: false as const, reason: "no" }),
+			}));
+			const r = commitKeeps(status, keeps);
+			const whole = status === "ran" && oks.every(Boolean);
+			const want = whole ? oks.map((_, i) => i) : [];
+			if (JSON.stringify(store) !== JSON.stringify(want) || r.written.length !== want.length) throw new Error(`${status} ${JSON.stringify(oks)}: store ${JSON.stringify(store)}, written ${JSON.stringify(r.written)}`);
+			if (whole) seen.kept++;
+			else if (status === "ran") seen.failed++;
+			else seen.notRan++;
+			return true;
+		}),
+		opts,
+	);
+	expect(seen.kept).toBeGreaterThan(0);
+	expect(seen.failed).toBeGreaterThan(0);
+	expect(seen.notRan).toBeGreaterThan(0);
+}, TIMEOUT);
+
+test("V21: a taint clear given on a card applies only to the history the card showed", () => {
+	const seen = { cleared: 0, kept: 0 };
+	// The oracle: a call naming a .env file reads a secret; nothing else in this list does.
+	const obs = fc.constantFrom("ls", "cat .env", "git status", "cat README.md", "cp .env.local out.txt", "echo hi > out.txt", "grep -n x .env.production");
+	fc.assert(
+		fc.property(fc.array(obs, { minLength: 1, maxLength: 4 }), fc.array(obs, { maxLength: 4 }), (before, after) => {
+			const m = new TraceMonitor(env);
+			for (const c of ["cat .env", ...before]) m.observe({ tool: "bash", parsed: parseCommand(c, env.root, env) });
+			const mark = m.secretReads;
+			for (const c of after) m.observe({ tool: "bash", parsed: parseCommand(c, env.root, env) });
+			const readAfter = after.some((c) => c.includes(".env"));
+			const cleared = m.clearIfNoReadSince(mark);
+			if (cleared === readAfter || (m.taint === null) !== cleared) throw new Error(`before ${JSON.stringify(before)} after ${JSON.stringify(after)}: cleared ${cleared}, taint ${m.taint}`);
+			seen[cleared ? "cleared" : "kept"]++;
+			return true;
+		}),
+		opts,
+	);
+	expect(seen.cleared).toBeGreaterThan(0);
+	expect(seen.kept).toBeGreaterThan(0);
+}, TIMEOUT);

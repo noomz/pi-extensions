@@ -598,7 +598,7 @@ describe("boxing", () => {
 		expect(ctx.rendered.length).toBe(1);
 		expect(py.input.command).toBe(PY);
 	});
-	test("same batch: a checkpoint that fails at release aborts the run with a wall", async () => {
+	test("same batch: a checkpoint that fails at release aborts the run; the retry is gated afresh (V22)", async () => {
 		await start();
 		for (const f of fs.readdirSync(boxDir)) fs.rmSync(path.join(boxDir, f), { recursive: true, force: true });
 		const bt = call("bun test", "r1");
@@ -615,13 +615,23 @@ describe("boxing", () => {
 		expect(go.length).toBe(1);
 		expect(fs.readFileSync(path.join(boxDir, go[0]), "utf8")).toContain("checkpoint too-slow");
 		const r = await toolResult(result(py, "pi-guard sandbox: checkpoint too-slow; the command did not run"));
-		expect(r?.content?.at(-1)?.text).toStartWith("\npi-guard sandbox blocked: checkpoint too-slow");
-		expect(logOf("r2").find((d) => d.type === "box-result")?.walls).toEqual([{ kind: "other", text: "checkpoint too-slow; the command did not run" }]);
+		expect(r?.content?.at(-1)?.text).toBe("\npi-guard sandbox: the command did not run (checkpoint too-slow); nothing was kept. If it is still needed, run it again: pi-guard checks it from the start.");
+		// Not a wall: nothing is recorded against the command.
+		expect(logOf("r2").find((d) => d.type === "box-result")).toMatchObject({ walls: [], notRun: "checkpoint too-slow; the command did not run" });
 		// SPEC-decidable V22: the merged record says the call did not run, with the checkpoint failure as its own field.
 		const merged = logEntries(entries);
 		expect(merged.find((x) => x.toolCallId === "r2")).toMatchObject({ stage: "box", outcome: "block", status: "not-run", checkpointFailed: expect.stringContaining("checkpoint too-slow") });
 		expect(merged.find((x) => x.toolCallId === "r1")).toMatchObject({ outcome: "allow", status: "ran" });
 		expect(fs.readdirSync(boxDir).filter((f) => f.endsWith(".go"))).toEqual([]);
+		// Fresh gate: the same command again is boxed again, with no card and a new run (no double run of the old one).
+		const again = call(PY, "r3");
+		const ctx = mkCtx();
+		expect(await toolCall(again, ctx)).toBeUndefined();
+		expect(ctx.rendered.length).toBe(0);
+		expect(again.input.command).toStartWith("FAKEBOX ");
+		expect(again.input.command).not.toBe(py.input.command);
+		await toolResult(result(again));
+		expect(logEntries(entries).find((x) => x.toolCallId === "r3")).toMatchObject({ stage: "box", outcome: "allow", status: "ran" });
 	});
 
 	test("same batch: an earlier call another extension blocked releases the run at tool_execution_end", async () => {
@@ -796,7 +806,7 @@ describe("boxing", () => {
 		}
 	});
 
-	test("a wrapper that gave up waiting (its own marker and exit 125) is a wall", async () => {
+	test("timeout: a wrapper that gave up waiting (its own marker and exit 125) did not run; the retry is gated afresh", async () => {
 		await start();
 		for (const f of fs.readdirSync(boxDir)) fs.rmSync(path.join(boxDir, f), { recursive: true, force: true });
 		const bt = call("bun test", "wt1");
@@ -806,9 +816,86 @@ describe("boxing", () => {
 		const marker = /echo '(pi-guard sandbox: waited for earlier calls[^']*)'/.exec(py.input.command)?.[1];
 		expect(marker).toContain("run ");
 		const r = await toolResult(result(py, marker, py.input, 125));
-		expect(r?.content?.at(-1)?.text).toStartWith("\npi-guard sandbox blocked: waited for earlier calls");
+		expect(r?.content?.at(-1)?.text).toStartWith("\npi-guard sandbox: the command did not run (waited for earlier calls)");
 		expect(logEntries(entries).find((x) => x.toolCallId === "wt2")).toMatchObject({ outcome: "block", status: "not-run" });
 		expect(logEntries(entries).find((x) => x.toolCallId === "wt2")?.checkpointFailed).toBeUndefined();
+		// The earlier call ends after the give-up: its release writes a go-file nothing reads, and the retry is boxed afresh.
+		await toolResult(result(bt));
+		const again = call(PY, "wt3");
+		const ctx = mkCtx();
+		expect(await toolCall(again, ctx)).toBeUndefined();
+		expect(ctx.rendered.length).toBe(0);
+		expect(again.input.command).toStartWith("FAKEBOX ");
+	});
+
+	test("no UI: a deferred checkpoint failure aborts the run, logs not-run, and the retry is boxed afresh (V22)", async () => {
+		await start();
+		for (const f of fs.readdirSync(boxDir)) fs.rmSync(path.join(boxDir, f), { recursive: true, force: true });
+		const noUi = { ...mkCtx(), hasUI: false };
+		const bt = call("bun test", "nu1");
+		const py = call(PY, "nu2");
+		await toolCall(bt, noUi);
+		expect(await toolCall(py, noUi)).toBeUndefined();
+		const snap = spyOn(store, "snapshot").mockResolvedValueOnce({ ok: false, why: "too-slow", ms: 2100 });
+		try {
+			await toolResult(result(bt), noUi);
+		} finally {
+			snap.mockRestore();
+		}
+		const r = await toolResult(result(py, "pi-guard sandbox: checkpoint too-slow; the command did not run", py.input, 125), noUi);
+		expect(r?.content?.at(-1)?.text).toContain("the command did not run (checkpoint too-slow)");
+		expect(logEntries(entries).find((x) => x.toolCallId === "nu2")).toMatchObject({ outcome: "block", status: "not-run" });
+		const again = call(PY, "nu3");
+		expect(await toolCall(again, noUi)).toBeUndefined();
+		expect(again.input.command).toStartWith("FAKEBOX ");
+	});
+
+	test("timeout: a wall card's Always is kept only once the re-boxed run has run; a run that gave up waiting keeps no grant (V21)", async () => {
+		await start();
+		overlay = true;
+		const rules = path.join(home, ".pi", "agent", "pi-guard", "rules.json");
+		const grants = () => (fs.existsSync(rules) ? ((JSON.parse(fs.readFileSync(rules, "utf8")).box?.grants ?? []) as { path: string }[]).map((g) => g.path) : []);
+		const pkg = path.join(root, "package.json");
+		const wall = async (id: string) => {
+			const c = call(cmd, id);
+			expect(await toolCall(c)).toBeUndefined();
+			fs.writeFileSync(path.join(uppers.at(-1) as string, "package.json"), "{}\n");
+			await toolResult(result(c));
+		};
+		const cmd = `${PY}\n# staged wall grant`;
+		try {
+			await wall("wg1");
+			// Same batch: an earlier call in flight, so the re-boxed run waits for its go-file and gives up.
+			const bt = call("bun test", "wg2");
+			await toolCall(bt);
+			const c2 = call(cmd, "wg3");
+			const always = mkCtx({ keys: ["a"] });
+			expect(await toolCall(c2, always)).toBeUndefined();
+			expect(always.rendered.length).toBe(1);
+			const marker = /echo '(pi-guard sandbox: waited for earlier calls[^']*)'/.exec(c2.input.command)?.[1];
+			await toolResult(result(c2, marker, c2.input, 125));
+			expect(grants()).not.toContain(pkg);
+			expect(logEntries(entries).find((x) => x.toolCallId === "wg3")).toMatchObject({ status: "not-run" });
+			expect(logEntries(entries).find((x) => x.toolCallId === "wg3")?.saved).toBeUndefined();
+			await toolResult(result(bt));
+			// Fresh gate: no wall card for the command that never ran; it hits the wall again, then Always with nothing in flight.
+			await wall("wg4");
+			const c5 = call(cmd, "wg5");
+			expect(await toolCall(c5, mkCtx({ keys: ["a"] }))).toBeUndefined();
+			expect(grants()).not.toContain(pkg);
+			await toolResult(result(c5));
+			expect(grants()).toContain(pkg);
+			expect(logEntries(entries).find((x) => x.toolCallId === "wg5")).toMatchObject({ status: "ran", saved: [`box grant ${pkg}`] });
+		} finally {
+			overlay = false;
+			fs.rmSync(pkg, { force: true });
+			// The grant is global: later tests expect package.json to be a wall again.
+			if (fs.existsSync(rules)) {
+				const data = JSON.parse(fs.readFileSync(rules, "utf8"));
+				if (data.box?.grants) data.box.grants = data.box.grants.filter((g: { path: string }) => g.path !== pkg);
+				fs.writeFileSync(rules, `${JSON.stringify(data, null, 2)}\n`);
+			}
+		}
 	});
 
 	test("box.from records the stage the box replaced", async () => {

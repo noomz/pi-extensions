@@ -98,7 +98,7 @@ describe("card and request fields", () => {
 		expect(userChoice({ kind: "deny", cancelled: true })).toBe("cancel");
 		expect(userChoice({ kind: "deny" })).toBe("deny");
 	});
-	test("card text is redacted; route, retry, saved and boxNot recorded", () => {
+	test("card text is redacted; route, retry and boxNot recorded", () => {
 		const e = logEntry({
 			tool: "bash",
 			label: "pnpm test",
@@ -110,11 +110,18 @@ describe("card and request fields", () => {
 			cwd: ROOT,
 			cardText: "token ghp_abcdefghijklmnopqrstuvwxyz0123456789 in args",
 			route: "card",
-			saved: ["session: pnpm test"],
 			boxNot: "stage",
 		});
 		expect(e.card).toEqual({ text: expect.not.stringContaining("ghp_abcdefghijklmnopqrstuvwxyz0123456789"), answer: "session", askMs: 12 });
-		expect(e).toMatchObject({ route: "card", saved: ["session: pnpm test"], boxNot: "stage", retry: retryId("bash", "pnpm test", ROOT) });
+		expect(e).toMatchObject({ route: "card", boxNot: "stage", retry: retryId("bash", "pnpm test", ROOT) });
+		expect(e.saved).toBeUndefined();
+	});
+	test("SPEC-decidable V21: saves come only from the run-end entry, written once the call ran", () => {
+		const custom = (data: unknown) => ({ type: "custom", customType: LOG_TYPE, data });
+		const call = { ...logEntry({ tool: "bash", toolCallId: "s1", label: "pnpm test", d: decision("pnpm test"), outcome: "allow", ms: 1 }) };
+		const [e] = logEntries([custom(call), custom(runEndEntry("s1", "ran", undefined, ["session: pnpm test token ghp_abcdefghijklmnopqrstuvwxyz0123456789"]))]);
+		expect(e).toMatchObject({ status: "ran", outcome: "allow", saved: [expect.stringMatching(/^session: pnpm test/)] });
+		expect(JSON.stringify(e)).not.toContain("ghp_abcdefghijklmnopqrstuvwxyz0123456789");
 	});
 	test("retry id: same text and cwd, same id", () => {
 		expect(retryId("bash", "ls", "/a")).toBe(retryId("bash", "ls", "/a"));

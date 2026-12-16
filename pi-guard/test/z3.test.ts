@@ -12,6 +12,7 @@ import { analyse, type Call, type Decision, owedOf, prepare } from "../src/decid
 import { type Env, flagsOf } from "../src/effects.ts";
 import { allowCovers, legacyUnseen } from "../src/grants.ts";
 import { TraceMonitor } from "../src/monitor.ts";
+import { commitKeeps, type Keep } from "../src/keep.ts";
 import { buildRequest } from "../src/request.ts";
 import { DYN, parseCommand } from "../src/parse.ts";
 import { bashSubjects } from "../src/remote.ts";
@@ -354,4 +355,37 @@ test("V20 (SPEC-decidable): a call Z3 finds inside an exact allow rule is covere
 	console.log(`exact: ${witnessed} Z3 witnesses, ${narrowed} narrowed`);
 	expect(witnessed).toBeGreaterThan(0);
 	expect(failures.slice(0, 8)).toEqual([]);
+}, TIMEOUT);
+
+test("V21 (SPEC-decidable): every end of a call Z3 enumerates is kept whole only when it ran, else not at all", async () => {
+	// The spec in SMT: kept iff the call ran and every write works. Z3 enumerates every model; each is replayed through commitKeeps.
+	let models = 0;
+	const failures: string[] = [];
+	for (let n = 0; n <= 3; n++) {
+		const oks = Array.from({ length: n }, (_, i) => `ok${i}`);
+		const vars = ["ran", "aborted", ...oks];
+		const head = `(reset)${vars.map((v) => `(declare-const ${v} Bool)`).join("")}(assert (not (and ran aborted)))(define-fun kept () Bool (and ran ${oks.join(" ") || "true"}))`;
+		const blocked: string[] = [];
+		for (;;) {
+			const res = await run(head + blocked.join("") + "(check-sat)");
+			if (res === "unsat") break;
+			if (res !== "sat") throw new Error(`z3 said ${res}`);
+			const out = await run(`(get-value (kept ${vars.join(" ")}))`);
+			const m: Record<string, boolean> = {};
+			for (const [, k, v] of out.matchAll(/\((\w+) (true|false)\)/g)) m[k] = v === "true";
+			models++;
+			const status = m.ran ? "ran" : m.aborted ? "aborted" : "not-run";
+			const store: number[] = [];
+			const keeps: Keep[] = oks.map((o, i) => ({ what: o, write: () => (m[o] ? (store.push(i), { ok: true as const, undo: () => void store.splice(store.indexOf(i), 1) }) : { ok: false as const, reason: "no" }) }));
+			const r = commitKeeps(status, keeps);
+			const whole = store.length === n && r.written.length === n;
+			const none = store.length === 0 && r.written.length === 0;
+			if (m.kept ? !whole : !none) failures.push(`${JSON.stringify(m)} -> store ${JSON.stringify(store)}`);
+			blocked.push(`(assert (not (and ${vars.map((v) => (m[v] ? v : `(not ${v})`)).join(" ")})))`);
+		}
+	}
+	console.log(`kept: ${models} Z3 models replayed`);
+	// 3 call ends × 2^n write outcomes, n = 0..3.
+	expect(models).toBe(3 * (1 + 2 + 4 + 8));
+	expect(failures).toEqual([]);
 }, TIMEOUT);

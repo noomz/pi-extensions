@@ -6,7 +6,7 @@ The files in this directory are Dafny models of pi-guard's rule checks, with pro
 |---|---|---|
 | `Glob.dfy` | `globRe()`, `literalPrefix()` and `globContains()` in `src/rules.ts` | 13 |
 | `Rules.dfy` | `matches()`, `contains()` and `flagHits()` | 19 |
-| `Decide.dfy` | `checkS3()`, `prepareSave()` with the S2 check, the verdict order of `analyse()`, `owedOf()`, the exact-rule narrowing of `keptExactly()`, and tool admission (`admitTool()`) | 28 |
+| `Decide.dfy` | `checkS3()`, `prepareSave()` with the S2 check, the verdict order of `analyse()`, `owedOf()`, the exact-rule narrowing of `keptExactly()`, tool admission (`admitTool()`), and when kept answers are written (`commitKeeps()`, `finishBox()` not-run) | 33 |
 
 ## Run the proofs
 
@@ -43,6 +43,9 @@ A call is the feature record that `features()` in `test/z3/encode.ts` builds. In
 | `OwedNNeverDropped` | `Decide.dfy` | Under narrowing, a call that is not allowed still owes a denial or a review. |
 | `UnsupervisedRefused` | `Decide.dfy` | A call that leaves a job running (`outlives`, from `lifetimeWhy()` in `src/admit.ts`) is denied whatever the rules or grants say, and owes a denial, never a review (SPEC-decidable `V23`). |
 | `NotReviewedRefused` | `Decide.dfy` | Only pi's own `read`, `grep`, `find`, `ls` (admitted) and `bash`, `edit`, `write` (gated) get through `AdmitTool`; a tool without its built-in source path is refused, never gated. |
+| `NotRunNeverStarted` | `Decide.dfy` | A boxed run that waited is reported as having run only after its go-file said go, and only if no release failed, no wait gave up and nothing stopped it (SPEC-decidable `V22`). |
+| `KeptOnlyAfterRun` | `Decide.dfy` | Kept answers are written all or none, and none unless the call ran: a refused, aborted or not-run call leaves the store unchanged (SPEC-decidable `V21`). |
+| `ClearKeepsLaterRead` | `Decide.dfy` | A taint clear given on a card leaves the taint when a secret was read after the card was shown (SPEC-decidable `V21`). |
 | `S3Disjoint` | `Decide.dfy` | An allow rule that S3 accepts never matches a write to a protected path, a disk tool, or `dd`. If the rule takes extra arguments, it never matches a flag that hits a recursive or force option. The exception is `rm`, `chmod`, `chown`, `chgrp` and `find` under a confined path glob. |
 
 ## What is assumed

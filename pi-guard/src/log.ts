@@ -79,7 +79,7 @@ export interface LogEntry {
 	route?: Route;
 	/** Same for every retry of the same call text in the same cwd: tool, label and cwd hashed. */
 	retry?: string;
-	/** Kept answers actually written: rules, script pins, egress, folder trust, vouches, box grants. */
+	/** Kept answers actually written, merged from the run-end entry (SPEC-decidable V21: only once the call ran). */
 	saved?: string[];
 	/** Why the sandbox did not take an asked (or must-box) bash call. */
 	boxNot?: string;
@@ -95,6 +95,8 @@ export interface RunEndEntry {
 	toolCallId: string;
 	status: RunStatus;
 	checkpointFailed?: string;
+	/** SPEC-decidable V21: kept answers written when the call ended having run; none otherwise. */
+	saved?: string[];
 }
 
 /** Logged at tool_result for a boxed call, under the same toolCallId as its LogEntry. Has no `v`, so stats skip it. */
@@ -105,6 +107,8 @@ export interface BoxResultEntry {
 	held: Wall[];
 	conflicts: string[];
 	tampered: boolean;
+	/** SPEC-decidable V22: the command never ran (release failed, gave up waiting, stopped before release). */
+	notRun?: string;
 }
 
 const SUMMARY_MAX = 200;
@@ -185,7 +189,6 @@ export function logEntry(a: {
 	cwd?: string;
 	cardText?: string;
 	route?: Route;
-	saved?: string[];
 	boxNot?: string;
 }): LogEntry {
 	const { d } = a;
@@ -220,13 +223,18 @@ export function logEntry(a: {
 		...(d?.disclosed?.length ? { disclosed: d.disclosed.map((s) => clip(redact(s))) } : {}),
 		...(a.route ? { route: a.route } : {}),
 		...(a.cwd !== undefined ? { retry: retryId(a.tool, a.label, a.cwd) } : {}),
-		...(a.saved?.length ? { saved: a.saved.map((s) => clip(redact(s))) } : {}),
 		...(a.boxNot ? { boxNot: clip(redact(a.boxNot)) } : {}),
 	};
 }
 
-export function runEndEntry(toolCallId: string, status: RunStatus, checkpointFailed?: string): RunEndEntry {
-	return { type: "run-end", toolCallId, status, ...(checkpointFailed ? { checkpointFailed: clip(redact(checkpointFailed)) } : {}) };
+export function runEndEntry(toolCallId: string, status: RunStatus, checkpointFailed?: string, saved?: readonly string[]): RunEndEntry {
+	return {
+		type: "run-end",
+		toolCallId,
+		status,
+		...(checkpointFailed ? { checkpointFailed: clip(redact(checkpointFailed)) } : {}),
+		...(saved?.length ? { saved: saved.map((s) => clip(redact(s))) } : {}),
+	};
 }
 
 /**
@@ -249,6 +257,7 @@ export function logEntries(branch: readonly unknown[]): LogEntry[] {
 			...e,
 			status: end.status,
 			...(end.checkpointFailed ? { checkpointFailed: end.checkpointFailed } : {}),
+			...(end.saved?.length ? { saved: end.saved } : {}),
 			...(end.status === "ran" ? {} : { outcome: "block" as const }),
 		};
 	});

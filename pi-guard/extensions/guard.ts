@@ -16,6 +16,7 @@ import { observationOf, TraceMonitor } from "../src/monitor.ts";
 import { defaultWhat, type OfferPlan, planOffers, type Where } from "../src/offers.ts";
 import { describe, matches, parseRule, type Rule, tildePath } from "../src/rules.ts";
 import { admitTool, type ToolIdentity, toolSource } from "../src/admit.ts";
+import { commitKeeps, type Keep } from "../src/keep.ts";
 import { LOG_TYPE, type LogEntry, logEntries, logEntry, type Route, runEndEntry, statsText, type UserChoice, userChoice } from "../src/log.ts";
 import { boxable } from "../src/box/boxable.ts";
 import { type ParseResult, parseCommand, resolveIn, resolveToolPath } from "../src/parse.ts";
@@ -121,13 +122,13 @@ interface GateLog {
 	askMs?: number;
 	error?: string;
 	box?: LogEntry["box"];
-	savedScripts?: ScriptEntry[];
 	verifiedScriptPaths?: string[];
 	/** The saved rules the decision read, for the units' roles. */
 	rules?: Rule[];
 	cardText?: string;
 	route?: Route;
-	saved?: string[];
+	/** SPEC-decidable V21: what the card's answer keeps, written only once the call has run (tool_result). */
+	keeps?: Keep[];
 	boxNot?: string;
 	request?: Request;
 	/** Computed once on the whole request before any route; never changed after (SPEC-decidable V19). */
@@ -264,6 +265,11 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	let detachedWriterTainted = false;
 	/** Tool calls for inline-code bash invocations approved via a prompt card, eligible for post-run tip (V13). */
 	const askedInline = new Set<string>();
+	/**
+	 * SPEC-decidable V21: by toolCallId, what an allowed call's card keeps, with the store and monitor it was checked
+	 * against; written at its tool_result if it ran, and only into those same objects (setup() rebuilds both on a cwd change).
+	 */
+	const staged = new Map<string, { keeps: Keep[]; store: RuleStore; monitor: TraceMonitor }>();
 	/** Cooldown tracker for post-run inline-code script suggestions (V13). */
 	const suggester = new SuggestionTracker();
 	/** The OS sandbox (spec §5, §14): session state, and where its per-run files and checkpoints live. */
@@ -519,7 +525,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		netWall?: boolean,
 		/** Why an asked call could not run in the sandbox. */
 		boxRefusal?: string,
-	): Promise<{ allowed: boolean; tag?: string; user: UserChoice; askMs: number; blockReason?: string; savedScripts?: ScriptEntry[]; verifiedScriptPaths?: string[]; saved?: string[] }> {
+	): Promise<{ allowed: boolean; tag?: string; user: UserChoice; askMs: number; blockReason?: string; verifiedScriptPaths?: string[]; keeps?: Keep[] }> {
 		const rules = st.all().map((r) => r.rule);
 		const tainted = d.stage === "monitor";
 		const offerEnv = mon.fileTrustEnv(e);
@@ -608,6 +614,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		refreshStatus(ctx);
 		let r: AskResult | undefined;
 		const shown = performance.now();
+		/** SPEC-decidable V21: a clear applies only to the history the card showed; a secret read after this keeps the taint. */
+		const secretMark = mon.secretReads;
 		try {
 			if (ctx.mode === "tui") {
 				const state = new AskState(model, defaults);
@@ -618,33 +626,60 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		}
 		const out = { user: userChoice(r), askMs: performance.now() - shown };
 		if (!r || r.kind === "deny") return { ...out, allowed: false };
+		// SPEC-decidable V21: from here on, what the answer keeps is staged, checked now and written in one step once the
+		// call has run (tool_result); a call that does not run keeps nothing.
 		if (r.kind === "folder") {
 			const current = setup(ctx);
 			const ruled = current.store.all().some(({ rule }) => rule.effect !== "allow" && matches(rule, subject, current.env));
+			const dir = r.dir;
 			if (current.monitor !== mon || !mon.mayUseFolderTrust || ruled || !file ||
-				!trustedFile(file, r.dir, current.env) || !folders.grant(r.dir, current.env)) {
+				!trustedFile(file, dir, current.env) || trustedDir(dir.path, current.env)?.path !== dir.path) {
 				ctx.ui.notify(folderTrustRefusal(current.env) ?? "pi-guard: folder trust could not be saved for this file. The call was blocked.", "warning");
 				return { ...out, allowed: false };
 			}
-			return { ...out, allowed: true, tag: "you · trusted folder", saved: [`folder ${folderScope(r.dir)}`] };
+			const fenv = current.env;
+			const grant: Keep = {
+				what: `folder ${folderScope(dir)}`,
+				write: () => (!mon.mayUseFolderTrust ? { ok: false, reason: "the session read a secret or third-party content since the card" } : folders.grant(dir, fenv) ? { ok: true } : { ok: false, reason: "folder trust could not be saved" }),
+			};
+			return { ...out, allowed: true, tag: "you · trusted folder", keeps: [grant] };
 		}
 		if (r.kind === "egress") {
-			mon.allowEgress(r.host);
-			pi.appendEntry<StateEntry>(STATE_TYPE, { egress: r.host });
-			return { ...out, allowed: true, tag: `you · ${r.host} this session`, saved: [`egress ${r.host} (session)`] };
+			const host = r.host;
+			const egress: Keep = {
+				what: `egress ${host} (session)`,
+				write: () => {
+					mon.allowEgress(host);
+					pi.appendEntry<StateEntry>(STATE_TYPE, { egress: host });
+					return { ok: true };
+				},
+			};
+			return { ...out, allowed: true, tag: `you · ${host} this session`, keeps: [egress] };
 		}
 		if (r.kind === "clear") {
-			mon.reset();
-			pi.appendEntry<StateEntry>(STATE_TYPE, { clear: "secret" });
-			return { ...out, allowed: true, tag: "you · once", saved: ["clear secret taint"] };
+			const clear: Keep = {
+				what: "clear secret taint",
+				write: () => {
+					if (!mon.clearIfNoReadSince(secretMark)) return { ok: false, reason: "a secret was read after the card was shown; the session stays marked" };
+					pi.appendEntry<StateEntry>(STATE_TYPE, { clear: "secret" });
+					return { ok: true };
+				},
+			};
+			return { ...out, allowed: true, tag: "you · once", keeps: [clear] };
 		}
+		const keeps: Keep[] = [];
 		if (d.provenance) {
 			// The user checked this value: later calls with it are judged by the rules again.
-			mon.vouch(d.provenance.arg);
-			pi.appendEntry<StateEntry>(STATE_TYPE, { vouch: d.provenance.arg });
+			const arg = d.provenance.arg;
+			keeps.push({
+				what: `vouch ${arg}`,
+				write: () => {
+					mon.vouch(arg);
+					pi.appendEntry<StateEntry>(STATE_TYPE, { vouch: arg });
+					return { ok: true };
+				},
+			});
 		}
-		/** Kept answers actually written, for the log. */
-		const kept: string[] = d.provenance ? [`vouch ${d.provenance.arg}`] : [];
 		if (r.kind === "save-script") {
 			const { where, what } = r;
 			const so = plan.scriptOptions?.find((x) => x.where === where && x.what === what);
@@ -673,44 +708,40 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					return { ...out, allowed: false, blockReason: "pi-guard: script allowlist failed S2 verification after approval" };
 				}
 			}
-			const newlySaved: ScriptEntry[] = [];
-			let persistFailed = false;
 			for (const [i, cand] of so.entries.entries()) {
-				const res = st.saveScript(where as ScriptScope, cand, cand, so.targets[i], label);
-				if (!res.ok) {
-					if (res.kind === "integrity") {
-						for (const s of newlySaved) st.removeScript(s);
-						ctx.ui.notify(`pi-guard: script verification failed after approval (${res.reason}); the call was blocked.`, "warning");
-						return { ...out, allowed: false, blockReason: `pi-guard: script changed or became unverifiable while the approval card was open (${res.reason})` };
-					}
-					persistFailed = true;
-					ctx.ui.notify(`pi-guard: not saved (${res.reason}); allowed once`, "warning");
-				} else if (res.saved) {
-					newlySaved.push(res.saved);
-				}
-				for (const w of res.warnings) ctx.ui.notify(`pi-guard: ${w}`, "info");
+				const subj = so.targets[i];
+				keeps.push({
+					what: `${where}: script ${describeScript(cand, offerEnv)} [${shortHash(cand.sha256)}]`,
+					write: () => {
+						// Re-hashed here: the pin is written only if the file is still the one the card showed.
+						const res = st.saveScript(where as ScriptScope, cand, cand, subj, label);
+						for (const w of res.warnings) ctx.ui.notify(`pi-guard: ${w}`, "info");
+						if (!res.ok) return { ok: false, reason: res.reason ?? "not saved" };
+						const saved = res.saved;
+						return saved ? { ok: true, undo: () => void st.removeScript(saved) } : { ok: true };
+					},
+				});
 			}
-			const verifiedPaths = [...scriptRunPaths(so.entries)];
-			return {
-				...out,
-				allowed: true,
-				tag: persistFailed ? allowTag(d, st.all(), { where: "once" }) : allowTag(d, st.all(), { where, script: true }),
-				savedScripts: newlySaved,
-				verifiedScriptPaths: verifiedPaths,
-				saved: [...kept, ...newlySaved.map((s) => `${s.scope}: script ${describeScript(s, offerEnv)} [${shortHash(s.sha256)}]`)],
-			};
+			return { ...out, allowed: true, tag: allowTag(d, st.all(), { where, script: true }), verifiedScriptPaths: [...scriptRunPaths(so.entries)], keeps };
 		}
 		if (r.kind === "save") {
 			const { where, what } = r;
 			const o = plan.options.find((x) => x.where === where && x.what === what);
 			for (const [i, rule] of (o?.rules ?? []).entries()) {
-				// The shown rule is G; the saved rule must be contained in it (S2).
-				const res = st.save(where as Scope, rule, rule, plan.uncovered[i], label);
-				if (!res.ok) ctx.ui.notify(`pi-guard: not saved (${res.reason}); allowed once`, "warning");
-				else kept.push(`${where}: ${describe(rule)}`);
-				for (const w of res.warnings) ctx.ui.notify(`pi-guard: ${w}`, "info");
+				const c0 = plan.uncovered[i];
+				keeps.push({
+					what: `${where}: ${describe(rule)}`,
+					write: () => {
+						// The shown rule is G; the saved rule must be contained in it (S2).
+						const res = st.save(where as Scope, rule, rule, c0, label);
+						for (const w of res.warnings) ctx.ui.notify(`pi-guard: ${w}`, "info");
+						if (!res.ok) return { ok: false, reason: res.reason ?? "not saved" };
+						const saved = res.saved;
+						return saved ? { ok: true, undo: () => void st.remove(saved) } : { ok: true };
+					},
+				});
 			}
-			return { ...out, allowed: true, tag: allowTag(d, st.all(), { where }), saved: kept };
+			return { ...out, allowed: true, tag: allowTag(d, st.all(), { where }), keeps };
 		}
 		// Allow once: reverify any displayed script digest and invocation identity before running (B10, B11).
 		if (shownScripts.length > 0) {
@@ -727,9 +758,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					return { ...out, allowed: false, blockReason: `pi-guard: script changed or became unverifiable while the approval card was open (${why})` };
 				}
 			}
-			return { ...out, allowed: true, tag: allowTag(d, st.all(), { where: "once" }), verifiedScriptPaths: [...scriptRunPaths(shownScripts)], saved: kept };
+			return { ...out, allowed: true, tag: allowTag(d, st.all(), { where: "once" }), verifiedScriptPaths: [...scriptRunPaths(shownScripts)], keeps };
 		}
-		return { ...out, allowed: true, tag: allowTag(d, st.all(), { where: "once" }), saved: kept };
+		return { ...out, allowed: true, tag: allowTag(d, st.all(), { where: "once" }), keeps };
 	}
 
 	// Spec 2026-12-11 warm-up §D5: a checkpoint still being made in the background stops with the session (its git is
@@ -753,6 +784,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		paused = false;
 		pendingMutations.clear();
 		activeScriptRuns.clear();
+		staged.clear();
 		detachedWriterTainted = false;
 		askedInline.clear();
 		suggester.reset();
@@ -783,18 +815,24 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 
 	pi.on("turn_start", async () => {
 		box.newTurn();
+		// Left over from a batch whose calls never reached their end: they did not run, so nothing is kept (V21).
+		staged.clear();
 	});
 
 	/** Every call pi ends emits this, also one another extension blocked: it leaves the in-flight set. */
 	pi.on("tool_execution_end", async (event) => {
-		// An allowed gated call that ends without a tool_result never ran to its end: started (durationMs) and stopped, or not started.
+		const run = box.boxed.get(event.toolCallId);
+		// An allowed gated call that ends without a tool_result never ran to its end: started (durationMs) and stopped, or
+		// not started. A boxed run still waiting for its go-file never started, whatever pi timed (SPEC-decidable V22).
 		if (ran.delete(event.toolCallId) && GATED_TOOLS.has(event.toolName)) {
-			pi.appendEntry(LOG_TYPE, runEndEntry(event.toolCallId, (event as { durationMs?: number }).durationMs !== undefined ? "aborted" : "not-run"));
+			const started = (event as { durationMs?: number }).durationMs !== undefined && !(run?.waits && !run.released);
+			pi.appendEntry(LOG_TYPE, runEndEntry(event.toolCallId, started ? "aborted" : "not-run"));
 		}
+		// SPEC-decidable V21: no result, no run to its end: what its card would have kept is dropped.
+		staged.delete(event.toolCallId);
 		pendingMutations.delete(event.toolCallId);
 		activeScriptRuns.delete(event.toolCallId);
 		askedInline.delete(event.toolCallId);
-		const run = box.boxed.get(event.toolCallId);
 		if (run) {
 			// Ended without a tool_result (aborted before it ran).
 			run.wrappedRun.cleanup();
@@ -834,9 +872,21 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		}
 		// SPEC-decidable V22: a boxed run whose wrapper stopped before its command (deferred checkpoint failed, release
 		// failed, gave up waiting) is logged not-run; a run the user stopped (Esc) started and is logged aborted.
+		// SPEC-decidable V21: the kept answers of its card are written now, in one step, only when it ran; else dropped.
+		const held = staged.get(event.toolCallId);
+		staged.delete(event.toolCallId);
+		const live = held && setup(ctx);
+		// Written into a store or monitor the session no longer uses, a kept answer would be lost, or worse: the old store's
+		// persist would rewrite the rules file from its stale list. So it is dropped.
+		const keeps = held && live && held.store === live.store && held.monitor === live.monitor ? held.keeps : [];
+		if (held && keeps.length === 0 && ctx.hasUI) ctx.ui.notify("pi-guard: the session's rules were set up again while the call ran, so nothing from its approval was kept", "warning");
 		if (allowedGated) {
 			const status = notRun ? "not-run" : ctx.signal?.aborted ? "aborted" : "ran";
-			pi.appendEntry(LOG_TYPE, runEndEntry(event.toolCallId, status, run?.aborted));
+			const kept = commitKeeps(status, keeps);
+			if (ctx.hasUI && kept.failed) ctx.ui.notify(`pi-guard: not saved (${kept.failed.what}: ${kept.failed.reason}); nothing from that answer was kept`, "warning");
+			else if (ctx.hasUI && keeps.length && status !== "ran") ctx.ui.notify("pi-guard: the call did not run to its end, so nothing from its approval was kept", "info");
+			pi.appendEntry(LOG_TYPE, runEndEntry(event.toolCallId, status, run?.aborted, kept.written));
+			if (kept.written.length) refreshStatus(ctx);
 		}
 		await box.finished(event.toolCallId);
 		if (!ran.delete(event.toolCallId)) return out;
@@ -905,6 +955,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			if (!result) {
 				ran.add(event.toolCallId);
 				box.inflight.add(event.toolCallId);
+				if (log.keeps?.length) staged.set(event.toolCallId, { keeps: log.keeps, store: st, monitor: mon });
 				if (event.toolName === "edit" || event.toolName === "write") {
 					if (typeof original.path === "string") {
 						const resolved = resolveToolPath(original.path, ctx.cwd, e.home);
@@ -923,9 +974,6 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					const activePaths = new Set<string>();
 					// SPEC-decidable V26: every allowed pinned script the request runs is active, whichever route allowed it.
 					if (log.d) for (const p of scriptRunPaths(lifecycleOf(log.d, e).activeScripts)) activePaths.add(p);
-					if (log.savedScripts?.length) {
-						for (const p of scriptRunPaths(log.savedScripts)) activePaths.add(p);
-					}
 					if (log.verifiedScriptPaths?.length) {
 						for (const p of log.verifiedScriptPaths) activePaths.add(p);
 					}
@@ -959,7 +1007,6 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					cwd: ctx.cwd,
 					cardText: log.cardText,
 					route: log.route,
-					saved: log.saved,
 					boxNot: log.boxNot,
 					request: log.request,
 					owed: log.owed,
@@ -1058,9 +1105,12 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		const paths = targets.map((t) => t.path);
 		// Saved under the run root holding the path (the innermost), where the next run into that repo reads its grants.
 		const owner = (p: string) => rec.policy.roots.filter((r) => within(p, r)).sort((a, b) => b.length - a.length)[0] ?? rec.root;
+		// SPEC-decidable V21: kept only once the re-boxed run has run; the run itself gets the paths through extra.
 		if (choice === "always") {
-			for (const p of paths) st.grantBoxWrite(owner(p), p);
-			log.saved = paths.map((p) => `box grant ${p}`);
+			log.keeps = paths.map((p): Keep => {
+				const root = owner(p);
+				return { what: `box grant ${p}`, write: () => (st.grantBoxWrite(root, p) ? { ok: true, undo: () => st.revokeBoxWrite(root, p) } : { ok: true }) };
+			});
 		}
 		// finishBox records the command again if the new run hits a wall.
 		box.needsOutside.delete(command);
@@ -1177,10 +1227,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			const res = await ask(ctx, tool, label, shown, st, mon, e, boxed && d.decision === "allow" ? boxed : undefined, wallNote, wallRec?.walls.some((w) => w.kind === "network"), boxed && d.decision !== "allow" ? boxed : undefined);
 			log.user = res.user;
 			log.askMs = res.askMs;
-			if (res.saved?.length) log.saved = res.saved;
 			if (wallRec) for (const k of answerKinds(wallRec, e)) st.recordWallAnswer(wallRec.root, k, res.allowed);
 			if (!res.allowed) return block(res.blockReason ?? "pi-guard: blocked by user");
-			if (res.savedScripts?.length) log.savedScripts = res.savedScripts;
+			if (res.keeps?.length) log.keeps = res.keeps;
 			if (res.verifiedScriptPaths?.length) log.verifiedScriptPaths = res.verifiedScriptPaths;
 			if (d.inlineCode === true) askedInline.add(toolCallId);
 			tag = res.tag;

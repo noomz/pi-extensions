@@ -41,6 +41,10 @@ export interface BoxedRun {
 	startedAt: number;
 	/** Set when the release failed: the wrapper printed this and stopped before the command ran. */
 	aborted?: string;
+	/** The wrapper waits for its go-file (earlier calls of the batch were in flight). */
+	waits?: boolean;
+	/** The go-file says go: only now may the waiting wrapper start the command (SPEC-decidable V22). */
+	released?: boolean;
 }
 
 export interface WallRecord {

@@ -251,6 +251,7 @@ export async function startBox(
 		onDisk: snap?.ok ? snap.onDisk : new Map(),
 		watch,
 		startedAt,
+		...(before.size ? { waits: true } : {}),
 	};
 	if (before.size) {
 		state.waitFor(a.toolCallId, before, async () => {
@@ -263,6 +264,7 @@ export async function startBox(
 					run.onDisk = s.onDisk;
 					if (policy.scratch && w.mode === "in-place") recordWalk(deps.boxDir, run);
 					writeGo(go, "go");
+					run.released = true;
 				} else {
 					run.aborted = `pi-guard sandbox: ${s.why}; the command did not run`;
 					writeGo(go, run.aborted);
@@ -287,6 +289,12 @@ function protectedRoot(run: BoxedRun, walls: Wall[]): string | undefined {
 		if (root && protectedRel(path.relative(root, w.path))) return root;
 	}
 	return undefined;
+}
+
+/** SPEC-decidable V22: what the agent reads when its boxed command never started (fresh gate on resubmit). */
+export function notRunLine(why: string): string {
+	const reason = why.replace(/^pi-guard sandbox: /, "").replace(/; the command did not run$/, "");
+	return `pi-guard sandbox: the command did not run (${reason}); nothing was kept. If it is still needed, run it again: pi-guard checks it from the start.`;
 }
 
 /** With protectedHit, the run may have stopped halfway (trial 01a2637e: a git merge left the tree half-merged). */
@@ -374,14 +382,21 @@ export async function finishBox(
 		// Every in-place run with a scratch volume is walked, whatever its output says: a run could print another run's
 		// "waited" marker to look as if it never ran (review 9). First: the check below opens folders the run locked.
 		if (run.wrappedRun.mode === "in-place" && run.policy.scratch) held.push(...(await afterRun(run, deps)));
-		if (run.aborted) {
-			notRun = run.aborted;
-			walls.push({ kind: "other", text: run.aborted.replace(/^pi-guard sandbox: /, "") });
-		} else if (output.includes(waitedMarker(run.runId)) && exitCodeOf(event, output) === STOPPED_EXIT) {
-			notRun = "waited for earlier calls";
-			walls.push({ kind: "other", text: "waited for earlier calls" });
+		if (run.aborted) notRun = run.aborted;
+		else if (output.includes(waitedMarker(run.runId)) && exitCodeOf(event, output) === STOPPED_EXIT) notRun = "waited for earlier calls";
+		// Stopped (Esc) while it waited: with no go-file the wrapper cannot have started the command.
+		else if (run.waits && !run.released) notRun = "stopped before the sandbox released it";
+		if (notRun !== undefined) {
+			// SPEC-decidable V22: the command never ran. That is no wall: nothing is recorded against the command, so the
+			// agent's retry is gated afresh, and the caller keeps nothing the call's card granted (V21).
+			walls.push(...held);
+			const notLanded = held.filter((w) => w.kind === "other");
+			if (notLanded.length) warn(`pi-guard: some sandboxed changes were not applied: ${describeWalls(notLanded)}`);
+			const sep = output && !output.endsWith("\n") ? "\n" : "";
+			const content = [...(Array.isArray(event.content) ? event.content : []), { type: "text", text: sep + notRunLine(notRun) }];
+			return { content, entry: { type: "box-result", toolCallId, walls, held, conflicts, tampered, notRun: notRun.replace(/^pi-guard sandbox: /, "") }, notRun };
 		}
-		else if (run.wrappedRun.mode === "overlay") {
+		if (run.wrappedRun.mode === "overlay") {
 			for (const ov of run.wrappedRun.overlay ?? []) {
 				try {
 					const r = await withStoreLock(deps.lockBase, ["store", hashRoot(ov.root)], async () => {
