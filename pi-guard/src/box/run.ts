@@ -20,7 +20,7 @@ import { buildPolicy, forgetSecretScan, forgetSecretScansUnder } from "./policy.
 import { workDirs } from "./roots.ts";
 import { type BoxedRun, type BoxState, goFile, STOPPED_EXIT, WAIT_S, waitedMarker, waitPrelude, writeGo } from "./state.ts";
 import type { BoxBackend, BoxPolicy, Wall } from "./types.ts";
-import { denialEvidence, networkDenied, wallTarget } from "./walls.ts";
+import { denialEvidence, logWalls, networkDenied, wallTarget } from "./walls.ts";
 
 export interface BoxDeps {
 	backend: BoxBackend | undefined;
@@ -420,18 +420,25 @@ export async function finishBox(
 		// Walls are read from the full output and the visible text together, so the same wall may be read twice.
 		const full = fullOutputOf(event);
 		const read = (backend?.walls(full === undefined ? output : `${full}\n${output}`, run.policy) ?? []).map((w) => (w.kind === "path" && !path.isAbsolute(w.path) ? { ...w, path: wallPath(run, w.path) } : w));
-		const seen = [...new Map(read.map((w) => [JSON.stringify(w), w])).values()];
+		let seen = [...new Map(read.map((w) => [JSON.stringify(w), w])).values()];
 		// Spec §14: a wall read from output text may become a wall card only when the sandbox log recorded it (macOS).
 		const candidates = run.watch ? seen.flatMap((w) => (w.kind === "path" && wallTarget(w, run.policy, run.env) ? [w.path] : [])) : [];
 		// A failed run may have hit the network wall with output no pattern knows: the log's network-outbound records tell.
 		// A run that exited 0 with no candidate is not held for the log's last records.
 		const failed = exitCodeOf(event, output) !== 0;
-		const denials = run.watch && (candidates.length || failed) ? await run.watch.collect().catch(() => []) : [];
+		// An EPERM line naming no path is read from the log even when the run exited 0: herdr's refused socket under a pipe.
+		const unknown = seen.some((w) => w.kind === "other" && w.unknown);
+		const denials = run.watch && (candidates.length || failed || unknown) ? await run.watch.collect().catch(() => []) : [];
 		const end = Date.now();
 		run.watch?.stop();
 		const recorded = new Set(candidates.length ? denialEvidence(denials, candidates, run.startedAt, end) : []);
 		for (const [i, w] of seen.entries()) if (w.kind === "path" && recorded.has(w.path)) seen[i] = { ...w, evidence: "sandbox-log" };
 		if (failed && !seen.some((w) => w.kind === "network") && networkDenied(denials, run.startedAt, end)) seen.push({ kind: "network" });
+		// With a log, it replaces the unknown lines: what it recorded, or nothing (a line that only quoted the words).
+		if (unknown && run.watch) {
+			const known = seen.filter((w) => !(w.kind === "other" && w.unknown));
+			seen = [...new Map([...known, ...logWalls(denials, run.startedAt, end)].map((w) => [JSON.stringify(w), w])).values()];
+		}
 		const conflictWalls: Wall[] = conflicts.map((c) => ({ kind: "other", text: `changed outside the sandbox during the run, not applied: ${c}` }));
 		walls.push(...seen, ...held, ...conflictWalls);
 		const notLanded = [...held, ...conflictWalls].filter((w) => w.kind === "other");

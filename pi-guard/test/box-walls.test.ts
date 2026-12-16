@@ -11,7 +11,7 @@ import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createSeatbeltBackend, runBash, sandboxDenials } from "../src/box/seatbelt.ts";
 import type { BoxBackend, BoxPolicy, Denial, Wall } from "../src/box/types.ts";
-import { denialEvidence, networkDenied, pathKind, verifyWall, wallFocus } from "../src/box/walls.ts";
+import { denialEvidence, logWalls, networkDenied, pathKind, verifyWall, wallFocus } from "../src/box/walls.ts";
 import { CheckpointStore } from "../src/checkpoint/store.ts";
 import { KEY_SETTLE_MS } from "../src/ui.ts";
 
@@ -140,6 +140,21 @@ describe("network denials (macOS sandbox log)", () => {
 	});
 });
 
+describe("logWalls", () => {
+	test("the run's own records explain an unknown EPERM: a refused connect is a network wall, a write a text wall; devices and other windows are skipped", () => {
+		const d: Denial[] = [
+			{ process: "herdr", pid: 1, op: "network-outbound", path: "/Users/x/.config/herdr/herdr.sock", time: 10 },
+			{ process: "tart", pid: 2, op: "file-write*", path: "/Users/x/.tart/vms/mac_jr", time: 11 },
+			{ process: "tart", pid: 2, op: "file-write-data", path: "/Users/x/.tart/vms/mac_jr", time: 12 },
+			{ process: "tart", pid: 2, op: "file-write-data", path: "/dev/dtracehelper", time: 11 },
+			{ process: "cp", pid: 3, op: "file-write-data", path: "/Users/x/elsewhere", time: 99 },
+			{ process: "cp", pid: 4, op: "file-write-data", path: "/Users/x/untimed" },
+		];
+		expect(logWalls(d, 0, 20)).toEqual([{ kind: "network" }, { kind: "other", text: "write /Users/x/.tart/vms/mac_jr (sandbox log)" }]);
+		expect(logWalls(d, 50, 60)).toEqual([]);
+	});
+});
+
 describe("denialEvidence", () => {
 	const denials = sandboxDenials(SAMPLE);
 	test("a write denial on the exact path inside the run's window, by any process, is evidence", () => {
@@ -209,6 +224,7 @@ const fake: BoxBackend = {
 		const out: Wall[] = [];
 		for (const m of output.matchAll(/^.*?: (\S+): Operation not permitted$/gm)) out.push({ kind: "path", path: m[1], op: "write" });
 		if (output.includes("Could not resolve host")) out.push({ kind: "network" });
+		if (output.includes("kind: PermissionDenied")) out.push({ kind: "other", text: "Error: Os { kind: PermissionDenied }", unknown: true });
 		return out;
 	},
 	selfTest: async () => ({ ok: true, detail: "fake walls hold" }),
@@ -545,6 +561,49 @@ describe("wall cards", () => {
 			const r = await toolResult(result(c, "done"));
 			expect(r?.content).toBeUndefined();
 			expect(watches.at(-1)?.stopped).toBe(true);
+		} finally {
+			denials = undefined;
+		}
+	});
+	test("in place: a run that exited 0 with an EPERM naming no path reads the log; a refused connect is a network wall (feedback F1)", async () => {
+		await start();
+		denials = (s) => [{ process: "herdr", pid: 9, op: "network-outbound", path: "/Users/x/.config/herdr/herdr.sock", time: s }];
+		try {
+			const cmd = `${PY}\n# herdr`;
+			const c = call(cmd, "uk1");
+			await toolCall(c);
+			const r = await toolResult(result(c, "Error: Os { code: 1, kind: PermissionDenied }"));
+			expect(r?.content?.at(-1)?.text).toContain("pi-guard sandbox blocked: network access.");
+			expect(watches.at(-1)?.stopped).toBe(true);
+			const ctx = mkCtx({ keys: ["n"] });
+			await toolCall(call(cmd, "uk2"), ctx);
+			expect(text(ctx.rendered[0])).toContain("Blocked in the sandbox: ");
+		} finally {
+			denials = undefined;
+		}
+	});
+	test("in place: the log names the write an unknown EPERM was, as text (feedback F4)", async () => {
+		await start();
+		denials = (s) => [{ process: "tart", pid: 9, op: "file-write*", path: "/Users/x/.tart/vms/mac_jr", time: s }];
+		try {
+			const c = call(`${PY}\n# tart`, "uk3");
+			await toolCall(c);
+			const r = await toolResult({ ...result(c, "Error: Os { kind: PermissionDenied }"), structuredContent: { output: "x", exit_code: 1 }, isError: true } as never);
+			const last = r?.content?.at(-1)?.text ?? "";
+			expect(last).toContain("pi-guard sandbox blocked: write /Users/x/.tart/vms/mac_jr (sandbox log).");
+			expect(last).not.toContain("PermissionDenied }");
+		} finally {
+			denials = undefined;
+		}
+	});
+	test("in place: an unknown EPERM the log does not confirm is no wall", async () => {
+		await start();
+		denials = () => [];
+		try {
+			const c = call(`${PY}\n# grep output`, "uk4");
+			await toolCall(c);
+			const r = await toolResult(result(c, "log.txt:3: kind: PermissionDenied"));
+			expect(r?.content).toBeUndefined();
 		} finally {
 			denials = undefined;
 		}

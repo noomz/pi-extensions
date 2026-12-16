@@ -256,6 +256,13 @@ export const q = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(
  * Python "[Errno 1] Operation not permitted" with no path after it, Go "connect: operation not permitted".
  */
 export const NETWORK = /connect: Operation not permitted|connect EPERM|EPERM: Was there a typo in the url or port|\[Errno 1\] Operation not permitted\s*$|\/dev\/(tcp|udp)\/|Failed to connect to|Couldn't connect to server|Could not connect to server|Could not resolve host|Network is unreachable|Temporary failure in name resolution/i;
+/**
+ * An EPERM line that names no path: Rust's io::Error (herdr: "Os { code: 1, kind: PermissionDenied, … }") and a failed
+ * syscall such as tart's "utimensat(2) failed". Only the sandbox log can say what was refused.
+ */
+export const UNKNOWN_EPERM = /kind: PermissionDenied|: Operation not permitted\s*$/;
+/** "utimensat(2) failed": a syscall name, not a path. */
+const SYSCALL = /^\w+\(\d+\)/;
 /** "could not lock config file /x" (git) and the like: leading words before a path. */
 const PHRASE = /^(?:[a-z]+ )+?((?:[/.~'"]).*)$/;
 const unquote = (s: string) => s.replace(/^(['"])(.*)\1$/, "$2");
@@ -268,12 +275,24 @@ function pathsIn(line: string): string[] {
 	m = line.match(/^(.*): Operation not permitted\s*$/);
 	if (!m) return [];
 	const field = m[1].split(": ").at(-1) ?? "";
+	if (SYSCALL.test(field)) return [];
 	const phrase = field.includes(" ") ? field.match(PHRASE) : null;
 	return [unquote(phrase ? phrase[1] : field)].filter(Boolean);
 }
 
+/** A set-user-ID or set-group-ID file: the kernel refuses to exec one in the sandbox (forbidden-exec-sugid, probed on macOS 27.2.1). */
+function isSugid(p: string): boolean {
+	try {
+		const s = fs.statSync(p);
+		return s.isFile() && (s.mode & 0o6000) !== 0;
+	} catch {
+		return false;
+	}
+}
+
 function classify(p: string, policy: BoxPolicy): Wall {
 	if (EXEC_DENIED.includes(p)) return { kind: "other", text: `exec ${p}` };
+	if (path.isAbsolute(p) && isSugid(p)) return { kind: "other", text: `exec ${p}: setuid programs cannot run in the sandbox` };
 	const cands = path.isAbsolute(p) ? [path.normalize(p)] : policy.roots.map((r) => path.resolve(r, p));
 	const inRoot = (c: string) => secretDirs(policy).some((r) => under(c, r));
 	const base = path.basename(p);
@@ -292,10 +311,12 @@ export function seatbeltWalls(output: string, policy: BoxPolicy): Wall[] {
 			add({ kind: "network" });
 			continue;
 		}
-		for (const p of pathsIn(line)) {
+		const paths = pathsIn(line);
+		for (const p of paths) {
 			const w = classify(p, policy);
-			add(w.kind === "other" ? { kind: "other", text: line.trim() } : w);
+			add(EXEC_DENIED.includes(p) ? { kind: "other", text: line.trim() } : w);
 		}
+		if (!paths.length && UNKNOWN_EPERM.test(line)) add({ kind: "other", text: line.trim(), unknown: true });
 	}
 	return [...seen.values()];
 }

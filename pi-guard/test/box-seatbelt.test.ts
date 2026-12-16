@@ -227,6 +227,19 @@ describe("seatbelt walls", () => {
 		])
 			expect([line, b.walls(line, p)]).toEqual([line, [{ kind: "network" }]]);
 	});
+	test("an EPERM line that names no path is an unknown wall, for the sandbox log to explain (feedback F1, F4)", () => {
+		for (const line of [
+			'Error: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }',
+			"utimensat(2) failed: Operation not permitted",
+		])
+			expect([line, b.walls(line, p)]).toEqual([line, [{ kind: "other", text: line, unknown: true }]]);
+	});
+	test("a shell that cannot exec a setuid program reports an exec wall, not a write (feedback F4)", () => {
+		const prog = path.join(top, "suid-prog");
+		write(prog, "#!/bin/sh\n");
+		fs.chmodSync(prog, 0o4755);
+		expect(b.walls(`/opt/homebrew/bin/bash: line 1: ${prog}: Operation not permitted`, p)).toEqual([{ kind: "other", text: `exec ${prog}: setuid programs cannot run in the sandbox` }]);
+	});
 	test("a Python permission error on a path stays a path wall; a refused connection is no wall on macOS", () => {
 		expect(b.walls("PermissionError: [Errno 1] Operation not permitted: '/w/.git/hooks/pre-commit'", p)).toEqual([{ kind: "path", path: "/w/.git/hooks/pre-commit", op: "write" }]);
 		expect(b.walls('psql: error: connection to server at "127.0.0.1", port 5432 failed: Connection refused', p)).toEqual([]);
