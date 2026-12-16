@@ -9,7 +9,7 @@
  * (`sleep 60 & exit 0; wait` never reaches it). Interim: a foreground program's own children are not tracked yet.
  */
 import { gitGlobals, positional } from "./effects.ts";
-import type { ParseResult } from "./parse.ts";
+import type { ParseResult, SimpleCommand } from "./parse.ts";
 
 /** pi's built-in readers and their bounded helpers: admitted without a gate. */
 export const BUILTIN_READERS: ReadonlySet<string> = new Set(["read", "grep", "find", "ls"]);
@@ -48,30 +48,71 @@ export function admitTool(name: string, info: ToolIdentity | undefined): Admissi
 }
 
 /** The first word that is not an option. A value option before it (`-t service`) makes it the value, which reads as no listed verb. */
-const verb = (args: string[]) => args.find((a) => !a.startsWith("-"));
+const verb = (args: string[]) => args.find((a) => !a.startsWith("-")) ?? "";
 
-/** Programs that can schedule code or start a process that runs after the call, and the calls of each that only read. */
-const SCHEDULERS: Record<string, (args: string[]) => boolean> = {
-	crontab: (a) => a.length === 1 && a[0] === "-l",
-	at: (a) => a.length === 1 && a[0] === "-l",
-	batch: () => false,
-	"systemd-run": () => false,
-	systemctl: (a) => /^(status|show|cat|help|list-[\w-]+|is-[\w-]+)?$/.test(verb(a) ?? ""),
-	launchctl: (a) => /^(list|print[\w-]*|blame|version|help)$/.test(verb(a) ?? ""),
-	busctl: () => false,
-	gdbus: () => false,
-	"dbus-send": () => false,
-	loginctl: (a) => /^(list-[\w-]+|session-status|show-session|user-status|show-user|seat-status|show-seat|help)?$/.test(verb(a) ?? ""),
-	setsid: () => false,
-	disown: () => false,
-	// tmux takes any unique prefix of a command name and many spawn a shell, so only exact read verbs run. A word ending
-	// in ; chains another command, and a #() format runs one.
-	tmux: (a) => !a.some((x) => x.endsWith(";") || x.includes("#(")) && /^(ls|list-[\w-]+|has|has-session|capture-pane|capturep|display|display-message|show|show-options|info)$/.test(verb(a) ?? ""),
-	screen: (a) => a.length === 1 && /^-(ls|list)$/.test(a[0]),
-	"start-stop-daemon": () => false,
-	daemonize: () => false,
-	brew: (a) => !(a[0] === "services" && /^(start|run|restart)$/.test(a[1] ?? "")),
+/**
+ * What a call to a service, session or scheduler program does to the lifetime of what it controls (owner decision
+ * 2026-12-15: refuse only what starts or schedules). "none": reads, or not this table's concern. "start": starts or
+ * schedules a job that outlives the call, refused (V23). "stop": stops, reloads or removes one; the normal pipeline
+ * decides. "card": anything else, unclassified, so a person decides on a card (never a rule, Jev or the box): a verb
+ * missing from "start" fails to a card, never to an automatic allow.
+ */
+export type ServiceKind = "none" | "start" | "stop" | "card";
+
+const by = (read: RegExp, start: RegExp, stop: RegExp) => (a: string[]): ServiceKind => {
+	const v = verb(a);
+	return read.test(v) ? "none" : start.test(v) ? "start" : stop.test(v) ? "stop" : "card";
 };
+const NEVER = /$^/;
+
+const SERVICES: Record<string, (args: string[]) => ServiceKind> = {
+	crontab: (a) => {
+		const rest = a[0] === "-u" ? a.slice(2) : a;
+		return rest.length === 1 && rest[0] === "-l" ? (a === rest ? "none" : "card") : rest.length === 1 && rest[0] === "-r" ? "stop" : "start";
+	},
+	at: (a) => (a.length === 1 && a[0] === "-l" ? "none" : a[0] === "-r" || a[0] === "-d" ? "stop" : "start"),
+	batch: () => "start",
+	"systemd-run": () => "start",
+	systemctl: by(
+		/^(status|show|cat|help|list-[\w-]+|is-[\w-]+)?$/,
+		/^(start|restart|try-restart|reload-or-restart|try-reload-or-restart|condrestart|force-reload|enable|reenable|link|preset|preset-all|add-wants|add-requires|isolate|set-default|default|rescue|emergency|edit|revert|unmask)$/,
+		/^(stop|kill|reload|daemon-reload|reset-failed|disable|mask|freeze|thaw|clean)$/,
+	),
+	launchctl: by(/^(list|print[\w-]*|blame|version|help)$/, /^(load|bootstrap|kickstart|submit|start|enable)$/, /^(unload|bootout|stop|remove|disable|kill)$/),
+	busctl: () => "card",
+	gdbus: () => "card",
+	"dbus-send": () => "card",
+	loginctl: by(
+		/^(list-[\w-]+|session-status|show-session|user-status|show-user|seat-status|show-seat|help)?$/,
+		/^enable-linger$/,
+		/^(terminate-(user|session|seat)|kill-(user|session)|disable-linger|(un)?lock-sessions?)$/,
+	),
+	setsid: () => "start",
+	disown: () => "start",
+	// tmux takes any unique prefix of a command name and many spawn a shell: a word ending in ; chains another command,
+	// and a #() format runs one. A verb in no list gets a card.
+	tmux: (a) => {
+		if (a.some((x) => x.endsWith(";") || x.includes("#("))) return "start";
+		const v = verb(a);
+		if (/^(ls|list-[\w-]+|has|has-session|capture-pane|capturep|display|display-message|show|show-options|info)$/.test(v)) return "none";
+		if (v === "" || /^(new|send|split|respawn|run|pipe|source|if|attach|start)/.test(v)) return "start";
+		return /^(kill-(session|server|window|pane)|killw|killp|detach(-client)?)$/.test(v) ? "stop" : "card";
+	},
+	screen: (a) => (a.length === 1 && /^-(ls|list)$/.test(a[0]) ? "none" : "start"),
+	"start-stop-daemon": (a) => (a.some((x) => x === "-S" || x === "--start") ? "start" : a.some((x) => x === "-K" || x === "--stop") ? "stop" : "card"),
+	daemonize: () => "start",
+	brew: (a) => (a[0] !== "services" ? "none" : by(/^(list|info)?$/, /^(start|run|restart)$/, /^(stop|kill)$/)(a.slice(1))),
+};
+
+/** The ServiceKind of one parsed command (`git maintenance` included). */
+export function serviceKind(c: SimpleCommand): ServiceKind {
+	if (c.program === "git") {
+		if (positional(c)[0] !== "maintenance") return "none";
+		const sub = c.args[gitGlobals(c).length + 1] ?? "";
+		return sub === "run" ? "none" : /^(start|register)$/.test(sub) ? "start" : /^(stop|unregister)$/.test(sub) ? "stop" : "card";
+	}
+	return SERVICES[c.program]?.(c.args) ?? "none";
+}
 
 /** Why a job this parsed call starts may outlive it, or undefined. Each form is one pi-guard can name from the parse. */
 export function outlivesWhy(parsed: ParseResult): string | undefined {
@@ -79,14 +120,24 @@ export function outlivesWhy(parsed: ParseResult): string | undefined {
 	if (parsed.unknown.some((u) => u.includes("Coproc"))) return "starts a coprocess";
 	for (const c of parsed.commands) {
 		if (c.via.includes("nohup")) return "runs a command under nohup";
-		if (SCHEDULERS[c.program] && !SCHEDULERS[c.program](c.args)) return `${c.program} schedules a command or starts one that outlives the call`;
-		if (c.program === "git" && positional(c)[0] === "maintenance" && c.args[gitGlobals(c).length + 1] !== "run") return "git maintenance schedules a command for later";
+		if (serviceKind(c) === "start") return `${[c.program, ...positional(c).slice(0, 2)].join(" ")} starts or schedules a job that outlives the call`;
+	}
+	return undefined;
+}
+
+type Prep = { parsed?: ParseResult; remotes?: readonly { host: string; parsed: ParseResult }[] };
+
+/** Why a person must decide this call on a card: a service, session or scheduler verb pi-guard does not classify. */
+export function serviceCardWhy(prep: Prep): string | undefined {
+	for (const [where, p] of [["", prep.parsed], ...(prep.remotes ?? []).map((r) => [`on ${r.host}: `, r.parsed] as const)] as const) {
+		const c = p?.commands.find((x) => serviceKind(x) === "card");
+		if (c) return `${where}${[c.program, ...positional(c).slice(0, 2)].join(" ")} controls services or sessions in a way pi-guard does not classify, so a person decides`;
 	}
 	return undefined;
 }
 
 /** outlivesWhy over the call and every remote script it runs (a plain ssh call). */
-export function lifetimeWhy(prep: { parsed?: ParseResult; remotes?: readonly { host: string; parsed: ParseResult }[] }): string | undefined {
+export function lifetimeWhy(prep: Prep): string | undefined {
 	if (!prep.parsed) return undefined;
 	const local = outlivesWhy(prep.parsed);
 	if (local) return local;

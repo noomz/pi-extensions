@@ -416,8 +416,12 @@ describe("while the guard is off, a write that outlasts the pause goes through t
 	])("%s", (cmd) => {
 		expect(paused(call(cmd))).toBeUndefined();
 	});
-	test.each(["crontab /tmp/c", "crontab -r", "echo '* * * * * x' | crontab -"])("%s is refused (SPEC-decidable V23)", (cmd) => {
+	test.each(["crontab /tmp/c", "echo '* * * * * x' | crontab -"])("%s is refused (SPEC-decidable V23)", (cmd) => {
 		expect(paused(call(cmd))).toMatchObject({ decision: "deny", stage: "unsupervised" });
+	});
+	test("crontab -r removes jobs: the normal pipeline decides, also with the guard off", () => {
+		expect(paused(call("crontab -r"))).toBeUndefined();
+		expect(on("crontab -r")).not.toBe("deny unsupervised");
 	});
 	test.each([
 		"git config --get core.hooksPath",
@@ -798,12 +802,7 @@ describe("schedulers and processes that outlive the call are refused, also with 
 	test.each([
 		"git maintenance start",
 		"git maintenance register",
-		"git maintenance unregister",
-		"busctl --user call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartUnit ss x.service replace",
-		"gdbus call --session --dest org.freedesktop.systemd1 --object-path /org/freedesktop/systemd1 --method org.freedesktop.systemd1.Manager.StartUnit x.service replace",
-		"dbus-send --session --dest=org.freedesktop.systemd1 /org/freedesktop/systemd1 x",
 		"loginctl enable-linger",
-		"loginctl terminate-user dev",
 		"nohup bash /tmp/x &",
 		"nohup bash /tmp/x",
 		"setsid bash /tmp/x",
@@ -969,5 +968,32 @@ describe("a command that may run in two dirs is counted once", () => {
 		const cmd = "ssh build-mac ls; python3 -c \"import os; os.system('ssh other rm -rf /tmp/y')\"";
 		expect(offBash(`cd /tmp/x; ${cmd}`, [trust])).toBe(offBash(cmd, [trust]));
 		expect(offBash(`cd /tmp/x; ${cmd}`, [trust])).not.toBe("allow off");
+	});
+});
+
+describe("service verbs that stop or are unclassified are not refused (owner decision 2026-12-15, narrowed V23)", () => {
+	const rule = (s: string) => parseRule(s, env).rule as Rule;
+	test.each(["systemctl --user stop x.service", "systemctl daemon-reload", "launchctl bootout gui/501/x", "loginctl terminate-user dev", "tmux kill-session -t x", "git maintenance unregister", "brew services stop x", "crontab -r"])("%s: the normal pipeline decides (a rule can allow it); /guard off sends it there", (cmd) => {
+		expect(paused(call(cmd), [trust])).toBeUndefined();
+		const [program, ...args] = cmd.split(" ");
+		expect(on(cmd, [rule(`${program} ${args.join(" ")}`)])).toBe("allow rule");
+	});
+	test.each([
+		"busctl --user call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartUnit ss x.service replace",
+		"gdbus call --session --dest org.freedesktop.systemd1 --object-path /org/freedesktop/systemd1 --method org.freedesktop.systemd1.Manager.StartUnit x.service replace",
+		"dbus-send --session --dest=org.freedesktop.systemd1 /org/freedesktop/systemd1 x",
+		"systemctl --user set-environment X=1",
+		"launchctl setenv X 1",
+		"tmux rename-session x",
+		"git maintenance frobnicate",
+	])("%s: a person decides on a card, even when a rule covers it", (cmd) => {
+		expect(paused(call(cmd), [trust])).toBeUndefined();
+		const [program, ...args] = cmd.split(" ");
+		const a = decide.analyse(call(cmd), { env, cwd: env.root, rules: [rule(`${program} ${args.join(" ")}`)], monitor: new TraceMonitor(env) });
+		expect(a.pending).toMatchObject({ decision: "ask", forcedAsk: true, envelope: false });
+		expect(a.pending?.reason).toContain("a person decides");
+	});
+	test.each(["systemctl --user start x.service", "systemctl enable --now x", "launchctl load ~/x.plist", "launchctl kickstart gui/501/x", "tmux new -d x", "tmux send-keys -t 0 x Enter", "at now", "loginctl enable-linger", "git maintenance start", "brew services restart x"])("%s still starts or schedules: refused", (cmd) => {
+		expect(on(cmd, [trust])).toBe("deny unsupervised");
 	});
 });
