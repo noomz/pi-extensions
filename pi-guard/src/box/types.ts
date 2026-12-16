@@ -2,7 +2,7 @@ import type { Env } from "../effects.ts";
 import type { Scratch } from "./scratch.ts";
 
 /** Why a call is not boxed. */
-export type BoxRefusal = "not-bash" | "not-ask" | "stage" | "remote" | "net" | "outside-root" | "needs-outside" | "off";
+export type BoxRefusal = "not-bash" | "not-ask" | "stage" | "remote" | "net" | "outside-root" | "needs-outside" | "host-only" | "off";
 
 export interface BoxCtx {
 	env: Env;
