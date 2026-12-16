@@ -916,7 +916,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		// SPEC-decidable I.admit, V23: a call is admitted by the reviewed identity of its tool, or refused. No card, and no
 		// answer, /guard off or saved rule changes that. Looked up per call: tools register late (MCP).
 		const identity = toolIdentity(event.toolName);
-		const admission = admitTool(event.toolName, identity);
+		const admission = admitTool(event.toolName, identity, path.join(home, ".pi", "agent"));
 		if (admission.kind === "refuse") {
 			counters.blocked++;
 			refreshStatus(ctx);
