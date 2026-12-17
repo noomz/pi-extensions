@@ -92,6 +92,8 @@ export type Stage =
 	| "unsupervised"
 	/** SPEC-decidable V23: a tool call from a tool pi-guard has not reviewed (admit.ts). Refused in extensions/guard.ts. */
 	| "not-admitted"
+	/** SPEC-boundary V35: grep, find or ls of a hidden or secret root, or grep above a fixed hidden entry (readers.ts). Refused. */
+	| "hidden"
 	| "monitor"
 	| "deny-rule"
 	| "provenance"

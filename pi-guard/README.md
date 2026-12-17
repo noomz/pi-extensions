@@ -230,6 +230,7 @@ Rather than allowlisting an interpreter broadly (`python3 *` or `bash *`), pi-gu
 - The guard resolves `$PATH` directories at session start. Restart after retargeting a symlink on `$PATH`. Editing the target of a symlinked manifest by its ordinary name can miss the code-bearing check.
 - Repository settings can change the meaning of a named Git remote. Hook discovery can miss custom hooks for a bare repository root. Pausing the guard with `/guard off` can let a commit run without diff review.
 - Resume checks a secret read through a symlink against its current target. Moving the link can lose the mark. Within one shell call, the guard checks standard secret file and directory names by path spelling. For configured credential locations it also checks physical paths, including paths through `..`.
+- `read` still reads hidden paths, with a mark. `grep`, `find` and `ls` refuse a hidden or secret root, `grep` also refuses a folder that holds a fixed hidden entry, and grep and find results lose their lines from hidden files. Those lines still count toward pi's match and result caps.
 - The parser blocks shell scripts that exceed 20,000 statement visits. Splitting a long loop into smaller calls avoids that limit.
 - Sandbox builds can run arbitrary scripts and contact other hosts. The SSH probe uses the user's configuration, including `Match exec`. The endpoint or executable can change between the probe and the call.
 

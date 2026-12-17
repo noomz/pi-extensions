@@ -13,6 +13,7 @@ import fs from "node:fs";
 import { credentialThroughParent, dataWrites, egressHost, type Env, isSecretPath, mayWriteScratch, missingDirs, physical, positional, pathArgs, scratchPlace, scratchWord, tagsOf, underScratch, worktreesOf } from "./effects.ts";
 import { type ParseResult, parseCommand, resolveToolPath, type SimpleCommand } from "./parse.ts";
 import { tokens } from "./provenance.ts";
+import { READER_TOOLS } from "./readers.ts";
 
 /** Caps on the provenance word sets, so a long session stays cheap. */
 const MAX_KNOWN = 200_000;
@@ -22,7 +23,7 @@ export interface Observation {
 	tool: string;
 	/** For bash: the parse result. */
 	parsed?: ParseResult;
-	/** For read/edit/write. */
+	/** For read/edit/write, and the root or a result path of grep, find and ls. */
 	path?: string;
 }
 
@@ -125,13 +126,16 @@ export class TraceMonitor {
 		this.known.add(arg);
 	}
 
-	/** Record an allowed call. Call at preflight time, after the decision. */
-	observe(o: Observation): void {
-		this.steps++;
+	/**
+	 * Record an allowed call. Call at preflight time, after the decision. step false: a path from the result of a call
+	 * already recorded (a grep line), so the call is not counted twice.
+	 */
+	observe(o: Observation, step = true): void {
+		if (step) this.steps++;
 		let seen: { taint: string; path: string } | undefined;
-		if (o.tool === "read" && o.path) {
+		if ((o.tool === "read" || READER_TOOLS.has(o.tool)) && o.path) {
 			const secret = secretTarget(o.path, this.env);
-			if (secret) seen = { taint: `read ${secret}`, path: secret };
+			if (secret) seen = { taint: `${o.tool} ${secret}`, path: secret };
 		}
 		if (!seen && o.tool === "bash" && o.parsed) {
 			for (const c of o.parsed.commands) {

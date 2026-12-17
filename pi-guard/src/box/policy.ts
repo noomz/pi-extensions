@@ -17,7 +17,7 @@ export const HIDDEN_DIRS = [
 	".config/google-chrome", ".config/chromium", ".config/github-copilot",
 ];
 /** Relative to home: credential files a basename pattern or scan would miss, and shell and REPL history. */
-const HIDDEN_FILES = [
+export const HIDDEN_FILES = [
 	".netrc", ".git-credentials",
 	".claude/.credentials.json", ".gemini/oauth_creds.json", ".codex/auth.json", ".local/share/opencode/auth.json",
 	".zsh_history", ".bash_history", ".local/share/fish/fish_history", ".python_history", ".node_repl_history",
@@ -28,6 +28,28 @@ const SKIP_DIRS = new Set(["node_modules"]);
 
 const real = (p: string) => physical(p) ?? p;
 const uniq = (xs: string[]) => [...new Set(xs)];
+
+/**
+ * Rule 1 of the hidden list (SPEC-boundary V35): HIDDEN_DIRS and HIDDEN_FILES under home, each as spelled and as the file
+ * system resolves it. buildPolicy passes the real home, so the box gets the same entries as before.
+ */
+export function fixedHidden(env: Env): string[] {
+	return uniq([...HIDDEN_DIRS, ...HIDDEN_FILES].flatMap((r) => {
+		const h = path.join(env.home, r);
+		return [h, path.join(real(env.home), r), real(h)];
+	}));
+}
+
+/**
+ * Rule 2 of the hidden list: the paths credentialFiles, credentialDirs and KUBECONFIG name in penv, and env.gnupgHome,
+ * each as spelled and as the file system resolves it.
+ */
+export function configuredHidden(env: Env, penv: NodeJS.ProcessEnv = env.credentialEnv ?? process.env): string[] {
+	const configured = [...credentialFiles, ...credentialDirs, "KUBECONFIG"].flatMap((k) =>
+		(penv[k]?.split(k === "KUBECONFIG" ? path.delimiter : "\n") ?? []).map((v) => expandHome(v, env.home)).filter((v): v is string => !!v).map((v) => path.resolve(env.root, v)));
+	const gnupg = env.gnupgHome ? [path.resolve(env.root, expandHome(env.gnupgHome, env.home) ?? env.gnupgHome)] : [];
+	return uniq([...configured, ...gnupg].flatMap((p) => [p, real(p)]));
+}
 
 /**
  * One dir's own entries: the secret files in it and the subdirs a scan enters, with the dir's mtime. Read again when the
@@ -138,14 +160,10 @@ export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: stri
 	const relativePath = (env.pathDirs ?? []).filter((d) => !path.isAbsolute(d)).flatMap((d) => roots.map((r) => path.resolve(r, d))).filter((d) => !roots.includes(d));
 	const readOnly = uniq([...roots.flatMap((r) => [...gitControlPaths(r, env).map(real), ...rootGitEntry(r)]), ...exec, ...relativePath]);
 
-	const configured = [...credentialFiles, ...credentialDirs, "KUBECONFIG"].flatMap((k) =>
-		(penv[k]?.split(k === "KUBECONFIG" ? path.delimiter : "\n") ?? []).map((v) => expandHome(v, env.home)).filter((v): v is string => !!v).map((v) => real(path.resolve(env.root, v))));
-	const gnupg = env.gnupgHome ? [real(path.resolve(env.root, expandHome(env.gnupgHome, env.home) ?? env.gnupgHome))] : [];
 	const secretParents = SECRET_DIRS.map((d) => path.join(home, d.replace(/^\/|\/$/g, "")));
 	const listed = [
-		...[...HIDDEN_DIRS, ...HIDDEN_FILES].map((r) => path.join(home, r)),
-		...configured,
-		...gnupg,
+		...fixedHidden({ ...env, home }),
+		...configuredHidden(env, penv).map(real),
 		// The whole project, not only the run's roots: a run boxed to a nested repo can still read ../.env.
 		...uniq([...roots, ...project]).flatMap(scanSecrets),
 		...[...secretParents, path.join(home, ".config")].flatMap(scanSecrets),
