@@ -1535,9 +1535,9 @@ describe("extension wiring", () => {
 				expect(await edit(path.join(home, "never-control.txt"), ctx)).toBeUndefined();
 				const cards = choices.length;
 				expect(await edit(zshrc, ctx)).toHaveProperty("block", true);
-				// The classifier may be consulted, as for every card, but its allow is not taken: a person decides.
+				// A person decides; the classifier never sees a never-written file (review F1).
 				expect(choices.length).toBe(cards + 1);
-				expect(asked).toBeLessThanOrEqual(1);
+				expect(asked).toBe(0);
 				expect((entries.at(-1)?.data as { stage?: string }).stage).not.toBe("rule");
 				expect(fs.readFileSync(zshrc, "utf8")).toBe("# rc\n");
 			} finally {
@@ -1570,6 +1570,54 @@ describe("extension wiring", () => {
 			} finally {
 				if (before === undefined) fs.rmSync(rules);
 				else fs.writeFileSync(rules, before);
+				await guard("reload", ctx);
+			}
+		});
+
+		test("review F1: edit or write of a credential file never sends its content to the classifier, and a person decides", async () => {
+			const { ctx, choices } = rpc("never-classify-secret");
+			const seen: string[] = [];
+			const spy = async (_model: unknown, req: { state: unknown }) => {
+				seen.push(JSON.stringify(req.state));
+				return { stopReason: "stop", answers: { decision: { type: "choice", choice: "ask", probabilities: { allow: 0.1, ask: 0.8, deny: 0.1 } } } };
+			};
+			Object.assign(ctx, { modelRegistry: { findOfType: () => ({}), classify: spy } });
+			const rclone = path.join(home, ".config", "rclone", "rclone.conf");
+			fs.mkdirSync(path.dirname(rclone), { recursive: true });
+			fs.writeFileSync(rclone, "[remote]\npass = placeholder-demo\n");
+			const plain = path.join(home, "never-classify-control.txt");
+			fs.writeFileSync(plain, "plain-control-text\n");
+			const rules = path.join(home, ".pi", "agent", "pi-guard", "rules.json");
+			const before = fs.existsSync(rules) ? fs.readFileSync(rules, "utf8") : undefined;
+			const saved = before ? JSON.parse(before) : { version: 1, rules: [] };
+			const call = (toolName: string, p: string, id: string) =>
+				handlers.get("tool_call")!({ toolName, toolCallId: id, input: toolName === "write" ? { path: p, content: "x = 1\n" } : { path: p, edits: [{ oldText: "pass", newText: "pass" }] } }, ctx);
+			try {
+				for (const withRule of [false, true]) {
+					fs.mkdirSync(path.dirname(rules), { recursive: true });
+					const extra = withRule ? ["edit", "write"].map((tool) => ({ rule: { effect: "allow", tool, pathGlob: rclone } })) : [];
+					fs.writeFileSync(rules, JSON.stringify({ ...saved, rules: [...saved.rules, ...extra] }));
+					await handlers.get("session_start")!({}, ctx);
+					await guard("reload", ctx);
+					for (const toolName of ["edit", "write"]) {
+						const cards = choices.length;
+						const asked = seen.length;
+						expect([withRule, toolName, await call(toolName, rclone, `sec-${toolName}-${withRule}`)]).toEqual([withRule, toolName, expect.objectContaining({ block: true })]);
+						expect([withRule, toolName, choices.length - cards, seen.length - asked]).toEqual([withRule, toolName, 1, 0]);
+					}
+				}
+				expect(seen.some((s) => s.includes("placeholder-demo"))).toBe(false);
+				// Control: the spy is wired, an ordinary file outside the project goes to the classifier with its content.
+				const asked = seen.length;
+				await call("write", plain, "sec-control");
+				expect(seen.length).toBe(asked + 1);
+				expect(seen.at(-1)).toContain("plain-control-text");
+				expect(fs.readFileSync(rclone, "utf8")).toBe("[remote]\npass = placeholder-demo\n");
+			} finally {
+				if (before === undefined) fs.rmSync(rules);
+				else fs.writeFileSync(rules, before);
+				fs.rmSync(path.dirname(rclone), { recursive: true, force: true });
+				fs.rmSync(plain, { force: true });
 				await guard("reload", ctx);
 			}
 		});

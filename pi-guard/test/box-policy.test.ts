@@ -4,7 +4,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { gitControlPaths, protectedRel } from "../src/code-bearing.ts";
-import { BUILD_CACHE_DIRS, buildPolicy, EXEC_DIRS, forgetSecretScan, forgetSecretScansUnder, HIDDEN_DIRS, NEVER_WRITTEN, resetSecretScans } from "../src/box/policy.ts";
+import { BUILD_CACHE_DIRS, buildPolicy, EXEC_DIRS, forgetSecretScan, forgetSecretScansUnder, HIDDEN_DIRS, NEVER_WRITTEN, neverWritten, resetSecretScans } from "../src/box/policy.ts";
+import { seatbeltProfile } from "../src/box/seatbelt.ts";
+import type { Wall } from "../src/box/types.ts";
+import { wallTarget } from "../src/box/walls.ts";
+import { projectFileReview } from "../src/trusted-dirs.ts";
 import { CREDENTIAL_PATHS, type Env, isSecretPath, SECRET_BASENAME } from "../src/effects.ts";
 
 const top = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "box-policy-")));
@@ -294,5 +298,63 @@ describe("SPEC-boundary I.never, V37 (T21): the asset lists in the box", () => {
 		expect(p.readOnlyDirs).toContain(path.join(f.home, ".config/fish"));
 		expect(p.readOnlyDirs).not.toContain(path.join(f.home, ".nvm"));
 		for (const e of CREDENTIAL_PATHS) expect([e, p.hidden.includes(path.join(f.home, e))]).toEqual([e, true]);
+	});
+});
+
+describe("review F9, F12 (T21): never-written paths against exact grants and symlink retargets", () => {
+	test("F9: buildPolicy drops an exact grant on a never-written or credential path, also one reached through a symlink", () => {
+		const f = fixture();
+		write(path.join(f.root, "dotfiles/zshrc"), "# rc");
+		fs.symlinkSync(path.join(f.root, "dotfiles/zshrc"), path.join(f.home, ".zshrc"));
+		write(path.join(f.home, ".cargo/credentials.toml"), "placeholder");
+		const grants = [path.join(f.root, "dotfiles/zshrc"), path.join(f.home, ".claude/settings.json"), path.join(f.home, ".cargo/credentials.toml"), path.join(f.root, "Makefile")];
+		const p = buildPolicy(f.env, { caches: false, processEnv: {}, allowExact: grants });
+		expect(p.allowExact).toEqual([path.join(f.root, "Makefile")]);
+		const sb = seatbeltProfile(p);
+		// The filters of each "(allow file-write*" rule, one per indented line after it.
+		const lines = sb.split("\n");
+		const allowLines = lines.flatMap((l, i) => {
+			if (!l.startsWith("(allow file-write*")) return [];
+			const out: string[] = [];
+			for (let j = i + 1; j < lines.length && lines[j].startsWith("  "); j++) out.push(lines[j]);
+			return out;
+		});
+		expect(allowLines.some((l) => l.includes(path.join(f.root, "dotfiles/zshrc")))).toBe(false);
+		expect(allowLines.some((l) => l.includes(path.join(f.root, "Makefile")))).toBe(true);
+	});
+
+	test("F9: a wall on a never-written path is never offered as a grant, also with home as a root", () => {
+		const f = fixture();
+		write(path.join(f.home, ".claude/settings.json"), "{}");
+		write(path.join(f.root, "dotfiles/Makefile"), "all:");
+		fs.symlinkSync(path.join(f.root, "dotfiles/Makefile"), path.join(f.home, ".zshrc"));
+		const henv = { ...f.env, root: f.home };
+		const p = buildPolicy(henv, { caches: false, processEnv: {}, roots: [f.home] });
+		const wall = (file: string) => wallTarget({ kind: "path", op: "write", path: file, evidence: "sandbox-log" } as Wall, p, henv);
+		expect(wall(path.join(f.home, ".claude/settings.json"))).toBeUndefined();
+		expect(wall(path.join(f.root, "dotfiles/Makefile"))).toBeUndefined();
+		// Control: an ordinary code-bearing file in the same root is still offered.
+		expect(wall(path.join(f.root, "package.json"))).toMatchObject({ kind: "package.json" });
+	});
+
+	test("F12: a warmed never-written cache follows an intermediate symlink retarget and a dangling link", async () => {
+		const f = fixture();
+		write(path.join(f.home, "dotfiles/v1/zshrc"), "a");
+		write(path.join(f.home, "dotfiles/v2/zshrc"), "b");
+		fs.symlinkSync("v1", path.join(f.home, "dotfiles/current"));
+		fs.symlinkSync("dotfiles/current/zshrc", path.join(f.home, ".zshrc"));
+		fs.symlinkSync("dotfiles/missing/bashrc", path.join(f.home, ".bashrc"));
+		expect(neverWritten(path.join(f.home, "dotfiles/v1/zshrc"), f.env)).toBe(true);
+		expect(neverWritten(path.join(f.home, "dotfiles/v2/zshrc"), f.env)).toBe(false);
+		await Bun.sleep(5);
+		fs.unlinkSync(path.join(f.home, "dotfiles/current"));
+		fs.symlinkSync("v2", path.join(f.home, "dotfiles/current"));
+		expect(neverWritten(path.join(f.home, "dotfiles/v2/zshrc"), f.env)).toBe(true);
+		expect(projectFileReview(path.join(f.home, "dotfiles/v2/zshrc"), f.env)?.by).toBe("human");
+		// The file a dangling startup link would create is never written either.
+		expect(neverWritten(path.join(f.home, "dotfiles/missing/bashrc"), f.env)).toBe(true);
+		// A path through a file (ENOTDIR) or one too long resolves to nothing and does not throw.
+		expect(neverWritten(path.join(f.root, "Makefile/x"), f.env)).toBe(false);
+		expect(neverWritten(path.join(f.root, "x".repeat(300), "y"), f.env)).toBe(false);
 	});
 });

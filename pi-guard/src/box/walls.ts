@@ -6,6 +6,7 @@
 import path from "node:path";
 import { gitControlPaths, gitPaths, protectedRel } from "../code-bearing.ts";
 import { type Env, isGuardPath, isSecretPath, physical, within } from "../effects.ts";
+import { personOnly } from "./policy.ts";
 import type { WallRecord } from "./state.ts";
 import type { BoxPolicy, Denial, DenialRecord, Wall } from "./types.ts";
 
@@ -35,7 +36,8 @@ export function wallTarget(w: Wall, policy: BoxPolicy, env: Env): { kind: string
 	if (!p) return undefined;
 	const root = policy.roots.find((r) => p !== r && within(p, r));
 	if (!root) return undefined;
-	if ([w.path, p].some((x) => isSecretPath(x, env) || isGuardPath(x, env))) return undefined;
+	// Review F9: a person-only path (never-written, credential, secret, hidden) is never offered as a grant.
+	if ([w.path, p].some((x) => isSecretPath(x, env) || isGuardPath(x, env) || personOnly(x, env) !== undefined)) return undefined;
 	const named = protectedRel(path.relative(root, p));
 	if (!named && !gitControlPaths(root, env).some((g) => atOrUnder(p, g))) return undefined;
 	if (policy.allowExact.includes(p)) return undefined;
