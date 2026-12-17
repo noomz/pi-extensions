@@ -343,6 +343,8 @@ const SELFTEST_MS = 10_000;
 export const READY_MS = 2_000;
 /** Time for the kernel's last records to reach the stream after the command ended. */
 const SETTLE_MS = 300;
+/** The wait for a run whose walls need no log: its records only (P2 measured them at most 1.4 ms after their time). */
+export const RECORD_SETTLE_MS = 20;
 /** A stream nobody stopped ends after this long. */
 const MAX_WATCH_MS = 4 * 60 * 60 * 1000;
 
@@ -354,7 +356,8 @@ function logTime(s: unknown): number | undefined {
 	return Number.isNaN(t) ? undefined : t;
 }
 
-const keptDenial = (d: Denial) => d.op.startsWith("file-write") || d.op === "network-outbound";
+/** A record the walls and their evidence read: a refused write or outbound connect. Every other kind is logged only (T21). */
+export const wallDenial = (d: Denial) => d.op.startsWith("file-write") || d.op === "network-outbound";
 
 /**
  * Denials in `log stream|show --style ndjson` output from the Sandbox sender: "Sandbox: name(pid) deny(n) op[ target]",
@@ -384,10 +387,15 @@ export function sandboxDenials(ndjson: string): Denial[] {
 	return out;
 }
 
+/** A raw ndjson line the watch keeps: today's wall kinds, a run mark (the message after an escaped newline), or a setuid exec. */
+const keptLine = (l: string) =>
+	(l.includes("deny(") && (l.includes("file-write") || l.includes("network-outbound"))) || l.includes("\\nPG-") || l.includes("forbidden-exec-sugid");
+
 /**
  * Spec §14: a per-run watch of the sandbox's denial records (`log stream`; `log show` does not return them on macOS
  * 27.2.1). Resolves once the stream reports it is filtering, or undefined when it can't start within readyMs.
- * Only write and network-outbound denial lines are kept.
+ * Kept: write and network-outbound denial lines (the walls' evidence), and every line that carries a pi-guard run mark
+ * or is a refused setuid exec (logged only, T21). Other apps' records never enter.
  */
 export function watchSandboxLog(readyMs = READY_MS): Promise<DenialWatch | undefined> {
 	return new Promise((resolve) => {
@@ -411,10 +419,10 @@ export function watchSandboxLog(readyMs = READY_MS): Promise<DenialWatch | undef
 		};
 		const watch: DenialWatch = {
 			stop,
-			async collect() {
-				if (!dead) await new Promise((r) => setTimeout(r, SETTLE_MS));
+			async collect(settleMs = SETTLE_MS) {
+				if (!dead) await new Promise((r) => setTimeout(r, settleMs));
 				stop();
-				return sandboxDenials(kept + partial).filter(keptDenial);
+				return sandboxDenials(kept + partial);
 			},
 		};
 		const isReady = (text: string) => {
@@ -435,7 +443,7 @@ export function watchSandboxLog(readyMs = READY_MS): Promise<DenialWatch | undef
 		child.stdout?.on("data", (d: Buffer) => {
 			const lines = (partial + d.toString("utf8")).split("\n");
 			partial = lines.pop() ?? "";
-			for (const l of lines) if (l.includes("deny(") && (l.includes("file-write") || l.includes("network-outbound"))) kept += `${l}\n`;
+			for (const l of lines) if (keptLine(l)) kept += `${l}\n`;
 			isReady(d.toString("utf8"));
 		});
 		child.stderr?.on("data", (d: Buffer) => isReady(d.toString("utf8")));

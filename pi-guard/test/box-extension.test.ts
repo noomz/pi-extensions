@@ -9,7 +9,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Scratch } from "../src/box/scratch.ts";
-import type { BoxBackend, BoxPolicy, Wall } from "../src/box/types.ts";
+import type { BoxBackend, BoxPolicy, Denial, Wall } from "../src/box/types.ts";
+import { markOf, RECORD_SETTLE_MS } from "../src/box/seatbelt.ts";
 import { CheckpointStore } from "../src/checkpoint/store.ts";
 import { KEY_SETTLE_MS } from "../src/ui.ts";
 import { logEntries } from "../src/log.ts";
@@ -1333,5 +1334,104 @@ describe("SPEC-decidable V28, B28: the classifier sees no answer history", () =>
 			else fs.writeFileSync(rulesFile, before);
 			fs.rmSync(path.join(root, "Makefile"), { force: true });
 		}
+	});
+});
+
+describe("T21: refused exec, read and Mach lookup are recorded, never walls", () => {
+	const vol = path.join(home, "vol-t21");
+	const scratch: Scratch = { mount: vol, dev: fs.statSync(home).dev, writable: path.join(vol, "w"), tmp: path.join(vol, "w/tmp"), cache: path.join(vol, "w/cache"), bin: path.join(vol, "bin") };
+	/** The records the fake watch returns, given the mark of the run it watches. */
+	let records: (mark: string) => Denial[] = () => [];
+	/** The settle time each collect was given. */
+	const settles: (number | undefined)[] = [];
+	/** startBox wraps before it starts the watch (run.ts): the watch takes the run id the wrap just saw. */
+	let lastRunId = "";
+	const watching: BoxBackend = {
+		...fake,
+		name: "seatbelt",
+		wrap(command, cwd, policy, o) {
+			lastRunId = o.runId;
+			return fake.wrap(command, cwd, policy, o);
+		},
+		watch: async () => {
+			const mark = markOf(lastRunId);
+			return { stop() {}, collect: async (ms?: number) => (settles.push(ms), records(mark)) };
+		},
+	};
+	beforeAll(async () => {
+		for (const d of [scratch.tmp, scratch.cache, scratch.bin]) fs.mkdirSync(d, { recursive: true });
+		const mod = await import("../extensions/guard.ts");
+		mod.createGuard(pi as never, { home, now: () => clock, defer, box: watching, checkpoints: store, scratch: async () => scratch });
+	});
+	const boxResult = (id: string) => logOf(id).find((d) => d.type === "box-result") as { walls: Wall[]; recorded?: unknown[] } | undefined;
+
+	test("a Mach-lookup denial, then the same unit again: boxed again, no card", async () => {
+		await start();
+		records = (mark) => [{ process: "python3", pid: 1, op: "mach-lookup", path: "com.apple.sysmond", time: Date.now(), mark, kernel: true }];
+		const c1 = call(PY, "t21m1");
+		expect(await toolCall(c1)).toBeUndefined();
+		expect(c1.input.command).toStartWith("FAKEBOX ");
+		const res1 = await toolResult(result(c1, "sysmond service not found", c1.input, 3));
+		expect(boxResult("t21m1")?.recorded).toEqual([{ op: "mach-lookup", target: "com.apple.sysmond", process: "python3", attributed: true }]);
+		expect(boxResult("t21m1")?.walls).toEqual([]);
+		expect(res1?.content).toBeUndefined();
+		records = () => [];
+		const ctx = mkCtx();
+		const before = ctx.rendered.length;
+		const c2 = call(PY, "t21m2");
+		expect(await toolCall(c2, ctx)).toBeUndefined();
+		expect(ctx.rendered.length).toBe(before);
+		expect(c2.input.command).toStartWith("FAKEBOX ");
+		expect(logOf("t21m2").find((d) => d.v === 1)?.stage).toBe("box");
+		await toolResult(result(c2));
+	});
+
+	test("a refused read in a run that exited 0 is recorded", async () => {
+		await start();
+		records = (mark) => [{ process: "cat", pid: 2, op: "file-read-data", path: path.join(home, ".ssh/id_x"), time: Date.now(), mark, kernel: true }];
+		const c = call(PY, "t21r1");
+		await toolCall(c);
+		const n = settles.length;
+		const res = await toolResult(result(c, "done"));
+		expect(boxResult("t21r1")?.recorded).toEqual([{ op: "file-read-data", target: path.join(home, ".ssh/id_x"), process: "cat", attributed: true }]);
+		expect(boxResult("t21r1")?.walls).toEqual([]);
+		expect(res?.content).toBeUndefined();
+		// No wall needs the log: the short wait for the run's own records.
+		expect(settles.slice(n)).toEqual([RECORD_SETTLE_MS]);
+		records = () => [];
+	});
+
+	test("another box's record at the same time is logged unattributed, never as this run's", async () => {
+		await start();
+		records = (mark) => [
+			{ process: "python3", pid: 3, op: "file-write-create", path: "/elsewhere/other", time: Date.now(), mark: "PG-other-run", kernel: true },
+			{ process: "python3", pid: 4, op: "file-read-data", path: "/elsewhere/mine", time: Date.now(), mark, kernel: true },
+		];
+		const c = call(PY, "t21o1");
+		await toolCall(c);
+		await toolResult(result(c, "done"));
+		expect(boxResult("t21o1")?.recorded).toEqual([
+			{ op: "file-write-create", target: "/elsewhere/other", process: "python3", attributed: false },
+			{ op: "file-read-data", target: "/elsewhere/mine", process: "python3", attributed: true },
+		]);
+		expect(boxResult("t21o1")?.walls).toEqual([]);
+		records = () => [];
+	});
+
+	test("a run that needs no log gives its write records to no wall: related programs stay as before", async () => {
+		await start();
+		// Exit 0, a text wall outside the root (no candidate): today's walls read no log, so touch's refused write must not key touch.
+		records = (mark) => [{ process: "touch", pid: 5, op: "file-write-create", path: "/elsewhere/f", time: Date.now(), mark, kernel: true }];
+		const c1 = call(`${PY}\ntouch /elsewhere/f`, "t21p1");
+		await toolCall(c1);
+		await toolResult(result(c1, "touch: /elsewhere/f: Operation not permitted"));
+		expect(boxResult("t21p1")?.walls).toEqual([{ kind: "path", path: "/elsewhere/f", op: "write" }]);
+		records = () => [];
+		const ctx = mkCtx();
+		const c2 = call(`${PY.replace("a.txt", "q.txt")}\ntouch b.txt`, "t21p2");
+		expect(await toolCall(c2, ctx)).toBeUndefined();
+		expect(ctx.rendered.length).toBe(0);
+		expect(c2.input.command).toStartWith("FAKEBOX ");
+		await toolResult(result(c2));
 	});
 });

@@ -1022,3 +1022,24 @@ describe.if(process.platform === "darwin")("seatbelt self-test with run marks (T
 		for (const x of outside) expect(x.mark).toBe(markOf(path.basename(x.path).replace(/-[a-z]$/, "")));
 	}, 60_000);
 });
+
+describe.if(process.platform === "darwin")("the denial watch keeps every kind a run's mark carries (T21, I.record)", () => {
+	const f = fixture();
+	const p = f.policy();
+	test("the watch keeps a boxed run's refused read, exec and Mach lookup, with its mark", async () => {
+		const runId = `rec${process.pid}`;
+		const hidden = path.join(f.home, ".ssh/id_test");
+		expect(p.hidden.some((h) => hidden === h || hidden.startsWith(`${h}/`))).toBe(true);
+		const watch = await watchSandboxLog();
+		expect(watch).toBeDefined();
+		const w = f.backend.wrap(`cat ${q(hidden)}; /usr/bin/osascript -e 1; /usr/bin/pgrep -x nosuch`, f.root, p, { shell: "/bin/bash", runId });
+		const proc = Bun.spawn(["/bin/bash", "-c", w.command], { cwd: f.root, env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: f.home, TMPDIR: "/private/tmp" }, stdout: "pipe", stderr: "pipe" });
+		await proc.exited;
+		w.cleanup();
+		const own = ((await watch?.collect()) ?? []).filter((d) => d.mark === markOf(runId) && d.kernel);
+		const ops = own.map((d) => d.op);
+		expect(own.some((d) => d.op.startsWith("file-read") && d.path === hidden)).toBe(true);
+		expect(own.some((d) => d.op.startsWith("process-exec") && d.path === "/usr/bin/osascript")).toBe(true);
+		expect([ops, ops.includes("mach-lookup")]).toEqual([ops, true]);
+	}, 20_000);
+});

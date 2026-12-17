@@ -41,6 +41,8 @@ export interface BoxedRun {
 	onDisk: Map<string, Stamp[]>;
 	/** The kernel denial watch for this run (macOS), started before the wrapper can act; stopped by wrappedRun.cleanup. */
 	watch?: DenialWatch;
+	/** The mark its deny rules carry (seatbelt's markOf the runId); undefined where the backend tags no record. */
+	mark?: string;
 	/** When the run's window starts, for matching denial records (ms since the epoch). */
 	startedAt: number;
 	/** Set when the release failed: the wrapper printed this and stopped before the command ran. */

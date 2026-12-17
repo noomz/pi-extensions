@@ -11,7 +11,7 @@ import { describe, matches, type Rule, type Subject } from "./rules.ts";
 import type { Request } from "./request.ts";
 import { extractScript } from "./scripts.ts";
 import { type ShadowInput, type ShadowRecord, shadowOf } from "./shadow.ts";
-import type { Wall } from "./box/types.ts";
+import type { DenialRecord, Wall } from "./box/types.ts";
 import type { AskResult } from "./ui.ts";
 
 export const LOG_TYPE = "pi-guard";
@@ -112,6 +112,8 @@ export interface BoxResultEntry {
 	tampered: boolean;
 	/** SPEC-decidable V22: the command never ran (release failed, gave up waiting, stopped before release). */
 	notRun?: string;
+	/** SPEC-boundary T21: the kernel records of the run's window (refused reads, execs, Mach lookups, marked writes). Log only. */
+	recorded?: DenialRecord[];
 }
 
 const SUMMARY_MAX = 200;
