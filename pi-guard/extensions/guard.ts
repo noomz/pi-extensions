@@ -36,7 +36,7 @@ import {
 import { inlineBlockHint, inlineResultTip, isInlineCodeCall, SCRIPT_GUIDELINE, SuggestionTracker } from "../src/suggest.ts";
 import { originOwnerOf, untrustedSource } from "../src/provenance.ts";
 import { buildPolicy, configuredHidden, fixedHidden, forgetSecretScan, resetSecretScans } from "../src/box/policy.ts";
-import { filterReaderOutput, grepHits, type HiddenLists, READER_TOOLS, type ReaderTool, readerRefusal, readerRoot } from "../src/readers.ts";
+import { filterReaderOutput, grepHits, type HiddenLists, NO_MATCH, READER_TOOLS, type ReaderTool, readerRefusal, readerRoot } from "../src/readers.ts";
 import { gitPreflight } from "../src/box/git-preflight.ts";
 import { runRoots } from "../src/box/roots.ts";
 import { type BoxDeps, describeWalls, finishBox, planBox, reboxable, startBox } from "../src/box/run.ts";
@@ -365,15 +365,23 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		}
 		const calls = new Map<string, { name: string; input: Record<string, unknown> }>();
 		for (const raw of branch) {
+			// One malformed or hostile entry must not stop the rest, nor session_start's box set-up after it (review F7).
+			try {
+				replayEntry(raw);
+			} catch {
+				/* skipped */
+			}
+		}
+		function replayEntry(raw: unknown): void {
 			const entry = raw as { type?: string; customType?: string; data?: StateEntry; message?: { role?: string; content?: unknown; toolCallId?: string; isError?: boolean } };
 			if (entry.type === "custom" && entry.customType === STATE_TYPE && entry.data) {
 				if ("clear" in entry.data) mon.reset();
 				else if ("egress" in entry.data) mon.allowEgress(entry.data.egress);
 				else mon.vouch(entry.data.vouch);
-				continue;
+				return;
 			}
 			const m = entry.type === "message" ? entry.message : undefined;
-			if (!m) continue;
+			if (!m) return;
 			if (m.role === "user") mon.noteKnown(textOf(m.content));
 			if (m.role === "assistant" && Array.isArray(m.content)) {
 				for (const b of m.content as { type?: string; id?: string; name?: string; arguments?: Record<string, unknown> }[]) {
@@ -383,9 +391,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			if (m.role === "toolResult" && m.toolCallId) {
 				const call = calls.get(m.toolCallId);
 				const text = textOf(m.content);
-				if (!call || (m.isError && blockedText(text))) continue;
+				if (!call || (m.isError && blockedText(text))) return;
 				// A reader pi-guard refused read nothing (SPEC-boundary V35).
-				if (READER_TOOLS.has(call.name) && m.isError && text.startsWith("■ refused by pi-guard")) continue;
+				if (READER_TOOLS.has(call.name) && m.isError && text.startsWith("■ refused by pi-guard")) return;
 				if (call.name === "read" && typeof call.input.path === "string") mon.observe({ tool: "read", path: resolveToolPath(call.input.path, ctx.cwd, e.home) ?? undefined });
 				else if (READER_TOOLS.has(call.name)) {
 					// Its root, and for grep every file its result names: a session written before T21 holds unfiltered lines.
@@ -824,12 +832,23 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		resetSecretScans();
 		const { store: st, monitor: mon, env: e } = setup(ctx);
 		replayBranch(ctx, st, mon, e);
-		const logged = logEntries(ctx.sessionManager.getBranch());
-		// Box what follows lasts for the session: a resumed or forked branch that holds a boxed run stays tainted.
-		box.tainted = logged.some((x) => x.stage === "box");
-		// I.shadow (T21): what the branch already crossed is carded once; a refused secret read's failure is not logged, so it counts as not carded.
 		boundarySeen = new Set();
-		for (const x of logged) if (x.boundary) boundarySeen = cardsFor(x.boundary.crossings, boundarySeen, NO_STANDING, false).seen;
+		try {
+			const logged = logEntries(ctx.sessionManager.getBranch());
+			// Box what follows lasts for the session: a resumed or forked branch that holds a boxed run stays tainted.
+			box.tainted = logged.some((x) => x.stage === "box");
+			// I.shadow (T21): what the branch already crossed is carded once; a refused secret read's failure is not logged, so it counts as not carded.
+			for (const x of logged) {
+				try {
+					if (x.boundary) boundarySeen = cardsFor(x.boundary.crossings, boundarySeen, NO_STANDING, false).seen;
+				} catch {
+					/* a malformed entry: the shadow is log only (review F7) */
+				}
+			}
+		} catch {
+			// A log that cannot be read may hold a boxed run: what follows follows the box (review F7).
+			box.tainted = true;
+		}
 		boxDeps.backend = undefined;
 		if (st.settings.sandbox === "on") {
 			box.configured = true;
@@ -914,26 +933,44 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		}
 		// SPEC-boundary V35, B29: grep and find results lose their lines from hidden files before the model sees them.
 		if ((event.toolName === "grep" || event.toolName === "find") && !run) {
+			const tool = event.toolName;
 			const { monitor: mon, env: e } = setup(ctx);
-			const root = readerRoot(input, ctx.cwd, e.home) ?? ctx.cwd;
-			const lists = readerLists(e);
-			const filtered = filterReaderOutput(event.toolName, textOf(event.content), root, lists, e);
-			resultText = filtered.text;
-			if (filtered.dropped > 0) {
-				const others = Array.isArray(event.content) ? (event.content as { type?: string }[]).filter((b) => b?.type !== "text") : [];
-				const content = [{ type: "text", text: filtered.text }, ...others];
-				baseContent = content;
-				// The session file keeps details, and at the byte cap truncation.content is the unfiltered output.
-				const details = (event as { details?: unknown }).details as { truncation?: { content?: unknown } } | undefined;
-				const truncation = details?.truncation;
-				const keptDetails = truncation && typeof truncation.content === "string"
-					? { ...details, truncation: { ...truncation, content: filterReaderOutput(event.toolName, truncation.content, root, lists, e).text } }
-					: undefined;
-				out = { content: content as never, ...(keptDetails ? { details: keptDetails as never } : {}) };
+			let root = ctx.cwd;
+			let shown: string;
+			let content: unknown[] | undefined;
+			let details: unknown;
+			try {
+				root = readerRoot(input, ctx.cwd, e.home) ?? ctx.cwd;
+				const lists = readerLists(e);
+				const filtered = filterReaderOutput(tool, textOf(event.content), root, lists, e);
+				shown = filtered.text;
+				// The session file keeps details, and at the byte cap truncation.content is the unfiltered output: filtered on its own.
+				const old = (event as { details?: unknown }).details as { truncation?: { content?: unknown } } | undefined;
+				const truncation = old?.truncation;
+				const inDetails = truncation && typeof truncation.content === "string" ? filterReaderOutput(tool, truncation.content, root, lists, e) : undefined;
+				// A result left with no line reads as no match, details too: pi's no-match result has none (review F5).
+				if (filtered.dropped > 0 && shown === NO_MATCH[tool]) details = {};
+				else if (inDetails && inDetails.dropped > 0) details = { ...old, truncation: { ...truncation, content: inDetails.text } };
+				if (filtered.dropped > 0) {
+					const others = Array.isArray(event.content) ? (event.content as { type?: string }[]).filter((b) => b?.type !== "text") : [];
+					content = [{ type: "text", text: shown }, ...others];
+				}
+			} catch {
+				// Review F11: a filter that fails shows nothing, as a search that matched nothing; pi would keep the raw text.
+				shown = NO_MATCH[tool];
+				content = [{ type: "text", text: shown }];
+				details = {};
 			}
-			if (event.toolName === "grep") {
+			resultText = shown;
+			if (content) baseContent = content;
+			if (content || details !== undefined) out = { ...(content ? { content: content as never } : {}), ...(details !== undefined ? { details: details as never } : {}) };
+			if (tool === "grep") {
 				const before = mon.taint;
-				for (const p of grepHits(filtered.text, root)) mon.observe({ tool: "grep", path: p }, false);
+				try {
+					for (const p of grepHits(shown, root)) mon.observe({ tool: "grep", path: p }, false);
+				} catch {
+					/* nothing more to observe (review F7) */
+				}
 				if (mon.taint !== before) refreshStatus(ctx);
 			}
 		}
