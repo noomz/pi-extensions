@@ -21,6 +21,17 @@ describe("trace monitor", () => {
 		expect(m.check({ tool: "bash", parsed: parsed("pnpm test") })).toBeUndefined();
 	});
 
+	test("a grep, find or ls of a secret path marks the session (SPEC-boundary V35)", () => {
+		for (const tool of ["grep", "find", "ls"]) {
+			const m = new TraceMonitor(env);
+			m.observe({ tool, path: `${ROOT}/.env` });
+			expect(m.taint).toBe(`${tool} ${ROOT}/.env`);
+		}
+		const m = new TraceMonitor(env);
+		m.observe({ tool: "read", path: `${ROOT}/.env` });
+		expect(m.taint).toBe(`read ${ROOT}/.env`);
+	});
+
 	test("read tool on ssh key taints; example env files do not", () => {
 		const m = new TraceMonitor(env);
 		m.observe({ tool: "read", path: `${ROOT}/.env.example` });

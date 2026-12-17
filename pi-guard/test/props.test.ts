@@ -3,7 +3,9 @@
  * from the man pages, kept apart from the guard's own effect table.
  * PROPS_RUNS sets the run count (default 2000; CI uses 10000).
  */
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
 import { boxable, cardedAfterBox } from "../src/box/boxable.ts";
@@ -11,7 +13,9 @@ import { lifecycleOf } from "../src/route.ts";
 import { allowCovers, bindGrant, grantFor, keptExactly } from "../src/grants.ts";
 import { candidate } from "../src/offers.ts";
 import { callEnv, gateOf } from "../src/gate.ts";
-import { flagsOf } from "../src/effects.ts";
+import { flagsOf, isSecretPath, physical, within } from "../src/effects.ts";
+import { configuredHidden, fixedHidden, HIDDEN_DIRS, HIDDEN_FILES } from "../src/box/policy.ts";
+import { filterReaderOutput, type HiddenLists, type ReaderTool, readerRefusal } from "../src/readers.ts";
 import { analyse, type Decision, decidePaused, owedOf, prepare, stateFor } from "../src/decide.ts";
 import { buildRequest } from "../src/request.ts";
 import { commandGroups } from "../src/parse.ts";
@@ -710,3 +714,111 @@ test("V31: a tool not built-in is admitted only when every pi-recorded fact matc
 		{ numRuns: 2000 },
 	);
 });
+
+// ---------------------------------------------------------------------------
+// SPEC-boundary V35 (T21), SPEC-decidable B29: grep, find and ls follow the hidden list. A fixture home on disk, so the
+// spelled and the real path differ (macOS tmpdir is /var, real /private/var) and links lead into hidden entries.
+
+const readerFixture = (() => {
+	const home = fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-props-readers-"));
+	const proj = path.join(home, "proj");
+	for (const f of [".ssh/id_ed25519", ".aws/credentials", ".pi/agent/skills/x/SKILL.md", ".pi/agent/sessions/s.jsonl", "proj/src/a.ts", "proj/.env", "proj/creds.ini", "dk/config.json", "Library/Keychains/k.db"]) {
+		fs.mkdirSync(path.dirname(path.join(home, f)), { recursive: true });
+		fs.writeFileSync(path.join(home, f), "placeholder\n");
+	}
+	fs.symlinkSync(path.join(home, ".ssh"), path.join(home, ".pi/agent/skills/keys"));
+	fs.symlinkSync(path.join(home, ".aws"), path.join(proj, "keys"));
+	fs.symlinkSync(path.join(home, ".pi/agent/skills"), path.join(proj, "link-skills"));
+	const credentialEnv = { AWS_SHARED_CREDENTIALS_FILE: path.join(proj, "creds.ini"), DOCKER_CONFIG: path.join(home, "dk") };
+	const henv = { root: proj, home, cdpath: false, credentialEnv };
+	const lists: HiddenLists = { fixed: fixedHidden(henv), configured: configuredHidden(henv, credentialEnv) };
+	// The oracle's own lists, from the source tables and the env, each spelled and real.
+	const sp = (p: string) => [...new Set([p, physical(p) ?? p])];
+	const fixed = [...HIDDEN_DIRS, ...HIDDEN_FILES].flatMap((r) => sp(path.join(home, r)));
+	const configured = Object.values(credentialEnv).flatMap(sp);
+	const skills = sp(path.join(home, ".pi/agent/skills"));
+	const fold = process.platform === "darwin";
+	const atOrUnder = (ps: string[]) => {
+		const exempt = ps.every((s) => skills.some((k) => within(s, k)));
+		return [...fixed, ...configured].some((e) => !(exempt && skills.some((k) => within(k, e))) && ps.some((s) => within(s, e)));
+	};
+	const hidden = (p: string) => {
+		const ps = sp(p);
+		return atOrUnder(ps) || ps.some((s) => isSecretPath(s, henv, fold));
+	};
+	const refused = (tool: string, root: string) => hidden(root) || (tool === "grep" && fixed.some((e) => sp(root).some((s) => within(e, s))));
+	return { home, proj, henv, lists, hidden, refused };
+})();
+afterAll(() => fs.rmSync(readerFixture.home, { recursive: true, force: true }));
+
+const READER_SEGMENTS = ["proj", "src", "a.ts", ".ssh", "id_ed25519", "id_ed25519.pub", ".pi", "agent", "skills", "sessions", "x", "SKILL.md", "keys", "link-skills", ".env", ".env.example", ".aws", "credentials", "creds.ini", "dk", "Library", "Keychains", "notes.txt"];
+
+test("V35 (T21): a reader is refused exactly when its root is hidden or secret, or is above a fixed hidden entry for grep", () => {
+	const { home, henv, lists, refused } = readerFixture;
+	const seen = { hidden: 0, above: 0, runs: 0 };
+	const root = fc.oneof(
+		fc.array(fc.constantFrom(...READER_SEGMENTS), { maxLength: 4 }).map((segs) => path.join(home, ...segs)),
+		fc.constantFrom(path.dirname(home), "/", path.join(home, ".pi/agent/skills/keys/id_ed25519")),
+	);
+	fc.assert(
+		fc.property(fc.constantFrom<ReaderTool>("grep", "find", "ls"), root, (tool, r) => {
+			const got = readerRefusal(tool, r, lists, henv);
+			const want = refused(tool, r);
+			if ((got !== undefined) !== want) throw new Error(`${tool} ${r}: refusal ${got ?? "none"}, oracle ${want}`);
+			if (!want) seen.runs++;
+			else if (tool === "grep" && !refused("ls", r)) seen.above++;
+			else seen.hidden++;
+			return true;
+		}),
+		opts,
+	);
+	expect(seen.hidden).toBeGreaterThan(0);
+	expect(seen.above).toBeGreaterThan(0);
+	expect(seen.runs).toBeGreaterThan(0);
+}, TIMEOUT);
+
+test("V35 (T21): a filtered grep or find result keeps exactly the lines with no hidden reading", () => {
+	const { home, proj, henv, lists, hidden } = readerFixture;
+	const seen = { dropped: 0, clean: 0, odd: 0 };
+	const name = fc.oneof(fc.constantFrom(...READER_SEGMENTS), fc.constantFrom("a:3: b", ".env-2- x", "c-12- d:4: e", "f:1:g"));
+	const rel = fc.array(name, { minLength: 1, maxLength: 3 }).map((segs) => segs.join("/"));
+	const notice = fc.constantFrom("", "[100 matches limit reached. Use limit=200 for more, or refine pattern]", "[1000 results limit reached]");
+	const grepLine = fc.oneof(
+		fc.tuple(rel, fc.nat(99), fc.constantFrom(": ", "- "), fc.constantFrom("K=v", "x:3: y", "")).map(([r, n, sep, t]) => `${r}${sep[0]}${n}${sep} ${t}`.replace(/ {2}/, " ")),
+		notice,
+	);
+	const findLine = fc.oneof(rel, rel.map((r) => `${r}/`), notice);
+	// The oracle reads a grep line at every index where ":<n>: " or "-<n>- " starts, as a path relative to the search folder.
+	const readings = (line: string, base: string) => {
+		const out: string[] = [];
+		for (let i = 1; i < line.length; i++) if (/^(:\d+: |-\d+- )/.test(line.slice(i))) out.push(path.resolve(base, line.slice(0, i)));
+		return out;
+	};
+	const roots = fc.constantFrom({ root: proj, file: false }, { root: home, file: false }, { root: path.join(home, ".pi/agent/skills"), file: false }, { root: path.join(proj, "src/a.ts"), file: true });
+	fc.assert(
+		fc.property(fc.constantFrom<"grep" | "find">("grep", "find"), roots, fc.array(fc.oneof(grepLine, findLine), { maxLength: 8 }), fc.boolean(), (tool, { root, file }, raw, trailing) => {
+			if (tool === "find" && file) return true;
+			const lines = raw.map((l) => (tool === "grep" ? l : l.replace(/^(\S+?):(\d+): .*$/, "$1")));
+			const text = lines.join("\n") + (trailing && lines.length ? "\n" : "");
+			const base = file ? path.dirname(root) : root;
+			const isHidden = (l: string) => tool === "grep" ? readings(l, base).some(hidden) : l.replace(/\/+$/, "").trim() !== "" && hidden(path.resolve(root, l.replace(/\/+$/, "")));
+			const body = text.split("\n");
+			if (body.length > 1 && body.at(-1) === "") body.pop();
+			const kept = body.filter((l) => !isHidden(l));
+			const r = filterReaderOutput(tool, text, root, lists, henv);
+			const n = body.length - kept.length;
+			if (r.dropped !== n) throw new Error(`${tool} ${root} ${JSON.stringify(text)}: dropped ${r.dropped}, oracle ${n}`);
+			const unit = tool === "grep" ? (n === 1 ? "line" : "lines") : n === 1 ? "path" : "paths";
+			const want = n === 0 ? text : [...kept, `[pi-guard left out ${n} ${unit} from hidden files]`].join("\n") + (text.endsWith("\n") && body.length < text.split("\n").length ? "\n" : "");
+			if (r.text !== want) throw new Error(`${tool} ${root} ${JSON.stringify(text)}: got ${JSON.stringify(r.text)}, oracle ${JSON.stringify(want)}`);
+			if (n > 0) seen.dropped++;
+			else seen.clean++;
+			if (raw.some((l) => /[a-z.]:\d+: \S*[:-]\d+[:-] |-\d+- .*:\d+: /.test(l))) seen.odd++;
+			return true;
+		}),
+		opts,
+	);
+	expect(seen.dropped).toBeGreaterThan(0);
+	expect(seen.clean).toBeGreaterThan(0);
+	expect(seen.odd).toBeGreaterThan(0);
+}, TIMEOUT);

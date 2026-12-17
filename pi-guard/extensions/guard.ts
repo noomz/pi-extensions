@@ -34,7 +34,8 @@ import {
 } from "../src/scripts.ts";
 import { inlineBlockHint, inlineResultTip, isInlineCodeCall, SCRIPT_GUIDELINE, SuggestionTracker } from "../src/suggest.ts";
 import { originOwnerOf, untrustedSource } from "../src/provenance.ts";
-import { buildPolicy, forgetSecretScan, resetSecretScans } from "../src/box/policy.ts";
+import { buildPolicy, configuredHidden, fixedHidden, forgetSecretScan, resetSecretScans } from "../src/box/policy.ts";
+import { filterReaderOutput, grepHits, type HiddenLists, READER_TOOLS, type ReaderTool, readerRefusal, readerRoot } from "../src/readers.ts";
 import { gitPreflight } from "../src/box/git-preflight.ts";
 import { runRoots } from "../src/box/roots.ts";
 import { type BoxDeps, describeWalls, finishBox, planBox, reboxable, startBox } from "../src/box/run.ts";
@@ -53,6 +54,8 @@ type StateEntry = { clear: "secret" } | { vouch: string } | { egress: string };
 
 /** A tool result pi-guard blocked: the call never ran. */
 const blockedText = (t: string) => t.startsWith("pi-guard:") || t.startsWith("■ blocked by pi-guard");
+/** SPEC-boundary V35: what grep, find and ls may not show, read per call (credential env vars can change). */
+const readerLists = (e: Env): HiddenLists => ({ fixed: fixedHidden(e), configured: configuredHidden(e) });
 import { folderScope, folderTrustRefusal, trustedDir, trustedFile, TrustedDirs, type TrustedDir } from "../src/trusted-dirs.ts";
 import { RuleStore, type Scope } from "../src/store.ts";
 import {
@@ -364,8 +367,15 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				const call = calls.get(m.toolCallId);
 				const text = textOf(m.content);
 				if (!call || (m.isError && blockedText(text))) continue;
+				// A reader pi-guard refused read nothing (SPEC-boundary V35).
+				if (READER_TOOLS.has(call.name) && m.isError && text.startsWith("■ refused by pi-guard")) continue;
 				if (call.name === "read" && typeof call.input.path === "string") mon.observe({ tool: "read", path: resolveToolPath(call.input.path, ctx.cwd, e.home) ?? undefined });
-				else if (call.name === "bash" && typeof call.input.command === "string") {
+				else if (READER_TOOLS.has(call.name)) {
+					// Its root, and for grep every file its result names: a session written before T21 holds unfiltered lines.
+					const root = readerRoot(call.input, ctx.cwd, e.home);
+					mon.observe({ tool: call.name, path: root });
+					if (call.name === "grep" && root) for (const p of grepHits(text, root)) mon.observe({ tool: "grep", path: p }, false);
+				} else if (call.name === "bash" && typeof call.input.command === "string") {
 					mon.observe({ tool: "bash", parsed: parseCommand(call.input.command, ctx.cwd, e) });
 				} else mon.observe({ tool: call.name });
 				mon.noteKnown(JSON.stringify(call.input));
@@ -852,7 +862,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		const input = event.input as Record<string, unknown>;
 		const run = box.boxed.get(event.toolCallId);
 		let baseContent: unknown = event.content;
-		let out: { content?: never; structuredContent?: never } | undefined;
+		let out: { content?: never; structuredContent?: never; details?: never } | undefined;
+		let resultText: string | undefined;
 		let notRun: string | undefined;
 		if (run) {
 			// Restores input.command to the original before the monitor reads it below.
@@ -872,6 +883,31 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			const { env: e } = setup(ctx);
 			const cmds = prepare({ tool: "bash", input }, { env: e, cwd: ctx.cwd }).parsed?.commands;
 			if (!cmds?.length || !cmds.every((c) => !c.dynamic && tagsOf(c, e).has("readonly"))) resetSecretScans();
+		}
+		// SPEC-boundary V35, B29: grep and find results lose their lines from hidden files before the model sees them.
+		if ((event.toolName === "grep" || event.toolName === "find") && !run) {
+			const { monitor: mon, env: e } = setup(ctx);
+			const root = readerRoot(input, ctx.cwd, e.home) ?? ctx.cwd;
+			const lists = readerLists(e);
+			const filtered = filterReaderOutput(event.toolName, textOf(event.content), root, lists, e);
+			resultText = filtered.text;
+			if (filtered.dropped > 0) {
+				const others = Array.isArray(event.content) ? (event.content as { type?: string }[]).filter((b) => b?.type !== "text") : [];
+				const content = [{ type: "text", text: filtered.text }, ...others];
+				baseContent = content;
+				// The session file keeps details, and at the byte cap truncation.content is the unfiltered output.
+				const details = (event as { details?: unknown }).details as { truncation?: { content?: unknown } } | undefined;
+				const truncation = details?.truncation;
+				const keptDetails = truncation && typeof truncation.content === "string"
+					? { ...details, truncation: { ...truncation, content: filterReaderOutput(event.toolName, truncation.content, root, lists, e).text } }
+					: undefined;
+				out = { content: content as never, ...(keptDetails ? { details: keptDetails as never } : {}) };
+			}
+			if (event.toolName === "grep") {
+				const before = mon.taint;
+				for (const p of grepHits(filtered.text, root)) mon.observe({ tool: "grep", path: p }, false);
+				if (mon.taint !== before) refreshStatus(ctx);
+			}
 		}
 		// SPEC-decidable V22: a boxed run whose wrapper stopped before its command (deferred checkpoint failed, release
 		// failed, gave up waiting) is logged not-run; a run the user stopped (Esc) started and is logged aborted.
@@ -895,7 +931,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		if (!ran.delete(event.toolCallId)) return out;
 		const { store: st, monitor: mon, env: e } = setup(ctx);
 		if (GATED_TOOLS.has(event.toolName)) mon.noteWrote(event.toolCallId, observationOf(event.toolName, input, ctx.cwd, e));
-		observeResult(st, mon, e, ctx.cwd, event.toolName, input, textOf(event.content), () => recentUserMessages(ctx, 50));
+		observeResult(st, mon, e, ctx.cwd, event.toolName, input, resultText ?? textOf(event.content), () => recentUserMessages(ctx, 50));
 		if (wasAskedInline && !paused && st.settings.suggestScripts !== false && suggester.recordAskedInline()) {
 			const existing = Array.isArray(baseContent) ? baseContent : [];
 			const prevText = textOf(existing);
@@ -903,6 +939,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			const updatedContent = [...existing, { type: "text", text: `${sep}${inlineResultTip()}` }];
 			const structuredContent = (event as { structuredContent?: unknown }).structuredContent;
 			out = {
+				...(out?.details !== undefined ? { details: out.details } : {}),
 				content: updatedContent as never,
 				...(structuredContent !== undefined ? { structuredContent: structuredContent as never } : {}),
 			};
@@ -940,6 +977,33 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			const p = typeof input.path === "string" ? (resolveToolPath(input.path, ctx.cwd, e.home) ?? undefined) : undefined;
 			const before = mon.taint;
 			mon.observe({ tool: "read", path: p });
+			if (mon.taint !== before) refreshStatus(ctx);
+		}
+		// SPEC-boundary V35, B29: grep, find and ls follow the hidden list, with the guard on or off, as read's mark does.
+		if (READER_TOOLS.has(event.toolName)) {
+			const root = readerRoot(input, ctx.cwd, e.home);
+			const reason = root === undefined ? undefined : readerRefusal(event.toolName as ReaderTool, root, readerLists(e), e);
+			if (reason) {
+				counters.blocked++;
+				refreshStatus(ctx);
+				pi.appendEntry(
+					LOG_TYPE,
+					logEntry({
+						tool: event.toolName,
+						toolCallId: event.toolCallId,
+						label: `${event.toolName} ${String(input.path ?? ".")}`,
+						d: { decision: "deny", stage: "hidden", reason, subjects: [], envelope: false },
+						outcome: "block",
+						taint: mon.taint,
+						ms: 0,
+						cwd: ctx.cwd,
+						route: "block",
+					}),
+				);
+				return { block: true, reason };
+			}
+			const before = mon.taint;
+			mon.observe({ tool: event.toolName, path: root });
 			if (mon.taint !== before) refreshStatus(ctx);
 		}
 		if (admission.kind === "admit") {

@@ -1295,6 +1295,141 @@ describe("extension wiring", () => {
 		});
 	});
 
+	describe("SPEC-boundary V35, B29: every reader tool follows the hidden list and feeds the monitor", () => {
+		const made = [path.join(home, ".ssh"), path.join(home, ".pi", "agent", "skills"), path.join(home, ".pi", "agent", "sessions")];
+		beforeAll(() => {
+			for (const [rel, text] of [[".ssh/id_ed25519", "placeholder"], [".pi/agent/skills/x/SKILL.md", "# x"], [".pi/agent/sessions/s.jsonl", "{}"], ["proj/.env", ""]]) {
+				fs.mkdirSync(path.dirname(path.join(home, rel)), { recursive: true });
+				fs.writeFileSync(path.join(home, rel), text);
+			}
+		});
+		afterAll(() => {
+			for (const d of made) fs.rmSync(d, { recursive: true, force: true });
+		});
+		const guard = () => commands.get("guard") as { handler: (a: string, c: unknown) => Promise<void> };
+		const run = async (toolName: string, input: Record<string, unknown>, id: string, ctx: unknown) =>
+			(await handlers.get("tool_call")?.({ toolName, toolCallId: id, input }, ctx)) as { block?: boolean; reason?: string } | undefined;
+		const result = async (toolName: string, input: Record<string, unknown>, id: string, text: string, ctx: unknown, details?: unknown) =>
+			(await handlers.get("tool_result")?.({ toolName, toolCallId: id, input, content: [{ type: "text", text }], details, isError: false }, ctx)) as
+				| { content?: { type: string; text: string }[]; details?: { truncation?: { truncated: boolean; content: string } } }
+				| undefined;
+		const last = () => entries.at(-1)?.data as { stage?: string; outcome?: string; taint?: string | null };
+		/** The session's secret mark, read from the log entry of a refused probe call. */
+		const taintOf = async (ctx: unknown, id: string) => {
+			await run("grep", { pattern: "probe", path: "~/.ssh" }, id, ctx);
+			return last().taint ?? null;
+		};
+
+		test("grep of ~/.ssh is refused with no card", async () => {
+			const rendered: string[][] = [];
+			const ctx = mkCtx({ hasUI: true, rendered });
+			await handlers.get("session_start")?.({}, ctx);
+			const r = await run("grep", { pattern: "x", path: "~/.ssh" }, "rh1", ctx);
+			expect(r?.block).toBe(true);
+			expect(r?.reason).toContain("hidden");
+			expect(rendered.length).toBe(0);
+			expect(last()).toMatchObject({ stage: "hidden", outcome: "block" });
+		});
+
+		test("grep whose root is a secret file is refused, and the session stays clean", async () => {
+			const ctx = mkCtx({ hasUI: true });
+			await handlers.get("session_start")?.({}, ctx);
+			const r = await run("grep", { pattern: "K", path: ".env" }, "rh2", ctx);
+			expect(r?.block).toBe(true);
+			expect(last()).toMatchObject({ stage: "hidden" });
+			expect(await taintOf(ctx, "rh2p")).toBeNull();
+		});
+
+		test("ls and grep of ~/.pi/agent/skills run, grep of ~/.pi/agent/sessions is refused", async () => {
+			const ctx = mkCtx({ hasUI: true });
+			await handlers.get("session_start")?.({}, ctx);
+			expect(await run("ls", { path: "~/.pi/agent/skills" }, "rh3a", ctx)).toBeUndefined();
+			expect(await run("grep", { pattern: "x", path: "~/.pi/agent/skills" }, "rh3b", ctx)).toBeUndefined();
+			expect((await run("grep", { pattern: "x", path: "~/.pi/agent/sessions" }, "rh3c", ctx))?.block).toBe(true);
+		});
+
+		test("a find from home returns no path inside ~/.ssh", async () => {
+			const ctx = mkCtx({ hasUI: true });
+			await handlers.get("session_start")?.({}, ctx);
+			const input = { pattern: "**", path: home };
+			expect(await run("find", input, "rh4", ctx)).toBeUndefined();
+			const out = await result("find", input, "rh4", ".ssh/id_ed25519\nproj/a.ts", ctx);
+			expect(out?.content?.[0]?.text).toBe("proj/a.ts\n[pi-guard left out 1 path from hidden files]");
+		});
+
+		test("grep at the repo root with glob .env: no .env line reaches the agent and the session is not marked", async () => {
+			const ctx = mkCtx({ hasUI: true });
+			await handlers.get("session_start")?.({}, ctx);
+			const input = { pattern: "K", path: ".", glob: ".env" };
+			expect(await run("grep", input, "rh5", ctx)).toBeUndefined();
+			const out = await result("grep", input, "rh5", ".env:1: K=v", ctx);
+			expect(out?.content?.map((b) => b.text).join("\n")).toBe("[pi-guard left out 1 line from hidden files]");
+			expect(await taintOf(ctx, "rh5p")).toBeNull();
+		});
+
+		test("details.truncation.content is filtered too", async () => {
+			const ctx = mkCtx({ hasUI: true });
+			await handlers.get("session_start")?.({}, ctx);
+			const input = { pattern: "K" };
+			expect(await run("grep", input, "rh6", ctx)).toBeUndefined();
+			const details = { truncation: { truncated: true, content: ".env:1: K=v\nsrc/a.ts:1: K" } };
+			const out = await result("grep", input, "rh6", ".env:1: K=v\nsrc/a.ts:1: K\n\n[50.0KB limit reached]", ctx, details);
+			expect(out?.details?.truncation?.truncated).toBe(true);
+			expect(out?.details?.truncation?.content).not.toContain(".env");
+			expect(out?.details?.truncation?.content).toContain("src/a.ts:1: K");
+			expect(out?.content?.[0]?.text).not.toContain(".env");
+		});
+
+		test("grep with no path from the home folder is refused, ls and find of home run", async () => {
+			const ctx = { ...mkCtx({ hasUI: true }), cwd: home };
+			await handlers.get("session_start")?.({}, ctx);
+			try {
+				expect((await run("grep", { pattern: "x" }, "rh7a", ctx))?.reason).toMatch(/narrower/);
+				expect(await run("ls", {}, "rh7b", ctx)).toBeUndefined();
+				expect(await run("find", { pattern: "*" }, "rh7c", ctx)).toBeUndefined();
+			} finally {
+				await handlers.get("session_start")?.({}, mkCtx({ hasUI: true }));
+			}
+		});
+
+		test("under /guard off, grep of ~/.ssh is still refused and a find result is still filtered", async () => {
+			const ctx = mkCtx({ hasUI: true, drive: (c, _t, n) => c.handleInput(n === 0 ? "y" : "n") });
+			await handlers.get("session_start")?.({}, ctx);
+			try {
+				await guard().handler("off", ctx);
+				expect(String(ctx.status.get("pi-guard"))).toContain("guard off");
+				expect((await run("grep", { pattern: "x", path: "~/.ssh" }, "rh8a", ctx))?.block).toBe(true);
+				const input = { pattern: "**", path: home };
+				expect(await run("find", input, "rh8b", ctx)).toBeUndefined();
+				const out = await result("find", input, "rh8b", ".ssh/id_ed25519\nproj/a.ts", ctx);
+				expect(out?.content?.[0]?.text).toBe("proj/a.ts\n[pi-guard left out 1 path from hidden files]");
+			} finally {
+				await guard().handler("on", ctx);
+			}
+		});
+
+		test("a resumed session re-marks from an earlier unfiltered grep result of a secret file", async () => {
+			const branch = [
+				{ type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "old1", name: "grep", arguments: { pattern: "K" } }] } },
+				{ type: "message", message: { role: "toolResult", toolCallId: "old1", content: [{ type: "text", text: ".env:1: K=v" }] } },
+			];
+			const ctx = { ...mkCtx({ hasUI: true }), sessionManager: { getBranch: () => branch } };
+			await handlers.get("session_start")?.({}, ctx);
+			expect(await taintOf(ctx, "rh9p")).toBe(`grep ${path.join(root, ".env")}`);
+		});
+
+		test("a resumed session does not mark from a refused grep of a secret file", async () => {
+			const reason = "■ refused by pi-guard: grep ~/proj/.env is a secret file, which pi-guard keeps hidden from every tool.";
+			const branch = [
+				{ type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "old2", name: "grep", arguments: { pattern: "K", path: ".env" } }] } },
+				{ type: "message", message: { role: "toolResult", toolCallId: "old2", isError: true, content: [{ type: "text", text: reason }] } },
+			];
+			const ctx = { ...mkCtx({ hasUI: true }), sessionManager: { getBranch: () => branch } };
+			await handlers.get("session_start")?.({}, ctx);
+			expect(await taintOf(ctx, "rh10p")).toBeNull();
+		});
+	});
+
 	test("the extension never creates the user config file", () => {
 		expect(fs.existsSync(path.join(home, ".pi", "agent", "pi-guard.json"))).toBe(false);
 	});
