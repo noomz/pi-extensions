@@ -1469,3 +1469,94 @@ describe("T21: refused exec, read and Mach lookup are recorded, never walls", ()
 		records = () => [];
 	});
 });
+
+describe("T21: box cost after host calls", () => {
+	const vol = path.join(home, "vol-cost");
+	const scratch: Scratch = { mount: vol, dev: fs.statSync(home).dev, writable: path.join(vol, "w"), tmp: path.join(vol, "w/tmp"), cache: path.join(vol, "w/cache"), bin: path.join(vol, "bin") };
+	/** The probe's box start: runs the wrapped "true". Tests swap it to hold the probe in its start. */
+	let costRun: (cmd: string) => Promise<{ code: number | null }> = async () => ({ code: 0 });
+	const costed: BoxBackend = { ...fake, name: "seatbelt", watch: async () => ({ stop() {}, collect: async () => [] }) };
+	beforeAll(async () => {
+		for (const d of [scratch.tmp, scratch.cache, scratch.bin]) fs.mkdirSync(d, { recursive: true });
+		const mod = await import("../extensions/guard.ts");
+		mod.createGuard(pi as never, { home, now: () => clock, defer, box: costed, checkpoints: store, scratch: async () => scratch, boxCostRun: (cmd) => costRun(cmd) });
+	});
+	const costs = () => entries.map((e) => e.data as Record<string, unknown>).filter((d) => d.type === "box-cost");
+	/** The probe runs after the result is returned, on real git: wait for its entries (n = 0: a short wait for none). */
+	async function settled(n: number) {
+		for (let i = 0; i < 200 && costs().length < n; i++) await sleep(25);
+		await sleep(n ? 100 : 500);
+		return costs();
+	}
+	const LONG = 30_000;
+	const RULES = { sandbox: "on", rules: ["cat a.txt", "touch b.txt"] };
+	/** A rule-allowed call on the host, run to its result; the result must come back unchanged. */
+	async function host(command: string, id: string) {
+		const c = call(command, id);
+		expect(await toolCall(c)).toBeUndefined();
+		expect(c.input.command).toBe(command);
+		expect(await toolResult(result(c, "a"))).toBeUndefined();
+	}
+
+	test("one host call in ten gets a box-cost entry after its result, and every result is returned unchanged", async () => {
+		costRun = async () => ({ code: 0 });
+		await start(RULES);
+		for (let i = 1; i <= 10; i++) await host("cat a.txt", `bc${i}`);
+		// The first probe ends before the next sampled call; one still running would make that one skip as busy.
+		expect((await settled(1)).map((d) => d.toolCallId)).toEqual(["bc10"]);
+		for (let i = 11; i <= 20; i++) await host("cat a.txt", `bc${i}`);
+		const got = await settled(2);
+		expect(got.map((d) => d.toolCallId)).toEqual(["bc10", "bc20"]);
+		for (const d of got) expect(d).toMatchObject({ policy: "self-test" });
+		for (const d of got) for (const k of ["watchMs", "startMs", "checkpointMs", "changed"]) expect(d[k]).toBeGreaterThanOrEqual(0);
+	}, LONG);
+
+	test("a host call that resets the secret scans never gets the probe; the next eligible call does", async () => {
+		costRun = async () => ({ code: 0 });
+		await start(RULES);
+		for (let i = 1; i <= 9; i++) await host("cat a.txt", `rs${i}`);
+		await host("touch b.txt", "rs10");
+		expect(await settled(1)).toEqual([]);
+		await host("cat a.txt", "rs11");
+		expect((await settled(1)).map((d) => d.toolCallId)).toEqual(["rs11"]);
+		fs.rmSync(path.join(root, "b.txt"), { force: true });
+	}, LONG);
+
+	test("while a boxed run is in flight, the probe skips as busy and the boxed run is not delayed", async () => {
+		costRun = async () => ({ code: 0 });
+		await start(RULES);
+		for (let i = 1; i <= 9; i++) await host("cat a.txt", `bz${i}`);
+		const boxed = call(PY, "bzbox");
+		expect(await toolCall(boxed)).toBeUndefined();
+		expect(boxed.input.command).toStartWith("FAKEBOX ");
+		await host("cat a.txt", "bz10");
+		expect(await settled(1)).toEqual([{ type: "box-cost", toolCallId: "bz10", skipped: "busy" }]);
+		await toolResult(result(boxed));
+		expect(logOf("bzbox").some((d) => d.type === "box-result")).toBe(true);
+	}, LONG);
+
+	test("a boxed call that starts while a probe runs aborts the probe", async () => {
+		let inStart!: () => void;
+		const started = new Promise<void>((r) => (inStart = r));
+		// The probe's box start never ends on its own: only the abort ends the probe.
+		costRun = () => (inStart(), new Promise(() => {}));
+		await start(RULES);
+		for (let i = 1; i <= 10; i++) await host("cat a.txt", `ab${i}`);
+		await started;
+		const boxed = call(PY, "abbox");
+		expect(await toolCall(boxed)).toBeUndefined();
+		expect(boxed.input.command).toStartWith("FAKEBOX ");
+		expect(await settled(1)).toEqual([{ type: "box-cost", toolCallId: "ab10", skipped: "aborted" }]);
+		await toolResult(result(boxed));
+		costRun = async () => ({ code: 0 });
+	}, LONG);
+
+	test("a box-result entry carries policyMs", async () => {
+		await start(RULES);
+		const c = call(PY, "pms");
+		await toolCall(c);
+		await toolResult(result(c));
+		const br = logOf("pms").find((d) => d.type === "box-result") as { policyMs?: number } | undefined;
+		expect(br?.policyMs).toBeGreaterThanOrEqual(0);
+	});
+});

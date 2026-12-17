@@ -620,3 +620,99 @@ describe("warm-up options (spec 2026-12-11 checkpoint warm-up)", () => {
 		expect((await store.list(root))[0].files).toBe(3000);
 	});
 });
+
+describe("dry run (T21 box cost)", () => {
+	const objects = (base: string) => {
+		const dir = path.join(base, "store", "objects");
+		let n = 0;
+		for (const d of fs.existsSync(dir) ? fs.readdirSync(dir) : []) if (/^[0-9a-f]{2}$/u.test(d)) n += fs.readdirSync(path.join(dir, d)).length;
+		return n;
+	};
+	test("a dry-run snapshot reports a changed root and leaves the checkpoint list as it was", async () => {
+		const { store } = setup();
+		const root = project();
+		await snap(store, [root]);
+		const clean = await store.snapshot([root], "cost", { dryRun: true });
+		expect(clean).toMatchObject({ ok: true, checkpoints: [], changed: [] });
+		fs.writeFileSync(path.join(root, "a.txt"), "two\n");
+		const r = await store.snapshot([root], "cost", { dryRun: true });
+		expect(r).toMatchObject({ ok: true, checkpoints: [], changed: [root] });
+		expect(await store.list(root)).toHaveLength(1);
+		expect((await snap(store, [root])).checkpoints).toHaveLength(1);
+		expect(await store.list(root)).toHaveLength(2);
+	});
+
+	test("a dry-run snapshot with lockTimeoutMs 0 returns locked while another holds the lock", async () => {
+		const { store, base } = setup();
+		const root = project();
+		let release!: () => void;
+		const gate = new Promise<void>((r) => (release = r));
+		let held!: () => void;
+		const taken = new Promise<void>((r) => (held = r));
+		// Held in its own async chain: a call from inside the holder's callback would be re-entrant and skip the lock.
+		const holder = withStoreLock(base, ["store"], async () => {
+			held();
+			await gate;
+		});
+		await taken;
+		// The store's own wait is 10 s, past the test's timeout: "locked" here is the 0 override.
+		expect(await store.snapshot([root], "cost", { dryRun: true, lockTimeoutMs: 0 })).toMatchObject({ ok: false, why: "locked" });
+		release();
+		await holder;
+		expect(await store.snapshot([root], "cost", { dryRun: true, lockTimeoutMs: 0 })).toMatchObject({ ok: true });
+	});
+
+	test("a dry run never writes the real exclude file or index", async () => {
+		const { store, base } = setup({ maxFileMb: 0.001 });
+		const root = project({ "a.txt": "one\n", ".gitignore": "ignored/\n" });
+		await snap(store, [root]);
+		const hash = hashRoot(root);
+		const index = path.join(base, "indexes", hash);
+		const exclude = path.join(base, "indexes", `${hash}.exclude`);
+		const before = { index: fs.readFileSync(index), exclude: read(exclude), im: fs.statSync(index).mtimeMs, em: fs.statSync(exclude).mtimeMs };
+		// Over the size cap: a real stage() would append it to the exclude file and drop it from the index.
+		fs.writeFileSync(path.join(root, "big.bin"), "x".repeat(4096));
+		fs.writeFileSync(path.join(root, "a.txt"), "two\n");
+		const r = await store.snapshot([root], "cost", { dryRun: true });
+		expect(r).toMatchObject({ ok: true, changed: [root] });
+		expect(fs.readFileSync(index).equals(before.index)).toBe(true);
+		expect(read(exclude)).toBe(before.exclude);
+		expect(fs.statSync(index).mtimeMs).toBe(before.im);
+		expect(fs.statSync(exclude).mtimeMs).toBe(before.em);
+	});
+
+	test("a dry run over maxFiles reports too-many-files and hashes nothing", async () => {
+		const { store, base } = setup({ maxFiles: 5 });
+		const files: Record<string, string> = {};
+		for (let i = 0; i < 20; i++) files[`f${i}.txt`] = `unique dry ${i} ${Math.random()}\n`;
+		const root = project(files);
+		const before = objects(base);
+		expect(await store.snapshot([root], "cost", { dryRun: true })).toMatchObject({ ok: false, why: "too-many-files" });
+		expect(objects(base)).toBe(before);
+		expect(await store.list(root)).toHaveLength(0);
+		// A real stage() writes the root's exclude file before it lists; the dry run writes only its own, and removes it.
+		const indexes = path.join(base, "indexes");
+		expect(fs.existsSync(path.join(indexes, `${hashRoot(root)}.exclude`))).toBe(false);
+		expect(fs.readdirSync(indexes).filter((f) => f.includes(".dry"))).toEqual([]);
+	});
+
+	test("a dry run starts from a copy of the real index, stat data included", async () => {
+		const { store, base } = setup();
+		const files: Record<string, string> = {};
+		for (let i = 0; i < 200; i++) files[`d${i % 10}/f${i}.txt`] = `${i}\n`;
+		const root = project(files);
+		await snap(store, [root]);
+		fs.writeFileSync(path.join(root, "d0/f0.txt"), "edited\n");
+		const real = path.join(base, "indexes", hashRoot(root));
+		const debug = (index: string) => storeGit(base, ["--work-tree", root, "ls-files", "--debug"], undefined, index);
+		const seen: { copy: string; same: boolean }[] = [];
+		const r = await store.snapshot([root], "cost", {
+			dryRun: true,
+			onDryIndex: (copy) => seen.push({ copy, same: debug(copy) === debug(real) && debug(real).includes("mtime:") }),
+		});
+		expect(r).toMatchObject({ ok: true, changed: [root] });
+		expect(seen).toHaveLength(1);
+		expect(seen[0].copy).not.toBe(real);
+		expect(seen[0].same).toBe(true);
+	});
+});

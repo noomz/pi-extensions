@@ -39,8 +39,25 @@ export type SnapResult =
 			/** Root-relative paths of nested git repos. Their files are not stored (at most a gitlink), so a rollback cannot restore them. */
 			nested: string[];
 			ms: number;
+			/** Dry run only (T21 box cost): the roots that would get a checkpoint. A dry run commits nothing. */
+			changed?: string[];
 	  }
 	| { ok: false; why: SnapFailure; ms: number; detail?: string };
+
+export interface SnapOptions {
+	budgetMs?: number;
+	signal?: AbortSignal;
+	/**
+	 * SPEC-boundary T21: measure, commit nothing. Under the store lock each root's index is copied to <hash>.dry and
+	 * listed with stage()'s caps against its own <hash>.dry.exclude; then, without the lock, git adds to the copy only
+	 * and its tree is compared with the root's newest checkpoint. The real index and exclude file are never written.
+	 */
+	dryRun?: boolean;
+	/** Overrides the store's lockTimeoutMs for this call; 0 returns "locked" at once when the lock is held. */
+	lockTimeoutMs?: number;
+	/** Tests only: called with each dry index copy right after the copy, before git adds to it. */
+	onDryIndex?: (indexPath: string) => void;
+}
 
 export interface StoreOptions {
 	maxSnapshots?: number;
@@ -166,6 +183,15 @@ interface Run {
 	err: string;
 }
 
+/** A root listed by stage()'s first half, ready for its git add. */
+interface Listed {
+	root: string;
+	hash: string;
+	dry: boolean;
+	nested: Set<string>;
+	lsErr: string;
+}
+
 interface Staged {
 	root: string;
 	hash: string;
@@ -207,12 +233,13 @@ export class CheckpointStore {
 	 * when the checkpoint is committed. `budgetMs` overrides the store's budget; an aborted `signal` kills git and stops
 	 * the snapshot with nothing committed (too-slow, "cap").
 	 */
-	async snapshot(roots: string[], label: string | (() => string), opts: { budgetMs?: number; signal?: AbortSignal } = {}): Promise<SnapResult> {
+	async snapshot(roots: string[], label: string | (() => string), opts: SnapOptions = {}): Promise<SnapResult> {
 		const t0 = performance.now();
 		const ms = () => Math.round(performance.now() - t0);
 		try {
+			if (opts.dryRun) return { ok: true, checkpoints: [], ...(await this.dryRun(roots, opts)), ms: ms() };
 			// The budget starts once the lock is held: time spent waiting for another process does not count.
-			const { checkpoints, nested, unreadable } = await this.locked(["store"], () => this.snapshotLocked(roots, label, opts.budgetMs ?? this.max.budgetMs, performance.now(), opts.signal));
+			const { checkpoints, nested, unreadable } = await this.locked(["store"], () => this.snapshotLocked(roots, label, opts.budgetMs ?? this.max.budgetMs, performance.now(), opts.signal), opts.lockTimeoutMs);
 			return { ok: true, checkpoints, nested, unreadable, ms: ms() };
 		} catch (err) {
 			if (err instanceof LockTimeout) return { ok: false, why: "locked", ms: ms(), detail: err.message };
@@ -337,8 +364,74 @@ export class CheckpointStore {
 		} catch {}
 	}
 
-	private locked<T>(keys: string[], fn: () => Promise<T>): Promise<T> {
-		return withStoreLock(this.base, keys, fn, this.max.lockTimeoutMs);
+	private locked<T>(keys: string[], fn: () => Promise<T>, timeoutMs = this.max.lockTimeoutMs): Promise<T> {
+		return withStoreLock(this.base, keys, fn, timeoutMs);
+	}
+
+	/** The roots a snapshot refuses: too broad (home, an ancestor of it, /) or not a directory. */
+	private checkRoots(canon: string[]): void {
+		for (const r of canon) if (r === path.parse(r).root || r === this.home || this.home.startsWith(r + path.sep)) throw new SnapStop("too-broad", r);
+		for (const r of canon) if (!fs.statSync(r, { throwIfNoEntry: false })?.isDirectory()) throw new SnapStop("git-failed", `not a directory: ${r}`);
+	}
+
+	/** snapshot's dry run (SnapOptions.dryRun): which roots changed since their newest checkpoint, with nothing committed. */
+	private async dryRun(roots: string[], opts: SnapOptions): Promise<{ changed: string[]; nested: string[]; unreadable: string[] }> {
+		const canon = [...new Set(roots.map(canonical))];
+		const budgetMs = opts.budgetMs ?? this.max.budgetMs;
+		const signal = opts.signal;
+		const stopped = () => {
+			if (signal?.aborted) throw new SnapStop("too-slow", "cap");
+		};
+		const copies = canon.map((r) => path.join(this.base, "indexes", `${hashRoot(r)}.dry`));
+		let t0 = 0;
+		const overBudget = () => performance.now() - t0 > budgetMs;
+		try {
+			// Under the lock: the copy (a real stage() may be rewriting the index) and the listing with its caps.
+			const listed = await this.locked(
+				["store"],
+				async () => {
+					t0 = performance.now();
+					stopped();
+					this.checkRoots(canon);
+					await this.ensureStore();
+					fs.mkdirSync(path.join(this.base, "indexes"), { recursive: true });
+					const out: Listed[] = [];
+					for (const [i, r] of canon.entries()) {
+						const real = path.join(this.base, "indexes", hashRoot(r));
+						fs.rmSync(`${copies[i]}.lock`, { force: true });
+						if (fs.existsSync(real)) fs.copyFileSync(real, copies[i]);
+						else fs.rmSync(copies[i], { force: true });
+						opts.onDryIndex?.(copies[i]);
+						out.push(
+							await this.listRoot(r, overBudget, signal, true).catch((e: unknown) => {
+								stopped();
+								throw e;
+							}),
+						);
+						stopped();
+					}
+					return out;
+				},
+				opts.lockTimeoutMs,
+			);
+			// Without the lock: git adds to the copies only; the real index, exclude file and refs are not touched.
+			const changed: string[] = [];
+			const nested = new Set<string>();
+			const unreadable: string[] = [];
+			for (const l of listed) {
+				const s = await this.finishStage(l, overBudget, signal).catch((e: unknown) => {
+					stopped();
+					throw e;
+				});
+				stopped();
+				for (const n of s.nested) nested.add(n);
+				unreadable.push(...s.unreadable);
+				if (s.staged) changed.push(l.root);
+			}
+			return { changed, nested: [...nested], unreadable };
+		} finally {
+			for (const c of copies) for (const f of [c, `${c}.lock`, `${c}.exclude`]) fs.rmSync(f, { force: true });
+		}
 	}
 
 	private async snapshotLocked(roots: string[], label: string | (() => string), budgetMs: number, t0: number, signal?: AbortSignal): Promise<{ checkpoints: Checkpoint[]; nested: string[]; unreadable: string[] }> {
@@ -347,8 +440,7 @@ export class CheckpointStore {
 		};
 		stopped();
 		const canon = [...new Set(roots.map(canonical))];
-		for (const r of canon) if (r === path.parse(r).root || r === this.home || this.home.startsWith(r + path.sep)) throw new SnapStop("too-broad", r);
-		for (const r of canon) if (!fs.statSync(r, { throwIfNoEntry: false })?.isDirectory()) throw new SnapStop("git-failed", `not a directory: ${r}`);
+		this.checkRoots(canon);
 		await this.ensureStore();
 		this.clearStaleLocks();
 		const overBudget = () => performance.now() - t0 > budgetMs;
@@ -394,9 +486,17 @@ export class CheckpointStore {
 
 	/** Bring one root's index up to date and compute its tree. `staged` is undefined when nothing changed. */
 	private async stage(root: string, overBudget: () => boolean, signal?: AbortSignal): Promise<{ staged: Staged | undefined; nested: string[]; unreadable: string[] }> {
+		return this.finishStage(await this.listRoot(root, overBudget, signal, false), overBudget, signal);
+	}
+
+	/**
+	 * stage()'s first half: write the exclude file, list the files, apply the caps (maxFiles, maxFileMb, budget) and drop
+	 * unstored files from the index. With dry, against <hash>.dry.exclude and the index copy <hash>.dry.
+	 */
+	private async listRoot(root: string, overBudget: () => boolean, signal: AbortSignal | undefined, dry: boolean): Promise<Listed> {
 		const hash = hashRoot(root);
-		const git = (args: string[], o: { input?: string; ok?: number[] } = {}) => this.git(root, hash, args, { ...o, signal });
-		const excludes = path.join(this.base, "indexes", `${hash}.exclude`);
+		const git = (args: string[], o: { input?: string; ok?: number[] } = {}) => this.git(root, hash, args, { ...o, signal, dry });
+		const excludes = path.join(this.base, "indexes", `${hash}${dry ? ".dry" : ""}.exclude`);
 		fs.mkdirSync(path.join(this.base, "indexes"), { recursive: true });
 		const ignore = readIfSmall(path.join(root, ".gitignore"));
 		fs.writeFileSync(excludes, ignore);
@@ -428,9 +528,16 @@ export class CheckpointStore {
 			fs.appendFileSync(excludes, `${ignore.endsWith("\n") || !ignore ? "" : "\n"}${unstored.map(ignoreLine).join("\n")}\n`);
 			await git(["rm", "-q", "-f", "--cached", "--ignore-unmatch", "--pathspec-from-file=-", "--pathspec-file-nul"], { input: unstored.join("\0") });
 		}
+		return { root, hash, dry, nested, lsErr: ls.err };
+	}
+
+	/** stage()'s second half: git add, the tree, and its change against the root's newest checkpoint. */
+	private async finishStage(l: Listed, overBudget: () => boolean, signal?: AbortSignal): Promise<{ staged: Staged | undefined; nested: string[]; unreadable: string[] }> {
+		const { root, hash, nested } = l;
+		const git = (args: string[], o: { input?: string; ok?: number[] } = {}) => this.git(root, hash, args, { ...o, signal, dry: l.dry });
 		// Exit 1 is a file git could not index, such as a nested repo with no commit; those are reported in `nested`.
 		const add = await git(["add", "-A", "--ignore-errors"], { ok: [0, 1] });
-		const unreadable = unreadableIn(root, ls.err, add.err);
+		const unreadable = unreadableIn(root, l.lsErr, add.err);
 		if (overBudget()) throw new SnapStop("too-slow", "add");
 		const tree = (await git(["write-tree"])).out.trim();
 		// A committed nested repo is stored as a gitlink (mode 160000) with none of its files.
@@ -537,7 +644,7 @@ export class CheckpointStore {
 	}
 
 	/** Run git against the store, with no user config, hooks or fsmonitor. */
-	private git(root: string | undefined, hash: string | undefined, args: string[], o: { input?: string; ok?: number[]; magicPathspecs?: true; signal?: AbortSignal } = {}): Promise<Run> {
+	private git(root: string | undefined, hash: string | undefined, args: string[], o: { input?: string; ok?: number[]; magicPathspecs?: true; signal?: AbortSignal; dry?: boolean } = {}): Promise<Run> {
 		const env: Record<string, string> = {};
 		for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !k.startsWith("GIT_")) env[k] = v;
 		Object.assign(env, {
@@ -557,8 +664,10 @@ export class CheckpointStore {
 		const config = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.ignoreCase=false", "-c", "core.quotepath=false", "-c", "core.autocrlf=false", "-c", "gc.auto=0", "-c", "commit.gpgsign=false"];
 		if (root && hash) {
 			env.GIT_WORK_TREE = root;
-			env.GIT_INDEX_FILE = path.join(this.base, "indexes", hash);
-			config.push("-c", `core.excludesFile=${path.join(this.base, "indexes", `${hash}.exclude`)}`);
+			// A dry run (snapshot's dryRun) works on its own copy of the index and its own exclude file.
+			const name = o.dry ? `${hash}.dry` : hash;
+			env.GIT_INDEX_FILE = path.join(this.base, "indexes", name);
+			config.push("-c", `core.excludesFile=${path.join(this.base, "indexes", `${name}.exclude`)}`);
 		}
 		if (o.magicPathspecs) env.GIT_LITERAL_PATHSPECS = "0";
 		return new Promise((resolve, reject) => {
