@@ -126,7 +126,7 @@ export function loadModel() {
 
 	const toReq = (q: ModelReq) =>
 		Decide.Req.create_Req(
-			_dafny.Seq.of(...q.subjects.map((s) => Decide.Subj.create_Subj(toCall(s.f), s.builtin, s.onlySetsDir, s.legacyUnseen === true))),
+			_dafny.Seq.of(...q.subjects.map((s) => Decide.Subj.create_Subj(toCall(s.f), s.builtin, s.onlySetsDir, s.legacyUnseen === true, s.f.neverW))),
 			q.unresolved,
 			q.hardDenied,
 			q.monitorDenied,

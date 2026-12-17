@@ -9,6 +9,7 @@
  * Remote read-only is constrained only by what remoteReadonly() guarantees.
  */
 import { ambiguousSubcommand, flagsOf, pathArgs, positional, READONLY_SHAPE, readTargets, tagsOf, writeTargets, type Env } from "../../src/effects.ts";
+import { neverWritten } from "../../src/box/policy.ts";
 import { gateOf } from "../../src/gate.ts";
 import { protectedWrite } from "../../src/harddeny.ts";
 import { projectFileReview } from "../../src/trusted-dirs.ts";
@@ -41,10 +42,12 @@ export interface Features {
 	remoteRO: boolean;
 	path: string;
 	pathProt: boolean;
+	/** SPEC-boundary I.never, V37 (T21): an edit or write of a never-written entry (neverWritten in src/box/policy.ts). */
+	neverW: boolean;
 }
 
 const TOOL = { bash: 0, edit: 1, write: 2 } as const;
-export const BOOL_VARS = ["dynamic", "ambiguous", "net", "privileged", "onceOnly", "protW", "remoteRO", "pathProt"] as const;
+export const BOOL_VARS = ["dynamic", "ambiguous", "net", "privileged", "onceOnly", "protW", "remoteRO", "pathProt", "neverW"] as const;
 
 /** SMT-LIB string literal: quotes doubled, the backslash and everything outside printable ASCII as \u{..}. */
 export function lit(s: string): string {
@@ -220,7 +223,7 @@ export class Encoding {
 		const file =
 			r.readonly || r.program || r.argv
 				? ["false"]
-				: [strict ? "(not pathProt)" : "true", r.pathGlob === undefined ? "true" : "(str.in_re path " + globRegex(r.pathGlob) + ")"];
+				: [strict ? "(not pathProt)" : "true", strict ? "(not neverW)" : "true", r.pathGlob === undefined ? "true" : "(str.in_re path " + globRegex(r.pathGlob) + ")"];
 		const hostOk = r.host === undefined ? (strict ? "(not hasHost)" : "true") : "(and hasHost (= host " + lit(r.host) + "))";
 		const bash = r.readonly ? (strict ? [hostOk, "hasHost", "remoteRO", ...this.readonlyCall()] : ["false"]) : this.bashBranch(r, strict, hostOk);
 		return { tool: toolOk, bash, file };
@@ -306,7 +309,7 @@ export class Encoding {
 /** What matches() reads from a subject, computed with the guard's own effect table. */
 export function features(s: Subject, env: Env): Features {
 	const none = { host: undefined, program: "", pos: [], flags: [], cwd: null, touched: [], dynamic: false, ambiguous: false, net: false, privileged: false, onceOnly: false, protW: false, remoteRO: false };
-	if (s.tool !== "bash") return { ...none, tool: s.tool, path: s.path, pathProt: !!(protectedWrite(s.path, env) || projectFileReview(s.path, env)) };
+	if (s.tool !== "bash") return { ...none, tool: s.tool, path: s.path, pathProt: !!(protectedWrite(s.path, env) || projectFileReview(s.path, env)), neverW: neverWritten(s.path, env) };
 	const c = s.cmd;
 	const e = s.host !== undefined ? REMOTE_ENV : env;
 	const tags = tagsOf(c, e);
@@ -329,5 +332,6 @@ export function features(s: Subject, env: Env): Features {
 		remoteRO: s.host !== undefined && remoteReadonly(c),
 		path: "",
 		pathProt: false,
+		neverW: false,
 	};
 }

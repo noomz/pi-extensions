@@ -13,10 +13,10 @@ import { lifecycleOf } from "../src/route.ts";
 import { allowCovers, bindGrant, grantFor, keptExactly } from "../src/grants.ts";
 import { candidate } from "../src/offers.ts";
 import { callEnv, gateOf } from "../src/gate.ts";
-import { flagsOf, isSecretPath, physical, within } from "../src/effects.ts";
-import { configuredHidden, fixedHidden, HIDDEN_DIRS, HIDDEN_FILES } from "../src/box/policy.ts";
+import { CREDENTIAL_PATHS, flagsOf, isSecretPath, physical, within } from "../src/effects.ts";
+import { buildPolicy, configuredHidden, fixedHidden, HIDDEN_DIRS, HIDDEN_FILES, NEVER_WRITTEN } from "../src/box/policy.ts";
 import { filterReaderOutput, type HiddenLists, type ReaderTool, readerRefusal } from "../src/readers.ts";
-import { analyse, type Decision, decidePaused, owedOf, prepare, stateFor } from "../src/decide.ts";
+import { analyse, type Call, type Decision, decidePaused, owedOf, prepare, stateFor } from "../src/decide.ts";
 import { buildRequest } from "../src/request.ts";
 import { commandGroups } from "../src/parse.ts";
 import { checkS3, hardDenyBash } from "../src/harddeny.ts";
@@ -734,7 +734,7 @@ const readerFixture = (() => {
 	const lists: HiddenLists = { fixed: fixedHidden(henv), configured: configuredHidden(henv, credentialEnv) };
 	// The oracle's own lists, from the source tables and the env, each spelled and real.
 	const sp = (p: string) => [...new Set([p, physical(p) ?? p])];
-	const fixed = [...HIDDEN_DIRS, ...HIDDEN_FILES].flatMap((r) => sp(path.join(home, r)));
+	const fixed = [...HIDDEN_DIRS, ...HIDDEN_FILES, ...CREDENTIAL_PATHS].flatMap((r) => sp(path.join(home, r)));
 	const configured = Object.values(credentialEnv).flatMap(sp);
 	const skills = sp(path.join(home, ".pi/agent/skills"));
 	const fold = process.platform === "darwin";
@@ -822,3 +822,79 @@ test("V35 (T21): a filtered grep or find result keeps exactly the lines with no 
 	expect(seen.clean).toBeGreaterThan(0);
 	expect(seen.odd).toBeGreaterThan(0);
 }, TIMEOUT);
+
+describe("SPEC-boundary I.never, V37 (T21): a saved allow rule for /** covers no asset-list path", () => {
+	const home = fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-never-"));
+	const proj = path.join(home, "proj");
+	for (const f of ["proj/a.ts", ".netrc", ".cargo/credentials.toml", ".zshrc", "notes/a.txt"]) {
+		fs.mkdirSync(path.dirname(path.join(home, f)), { recursive: true });
+		fs.writeFileSync(path.join(home, f), "placeholder\n");
+	}
+	const henv = { root: proj, home, cdpath: false, credentialEnv: {} };
+	afterAll(() => fs.rmSync(home, { recursive: true, force: true }));
+	const decideOn = (tool: "edit" | "write", rel: string) => {
+		const call: Call = { tool, input: { path: path.join(home, rel) } };
+		const deps = { env: henv, cwd: proj, rules: [{ effect: "allow", tool, pathGlob: "/**" } as Rule], monitor: new TraceMonitor(henv) };
+		const r = analyse(call, deps);
+		const d = (r.final ?? r.pending) as Decision;
+		return { d, owed: owedOf(d, buildRequest(call, prepare(call, deps), proj)) };
+	};
+
+	for (const tool of ["edit", "write"] as const) {
+		test(`${tool} of ~/.netrc, ~/.cargo/credentials.toml and ~/.zshrc goes to a person, not to the rule`, () => {
+			for (const rel of [".netrc", ".cargo/credentials.toml", ".zshrc"]) {
+				const { d, owed } = decideOn(tool, rel);
+				expect([rel, d.decision === "allow", d.stage === "rule", owed.review]).toEqual([rel, false, false, "human"]);
+			}
+			// Control: the rule matches, so an ordinary file in home is still allowed by it.
+			expect(decideOn(tool, "notes/a.txt").d).toMatchObject({ decision: "allow", stage: "rule" });
+		});
+	}
+});
+
+// SPEC-boundary V37 at T21: the asset lists, whatever the rules, folders or classifier say.
+const NEVER_SUFFIX = ["", "/x", "/a/b.conf"];
+const caseOf = (rel: string, upper: boolean) => (upper && process.platform === "darwin" ? rel.toUpperCase() : rel);
+
+test("V37 (T21): every never-written entry, or a path under it, is never covered for edit or write, whatever the rules, folders or classifier say", () => {
+	const seen = { exact: 0, glob: 0 };
+	fc.assert(
+		fc.property(
+			fc.constantFrom(...NEVER_WRITTEN),
+			fc.constantFrom(...NEVER_SUFFIX),
+			fc.boolean(),
+			fc.constantFrom("edit", "write"),
+			fc.constantFrom("proj", ""),
+			fc.constantFrom("exact", "home", "all", "parent"),
+			(e, suffix, upper, tool, rootRel, how) => {
+				const p = path.join(env.home, caseOf(e, upper) + suffix);
+				const glob = { exact: p, home: env.home + "/**", all: "/**", parent: path.dirname(p) + "/*" }[how] as string;
+				const rules: Rule[] = [{ effect: "allow", tool: tool as "edit" | "write", pathGlob: glob }];
+				const own = { ...env, root: rootRel ? path.join(env.home, rootRel) : env.home, trustedDirs: () => [{ path: env.home }, { path: path.dirname(p) }] };
+				const s = { tool, path: p } as Subject;
+				if (rules.some((r) => r.pathGlob === p)) seen.exact++;
+				else seen.glob++;
+				const g = gateOf(s, rules, own);
+				expect([p, how, g.covered.ok, g.jevMayAllow.ok]).toEqual([p, how, false, false]);
+			},
+		),
+		opts,
+	);
+	expect(seen.exact).toBeGreaterThan(0);
+	expect(seen.glob).toBeGreaterThan(0);
+});
+
+test("V37 (T21): every credential path is secret, hidden in the box and refused to grep", () => {
+	const { home, henv, lists } = readerFixture;
+	const policy = buildPolicy(henv, { caches: false, processEnv: {} });
+	fc.assert(
+		fc.property(fc.constantFrom(...CREDENTIAL_PATHS), fc.constantFrom("", "/x"), fc.boolean(), (e, suffix, upper) => {
+			const p = path.join(home, caseOf(e, upper) + suffix);
+			expect([p, isSecretPath(p, henv)]).toEqual([p, true]);
+			expect([p, readerRefusal("grep", p, lists, henv)]).toEqual([p, expect.stringContaining("hidden")]);
+			// The box lists home as the file system resolves it.
+			if (!upper && !suffix) expect([e, policy.hidden.includes(path.join(policy.home, e))]).toEqual([e, true]);
+		}),
+		opts,
+	);
+});

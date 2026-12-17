@@ -2,7 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { isCodeBearingPath } from "./code-bearing.ts";
-import { type Env, inProject, isSecretPath, offLimitsRoot, physical, within } from "./effects.ts";
+import { neverWritten, neverWrittenEntries } from "./box/policy.ts";
+import { credentialPath, type Env, foldName, inProject, isSecretPath, offLimitsRoot, physical, within } from "./effects.ts";
 
 export interface TrustedDir {
 	path: string;
@@ -30,6 +31,9 @@ function forbidden(spelled: string, real: string, env: Env): boolean {
 }
 
 function overlapsProtectedDir(spelled: string, real: string, env: Env): boolean {
+	// SPEC-boundary I.never: every NEVER_WRITTEN entry is a protected dir too, spelled and real (cached, folded).
+	const ps = [spelled, real].map(foldName);
+	if (neverWrittenEntries(env).some((e) => ps.some((p) => within(p, e) || within(e, p)))) return true;
 	const dirs = [...protectedDirs.map((d) => path.join(env.home, d)), ...(env.pathDirs ?? [])];
 	if (env.gnupgHome) dirs.push(path.isAbsolute(env.gnupgHome) ? env.gnupgHome : `${env.root}/${env.gnupgHome}`);
 	if (env.xdgConfigHome && path.isAbsolute(env.xdgConfigHome)) dirs.push(`${env.xdgConfigHome}/autostart`);
@@ -78,9 +82,13 @@ function fileReview(p: string, real: string, env: Env): FileReview | undefined {
 	return undefined;
 }
 
+const NEVER_CHANGED = "path pi-guard never lets a tool change on its own";
+
 /** Why this project file still needs individual review, including when a saved allow matches its name. */
 export function projectFileReview(p: string, env: Env): FileReview | undefined {
 	const real = physical(p);
+	// SPEC-boundary I.never: no saved rule, trusted folder or classifier allow covers an edit or write there (refusal at T22).
+	if (neverWritten(p, env) || credentialPath(p, env) || (real !== null && credentialPath(real, env))) return { why: NEVER_CHANGED, by: "human" };
 	const code = isCodeBearingPath(p, env, real) ? { why: "code-bearing project file", by: "jev" as const } : undefined;
 	if (!inProject(p, env)) return code;
 	if (real === null) return { why: "unresolved path", by: "human" };

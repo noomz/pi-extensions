@@ -316,6 +316,38 @@ export const SECRET_BASENAME = [
 	/^\.git-credentials$/,
 	/^service[-_]account.*\.json$/,
 ];
+/**
+ * Relative to home: credential files no basename pattern matches, and the credential entries of the box's hidden files
+ * (SPEC-boundary I.never, V37 at T21). Never read: hidden in the box, refused to the readers, secret for the monitor.
+ */
+export const CREDENTIAL_PATHS: readonly string[] = [
+	".cargo/credentials.toml", ".config/rclone/rclone.conf", ".config/gws/client_secret.json", "Library/Preferences/.wrangler/config/default.toml", ".azure",
+	".git-credentials", ".claude/.credentials.json", ".gemini/oauth_creds.json", ".codex/auth.json", ".local/share/opencode/auth.json", ".netrc",
+];
+
+/** On darwin APFS folds case and Unicode form, so names compare NFC-lowercased there (as src/box/links.ts keys them). */
+const foldNames = process.platform === "darwin";
+export const foldName = (p: string) => (foldNames ? p.normalize("NFC").toLowerCase() : p);
+/** Each home's CREDENTIAL_PATHS entries, under home as spelled and as resolved, folded. Read once per home. */
+const credentialEntries = new Map<string, string[]>();
+
+/**
+ * p is at or under a CREDENTIAL_PATHS entry of home (env.home, else os.homedir()). On darwin the comparison folds case
+ * whatever the caller asks: physical() folds only the part of a path that exists, so ~/.CARGO/credentials.toml keeps its
+ * spelling when .cargo is absent, while APFS would open .cargo.
+ */
+export function credentialPath(p: string, env?: Env): boolean {
+	const home = env?.home ?? os.homedir();
+	let entries = credentialEntries.get(home);
+	if (!entries) {
+		const homes = [...new Set([home, physical(home) ?? home])];
+		entries = homes.flatMap((h) => CREDENTIAL_PATHS.map((e) => foldName(path.posix.join(h, e))));
+		credentialEntries.set(home, entries);
+	}
+	const q = foldName(p);
+	return entries.some((e) => within(q, e));
+}
+
 export const SECRET_DIRS = ["/.ssh/", "/.aws/", "/.gnupg/", "/.config/gcloud/", "/.kube/", "/.docker/"];
 /** Files in ~/.ssh that hold no credentials: host aliases, host keys, public keys. */
 const SSH_PUBLIC = /^(config|known_hosts(\.old)?|authorized_keys|.+\.pub)$/;
@@ -345,7 +377,7 @@ function configuredSecret(p: string, env?: Env): boolean {
 }
 
 export function isSecretPath(p: string, env?: Env, foldCase = false): boolean {
-	if (configuredSecret(p, env)) return true;
+	if (configuredSecret(p, env) || credentialPath(p, env)) return true;
 	if (foldCase) p = p.toLowerCase();
 	const base = path.posix.basename(p);
 	if (SECRET_BASENAME.some((re) => re.test(base))) return true;

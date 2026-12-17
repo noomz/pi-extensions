@@ -4,8 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { gitControlPaths, protectedRel } from "../src/code-bearing.ts";
-import { BUILD_CACHE_DIRS, buildPolicy, EXEC_DIRS, forgetSecretScan, forgetSecretScansUnder, HIDDEN_DIRS, resetSecretScans } from "../src/box/policy.ts";
-import { type Env, isSecretPath, SECRET_BASENAME } from "../src/effects.ts";
+import { BUILD_CACHE_DIRS, buildPolicy, EXEC_DIRS, forgetSecretScan, forgetSecretScansUnder, HIDDEN_DIRS, NEVER_WRITTEN, resetSecretScans } from "../src/box/policy.ts";
+import { CREDENTIAL_PATHS, type Env, isSecretPath, SECRET_BASENAME } from "../src/effects.ts";
 
 const top = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "box-policy-")));
 afterAll(() => fs.rmSync(top, { recursive: true, force: true }));
@@ -268,5 +268,31 @@ describe("secret scan cache (trial 01a2637e: a folder of repos was walked again 
 		write(late, "K=v");
 		forgetSecretScan(late);
 		expect(hidden(u.env, [u.a])).toContain(late);
+	});
+});
+
+describe("SPEC-boundary I.never, V37 (T21): the asset lists in the box", () => {
+	test("I.never: with home as a root, every never-written entry is read-only and every credential path is hidden", () => {
+		const f = fixture();
+		// Some entries exist (one as a dir, one through a symlink), the rest do not: each is listed either way.
+		write(path.join(f.home, ".zshrc"), "# rc");
+		fs.mkdirSync(path.join(f.home, ".config/fish"), { recursive: true });
+		write(path.join(f.home, "dotfiles/gitconfig"), "[user]");
+		fs.symlinkSync(path.join(f.home, "dotfiles/gitconfig"), path.join(f.home, ".gitconfig"));
+		write(path.join(f.home, ".cargo/credentials.toml"), "placeholder");
+		const p = buildPolicy(f.env, { caches: false, processEnv: {}, roots: [f.home] });
+		const real = (x: string) => {
+			try {
+				return fs.realpathSync.native(x);
+			} catch {
+				return x;
+			}
+		};
+		for (const e of NEVER_WRITTEN) expect([e, p.readOnly.includes(real(path.join(f.home, e)))]).toEqual([e, true]);
+		expect(p.readOnly).toContain(path.join(f.home, ".gitconfig"));
+		expect(p.readOnly).toContain(path.join(f.home, "dotfiles/gitconfig"));
+		expect(p.readOnlyDirs).toContain(path.join(f.home, ".config/fish"));
+		expect(p.readOnlyDirs).not.toContain(path.join(f.home, ".nvm"));
+		for (const e of CREDENTIAL_PATHS) expect([e, p.hidden.includes(path.join(f.home, e))]).toEqual([e, true]);
 	});
 });

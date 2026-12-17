@@ -6,7 +6,7 @@ The files in this directory are Dafny models of pi-guard's rule checks, with pro
 |---|---|---|
 | `Glob.dfy` | `globRe()`, `literalPrefix()` and `globContains()` in `src/rules.ts` | 13 |
 | `Rules.dfy` | `matches()`, `contains()` and `flagHits()` | 19 |
-| `Decide.dfy` | `checkS3()`, `prepareSave()` with the S2 check, the verdict order of `analyse()`, `owedOf()`, the exact-rule narrowing of `keptExactly()`, tool admission (`admitTool()`, attested packages included), and when kept answers are written (`commitKeeps()`, `finishBox()` not-run) | 34 |
+| `Decide.dfy` | `checkS3()`, `prepareSave()` with the S2 check, the verdict order of `analyse()`, `owedOf()`, the exact-rule narrowing of `keptExactly()`, tool admission (`admitTool()`, attested packages included), and when kept answers are written (`commitKeeps()`, `finishBox()` not-run), and that a never-written path is never covered (`projectFileReview()`, `neverWritten()`) | 36 |
 
 ## Run the proofs
 
@@ -22,7 +22,7 @@ Each run prints `Dafny program verifier finished with N verified, 0 errors`. N i
 
 ## What is proved
 
-A call is the feature record that `features()` in `test/z3/encode.ts` builds. In `Rules.dfy` it is the datatype `Call`. Facts from the effect table are free fields of `Call`. These facts are `dynamic`, `ambiguous`, `netTag`, `privileged`, `onceOnly`, `protW`, `remoteRO` and `pathProt`. So every theorem holds for each combination of them, including combinations that no parsed command produces.
+A call is the feature record that `features()` in `test/z3/encode.ts` builds. In `Rules.dfy` it is the datatype `Call`. Facts from the effect table are free fields of `Call`. These facts are `dynamic`, `ambiguous`, `netTag`, `privileged`, `onceOnly`, `protW`, `remoteRO` and `pathProt`. A subject in `Decide.dfy` also carries `neverW` as a free field. So every theorem holds for each combination of them, including combinations that no parsed command produces.
 
 | Lemma | File | Statement |
 |---|---|---|
@@ -41,6 +41,8 @@ A call is the feature record that `features()` in `test/z3/encode.ts` builds. In
 | `GrantCoversOnlyItself` | `Decide.dfy` | An exact rule with a grant covers only the call it was saved from. |
 | `LegacyExactKeepsFlags` | `Decide.dfy` | An exact rule saved before grants covers only calls whose flags are its saved flags as a set, with no `=value` and no environment assignment or export (`legacyUnseen`). |
 | `OwedNNeverDropped` | `Decide.dfy` | Under narrowing, a call that is not allowed still owes a denial or a review. |
+| `NeverWrittenNotAllowed` | `Decide.dfy` | A call with an edit or write of a never-written entry (`neverW`, from `neverWritten()` in `src/box/policy.ts`) is never allowed, whatever the rules, grants or built-in policy say (SPEC-boundary `V37`, `I.never`). |
+| `NeverWrittenOnlyRemoves` | `Decide.dfy` | The never-written fact only removes coverage: a subject covered with it is covered without it (SPEC-decidable `V17`). |
 | `UnsupervisedRefused` | `Decide.dfy` | A call that leaves a job running (`outlives`, from `lifetimeWhy()` in `src/admit.ts`) is denied whatever the rules or grants say, and owes a denial, never a review (SPEC-decidable `V23`). |
 | `NotReviewedRefused` | `Decide.dfy` | Only pi's own `read`, `grep`, `find`, `ls` (admitted) and `bash`, `edit`, `write` (gated), or an attested package's tools of those names, get through `AdmitTool`; a tool that is neither built-in nor attested is refused, never gated. |
 | `AttestedOnlyInRole` | `Decide.dfy` | An attested package's tool takes the built-in role of its name: `read` admitted, `bash`, `edit`, `write` gated, any other name refused (SPEC-decidable `V31`). |

@@ -32,6 +32,18 @@ describe("trace monitor", () => {
 		expect(m.taint).toBe(`read ${ROOT}/.env`);
 	});
 
+	test("read of ~/.config/rclone/rclone.conf marks the session", () => {
+		const m = new TraceMonitor(env);
+		m.observe({ tool: "read", path: `${env.home}/.config/rclone/rclone.conf` });
+		expect(m.taint).toBe(`read ${env.home}/.config/rclone/rclone.conf`);
+	});
+
+	test.if(process.platform === "darwin")("read of ~/.CARGO/credentials.toml marks the session when .cargo does not exist", () => {
+		const m = new TraceMonitor(env);
+		m.observe({ tool: "read", path: `${env.home}/.CARGO/credentials.toml` });
+		expect(m.taint).not.toBeNull();
+	});
+
 	test("read tool on ssh key taints; example env files do not", () => {
 		const m = new TraceMonitor(env);
 		m.observe({ tool: "read", path: `${ROOT}/.env.example` });

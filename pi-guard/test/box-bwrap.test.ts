@@ -589,3 +589,22 @@ describe.if(linux)("bwrap real runs", () => {
 		expect(r.ok).toBe(false);
 	});
 });
+
+describe("bwrapArgs: SPEC-boundary I.never (T21)", () => {
+	test("a never-written entry that does not exist does not stop the box from starting", () => {
+		const g = fixture((_root, home) => {
+			write(path.join(home, ".zshrc"), "# rc");
+			write(path.join(home, "dotfiles/bashrc"), "# rc");
+			fs.symlinkSync(path.join(home, "dotfiles/bashrc"), path.join(home, ".bashrc"));
+		});
+		const roBinds = (a: string[]) => a.flatMap((x, i) => (x === "--ro-bind" ? [[a[i + 1], a[i + 2]]] : []));
+		const a = roBinds(bwrapArgs(buildPolicy(g.env, { caches: false, processEnv: {} }), g.root, []));
+		expect(a.some(([src]) => src === path.join(g.home, ".zshenv"))).toBe(false);
+		expect(a.filter(([src]) => src === path.join(g.home, ".zshrc"))).toEqual([[path.join(g.home, ".zshrc"), path.join(g.home, ".zshrc")]]);
+		expect(a).toContainEqual([path.join(g.home, "dotfiles/bashrc"), path.join(g.home, "dotfiles/bashrc")]);
+		expect(a.some(([src]) => src === path.join(g.home, ".bashrc"))).toBe(false);
+		// Home as a root: an entry inside a root gets no read-only bind on Linux (a stated gap until T27).
+		const h = roBinds(bwrapArgs(buildPolicy(g.env, { caches: false, processEnv: {}, roots: [g.home] }), g.home, []));
+		expect(h.some(([src]) => src.startsWith(`${g.home}/`) && !src.startsWith(`${g.home}/.ssh`) && src !== "/dev/null")).toBe(false);
+	});
+});

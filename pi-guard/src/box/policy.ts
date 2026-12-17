@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { gitControlPaths, gitPaths } from "../code-bearing.ts";
-import { credentialDirs, credentialFiles, type Env, liveRoots, physical, scratchRoots, SECRET_BASENAME, SECRET_DIRS } from "../effects.ts";
+import { CREDENTIAL_PATHS, credentialDirs, credentialFiles, type Env, foldName, liveRoots, physical, scratchRoots, SECRET_BASENAME, SECRET_DIRS, within } from "../effects.ts";
 import { expandHome } from "../parse.ts";
 import type { Scratch } from "./scratch.ts";
 import type { BoxPolicy } from "./types.ts";
@@ -14,14 +14,67 @@ export const EXEC_DIRS = [".cargo/bin", ".bun/bin", ".local/bin", "go/bin", ".ru
 export const HIDDEN_DIRS = [
 	".ssh", ".pi", ".aws", ".gnupg", ".config/gh", ".config/gcloud", ".docker", ".kube", "Library/Keychains",
 	"Library/Application Support/Google/Chrome", "Library/Application Support/Firefox", "Library/Safari", ".mozilla",
-	".config/google-chrome", ".config/chromium", ".config/github-copilot",
+	".config/google-chrome", ".config/chromium", ".config/github-copilot", ".azure",
 ];
-/** Relative to home: credential files a basename pattern or scan would miss, and shell and REPL history. */
+/** Relative to home: shell and REPL history. Credential files are in CREDENTIAL_PATHS (src/effects.ts). */
 export const HIDDEN_FILES = [
-	".netrc", ".git-credentials",
-	".claude/.credentials.json", ".gemini/oauth_creds.json", ".codex/auth.json", ".local/share/opencode/auth.json",
 	".zsh_history", ".bash_history", ".local/share/fish/fish_history", ".python_history", ".node_repl_history",
 ];
+/**
+ * Relative to home: files and dirs a tool never changes on its own (SPEC-boundary I.never, V37 at T21): shell startup,
+ * git config, login agents, agent settings, configs other programs run, and installed runtimes. They stay readable.
+ */
+export const NEVER_WRITTEN: readonly string[] = [
+	".zshrc", ".zshenv", ".zprofile", ".zlogin", ".zlogout", ".bashrc", ".bash_profile", ".bash_login", ".profile", ".config/fish",
+	".gitconfig", ".config/git", "Library/LaunchAgents",
+	".claude/settings.json", ".claude/settings.local.json", ".ccs/shared/settings.json",
+	".hammerspoon", ".config/herdr", ".config/exmen", ".config/kitty",
+	".pyenv/versions", ".volta/tools", ".nvm",
+];
+
+/** Each NEVER_WRITTEN entry under env.home, as spelled and as the file system resolves it (a symlinked entry gives both). */
+export function neverWrittenPaths(env: Env): string[] {
+	return uniq(NEVER_WRITTEN.flatMap((e) => {
+		const h = path.join(env.home, e);
+		return [h, real(h)];
+	}));
+}
+
+/** Per home: the dirs between home and each entry, and the folded entries read when their mtimes were the key. */
+const neverCache = new Map<string, { dirs: string[]; key?: string; entries?: string[] }>();
+
+/**
+ * neverWrittenPaths(env), folded (foldName). Read again when home or a dir between home and an entry changed (a link
+ * added, removed or retargeted there changes that dir's mtime): edit and write checks call this on every subject.
+ */
+export function neverWrittenEntries(env: Env): string[] {
+	let c = neverCache.get(env.home);
+	if (!c) {
+		const dirs = NEVER_WRITTEN.flatMap((e) => {
+			const parts = e.split("/");
+			return parts.slice(0, -1).map((_, i) => path.join(env.home, ...parts.slice(0, i + 1)));
+		});
+		c = { dirs: uniq([env.home, ...dirs]) };
+		neverCache.set(env.home, c);
+	}
+	const key = c.dirs.map((d) => fs.statSync(d, { throwIfNoEntry: false })?.mtimeMs ?? -1).join(",");
+	if (c.key !== key || !c.entries) {
+		c.entries = uniq(neverWrittenPaths(env).map(foldName));
+		c.key = key;
+	}
+	return c.entries;
+}
+
+/**
+ * p, or its real path, is at or under a never-written entry. On darwin names compare NFC-lowercased: for an entry that
+ * does not exist physical() keeps the spelling, so ~/.ZLOGIN would miss .zlogin, which zsh reads.
+ */
+export function neverWritten(p: string, env: Env): boolean {
+	const entries = neverWrittenEntries(env);
+	const ps = [p, physical(p)].filter((x): x is string => x !== null).map(foldName);
+	return ps.some((x) => entries.some((e) => within(x, e)));
+}
+
 const CREDENTIAL_ENV = [...credentialFiles, ...credentialDirs, "KUBECONFIG", "SSH_AUTH_SOCK"];
 const SECRET_ENV = /TOKEN|SECRET|PASSW|API_?KEY|CREDENTIAL|(^|_)AUTH(_|$)|AUTHKEY|AUTHORIZATION|OAUTH|SESSION/i;
 const SKIP_DIRS = new Set(["node_modules"]);
@@ -30,11 +83,11 @@ const real = (p: string) => physical(p) ?? p;
 const uniq = (xs: string[]) => [...new Set(xs)];
 
 /**
- * Rule 1 of the hidden list (SPEC-boundary V35): HIDDEN_DIRS and HIDDEN_FILES under home, each as spelled and as the file
+ * Rule 1 of the hidden list (SPEC-boundary V35): HIDDEN_DIRS, HIDDEN_FILES and CREDENTIAL_PATHS under home, each as spelled and as the file
  * system resolves it. buildPolicy passes the real home, so the box gets the same entries as before.
  */
 export function fixedHidden(env: Env): string[] {
-	return uniq([...HIDDEN_DIRS, ...HIDDEN_FILES].flatMap((r) => {
+	return uniq([...HIDDEN_DIRS, ...HIDDEN_FILES, ...CREDENTIAL_PATHS].flatMap((r) => {
 		const h = path.join(env.home, r);
 		return [h, path.join(real(env.home), r), real(h)];
 	}));
@@ -158,7 +211,9 @@ export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: stri
 
 	// A relative $PATH entry resolves against the cwd, which may be any root. A root itself cannot be read-only.
 	const relativePath = (env.pathDirs ?? []).filter((d) => !path.isAbsolute(d)).flatMap((d) => roots.map((r) => path.resolve(r, d))).filter((d) => !roots.includes(d));
-	const readOnly = uniq([...roots.flatMap((r) => [...gitControlPaths(r, env).map(real), ...rootGitEntry(r)]), ...exec, ...relativePath]);
+	// SPEC-boundary I.never: never-written entries stay readable but read-only, also inside a root such as home.
+	const never = neverWrittenPaths({ ...env, home });
+	const readOnly = uniq([...roots.flatMap((r) => [...gitControlPaths(r, env).map(real), ...rootGitEntry(r)]), ...exec, ...relativePath, ...never]);
 
 	const secretParents = SECRET_DIRS.map((d) => path.join(home, d.replace(/^\/|\/$/g, "")));
 	const listed = [
@@ -189,10 +244,11 @@ export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: stri
 		shared: opts.scratch ? scratch.filter((d) => d !== opts.scratch?.mount && !d.startsWith(`${opts.scratch?.mount}/`)) : [],
 		...(opts.scratch ? { scratch: opts.scratch } : {}),
 		readOnly,
+		// Only the never-written dirs that exist: a backend may create a missing readOnlyDirs entry on the host.
 		readOnlyDirs: uniq([...exec, ...relativePath, ...roots.flatMap((r) => {
 			const hooks = gitPaths(r)?.[2];
 			return hooks ? [hooks, real(hooks)] : [];
-		})]),
+		}), ...never.filter((p) => fs.lstatSync(p, { throwIfNoEntry: false })?.isDirectory())]),
 		allowExact: opts.allowExact ?? [],
 		hidden,
 		hiddenPatterns: SECRET_BASENAME,
