@@ -22,6 +22,7 @@ import { namesSandbox, sandboxCoverage, type Sandbox, type SshConfig } from "./s
 import { matchScript, type PendingMutation, type ScriptEntry, type ScriptMatch, type ScriptScope, type Sha256Digest, shortHash } from "./scripts.ts";
 import { isInlineCodeCall } from "./suggest.ts";
 import { folderTrustRefusal } from "./trusted-dirs.ts";
+import { personOnly } from "./box/policy.ts";
 import { traceableArgs } from "./provenance.ts";
 import { matches, type Rule, type Subject } from "./rules.ts";
 import type { Request } from "./request.ts";
@@ -567,8 +568,11 @@ export function stateFor(call: Call, pending: Decision & { nearMisses: Rule[] },
 		const p = (pending.subjects[0] as { path: string }).path;
 		const rel = within(p, deps.env.root) ? p.slice(deps.env.root.length + 1) : p;
 		action = `${call.tool} ${rel}`;
-		const original = deps.readFile?.(p);
-		if (call.tool === "edit") {
+		// Review F1: a person-only file's content, and the change to it, never reach the classifier (decide() does not ask it).
+		const only = personOnly(p, deps.env);
+		const original = only ? undefined : deps.readFile?.(p);
+		if (only) diff = `(content and change not shown: ${only})`;
+		else if (call.tool === "edit") {
 			const edits = Array.isArray(call.input.edits) ? (call.input.edits as { oldText: string; newText: string }[]) : [];
 			diff = editDiff(rel, original, edits);
 		} else diff = writeDiff(rel, original, String(call.input.content ?? ""));
@@ -633,6 +637,10 @@ export async function decide(call: Call, deps: DecideDeps): Promise<Decision> {
 	const a = analyse(call, deps);
 	if (a.final) return a.final;
 	const candidate = a.pending as NonNullable<Analysis["pending"]>;
+	// Review F1: after analyse()'s deny checks, an edit or write of a person-only file goes to a person; the classifier
+	// would see the file (SPEC-boundary I.never, V37).
+	const only = candidate.subjects.map((s) => (s.tool !== "bash" ? personOnly(s.path, deps.env) : undefined)).find((w) => w !== undefined);
+	if (only) return { ...candidate, reason: `${candidate.reason}; ${only}: a person decides, the classifier is not asked` };
 	if (!deps.classify) return { ...candidate, reason: `${candidate.reason}; no classifier` };
 	const { pending, state } = await classifierContext(call, candidate, deps);
 	const t0 = performance.now();

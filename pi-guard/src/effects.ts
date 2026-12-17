@@ -325,9 +325,13 @@ export const CREDENTIAL_PATHS: readonly string[] = [
 	".git-credentials", ".claude/.credentials.json", ".gemini/oauth_creds.json", ".codex/auth.json", ".local/share/opencode/auth.json", ".netrc",
 ];
 
-/** On darwin APFS folds case and Unicode form, so names compare NFC-lowercased there (as src/box/links.ts keys them). */
+/**
+ * On darwin APFS folds case and Unicode form, more than NFC plus lowercase does ("ſ" opens "s", review F10): names compare
+ * by NFKC, then upper, then lower case there, which folds at least as much (as src/code-bearing.ts protectedRel keys names).
+ */
 const foldNames = process.platform === "darwin";
-export const foldName = (p: string) => (foldNames ? p.normalize("NFC").toLowerCase() : p);
+export const apfsKey = (p: string) => p.normalize("NFKC").toUpperCase().toLowerCase();
+export const foldName = (p: string) => (foldNames ? apfsKey(p) : p);
 /** Each home's CREDENTIAL_PATHS entries, under home as spelled and as resolved, folded. Read once per home. */
 const credentialEntries = new Map<string, string[]>();
 
@@ -378,7 +382,11 @@ function configuredSecret(p: string, env?: Env): boolean {
 
 export function isSecretPath(p: string, env?: Env, foldCase = false): boolean {
 	if (configuredSecret(p, env) || credentialPath(p, env)) return true;
-	if (foldCase) p = p.toLowerCase();
+	// Folded, a name is secret when its lowercase or its APFS-safe key is: either may be what the file system opens.
+	return foldCase ? secretName(p.toLowerCase()) || secretName(apfsKey(p)) : secretName(p);
+}
+
+function secretName(p: string): boolean {
 	const base = path.posix.basename(p);
 	if (SECRET_BASENAME.some((re) => re.test(base))) return true;
 	if (p.endsWith(`/.ssh/${base}`) && SSH_PUBLIC.test(base)) return false;

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { gitControlPaths, gitPaths } from "../code-bearing.ts";
-import { CREDENTIAL_PATHS, credentialDirs, credentialFiles, type Env, foldName, liveRoots, physical, scratchRoots, SECRET_BASENAME, SECRET_DIRS, within } from "../effects.ts";
+import { CREDENTIAL_PATHS, credentialDirs, credentialFiles, credentialPath, type Env, foldName, isSecretPath, liveRoots, physical, scratchRoots, SECRET_BASENAME, SECRET_DIRS, within } from "../effects.ts";
 import { expandHome } from "../parse.ts";
 import type { Scratch } from "./scratch.ts";
 import type { BoxPolicy } from "./types.ts";
@@ -32,47 +32,177 @@ export const NEVER_WRITTEN: readonly string[] = [
 	".pyenv/versions", ".volta/tools", ".nvm",
 ];
 
-/** Each NEVER_WRITTEN entry under env.home, as spelled and as the file system resolves it (a symlinked entry gives both). */
-export function neverWrittenPaths(env: Env): string[] {
-	return uniq(NEVER_WRITTEN.flatMap((e) => {
-		const h = path.join(env.home, e);
-		return [h, real(h)];
-	}));
-}
-
-/** Per home: the dirs between home and each entry, and the folded entries read when their mtimes were the key. */
-const neverCache = new Map<string, { dirs: string[]; key?: string; entries?: string[] }>();
-
 /**
- * neverWrittenPaths(env), folded (foldName). Read again when home or a dir between home and an entry changed (a link
- * added, removed or retargeted there changes that dir's mtime): edit and write checks call this on every subject.
+ * Where a write through the dangling link at or above p would land: the missing target, resolved as far as it exists.
+ * undefined when nothing on p's path is a dangling link.
  */
-export function neverWrittenEntries(env: Env): string[] {
-	let c = neverCache.get(env.home);
-	if (!c) {
-		const dirs = NEVER_WRITTEN.flatMap((e) => {
-			const parts = e.split("/");
-			return parts.slice(0, -1).map((_, i) => path.join(env.home, ...parts.slice(0, i + 1)));
-		});
-		c = { dirs: uniq([env.home, ...dirs]) };
-		neverCache.set(env.home, c);
+function destination(p: string): string | undefined {
+	const tail: string[] = [];
+	for (let a = p; a !== path.dirname(a); a = path.dirname(a)) {
+		let link: boolean;
+		try {
+			link = fs.lstatSync(a, { throwIfNoEntry: false })?.isSymbolicLink() === true;
+		} catch {
+			// ENOTDIR (a path through a file), ENAMETOOLONG, EACCES: no link there to follow.
+			return undefined;
+		}
+		if (link && physical(a) === null) {
+			let cur = a;
+			for (let hops = 0; hops < 40; hops++) {
+				let to: string;
+				try {
+					to = fs.readlinkSync(cur);
+				} catch {
+					return undefined;
+				}
+				const next = path.resolve(path.dirname(cur), to);
+				const r = physical(next);
+				if (r !== null) return path.join(r, ...tail);
+				const dir = physical(path.dirname(next));
+				if (dir === null) return path.join(next, ...tail);
+				cur = path.join(dir, path.basename(next));
+			}
+			return undefined;
+		}
+		tail.unshift(path.basename(a));
 	}
-	const key = c.dirs.map((d) => fs.statSync(d, { throwIfNoEntry: false })?.mtimeMs ?? -1).join(",");
-	if (c.key !== key || !c.entries) {
-		c.entries = uniq(neverWrittenPaths(env).map(foldName));
-		c.key = key;
-	}
-	return c.entries;
+	return undefined;
+}
+
+/** p as spelled, as the file system resolves it, or, through a dangling link, the file a write would create. */
+function spellings(p: string): string[] {
+	const r = physical(p);
+	const d = r === null ? destination(p) : undefined;
+	return uniq([p, ...(r !== null ? [r] : d !== undefined ? [d] : [])]);
+}
+
+/** Each NEVER_WRITTEN entry under env.home, as spelled and as the file system resolves it (a symlinked entry gives both; a dangling one, the file it would create). */
+export function neverWrittenPaths(env: Env): string[] {
+	return uniq(NEVER_WRITTEN.flatMap((e) => spellings(path.join(env.home, e))));
 }
 
 /**
- * p, or its real path, is at or under a never-written entry. On darwin names compare NFC-lowercased: for an entry that
- * does not exist physical() keeps the spelling, so ~/.ZLOGIN would miss .zlogin, which zsh reads.
+ * Every dir a resolution of p walks through, each hop of each link included: a link added, removed or retargeted on that
+ * chain, or a missing name created, changes one of their mtimes.
+ */
+function chainDirs(p: string, out: Set<string>): void {
+	let parts = p.split("/").filter(Boolean);
+	let cur = "/";
+	for (let hops = 0; parts.length && hops < 40; ) {
+		const name = parts.shift() as string;
+		if (name === ".") continue;
+		if (name === "..") {
+			cur = path.dirname(cur);
+			continue;
+		}
+		out.add(cur);
+		const next = path.join(cur, name);
+		let st: fs.Stats | undefined;
+		let to = "";
+		try {
+			st = fs.lstatSync(next, { throwIfNoEntry: false });
+			if (st?.isSymbolicLink()) to = fs.readlinkSync(next);
+		} catch {
+			return;
+		}
+		if (!st) return;
+		if (st.isSymbolicLink()) {
+			hops++;
+			parts = [...to.split("/").filter(Boolean), ...parts];
+			if (to.startsWith("/")) cur = "/";
+			continue;
+		}
+		cur = next;
+	}
+}
+
+/** Per list and home: the dirs whose mtimes are the key, the key, and the folded entries read under it. */
+const inventories = new Map<string, { dirs: string[]; key: string; entries: string[] }>();
+
+const isDir = (d: string) => {
+	try {
+		return fs.statSync(d, { throwIfNoEntry: false })?.isDirectory() === true;
+	} catch {
+		return false;
+	}
+};
+const mtimes = (dirs: string[]) => dirs.map((d) => fs.statSync(d, { throwIfNoEntry: false })?.mtimeMs ?? -1).join(",");
+
+/**
+ * list's entries under env.home, each spelled and resolved (a dangling link: the file it would create), folded
+ * (foldName). Read again when a tracked dir changed: home, the dirs between home and each entry, and every dir the
+ * resolution of an entry that is or passes through a link walks through, so a link retargeted further along its chain
+ * is seen too (review F12). Edit and write checks call this on every subject.
+ */
+function inventory(name: string, list: readonly string[], env: Env): string[] {
+	const id = `${name}\0${env.home}`;
+	const c = inventories.get(id);
+	if (c && c.key === mtimes(c.dirs)) return c.entries;
+	const home = real(env.home);
+	if (!isDir(env.home)) {
+		// A home that does not exist (a test's): every entry is absent, so physical() of each is home resolved plus the
+		// entry, and only home appearing changes that. Skips a walk per entry (slow under an automounted /home).
+		const entries = uniq(list.flatMap((e) => [path.join(env.home, e), path.join(home, e)]).map(foldName));
+		inventories.set(id, { dirs: [env.home], key: mtimes([env.home]), entries });
+		return entries;
+	}
+	const dirs = new Set([env.home]);
+	const linked: string[] = [];
+	for (const e of list) {
+		const parts = e.split("/");
+		for (let i = 1; i < parts.length; i++) dirs.add(path.join(env.home, ...parts.slice(0, i)));
+		const h = path.join(env.home, e);
+		if (physical(h) !== path.join(home, e)) {
+			linked.push(h);
+			chainDirs(h, dirs);
+		}
+	}
+	// The key is read before the entries: a change after it shows as a new key on the next call.
+	const tracked = [...dirs];
+	const key = mtimes(tracked);
+	const entries = uniq(list.flatMap((e) => spellings(path.join(env.home, e))).map(foldName));
+	inventories.set(id, { dirs: tracked, key, entries });
+	return entries;
+}
+
+/** neverWrittenPaths(env), folded, from the per-home inventory. */
+export function neverWrittenEntries(env: Env): string[] {
+	return inventory("never", NEVER_WRITTEN, env);
+}
+
+const under = (ps: string[], entries: string[]) => ps.some((x) => entries.some((e) => within(x, e)));
+const folded = (p: string) => spellings(p).map(foldName);
+
+/**
+ * p, or its real path, is at or under a never-written entry. On darwin names compare with the APFS-safe key (foldName):
+ * for an entry that does not exist physical() keeps the spelling, so ~/.ZLOGIN or ~/.zſhrc would miss .zlogin or .zshrc,
+ * which APFS opens.
  */
 export function neverWritten(p: string, env: Env): boolean {
-	const entries = neverWrittenEntries(env);
-	const ps = [p, physical(p)].filter((x): x is string => x !== null).map(foldName);
-	return ps.some((x) => entries.some((e) => within(x, e)));
+	return under(folded(p), neverWrittenEntries(env));
+}
+
+/** p, or its real path, is at or under a HIDDEN_DIRS, HIDDEN_FILES or CREDENTIAL_PATHS entry, spelled or resolved. */
+export function underHiddenEntry(p: string, env: Env): boolean {
+	return under(folded(p), hiddenEntries(env));
+}
+
+const hiddenEntries = (env: Env) => inventory("hidden", [...HIDDEN_DIRS, ...HIDDEN_FILES, ...CREDENTIAL_PATHS], env);
+
+export const NEVER_CHANGED = "path pi-guard never lets a tool change on its own";
+export const SECRET_FILE = "secret-like file";
+
+/**
+ * Why only a person may approve an edit or write of p, without the classifier seeing the file, and no rule, folder or
+ * box grant covers it (SPEC-boundary I.never, V37; review F1, F3, F9): a never-written entry, a credential path, a secret
+ * file (isSecretPath, configured locations included) or a hidden entry, as spelled, resolved or through a dangling link.
+ */
+export function personOnly(p: string, env: Env): string | undefined {
+	const ps = spellings(p);
+	const keys = ps.map(foldName);
+	if (under(keys, neverWrittenEntries(env)) || ps.some((x) => credentialPath(x, env))) return NEVER_CHANGED;
+	if (ps.some((x) => isSecretPath(x, env, true)) || under(keys, hiddenEntries(env))) return SECRET_FILE;
+	return undefined;
 }
 
 const CREDENTIAL_ENV = [...credentialFiles, ...credentialDirs, "KUBECONFIG", "SSH_AUTH_SOCK"];
@@ -249,7 +379,8 @@ export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: stri
 			const hooks = gitPaths(r)?.[2];
 			return hooks ? [hooks, real(hooks)] : [];
 		}), ...never.filter((p) => fs.lstatSync(p, { throwIfNoEntry: false })?.isDirectory())]),
-		allowExact: opts.allowExact ?? [],
+		// Review F9: an exact grant is emitted after the read-only denies and wins there, so it never names a person-only path.
+		allowExact: (opts.allowExact ?? []).filter((p) => personOnly(p, env) === undefined),
 		hidden,
 		hiddenPatterns: SECRET_BASENAME,
 		ipcHidden,

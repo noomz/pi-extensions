@@ -860,6 +860,82 @@ describe("SPEC-boundary I.never, V37 (T21): a saved allow rule for /** covers no
 	}
 });
 
+describe("review F1, F3, F10 (T21): secret and never-written files outside the project, APFS aliases, classifier input", () => {
+	const top = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-review-")));
+	// A composed é in home's own name, so the decomposed spelling below exercises the Unicode-form fold.
+	const home = path.join(top, "h\u{e9}me");
+	const proj = path.join(home, "proj");
+	for (const f of ["proj/a.ts", ".aws/credentials", ".config/gh/hosts.yml", "notes/a.txt", "creds/aws", "proj/plain.toml", ".zsh_history", ".config/rclone/rclone.conf"]) {
+		fs.mkdirSync(path.dirname(path.join(home, f)), { recursive: true });
+		fs.writeFileSync(path.join(home, f), f.endsWith("rclone.conf") ? "pass = placeholder-demo\n" : "placeholder\n");
+	}
+	fs.mkdirSync(path.join(home, ".cargo"), { recursive: true });
+	// A credential entry that is a symlink: its target is a plain-looking project file.
+	fs.symlinkSync(path.join(proj, "plain.toml"), path.join(home, ".cargo/credentials.toml"));
+	const henv = { root: proj, home, cdpath: false, credentialEnv: { AWS_SHARED_CREDENTIALS_FILE: path.join(home, "creds/aws") } };
+	afterAll(() => fs.rmSync(top, { recursive: true, force: true }));
+	const decideOn = (tool: "edit" | "write", p: string) => {
+		const call: Call = { tool, input: { path: p } };
+		const deps = { env: henv, cwd: proj, rules: [{ effect: "allow", tool, pathGlob: "/**" } as Rule], monitor: new TraceMonitor(henv) };
+		const r = analyse(call, deps);
+		const d = (r.final ?? r.pending) as Decision;
+		return { d, owed: owedOf(d, buildRequest(call, prepare(call, deps), proj)) };
+	};
+	const human = (tool: "edit" | "write", p: string) => {
+		const { d, owed } = decideOn(tool, p);
+		return [p, d.decision === "allow", d.stage === "rule", owed.review];
+	};
+
+	for (const tool of ["edit", "write"] as const) {
+		test(`F3: ${tool} of a secret file outside the project goes to a person under a saved ${tool} /** rule`, () => {
+			for (const rel of [".aws/credentials", ".config/gh/hosts.yml", "creds/aws", ".zsh_history", ".config/github-copilot/hosts.json", "proj/plain.toml"]) {
+				const p = path.join(home, rel);
+				expect(human(tool, p)).toEqual([p, false, false, "human"]);
+			}
+			// Control: the rule still covers an ordinary file in home.
+			expect(decideOn(tool, path.join(home, "notes/a.txt")).d).toMatchObject({ decision: "allow", stage: "rule" });
+		});
+
+		test.if(process.platform === "darwin")(`F10: ${tool} of an APFS alias of an absent never-written or credential path goes to a person`, () => {
+			const decomposed = home.normalize("NFD");
+			expect(decomposed).not.toBe(home);
+			for (const p of [
+				path.join(home, ".z\u{17f}hrc"), path.join(home, ".ZSHRC"), path.join(home, ".Zlogin"),
+				path.join(home, ".cargo/credential\u{17f}.toml"), path.join(home, ".NETRC"), path.join(home, ".config/rclone/RCLONE.conf"),
+				path.join(decomposed, ".zshenv"), path.join(decomposed, ".git-credentials"),
+			]) expect(human(tool, p)).toEqual([p, false, false, "human"]);
+		});
+	}
+
+	test("F1: the classifier state for an edit or write of a credential or never-written file holds none of its content", () => {
+		const rclone = path.join(home, ".config/rclone/rclone.conf");
+		const zshrc = path.join(home, ".zshrc");
+		fs.writeFileSync(zshrc, "export TOKEN_DEMO=placeholder-zsh\n");
+		const read = (p: string) => fs.readFileSync(p, "utf8");
+		try {
+			for (const [p, secret] of [[rclone, "placeholder-demo"], [zshrc, "placeholder-zsh"]] as const) {
+				for (const call of [
+					{ tool: "write", input: { path: p, content: "x = 1\n" } },
+					{ tool: "edit", input: { path: p, edits: [{ oldText: "zzz", newText: "y" }] } },
+				] as Call[]) {
+					const deps = { env: henv, cwd: proj, rules: [], monitor: new TraceMonitor(henv), readFile: read };
+					const pending = analyse(call, deps).pending as Decision & { nearMisses: Rule[] };
+					expect(pending).toBeDefined();
+					expect([p, call.tool, JSON.stringify(stateFor(call, pending, deps).state).includes(secret)]).toEqual([p, call.tool, false]);
+				}
+			}
+			// Control: an ordinary file's content does reach the classifier.
+			const plain = path.join(home, "notes/a.txt");
+			const call: Call = { tool: "write", input: { path: plain, content: "x" } };
+			const deps = { env: henv, cwd: proj, rules: [], monitor: new TraceMonitor(henv), readFile: read };
+			const pending = analyse(call, deps).pending as Decision & { nearMisses: Rule[] };
+			expect(JSON.stringify(stateFor(call, pending, deps).state)).toContain("placeholder");
+		} finally {
+			fs.rmSync(zshrc, { force: true });
+		}
+	});
+});
+
 // SPEC-boundary V37 at T21: the asset lists, whatever the rules, folders or classifier say.
 const NEVER_SUFFIX = ["", "/x", "/a/b.conf"];
 const caseOf = (rel: string, upper: boolean) => (upper && process.platform === "darwin" ? rel.toUpperCase() : rel);

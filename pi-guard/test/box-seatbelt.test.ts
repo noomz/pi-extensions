@@ -929,6 +929,25 @@ describe.if(process.platform === "darwin")("seatbelt real runs: SPEC-boundary I.
 		const r = await run(f, "cat $HOME/.zshrc", p);
 		expect([r.code, r.out]).toEqual([0, "# rc\n"]);
 	});
+
+	test("review F9: an exact grant on the file ~/.zshrc points to does not re-open it", async () => {
+		const setup = (root: string, home: string) => {
+			write(path.join(root, "dotfiles/Makefile"), "all:\n");
+			fs.symlinkSync(path.join(root, "dotfiles/Makefile"), path.join(home, ".zshrc"));
+		};
+		const f = fixture(setup);
+		const granted = path.join(f.root, "dotfiles/Makefile");
+		const p = f.policy({ allowExact: [granted] });
+		expect(p.allowExact).not.toContain(granted);
+		const r = await run(f, `echo x >> ${q(granted)}`, p);
+		expect(r.code).not.toBe(0);
+		expect(fs.readFileSync(granted, "utf8")).toBe("all:\n");
+		// Control: the same grant on a file no startup link reaches still opens it.
+		write(path.join(f.root, "other/Makefile"), "all:\n");
+		const other = path.join(f.root, "other/Makefile");
+		const ok = await run(f, `echo x >> ${q(other)}`, f.policy({ allowExact: [other] }));
+		expect(ok.code).toBe(0);
+	});
 });
 
 /** Every Sandbox record while fn runs, unfiltered (the per-run watch keeps write and network records only). */
