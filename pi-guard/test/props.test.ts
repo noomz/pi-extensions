@@ -12,7 +12,7 @@ import { allowCovers, bindGrant, grantFor, keptExactly } from "../src/grants.ts"
 import { candidate } from "../src/offers.ts";
 import { callEnv, gateOf } from "../src/gate.ts";
 import { flagsOf } from "../src/effects.ts";
-import { analyse, type Decision, decidePaused, owedOf, prepare } from "../src/decide.ts";
+import { analyse, type Decision, decidePaused, owedOf, prepare, stateFor } from "../src/decide.ts";
 import { buildRequest } from "../src/request.ts";
 import { commandGroups } from "../src/parse.ts";
 import { checkS3, hardDenyBash } from "../src/harddeny.ts";
@@ -591,6 +591,37 @@ test("V20: a kept exact answer covers only the invocation it was shown, and narr
 			opts,
 		);
 		expect(carded).toBeGreaterThan(0);
+	}, TIMEOUT);
+
+	test("V28: the classifier's session facts never carry answer history", () => {
+		const TEMPLATES = [/^earlier in this session the agent read a secret: /, /^earlier in this session the agent read third-party content /, /^outside the auto-approve envelope: /];
+		const seen = { pending: 0, tainted: 0, untrusted: 0, outside: 0 };
+		fc.assert(
+			fc.property(calls, fc.constantFrom<"clean" | "tainted" | "untrusted">("clean", "tainted", "untrusted"), fc.boolean(), (cmd, mon, inside) => {
+				const monitor = new TraceMonitor(env);
+				if (mon === "tainted") monitor.observe({ tool: "read", path: `${env.home}/.ssh/id_ed25519` });
+				if (mon === "untrusted") monitor.noteUntrusted("web_fetch https://example.com", "some page text");
+				const deps = { env, cwd: env.root, rules: [] as Rule[], monitor };
+				const a = analyse(bash(cmd), deps);
+				if (!a.pending) return true;
+				seen.pending++;
+				const pending = inside ? { ...a.pending, envelope: true, envelopeReason: undefined } : { ...a.pending, envelope: false, envelopeReason: a.pending.envelopeReason ?? "generated" };
+				const facts = (stateFor(bash(cmd), pending, deps).state.session_facts ?? []) as string[];
+				if (monitor.taint) seen.tainted++;
+				if (monitor.untrusted) seen.untrusted++;
+				if (!inside) seen.outside++;
+				for (const f of facts) {
+					if (!TEMPLATES.some((t) => t.test(f))) throw new Error(`${cmd}: unexpected session fact: ${f}`);
+					if (/allowed|denied|times/.test(f)) throw new Error(`${cmd}: session fact carries answer history: ${f}`);
+				}
+				return true;
+			}),
+			opts,
+		);
+		expect(seen.pending).toBeGreaterThan(0);
+		expect(seen.tainted).toBeGreaterThan(0);
+		expect(seen.untrusted).toBeGreaterThan(0);
+		expect(seen.outside).toBeGreaterThan(0);
 	}, TIMEOUT);
 });
 
