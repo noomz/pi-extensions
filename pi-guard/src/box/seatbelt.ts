@@ -181,14 +181,31 @@ function namedAndAbove(policy: BoxPolicy, named: string[]): string[] {
  * The scratch volume's w dir may not be created, removed or changed: unmounted, it would not exist, and a w made on the
  * roots' volume would be a place without name rules (probed: mkdir fails, mv finds no target).
  */
-function scratchRules(policy: BoxPolicy): string[] {
-	return policy.scratch ? [`(deny file-write* (literal ${str(policy.scratch.writable)}))`] : [];
+function scratchRules(policy: BoxPolicy, mark?: string): string[] {
+	return policy.scratch ? [denyForm(mark, "file-write*", [`(literal ${str(policy.scratch.writable)})`])] : [];
 }
+
+/** The message each deny rule of run runId carries in its kernel records (SPEC-decidable I.record). */
+export const markOf = (runId: string) => `PG-${runId}`;
 
 const rule = (action: string, filters: string[]) => (filters.length ? [`(${action}\n  ${filters.join("\n  ")})`] : []);
 
-/** The Seatbelt profile for policy (spec §8, §14). Later rules win over earlier ones for the same operation. */
-export function seatbeltProfile(policy: BoxPolicy): string {
+/**
+ * Every deny form of a profile, so none misses the mark: a kernel record carries the message of the rule that matched
+ * (P2-attribution-doorjob). sep joins the parts: " " for one line, "\n  " for one filter per line.
+ */
+const denyForm = (mark: string | undefined, op: string, filters: string[] = [], sep = " ") => {
+	const parts = [...filters, ...(mark ? [`(with message ${str(mark)})`] : [])];
+	return `(deny ${op}${parts.map((p) => sep + p).join("")})`;
+};
+
+/**
+ * The Seatbelt profile for policy (spec §8, §14). Later rules win over earlier ones for the same operation. With a mark
+ * (markOf the run's id), every deny rule carries it as its message, so each kernel record names its run.
+ */
+export function seatbeltProfile(policy: BoxPolicy, mark?: string): string {
+	const deny = (op: string, filters: string[] = []) => denyForm(mark, op, filters);
+	const denyRule = (op: string, filters: string[]) => (filters.length ? [denyForm(mark, op, filters, "\n  ")] : []);
 	const lit = (ps: string[]) => ps.map((p) => `(literal ${str(p)})`);
 	const sub = (ps: string[]) => ps.map((p) => `(subpath ${str(p)})`);
 	const rx = (rs: string[]) => rs.map((r) => `(regex ${str(r)})`);
@@ -207,42 +224,42 @@ export function seatbeltProfile(policy: BoxPolicy): string {
 		"(version 1)",
 		"(allow default)",
 		"; No network, and no local IPC over unix sockets: a plain bash needs none (probed on macOS 27.2.1).",
-		"(deny network-outbound (remote ip))",
-		"(deny network-outbound (remote unix-socket))",
-		"(deny file-write*)",
+		deny("network-outbound", ["(remote ip)"]),
+		deny("network-outbound", ["(remote unix-socket)"]),
+		deny("file-write*"),
 		...rule("allow file-write*", [...sub(policy.writable), ...DEVICES]),
 		"; Code-bearing names and settings dirs under a root or a shared dir (/tmp), in any case.",
-		...(named.length ? [`(deny file-write*\n  (require-all ${inRoots}\n    (require-any ${rx(prot.names).join(" ")})))`] : []),
-		...rule("deny file-write*", rx(prot.dirs)),
+		...denyRule("file-write*", named.length ? [`(require-all ${inRoots}\n    (require-any ${rx(prot.names).join(" ")}))`] : []),
+		...denyRule("file-write*", rx(prot.dirs)),
 		"; A root or shared dir is never renamed or replaced, nor a dir above one inside a writable dir.",
-		...rule("deny file-write*", lit(namedAndAbove(policy, named))),
-		...scratchRules(policy),
+		...denyRule("file-write*", lit(namedAndAbove(policy, named))),
+		...scratchRules(policy, mark),
 		"; Read-only paths, existing or not, and the dirs above them inside a writable dir (no rename or replace).",
-		...rule("deny file-write*", [...sub(literals), ...lit(readOnlyAncestors(policy, literals))]),
+		...denyRule("file-write*", [...sub(literals), ...lit(readOnlyAncestors(policy, literals))]),
 		"; Exact grants.",
 		...rule("allow file-write*", lit(policy.allowExact)),
 		"; Secrets and hidden paths are never written either: checkpoints exclude them, so a change could not be undone.",
 		// Each deny is paired with its own dir's allows only, so the rule grows with the dirs, not their square.
-		...rule("deny file-write*", perDir.flatMap((s) => s.deny.map((d) => (s.allow.length ? `(require-all (regex ${str(d)}) ${s.allow.map((a) => `(require-not (regex ${str(a)}))`).join(" ")})` : `(regex ${str(d)})`)))),
-		...rule("deny file-write*", sub(hidden)),
-		...rule("deny file-read*", rx(secrets.deny)),
+		...denyRule("file-write*", perDir.flatMap((s) => s.deny.map((d) => (s.allow.length ? `(require-all (regex ${str(d)}) ${s.allow.map((a) => `(require-not (regex ${str(a)}))`).join(" ")})` : `(regex ${str(d)})`)))),
+		...denyRule("file-write*", sub(hidden)),
+		...denyRule("file-read*", rx(secrets.deny)),
 		...rule("allow file-read*", rx(secrets.allow)),
-		...rule("deny file-read*", sub(hidden)),
-		...rule("deny process-exec", lit(EXEC_DENIED)),
+		...denyRule("file-read*", sub(hidden)),
+		...denyRule("process-exec", lit(EXEC_DENIED)),
 		"; No signals outside the run's own sandbox: a run could kill pi before the check after it (review 9).",
-		"(deny signal)",
+		deny("signal"),
 		"(allow signal (target same-sandbox))",
 		"; No folder clones: clonefile(2) of a folder makes its files where only the folder is checked, so it could plant",
 		"; protected names in a root or copy a hidden dir somewhere readable (review 10). A file clone stays: cargo copies",
 		"; with one and gives up on EPERM, and its source and target get the usual rules (probed).",
-		"(deny file-clone (vnode-type DIRECTORY))",
+		deny("file-clone", ["(vnode-type DIRECTORY)"]),
 		"; Mach services: only MACH_ALLOWED. Each service a run can reach may act for it outside the box: LaunchServices,",
 		"; smd, WindowServer, DiskArbitration and other apps' ports all did (reviews 9-11, probed).",
-		"(deny mach-lookup)",
+		deny("mach-lookup"),
 		...rule("allow mach-lookup", MACH_ALLOWED.map(([name]) => `(global-name ${str(name)})`)),
 		"; No mounts: a run could unmount the scratch volume, or mount an image over a folder in a root (probed).",
-		"(deny file-mount)",
-		"(deny file-unmount)",
+		deny("file-mount"),
+		deny("file-unmount"),
 		"",
 	].join("\n");
 }
@@ -339,7 +356,10 @@ function logTime(s: unknown): number | undefined {
 
 const keptDenial = (d: Denial) => d.op.startsWith("file-write") || d.op === "network-outbound";
 
-/** Denials in `log stream|show --style ndjson` output from the Sandbox sender: "Sandbox: name(pid) deny(n) op path". Other lines are skipped. */
+/**
+ * Denials in `log stream|show --style ndjson` output from the Sandbox sender: "Sandbox: name(pid) deny(n) op[ target]",
+ * then, after the first newline, the matched rule's message (the run's mark). Other lines are skipped.
+ */
 export function sandboxDenials(ndjson: string): Denial[] {
 	const out: Denial[] = [];
 	for (const line of ndjson.split("\n")) {
@@ -349,11 +369,17 @@ export function sandboxDenials(ndjson: string): Denial[] {
 		} catch {
 			continue;
 		}
-		const r = rec as { eventMessage?: unknown; timestamp?: unknown } | null;
+		const r = rec as { eventMessage?: unknown; timestamp?: unknown; processID?: unknown; processImagePath?: unknown; senderImagePath?: unknown } | null;
 		if (typeof r?.eventMessage !== "string") continue;
-		// The target is a path, or for network-outbound an address such as "remote:*:5432".
-		const m = /^Sandbox: (.+)\((\d+)\) deny\(\d+\) (\S+) (\S.*)$/s.exec(r.eventMessage);
-		if (m) out.push({ process: m[1], pid: Number(m[2]), op: m[3], path: m[4], time: logTime(r.timestamp) });
+		const nl = r.eventMessage.indexOf("\n");
+		const head = nl < 0 ? r.eventMessage : r.eventMessage.slice(0, nl);
+		const mark = nl < 0 ? "" : r.eventMessage.slice(nl + 1).trim();
+		// The target is a path, or for network-outbound an address such as "remote:*:5432"; forbidden-exec-sugid has none.
+		const m = /^Sandbox: (.+)\((\d+)\) deny\(\d+\) (\S+)(?: (\S.*))?$/.exec(head);
+		if (!m) continue;
+		// A boxed process can log "Sandbox: ..." text itself, but under its own pid, image and sender (P2).
+		const kernel = r.processID === 0 && r.processImagePath === "/kernel" && typeof r.senderImagePath === "string" && r.senderImagePath.endsWith("/Sandbox");
+		out.push({ process: m[1], pid: Number(m[2]), op: m[3], path: m[4] ?? "", time: logTime(r.timestamp), ...(mark ? { mark } : {}), kernel });
 	}
 	return out;
 }
@@ -489,7 +515,7 @@ export function createSeatbeltBackend(opts: { profileDir?: string; shells?: stri
 		const dir = profileDir();
 		fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 		const file = path.join(dir, `${o.runId}.sb`);
-		fs.writeFileSync(file, seatbeltProfile(policy), { mode: 0o600 });
+		fs.writeFileSync(file, seatbeltProfile(policy, markOf(o.runId)), { mode: 0o600 });
 		fs.chmodSync(file, 0o600);
 		const script = o.prefix ? `${o.prefix}\n${command}` : command;
 		// With a scratch volume: TMPDIR and caches on it, and its mktemp first on PATH (the wrapper's own PATH follows).

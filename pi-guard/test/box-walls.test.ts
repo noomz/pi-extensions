@@ -114,9 +114,9 @@ const T2 = Date.parse("2026-12-06T15:57:06.000-01:30");
 describe("sandboxDenials (macOS sandbox log)", () => {
 	test("parses process, pid, operation, path and time from recorded ndjson", () => {
 		expect(sandboxDenials(SAMPLE)).toEqual([
-			{ process: "touch", pid: 51354, op: "file-write-create", path: "/private/tmp/claude-501/sbx/ro/st55", time: T1 },
-			{ process: "bash", pid: 51353, op: "file-write-data", path: "/Users/x/proj/My Makefile", time: T2 },
-			{ process: "logd_helper", pid: 53515, op: "file-read-data", path: "/Applications/X.app", time: undefined },
+			{ process: "touch", pid: 51354, op: "file-write-create", path: "/private/tmp/claude-501/sbx/ro/st55", time: T1, kernel: true },
+			{ process: "bash", pid: 51353, op: "file-write-data", path: "/Users/x/proj/My Makefile", time: T2, kernel: false },
+			{ process: "logd_helper", pid: 53515, op: "file-read-data", path: "/Applications/X.app", time: undefined, kernel: false },
 		]);
 	});
 });
@@ -127,8 +127,8 @@ describe("network denials (macOS sandbox log)", () => {
 	const t = Date.parse("2026-12-08T14:48:42.737+07:00");
 	test("a network-outbound record parses with its address as the target", () => {
 		expect(sandboxDenials(NET)).toEqual([
-			{ process: "python3.12", pid: 8910, op: "network-outbound", path: "remote:*:45321", time: t },
-			{ process: "node", pid: 9321, op: "network-outbound", path: "/private/tmp/s.sock", time: Date.parse("2026-12-08T14:48:43.153+07:00") },
+			{ process: "python3.12", pid: 8910, op: "network-outbound", path: "remote:*:45321", time: t, kernel: false },
+			{ process: "node", pid: 9321, op: "network-outbound", path: "/private/tmp/s.sock", time: Date.parse("2026-12-08T14:48:43.153+07:00"), kernel: false },
 		]);
 	});
 	test("networkDenied: only a network-outbound record inside the window counts", () => {

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { buildPolicy } from "../src/box/policy.ts";
-import { createSeatbeltBackend, MACH_ALLOWED, protectedRegex, q, seatbeltProfile, seatbeltRegex } from "../src/box/seatbelt.ts";
+import { createSeatbeltBackend, MACH_ALLOWED, markOf, protectedRegex, q, sandboxDenials, seatbeltProfile, seatbeltRegex, watchSandboxLog } from "../src/box/seatbelt.ts";
 import { protectedRel } from "../src/code-bearing.ts";
 import { networkDenied } from "../src/box/walls.ts";
 import { ensureScratch, MKTEMP, type Scratch } from "../src/box/scratch.ts";
@@ -101,6 +101,36 @@ describe("seatbeltProfile", () => {
 		const js = (n: string) => SECRET_BASENAME.some((re) => re.test(path.basename(n)));
 		const sbx = (n: string) => deny.some((s) => new RegExp(s).test(`/r/${n}`)) && !allow.some((s) => new RegExp(s).test(`/r/${n}`));
 		for (const n of names) expect([n, sbx(n)]).toEqual([n, js(n)]);
+	});
+	test("with a mark, every deny form carries it", () => {
+		const scratch = { mount: "/v", dev: 1, writable: "/v/w", tmp: "/v/w/tmp", cache: "/v/w/cache", bin: "/v/bin" } as BoxPolicy["scratch"];
+		const marked = seatbeltProfile({ ...p, shared: ["/private/tmp"], scratch }, markOf("t1"));
+		expect(markOf("t1")).toBe("PG-t1");
+		const denies = marked.split("\n").filter((l) => l.startsWith("(deny")).length;
+		// 17 forms with roots, read-only paths, secrets and hidden paths, plus the scratch rule.
+		expect(denies).toBe(18);
+		expect(marked.split('(with message "PG-t1"))').length - 1).toBe(denies);
+		for (const form of ["(deny signal", "(deny file-clone", "(deny mach-lookup", "(deny file-mount", "(deny file-unmount", "(deny network-outbound"]) expect(marked).toContain(form);
+		expect(sb).not.toContain("with message");
+	});
+});
+
+describe("sandboxDenials", () => {
+	const kernel = { processID: 0, processImagePath: "/kernel", senderImagePath: "/System/Library/Extensions/Sandbox.kext/Contents/MacOS/Sandbox" };
+	const rec = (eventMessage: string, o: Record<string, unknown> = {}) => JSON.stringify({ ...kernel, timestamp: "2026-12-17 10:00:00.123000+0700", eventMessage, ...o });
+	test("reads the setuid record with no target, and splits the mark off at the first newline", () => {
+		const [sugid, write] = sandboxDenials([rec("Sandbox: bash(42638) deny(1) forbidden-exec-sugid"), rec("Sandbox: bash(7) deny(1) file-write-create /x/y\nPG-run1")].join("\n"));
+		expect(sugid).toMatchObject({ process: "bash", pid: 42638, op: "forbidden-exec-sugid", path: "" });
+		expect(sugid.mark).toBeUndefined();
+		expect(write).toMatchObject({ process: "bash", pid: 7, op: "file-write-create", path: "/x/y", mark: "PG-run1" });
+	});
+	test("kernel is true only for processID 0, image /kernel and the Sandbox kext sender", () => {
+		const text = "Sandbox: bash(7) deny(1) file-write-create /x/y\nPG-run1";
+		expect(sandboxDenials(rec(text))[0].kernel).toBe(true);
+		for (const o of [{ processID: 4242 }, { processImagePath: "/usr/bin/logger" }, { senderImagePath: "/usr/bin/logger" }]) {
+			const [d] = sandboxDenials(rec(text, o));
+			expect([o, d.kernel]).toEqual([o, false]);
+		}
 	});
 });
 
@@ -899,4 +929,96 @@ describe.if(process.platform === "darwin")("seatbelt real runs: SPEC-boundary I.
 		const r = await run(f, "cat $HOME/.zshrc", p);
 		expect([r.code, r.out]).toEqual([0, "# rc\n"]);
 	});
+});
+
+/** Every Sandbox record while fn runs, unfiltered (the per-run watch keeps write and network records only). */
+async function sandboxLogDuring(fn: () => Promise<unknown>) {
+	const child = Bun.spawn(["/usr/bin/log", "stream", "--style", "ndjson", "--predicate", 'sender == "Sandbox"'], { stdout: "pipe", stderr: "ignore" });
+	const reader = child.stdout.getReader();
+	const dec = new TextDecoder();
+	let text = "";
+	const pump = (async () => {
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) return;
+			text += dec.decode(value);
+		}
+	})();
+	for (let i = 0; i < 100 && !text.includes("Filtering the log data"); i++) await Bun.sleep(20);
+	await fn();
+	await Bun.sleep(500);
+	child.kill("SIGKILL");
+	await pump.catch(() => {});
+	return sandboxDenials(text);
+}
+
+describe.if(process.platform === "darwin")("seatbelt run marks (T21, I.record)", () => {
+	const f = fixture();
+	const p = f.policy();
+	const boxed = async (command: string, runId: string) => {
+		const w = f.backend.wrap(command, f.root, p, { shell: "/bin/bash", runId });
+		const proc = Bun.spawn(["/bin/bash", "-c", w.command], { cwd: f.root, env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: f.home, TMPDIR: "/private/tmp" }, stdout: "pipe", stderr: "pipe" });
+		const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+		w.cleanup();
+		return { code, all: out + err };
+	};
+
+	test("wrap writes the run's mark into its profile", () => {
+		const w = f.backend.wrap("true", f.root, p, { shell: "/bin/bash", runId: "mk1" });
+		try {
+			expect(fs.readFileSync(path.join(f.profileDir, "mk1.sb"), "utf8").includes('(with message "PG-mk1"))')).toBe(true);
+		} finally {
+			w.cleanup();
+		}
+	});
+	test("two runs at the same time each carry their own mark", async () => {
+		const tag = `${process.pid}-${Date.now()}`;
+		const [a, b] = [path.join(f.home, `out-a-${tag}`), path.join(f.home, `out-b-${tag}`)];
+		const watch = await watchSandboxLog();
+		expect(watch).toBeDefined();
+		const [ra, rb] = await Promise.all([boxed(`sleep 0.2; echo x > ${q(a)}`, "a1"), boxed(`sleep 0.2; echo x > ${q(b)}`, "b1")]);
+		const denials = (await watch?.collect()) ?? [];
+		expect([ra.code, rb.code].every((c) => c !== 0)).toBe(true);
+		const da = denials.find((d) => d.path === a && d.op.startsWith("file-write"));
+		const db = denials.find((d) => d.path === b && d.op.startsWith("file-write"));
+		expect(da).toMatchObject({ mark: "PG-a1", kernel: true });
+		expect(db).toMatchObject({ mark: "PG-b1", kernel: true });
+	}, 20_000);
+	test("a setuid exec record has no mark", async () => {
+		let r = { code: 0, all: "" };
+		const records = await sandboxLogDuring(async () => {
+			r = await boxed("/bin/ps -p $$", `ps${process.pid}`);
+		});
+		expect(r.code).not.toBe(0);
+		const sugid = records.filter((d) => d.op === "forbidden-exec-sugid" && d.kernel);
+		expect(sugid.length).toBeGreaterThan(0);
+		for (const d of sugid) expect([d.path, d.mark]).toEqual(["", undefined]);
+	}, 20_000);
+});
+
+describe.if(process.platform === "darwin")("seatbelt self-test with run marks (T21)", () => {
+	const mount = path.join(os.homedir(), `.pg-test-mark-${process.pid}`);
+	const image = path.join(top, "scratch-mark.sparseimage");
+	let real: Scratch;
+	const g = fixture();
+	beforeAll(async () => {
+		real = await ensureScratch({ image, mount, sizeGb: 1 });
+	});
+	afterAll(() => {
+		Bun.spawnSync(["hdiutil", "detach", "-force", "-quiet", mount]);
+		fs.rmSync(mount, { recursive: true, force: true });
+	});
+	test("the self-test passes with the marked profile, scratch volume included", async () => {
+		const d = fs.realpathSync(fs.mkdtempSync(path.join(top, "probe-mark-")));
+		const q0 = buildPolicy({ ...g.env, scratch: ["/private/tmp", fs.realpathSync(os.tmpdir())] }, { caches: false, processEnv: {}, scratch: real });
+		const watch = await watchSandboxLog();
+		expect(watch).toBeDefined();
+		const r = await g.backend.selfTest({ ...q0, writable: [...q0.writable, d] }, d);
+		const denials = (await watch?.collect()) ?? [];
+		expect(r).toMatchObject({ ok: true });
+		// The probe's refused write outside carries the self-test run's own mark: the self-test ran the marked profile.
+		const outside = denials.filter((x) => x.kernel && x.op.startsWith("file-write") && path.basename(x.path).startsWith(`pi-guard-selftest-${process.pid}-`) && !x.path.startsWith(d));
+		expect(outside.length).toBeGreaterThan(0);
+		for (const x of outside) expect(x.mark).toBe(markOf(path.basename(x.path).replace(/-[a-z]$/, "")));
+	}, 60_000);
 });
