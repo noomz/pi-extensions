@@ -13,6 +13,7 @@ import type { BoxBackend, BoxPolicy, Wall } from "../src/box/types.ts";
 import { CheckpointStore } from "../src/checkpoint/store.ts";
 import { KEY_SETTLE_MS } from "../src/ui.ts";
 import { logEntries } from "../src/log.ts";
+import { RuleStore } from "../src/store.ts";
 
 const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-box-home-")));
 const root = path.join(home, "proj");
@@ -1296,6 +1297,40 @@ describe("checksum-pinned scripts and inline tips with sandbox", () => {
 		} finally {
 			overlay = false;
 			fs.rmSync(path.join(root, "package.json"), { force: true });
+			fs.rmSync(path.join(root, "Makefile"), { force: true });
+		}
+	});
+});
+
+describe("SPEC-decidable V28, B28: the classifier sees no answer history", () => {
+	test("B28: a command that hit a wall goes to the classifier without the person's past wall answers", async () => {
+		const globalDir = path.join(home, ".pi", "agent", "pi-guard");
+		const rulesFile = path.join(globalDir, "rules.json");
+		const before = fs.existsSync(rulesFile) ? fs.readFileSync(rulesFile, "utf8") : undefined;
+		try {
+			const env = { root, home, cdpath: false, written: new Set<string>(), worktrees: [], pathDirs: [], trustedDirs: () => [] };
+			const rs = new RuleStore({ env: env as never, globalDir, projectFile: path.join(root, ".pi", "pi-guard.json"), trusted: () => true, configFile });
+			rs.load();
+			rs.recordWallAnswer(root, "makefile", true);
+			await start();
+			const states: unknown[] = [];
+			const classify = (async (_model: unknown, req: { state: unknown }) => {
+				states.push(req.state);
+				return { stopReason: "stop", answers: { decision: { type: "choice", choice: "ask", probabilities: { allow: 0.4, ask: 0.5, deny: 0.1 } } } };
+			}) as unknown as Classify;
+			const cmd = `${PY}\ntouch Makefile`;
+			const c1 = call(cmd, "b28a");
+			await toolCall(c1, mkCtx({ classify }));
+			expect(c1.input.command).toStartWith("FAKEBOX ");
+			await toolResult(result(c1, `x: ${root}/Makefile: Operation not permitted`));
+			const c2 = call(cmd, "b28b");
+			await toolCall(c2, mkCtx({ classify }));
+			expect(states.length).toBeGreaterThanOrEqual(2);
+			expect(JSON.stringify(states.at(-1))).not.toMatch(/user allowed|times, denied/);
+			expect(logOf("b28b").find((d) => d.v === 1)?.jev).toBeDefined();
+		} finally {
+			if (before === undefined) fs.rmSync(rulesFile, { force: true });
+			else fs.writeFileSync(rulesFile, before);
 			fs.rmSync(path.join(root, "Makefile"), { force: true });
 		}
 	});

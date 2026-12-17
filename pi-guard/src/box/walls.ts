@@ -63,17 +63,6 @@ export function verifiedTargets(rec: WallRecord, env: Env): WallTarget[] | undef
 	return out.size ? [...out.values()] : undefined;
 }
 
-/** The kinds a wall answer is counted under: "network", and the kind of each wall that would be grantable given evidence. */
-export function wallKinds(rec: WallRecord, env: Env): string[] {
-	const out = new Set<string>();
-	for (const w of rec.walls) {
-		if (w.kind === "network") out.add("network");
-		const t = wallTarget(w, rec.policy, env);
-		if (t) out.add(t.kind);
-	}
-	return [...out];
-}
-
 /** The kinds an answer on today's card counts under: "network", and only walls with kernel evidence. Output text never teaches. */
 export function answerKinds(rec: WallRecord, env: Env): string[] {
 	const out = new Set<string>();

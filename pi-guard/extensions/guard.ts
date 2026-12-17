@@ -40,7 +40,7 @@ import { runRoots } from "../src/box/roots.ts";
 import { type BoxDeps, describeWalls, finishBox, planBox, reboxable, startBox } from "../src/box/run.ts";
 import { pickBackend } from "../src/box/select.ts";
 import { BoxState, sweepBox, type WallRecord } from "../src/box/state.ts";
-import { answerKinds, verifiedTargets, wallKinds, type WallTarget } from "../src/box/walls.ts";
+import { answerKinds, verifiedTargets, type WallTarget } from "../src/box/walls.ts";
 import { finishPendingWalks } from "../src/box/links.ts";
 import { restoreMissing } from "../src/box/missing.ts";
 import { ensureScratch, type Scratch } from "../src/box/scratch.ts";
@@ -1146,7 +1146,6 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		const originalPrep = prepare({ tool, input }, { env: e, cwd: ctx.cwd });
 		/** Spec §6, §13: this exact command hit a wall in the box earlier this session. */
 		const wallRec = tool === "bash" && !paused && box.configured && typeof input.command === "string" ? box.needsOutside.get(input.command) : undefined;
-		const wallHistory = wallRec ? wallKinds(wallRec, e).map((kind) => ({ kind, ...st.wallHistory(wallRec.root, kind) })).filter((h) => h.allows || h.denies) : undefined;
 		const d =
 			(paused
 				? decidePaused(
@@ -1184,7 +1183,6 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				readFile: readText,
 				readGitDiff,
 				signal: ctx.signal ?? undefined,
-				wallHistory,
 			},
 		));
 		log.d = d;

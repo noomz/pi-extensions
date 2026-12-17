@@ -441,7 +441,7 @@ describe("wall cards", () => {
 		expect(text(ctx2.rendered[0])).toContain("⏎ y  Allow in the box once");
 	});
 
-	test("Jev's state names the wall history for the call's kinds", async () => {
+	test("SPEC-decidable V28, B28: Jev's state carries no wall history for the call's kinds", async () => {
 		await start({ grants: [], answers: [{ root, kind: "makefile", allows: 2, denies: 1 }] });
 		await hitMakefileWall(`${PY}\n# jev`, "j1");
 		let facts: unknown;
@@ -450,7 +450,8 @@ describe("wall cards", () => {
 			return { stopReason: "stop", answers: { decision: { type: "choice", choice: "ask", probabilities: { allow: 0.4, ask: 0.5, deny: 0.1 } } } };
 		};
 		await toolCall(call(`${PY}\n# jev`, "j2"), mkCtx({ keys: ["n"], classify: classify as never }));
-		expect(facts).toContain("user allowed makefile in this project 2 times, denied 1");
+		expect(facts).toBeDefined();
+		expect(JSON.stringify(facts)).not.toMatch(/user allowed|times, denied/);
 	});
 
 	test("a network wall re-run shows today's card with Blocked in the sandbox: network", async () => {
