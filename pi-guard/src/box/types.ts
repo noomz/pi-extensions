@@ -97,13 +97,20 @@ export interface BoxBackend {
 	watch?(): Promise<DenialWatch | undefined>;
 }
 
-/** A denial the kernel recorded: process, operation, path and, when the record has one, its time in ms since the epoch. */
+/**
+ * A denial the kernel recorded: process, operation, path ("" when the record names none, as forbidden-exec-sugid) and,
+ * when the record has one, its time in ms since the epoch. mark is the message of the deny rule that matched (markOf the
+ * run's id), when the record carries one. kernel: the record came from the kernel's Sandbox kext (processID 0, image
+ * /kernel, sender .../Sandbox); absent means not proven. Both feed attribution only (SPEC-decidable I.record).
+ */
 export interface Denial {
 	process: string;
 	pid: number;
 	op: string;
 	path: string;
 	time?: number;
+	mark?: string;
+	kernel?: boolean;
 }
 
 export interface DenialWatch {
