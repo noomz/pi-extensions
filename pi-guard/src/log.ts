@@ -11,6 +11,7 @@ import { describe, matches, type Rule, type Subject } from "./rules.ts";
 import type { Request } from "./request.ts";
 import { extractScript } from "./scripts.ts";
 import { type ShadowInput, type ShadowRecord, shadowOf } from "./shadow.ts";
+import type { BoundaryShadow } from "./boundary.ts";
 import type { DenialRecord, Wall } from "./box/types.ts";
 import type { AskResult } from "./ui.ts";
 
@@ -90,6 +91,11 @@ export interface LogEntry {
 	checkpointFailed?: string;
 	/** SPEC-decidable I.shadow (T13): what the proposed pipeline would have done; absent when it could not be computed. */
 	shadow?: ShadowRecord;
+	/**
+	 * SPEC-decidable I.shadow, boundary shadow (T21): what the call would cross under the session-boundary redesign and the
+	 * cards that would cost. Predicted at tool_call for a call not boxed; logEntries puts a boxed run's observed one here.
+	 */
+	boundary?: BoundaryShadow;
 }
 
 /** Logged when an allowed gated call ends, under the same toolCallId. Has no `v`; logEntries merges it into the LogEntry. */
@@ -114,6 +120,8 @@ export interface BoxResultEntry {
 	notRun?: string;
 	/** SPEC-boundary T21: the kernel records of the run's window (refused reads, execs, Mach lookups, marked writes). Log only. */
 	recorded?: DenialRecord[];
+	/** SPEC-decidable I.shadow (T21): the boundary shadow observed from recorded; logEntries merges it into the LogEntry. */
+	boundary?: BoundaryShadow;
 }
 
 const SUMMARY_MAX = 200;
@@ -197,6 +205,8 @@ export function logEntry(a: {
 	boxNot?: string;
 	/** SPEC-decidable I.shadow: with request, owed, env and route, the entry carries the proposed pipeline's result. */
 	shadow?: Pick<ShadowInput, "input" | "seen" | "sizeOf">;
+	/** SPEC-decidable I.shadow (T21): the predicted boundary shadow, logged as given. */
+	boundary?: BoundaryShadow;
 }): LogEntry {
 	const { d } = a;
 	const programs = d?.parsed ? d.parsed.commands.map((c) => c.program) : undefined;
@@ -244,6 +254,7 @@ export function logEntry(a: {
 		...(a.cwd !== undefined ? { retry: retryId(a.tool, a.label, a.cwd) } : {}),
 		...(a.boxNot ? { boxNot: clip(redact(a.boxNot)) } : {}),
 		...(shadow ? { shadow } : {}),
+		...(a.boundary ? { boundary: a.boundary } : {}),
 	};
 }
 
@@ -259,18 +270,23 @@ export function runEndEntry(toolCallId: string, status: RunStatus, checkpointFai
 
 /**
  * The branch's LogEntries, each merged with its call's run-end entry: an allowed call that did not run to its start reads
- * outcome "block" (SPEC-decidable V22). The stored entries are not changed.
+ * outcome "block" (SPEC-decidable V22). A boxed run's observed boundary shadow replaces the entry's own (I.shadow). The
+ * stored entries are not changed.
  */
 export function logEntries(branch: readonly unknown[]): LogEntry[] {
 	const out: LogEntry[] = [];
 	const ends = new Map<string, RunEndEntry>();
+	const observed = new Map<string, BoundaryShadow>();
 	for (const e of branch) {
-		const c = e as { type?: string; customType?: string; data?: LogEntry | RunEndEntry };
+		const c = e as { type?: string; customType?: string; data?: LogEntry | RunEndEntry | BoxResultEntry };
 		if (c.type !== "custom" || c.customType !== LOG_TYPE || !c.data) continue;
 		if ("v" in c.data && c.data.v === 1) out.push(c.data);
 		else if ("type" in c.data && c.data.type === "run-end") ends.set(c.data.toolCallId, c.data);
+		else if ("type" in c.data && c.data.type === "box-result" && c.data.boundary) observed.set(c.data.toolCallId, c.data.boundary);
 	}
-	return out.map((e) => {
+	return out.map((x) => {
+		const boundary = x.toolCallId ? observed.get(x.toolCallId) : undefined;
+		const e = boundary ? { ...x, boundary } : x;
 		const end = e.toolCallId ? ends.get(e.toolCallId) : undefined;
 		if (!end) return e;
 		return {

@@ -2394,3 +2394,32 @@ describe("shadow (SPEC-decidable I.shadow, T13): proposed pipeline beside what w
 		expect((entries[0].data as LogEntry).shadow?.offer).toBeUndefined();
 	});
 });
+
+describe("boundary shadow (I.shadow, T21): log only", () => {
+	const boundaryOf = (id: string) => entries.map((e) => e.data as LogEntry).find((d) => d.v === 1 && d.toolCallId === id);
+	test("a host call logs a predicted boundary, and a second call to the same host logs 0 cards", async () => {
+		entries.length = 0;
+		const ctx = mkCtx({ hasUI: true, keys: ["y"] });
+		await handlers.get("session_start")?.({}, ctx);
+		expect(await handlers.get("tool_call")?.(call("curl https://h.example", "bd1"), ctx)).toBeUndefined();
+		expect(await handlers.get("tool_call")?.(call("curl https://h.example", "bd2"), ctx)).toBeUndefined();
+		const host = [{ kind: "host" as const, target: "h.example" }];
+		expect(boundaryOf("bd1")?.boundary).toEqual({ confidence: "predicted", crossings: host, cards: 1 });
+		expect(boundaryOf("bd2")?.boundary).toEqual({ confidence: "predicted", crossings: host, cards: 0 });
+		// Log only: the shadow says 0 cards, yet the call is asked on its card as before.
+		expect([boundaryOf("bd1")?.user, boundaryOf("bd2")?.user]).toEqual(["once", "once"]);
+		expect(boundaryOf("bd2")?.card).toBeDefined();
+	});
+	test("a resumed session does not card again what the branch already crossed", async () => {
+		const branch = [...entries];
+		const resumed = { ...mkCtx({ hasUI: true, keys: ["y"] }), sessionManager: { getBranch: () => branch } };
+		await handlers.get("session_start")?.({}, resumed);
+		expect(await handlers.get("tool_call")?.(call("curl https://h.example", "bd3"), resumed)).toBeUndefined();
+		expect(boundaryOf("bd3")?.boundary?.cards).toBe(0);
+		expect(boundaryOf("bd3")?.user).toBe("once");
+		const fresh = { ...mkCtx({ hasUI: true, keys: ["y"] }), sessionManager: { getBranch: () => [] } };
+		await handlers.get("session_start")?.({}, fresh);
+		await handlers.get("tool_call")?.(call("curl https://h.example", "bd4"), fresh);
+		expect(boundaryOf("bd4")?.boundary?.cards).toBe(1);
+	});
+});

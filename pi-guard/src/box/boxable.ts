@@ -23,7 +23,7 @@ const remoteCall = (d: Decision, prep: Prepared, env: Env) =>
  * which the kernel refuses to exec in a sandbox; pgrep needs sysmond, a Mach service the box denies; herdr dials its
  * server's socket, which the box must not reach (the server types into other panes). They stay questions (V17).
  */
-const HOST_ONLY: Record<string, string> = {
+export const HOST_ONLY: Record<string, string> = {
 	ps: "ps is a setuid program, which cannot run in the sandbox",
 	pgrep: "pgrep needs a system service the sandbox denies",
 	herdr: "herdr needs its server's socket, which the sandbox refuses",
