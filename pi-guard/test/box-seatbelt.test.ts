@@ -878,3 +878,25 @@ describe.if(process.platform === "darwin")("seatbelt self-test on a real scratch
 		expect(r.detail).toContain("moving its folder through the temp dir");
 	});
 });
+
+describe.if(process.platform === "darwin")("seatbelt real runs: SPEC-boundary I.never (T21)", () => {
+	test("a boxed run whose root is home cannot write .zshrc or LaunchAgents, and can read .zshrc", async () => {
+		const setup = (_root: string, home: string) => {
+			write(path.join(home, ".zshrc"), "# rc\n");
+			fs.mkdirSync(path.join(home, "Library/LaunchAgents"), { recursive: true });
+		};
+		const ctl = fixture(setup);
+		expect((await run(ctl, "echo x >> $HOME/.zshrc && touch $HOME/Library/LaunchAgents/x.plist")).code).toBe(0);
+		const f = fixture(setup);
+		const p = buildPolicy(f.env, { caches: false, processEnv: {}, roots: [f.home] });
+		for (const c of ["echo x >> $HOME/.zshrc", "touch $HOME/Library/LaunchAgents/x.plist", "rm $HOME/.zshrc", "touch $HOME/.zshenv"]) {
+			const r = await run(f, c, p);
+			expect([c, r.code === 0]).toEqual([c, false]);
+		}
+		expect(fs.readFileSync(path.join(f.home, ".zshrc"), "utf8")).toBe("# rc\n");
+		expect(fs.existsSync(path.join(f.home, "Library/LaunchAgents/x.plist"))).toBe(false);
+		expect(fs.existsSync(path.join(f.home, ".zshenv"))).toBe(false);
+		const r = await run(f, "cat $HOME/.zshrc", p);
+		expect([r.code, r.out]).toEqual([0, "# rc\n"]);
+	});
+});

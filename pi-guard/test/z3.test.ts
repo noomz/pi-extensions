@@ -8,6 +8,8 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import fc from "fast-check";
 import { init, killThreads } from "z3-solver";
 import { boxable } from "../src/box/boxable.ts";
+import { NEVER_WRITTEN } from "../src/box/policy.ts";
+import { gateOf } from "../src/gate.ts";
 import { analyse, type Call, type Decision, owedOf, prepare } from "../src/decide.ts";
 import { type Env, flagsOf } from "../src/effects.ts";
 import { allowCovers, legacyUnseen } from "../src/grants.ts";
@@ -388,4 +390,33 @@ test("V21 (SPEC-decidable): every end of a call Z3 enumerates is kept whole only
 	// 3 call ends × 2^n write outcomes, n = 0..3.
 	expect(models).toBe(3 * (1 + 2 + 4 + 8));
 	expect(failures).toEqual([]);
+}, TIMEOUT);
+
+test("V37 (SPEC-boundary): an edit or write Z3 finds inside an allow rule is never covered when its path is a never-written entry", async () => {
+	let witnessed = 0;
+	const failures: string[] = [];
+	const at = (e: string) => env.home + "/" + e;
+	await fc.assert(
+		fc.asyncProperty(fc.constantFrom("edit", "write"), fc.constantFrom(...NEVER_WRITTEN), fc.constantFrom("", "/x"), fc.constantFrom("exact", "home", "all", "parent"), async (tool, e, suffix, how) => {
+			const p = at(e) + suffix;
+			const glob = { exact: p, home: env.home + "/**", all: "/**", parent: p.slice(0, p.lastIndexOf("/")) + "/*" }[how] as string;
+			const a = { effect: "allow", tool, pathGlob: glob } as Rule;
+			const enc = boundsFor([a]);
+			// Z3 finds a call inside the rule at this path, with every effect fact free.
+			const m = await solve(enc, [enc.matches(a), "(= path " + lit(p) + ")"]);
+			if (!m) return;
+			for (const call of replayCalls(m)) {
+				const s = { tool: call.tool, path: String(call.input.path) } as Subject;
+				witnessed++;
+				const f = features(s, env);
+				if (!f.neverW) failures.push(p + ": neverW false");
+				if (await solve(enc, [enc.matches(a), enc.pin(f)])) failures.push(p + ": the encoding matches it with its own facts");
+				if (gateOf(s, [a], env).covered.ok) failures.push(p + " " + how + ": covered");
+			}
+		}),
+		{ numRuns: Math.ceil(runs / 20) },
+	);
+	console.log("never-written: " + witnessed + " Z3 witnesses");
+	expect(witnessed).toBeGreaterThan(0);
+	expect(failures.slice(0, 8)).toEqual([]);
 }, TIMEOUT);

@@ -1496,6 +1496,67 @@ describe("extension wiring", () => {
 			}
 		});
 
+		test("I.never: edit of ~/.zshrc goes to a person even with a saved allow rule for it", async () => {
+			const { ctx, choices } = rpc("never-zshrc");
+			let asked = 0;
+			const allow = async () => {
+				asked++;
+				return { stopReason: "stop", answers: { decision: { type: "choice", choice: "allow", probabilities: { allow: 0.97, ask: 0.02, deny: 0.01 } } } };
+			};
+			Object.assign(ctx, { modelRegistry: { findOfType: () => ({}), classify: allow } });
+			const zshrc = path.join(home, ".zshrc");
+			fs.writeFileSync(zshrc, "# rc\n");
+			const rules = path.join(home, ".pi", "agent", "pi-guard", "rules.json");
+			const before = fs.existsSync(rules) ? fs.readFileSync(rules, "utf8") : undefined;
+			const saved = before ? JSON.parse(before) : { version: 1, rules: [] };
+			fs.mkdirSync(path.dirname(rules), { recursive: true });
+			fs.writeFileSync(rules, JSON.stringify({ ...saved, rules: [...saved.rules, { rule: { effect: "allow", tool: "edit", pathGlob: zshrc } }, { rule: { effect: "allow", tool: "edit", pathGlob: "/**" } }] }));
+			try {
+				await handlers.get("session_start")!({}, ctx);
+				await guard("reload", ctx);
+				// Control: the same rules cover an ordinary file in home.
+				expect(await edit(path.join(home, "never-control.txt"), ctx)).toBeUndefined();
+				const cards = choices.length;
+				expect(await edit(zshrc, ctx)).toHaveProperty("block", true);
+				// The classifier may be consulted, as for every card, but its allow is not taken: a person decides.
+				expect(choices.length).toBe(cards + 1);
+				expect(asked).toBeLessThanOrEqual(1);
+				expect((entries.at(-1)?.data as { stage?: string }).stage).not.toBe("rule");
+				expect(fs.readFileSync(zshrc, "utf8")).toBe("# rc\n");
+			} finally {
+				if (before === undefined) fs.rmSync(rules);
+				else fs.writeFileSync(rules, before);
+				fs.rmSync(zshrc, { force: true });
+				await guard("reload", ctx);
+			}
+		});
+
+		test.if(process.platform === "darwin")("I.never: edit of ~/.ZSHENV goes to a person when .zshenv does not exist", async () => {
+			const { ctx, choices } = rpc("never-zshenv");
+			expect(fs.existsSync(path.join(home, ".zshenv"))).toBe(false);
+			const rules = path.join(home, ".pi", "agent", "pi-guard", "rules.json");
+			const before = fs.existsSync(rules) ? fs.readFileSync(rules, "utf8") : undefined;
+			const saved = before ? JSON.parse(before) : { version: 1, rules: [] };
+			fs.mkdirSync(path.dirname(rules), { recursive: true });
+			fs.writeFileSync(rules, JSON.stringify({ ...saved, rules: [...saved.rules, ...["edit", "write"].map((tool) => ({ rule: { effect: "allow", tool, pathGlob: "/**" } }))] }));
+			try {
+				await handlers.get("session_start")!({}, ctx);
+				await guard("reload", ctx);
+				// Control: the same rules cover an ordinary file in home.
+				expect(await edit(path.join(home, "never-control.txt"), ctx)).toBeUndefined();
+				const cards = choices.length;
+				for (const toolName of ["edit", "write"]) {
+					const r = await handlers.get("tool_call")!({ toolName, toolCallId: "never-" + toolName, input: { path: path.join(home, ".ZSHENV") } }, ctx);
+					expect([toolName, r]).toEqual([toolName, expect.objectContaining({ block: true })]);
+				}
+				expect(choices.length).toBe(cards + 2);
+			} finally {
+				if (before === undefined) fs.rmSync(rules);
+				else fs.writeFileSync(rules, before);
+				await guard("reload", ctx);
+			}
+		});
+
 		for (const mark of ["secret", "third-party"]) {
 			test(mark + " mark disables coverage and prevents a pending folder card from granting", async () => {
 				const { ctx, files, choices, messages } = rpc("marked-" + mark);

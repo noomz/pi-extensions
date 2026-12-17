@@ -12,7 +12,9 @@ module Decide {
 
   // legacyUnseen (SPEC-decidable V20): the call has what an exact rule without a grant never saw: a flag =value, or an
   // assignment or export reaching its environment.
-  datatype Subj = Subj(c: Call, builtin: bool, onlySetsDir: bool, legacyUnseen: bool)
+  // neverW (SPEC-boundary I.never, V37 at T21): an edit or write whose path is a never-written entry (src/box/policy.ts
+  // neverWritten). No rule, trusted folder or built-in policy covers it.
+  datatype Subj = Subj(c: Call, builtin: bool, onlySetsDir: bool, legacyUnseen: bool, neverW: bool)
 
   // outlives (SPEC-decidable V23, admit.ts lifetimeWhy): the call starts a job pi-guard cannot supervise. Never with
   // unresolved, which is an edit or write.
@@ -26,7 +28,7 @@ module Decide {
   }
 
   predicate Covered(rules: seq<Rule>, s: Subj) {
-    s.builtin || HostCd(rules, s) || exists r :: r in rules && r.effect == Allow && Matches(r, s.c)
+    !s.neverW && (s.builtin || HostCd(rules, s) || exists r :: r in rules && r.effect == Allow && Matches(r, s.c))
   }
 
   predicate HitBy(rules: seq<Rule>, q: Req, e: Effect) {
@@ -206,7 +208,7 @@ module Decide {
   }
 
   predicate CoveredN(grants: map<Rule, Call>, rules: seq<Rule>, s: Subj) {
-    s.builtin || HostCd(rules, s) || exists r :: r in rules && r.effect == Allow && Matches(r, s.c) && KeptExactly(grants, r, s)
+    !s.neverW && (s.builtin || HostCd(rules, s) || exists r :: r in rules && r.effect == Allow && Matches(r, s.c) && KeptExactly(grants, r, s))
   }
 
   function DecideN(grants: map<Rule, Call>, rules: seq<Rule>, q: Req): Decision {
@@ -249,6 +251,24 @@ module Decide {
     requires r !in grants && IsExact(r) && s.c.tool == Bash && KeptExactly(grants, r, s)
     ensures !s.legacyUnseen && forall f :: f in s.c.flags <==> f in OrEmpty(r.allow)
   {}
+
+  // SPEC-boundary V37 (T21): a call with a never-written subject is never allowed, whatever the rules or grants say.
+  lemma NeverWrittenNotAllowed(grants: map<Rule, Call>, rules: seq<Rule>, q: Req, s: Subj)
+    requires s in q.subjects && s.neverW
+    ensures DecideN(grants, rules, q) != Allowed
+  {
+    assert !CoveredN(grants, rules, s);
+  }
+
+  // V37 under V17: the never-written fact only removes coverage. A subject covered with it is covered without it.
+  lemma NeverWrittenOnlyRemoves(grants: map<Rule, Call>, rules: seq<Rule>, s: Subj)
+    ensures CoveredN(grants, rules, s) ==> CoveredN(grants, rules, s.(neverW := false))
+    ensures Covered(rules, s) ==> Covered(rules, s.(neverW := false))
+  {
+    var t := s.(neverW := false);
+    assert HostCd(rules, s) == HostCd(rules, t);
+    assert forall r :: KeptExactly(grants, r, s) == KeptExactly(grants, r, t);
+  }
 
   // V19 under narrowing: a call not allowed still owes a denial or a review.
   lemma OwedNNeverDropped(grants: map<Rule, Call>, rules: seq<Rule>, q: Req)

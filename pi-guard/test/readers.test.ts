@@ -29,6 +29,11 @@ describe("SPEC-boundary V35, B29: reader roots", () => {
 		}
 	});
 
+	test("grep of ~/.cargo/credentials.toml is refused", () => {
+		const creds = put(".cargo/credentials.toml");
+		expect(readerRefusal("grep", creds, lists, env)).toContain("hidden");
+	});
+
 	test("a root above a fixed hidden entry refuses grep only", () => {
 		expect(readerRefusal("grep", home, lists, env)).toMatch(/narrower/);
 		expect(readerRefusal("find", home, lists, env)).toBeUndefined();
