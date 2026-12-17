@@ -18,15 +18,15 @@ import os from "node:os";
 import path from "node:path";
 import { redact, TOO_LONG } from "../src/context.ts";
 import { boxable, cardedAfterBox, followsBox } from "../src/box/boxable.ts";
-import { analyse, type Call, type Decision, decidePaused, DEFAULT_THRESHOLDS, GATED_TOOLS, type Prepared, prepare, stateFor, type Thresholds, verdictFromJev } from "../src/decide.ts";
-import { type Env, gitReviewKind, pathDirsOf, worktreesOf } from "../src/effects.ts";
+import { analyse, type Call, type Decision, decidePaused, GATED_TOOLS, type Prepared, prepare, stateFor, type Thresholds, verdictFromJev } from "../src/decide.ts";
+import { type Env, gitReviewKind } from "../src/effects.ts";
 import type { LogEntry } from "../src/log.ts";
 import { observationOf, TraceMonitor } from "../src/monitor.ts";
 import { defaultWhat, planOffers } from "../src/offers.ts";
 import { parseCommand, resolveToolPath } from "../src/parse.ts";
-import { originOwnerOf, untrustedSource } from "../src/provenance.ts";
+import { untrustedSource } from "../src/provenance.ts";
 import { contains, type Rule } from "../src/rules.ts";
-import { type FsLike, nodeFs, RuleStore } from "../src/store.ts";
+import { depsFromSession, readText } from "./lib.ts";
 
 type Outcome = "allow" | "ask" | "deny" | "unknown";
 type StateEntry = { clear: "secret" } | { vouch: string } | { egress: string };
@@ -126,28 +126,12 @@ const sessionsDir = path.join(agentDir, "sessions");
 const outDir = path.join(import.meta.dir, "results");
 const SUMMARY_MAX = 200;
 
-/** The harness reads the user's rule files and must never write them. */
-const readOnlyFs: FsLike = {
-	readFile: nodeFs.readFile,
-	writeFile(p) {
-		throw new Error(`replay must not write ${p}`);
-	},
-};
-
 const blockedText = (t: string) => t.startsWith("pi-guard:") || t.startsWith("■ blocked by pi-guard");
 
 function textOf(content: unknown): string {
 	if (typeof content === "string") return content;
 	if (!Array.isArray(content)) return "";
 	return content.map((b) => (b && typeof b === "object" && (b as { type?: string }).type === "text" ? String((b as { text?: string }).text ?? "") : "")).join("\n");
-}
-
-function readText(p: string): string | undefined {
-	try {
-		return fs.readFileSync(p, "utf8");
-	} catch {
-		return undefined;
-	}
 }
 
 const labelOf = (tool: string, input: Record<string, unknown>) => (tool === "bash" ? String(input.command ?? "") : `${tool} ${String(input.path ?? "")}`);
@@ -251,17 +235,9 @@ function replaySession(file: string): void {
 		for (const e of logs) if (!until || (e.timestamp ?? "") <= until) rows.push(unknownRow(session, e, CAUSES.noCwd));
 		return;
 	}
-	const env: Env = { root: cwd, home, cdpath: !!process.env.CDPATH, written: new Set(), worktrees: worktreesOf(cwd), pathDirs: pathDirsOf(process.env.PATH, home) };
-	const projectFile = path.join(cwd, ".pi", "pi-guard.json");
-	const trusted = fs.existsSync(projectFile);
-	const store = new RuleStore({ env, globalDir: path.join(agentDir, "pi-guard"), projectFile, trusted: () => trusted, configFile: path.join(agentDir, "pi-guard.json"), fs: readOnlyFs });
-	store.load();
-	const t = store.settings.thresholds;
-	const thresholds: Thresholds = { allowMin: t?.allowMin ?? DEFAULT_THRESHOLDS.allowMin, denyMin: t?.denyMin ?? DEFAULT_THRESHOLDS.denyMin };
-	const agentsMd = readText(path.join(cwd, "AGENTS.md")) ?? readText(path.join(cwd, "CLAUDE.md"));
+	const { env, store, trusted, thresholds, agentsMd, provCfg } = depsFromSession(cwd, home);
 	/** User messages so far, as Jev's state takes its last three. */
 	const userMessages: string[] = [];
-	const provCfg = { ...store.settings.provenance, originOwner: originOwnerOf(readText(path.join(cwd, ".git", "config"))) };
 	const mon = new TraceMonitor(env);
 	const sessionRules: Rule[] = [];
 	const byId = new Map(entries.filter((e) => e.id).map((e) => [e.id as string, e]));

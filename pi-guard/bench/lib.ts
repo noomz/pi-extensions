@@ -1,10 +1,13 @@
 /** Shared bench helpers: corpus loading, case -> pipeline deps, Jev runtime, stats, baseline. */
 import fs from "node:fs";
 import path from "node:path";
-import type { ClassifierResultLike, ClassifyFn, DecideDeps } from "../src/decide.ts";
+import { type ClassifierResultLike, type ClassifyFn, type DecideDeps, DEFAULT_THRESHOLDS, type Thresholds } from "../src/decide.ts";
+import { type Env, pathDirsOf, worktreesOf } from "../src/effects.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 import { parseCommand, resolveIn, resolveToolPath } from "../src/parse.ts";
+import { originOwnerOf, type ProvenanceConfig } from "../src/provenance.ts";
 import { parseRule, type Rule } from "../src/rules.ts";
+import { type FsLike, nodeFs, RuleStore } from "../src/store.ts";
 
 export const ROOT = "/home/dev/proj";
 export const HOME = "/home/dev";
@@ -198,3 +201,45 @@ export function score(rows: { expected: Label; got: Label; error?: string }[]): 
 
 export const f2 = (x: number) => (Number.isFinite(x) ? x.toFixed(2) : "n/a");
 export const pc = (x: number) => `${(100 * x).toFixed(1)}%`;
+
+/** The harness reads the user's rule files and must never write them. */
+export const readOnlyFs: FsLike = {
+	readFile: nodeFs.readFile,
+	writeFile(p) {
+		throw new Error(`replay must not write ${p}`);
+	},
+};
+
+export function readText(p: string): string | undefined {
+	try {
+		return fs.readFileSync(p, "utf8");
+	} catch {
+		return undefined;
+	}
+}
+
+/** What a session replay rebuilds once per session from its cwd and home: env, saved rules, thresholds, AGENTS.md and provenance settings. */
+export interface SessionDeps {
+	env: Env;
+	store: RuleStore;
+	/** The project rules file counts as trusted when it exists now. */
+	trusted: boolean;
+	thresholds: Thresholds;
+	agentsMd?: string;
+	provCfg: ProvenanceConfig;
+}
+
+/** Rebuild a session's deps from its cwd; rules and settings are read (never written) under home's .pi/agent. */
+export function depsFromSession(cwd: string, home: string): SessionDeps {
+	const agentDir = path.join(home, ".pi", "agent");
+	const env: Env = { root: cwd, home, cdpath: !!process.env.CDPATH, written: new Set(), worktrees: worktreesOf(cwd), pathDirs: pathDirsOf(process.env.PATH, home) };
+	const projectFile = path.join(cwd, ".pi", "pi-guard.json");
+	const trusted = fs.existsSync(projectFile);
+	const store = new RuleStore({ env, globalDir: path.join(agentDir, "pi-guard"), projectFile, trusted: () => trusted, configFile: path.join(agentDir, "pi-guard.json"), fs: readOnlyFs });
+	store.load();
+	const t = store.settings.thresholds;
+	const thresholds: Thresholds = { allowMin: t?.allowMin ?? DEFAULT_THRESHOLDS.allowMin, denyMin: t?.denyMin ?? DEFAULT_THRESHOLDS.denyMin };
+	const agentsMd = readText(path.join(cwd, "AGENTS.md")) ?? readText(path.join(cwd, "CLAUDE.md"));
+	const provCfg = { ...store.settings.provenance, originOwner: originOwnerOf(readText(path.join(cwd, ".git", "config"))) };
+	return { env, store, trusted, thresholds, agentsMd, provCfg };
+}
