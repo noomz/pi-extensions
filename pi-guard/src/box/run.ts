@@ -207,13 +207,18 @@ export async function startBox(
 ): Promise<{ ok: true; run: BoxedRun } | Fail> {
 	const { backend, state } = deps;
 	if (!backend) return fail("no sandbox on this system");
+	// SPEC-boundary T21: a box-cost probe gives way at once, so this call never shares the disk or the store lock with it.
+	state.probe?.abort();
 	if (!state.enabled) return fail("the sandbox is off for this session");
 	if (!(await state.ready)) return fail("the sandbox self-test failed");
 	// Seatbelt stops the move trick only with the run's scratch on its own volume (spec 2026-12-10 §5): no volume, no box.
 	const s = state.scratch;
 	if (backend.name === "seatbelt" && !s) return fail("the sandbox's scratch volume is not attached");
 	if (s && fs.statSync(s.writable, { throwIfNoEntry: false })?.dev !== s.dev) return fail(`the sandbox's scratch volume is gone (${s.mount})`);
+	const p0 = performance.now();
 	const policy = buildPolicy(a.env, { caches: BOX_CACHES, allowExact: [...new Set(a.allowExact ?? [])], processEnv: process.env, roots: a.roots, scratch: s });
+	// SPEC-boundary T21: the policy's cost is measured here, where a boxed call pays it anyway; never by the probe.
+	const policyMs = Math.round(performance.now() - p0);
 	// Without a shell that uses TMPDIR, a heredoc's temp file goes in the cwd (macOS bash 3.2): a card where that is not writable.
 	const cwdWritable = policy.roots.some((r) => within(physical(a.cwd) ?? a.cwd, r));
 	if (!state.shell.heredoc && !cwdWritable && a.command.includes("<<"))
@@ -261,6 +266,7 @@ export async function startBox(
 		onDisk: snap?.ok ? snap.onDisk : new Map(),
 		watch,
 		startedAt,
+		policyMs,
 		...(before.size ? { waits: true } : {}),
 	};
 	if (before.size) {
@@ -387,6 +393,8 @@ function observedBoundary(deps: BoxDeps, run: BoxedRun, command: string, recorde
 	}
 }
 
+const policyMsOf = (run: BoxedRun) => (run.policyMs === undefined ? {} : { policyMs: run.policyMs });
+
 export async function finishBox(
 	deps: BoxDeps,
 	toolCallId: string,
@@ -420,7 +428,7 @@ export async function finishBox(
 			if (notLanded.length) warn(`pi-guard: some sandboxed changes were not applied: ${describeWalls(notLanded)}`);
 			const sep = output && !output.endsWith("\n") ? "\n" : "";
 			const content = [...(Array.isArray(event.content) ? event.content : []), { type: "text", text: sep + notRunLine(notRun) }];
-			return { content, entry: { type: "box-result", toolCallId, walls, held, conflicts, tampered, notRun: notRun.replace(/^pi-guard sandbox: /, "") }, notRun };
+			return { content, entry: { type: "box-result", toolCallId, walls, held, conflicts, tampered, notRun: notRun.replace(/^pi-guard sandbox: /, ""), ...policyMsOf(run) }, notRun };
 		}
 		if (run.wrappedRun.mode === "overlay") {
 			for (const ov of run.wrappedRun.overlay ?? []) {
@@ -490,7 +498,7 @@ export async function finishBox(
 			for (const p of keys.programs) state.wallPrograms.add(p);
 		}
 		const boundary = recorded && observedBoundary(deps, run, String(event.input.command), recorded, failed);
-		return { content, entry: { type: "box-result", toolCallId, walls, held, conflicts, tampered, ...(recorded ? { recorded } : {}), ...(boundary ? { boundary } : {}) }, ...(notRun ? { notRun } : {}) };
+		return { content, entry: { type: "box-result", toolCallId, walls, held, conflicts, tampered, ...policyMsOf(run), ...(recorded ? { recorded } : {}), ...(boundary ? { boundary } : {}) }, ...(notRun ? { notRun } : {}) };
 	} finally {
 		run.wrappedRun.cleanup();
 		state.boxed.delete(toolCallId);

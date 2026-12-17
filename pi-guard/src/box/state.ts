@@ -45,6 +45,8 @@ export interface BoxedRun {
 	mark?: string;
 	/** When the run's window starts, for matching denial records (ms since the epoch). */
 	startedAt: number;
+	/** SPEC-boundary T21: how long startBox's buildPolicy took (ms); finishBox logs it on box-result. */
+	policyMs?: number;
 	/** Set when the release failed: the wrapper printed this and stopped before the command ran. */
 	aborted?: string;
 	/** The wrapper waits for its go-file (earlier calls of the batch were in flight). */
@@ -102,11 +104,21 @@ export class BoxState {
 	shell: BoxShell = DEFAULT_SHELL;
 	/** Spec 2026-12-11 warm-up: a checkpoint that missed its budget and is still being made in the background. */
 	warming?: { roots: string[]; done: Promise<void>; abort: () => void };
+	/** SPEC-boundary T21: the box-cost probe in progress (cost.ts); startBox aborts it first. */
+	probe?: AbortController;
+	/** SPEC-boundary T21: the self-test's policy, for the probe's box start; the probe never builds one. */
+	probePolicy?: BoxPolicy;
+	/** SPEC-boundary T21: eligible host calls since the last probe (one in PROBE_EVERY is sampled). */
+	probeCount = 0;
 	private waiting = new Map<string, { before: Set<string>; release: () => Promise<void> }>();
 
 	reset(): void {
 		this.warming?.abort();
 		this.warming = undefined;
+		this.probe?.abort();
+		this.probe = undefined;
+		this.probePolicy = undefined;
+		this.probeCount = 0;
 		this.ready = Promise.resolve(false);
 		this.scratch = undefined;
 		this.unchecked.clear();

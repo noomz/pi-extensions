@@ -12,6 +12,7 @@ import type { Request } from "./request.ts";
 import { extractScript } from "./scripts.ts";
 import { type ShadowInput, type ShadowRecord, shadowOf } from "./shadow.ts";
 import type { BoundaryShadow } from "./boundary.ts";
+import type { BoxCost } from "./box/cost.ts";
 import type { DenialRecord, Wall } from "./box/types.ts";
 import type { AskResult } from "./ui.ts";
 
@@ -122,7 +123,15 @@ export interface BoxResultEntry {
 	recorded?: DenialRecord[];
 	/** SPEC-decidable I.shadow (T21): the boundary shadow observed from recorded; logEntries merges it into the LogEntry. */
 	boundary?: BoundaryShadow;
+	/** SPEC-boundary T21: how long the run's buildPolicy took (ms). Its cost is measured here, never by the box-cost probe. */
+	policyMs?: number;
 }
+
+/**
+ * SPEC-boundary T21: logged after the tool_result of a sampled host bash call. What a box start and a checkpoint check
+ * would have cost it (cost.ts), or why the probe skipped. Has no `v`; logEntries and stats skip it.
+ */
+export type BoxCostEntry = { type: "box-cost"; toolCallId: string } & (BoxCost | { skipped: string });
 
 const SUMMARY_MAX = 200;
 

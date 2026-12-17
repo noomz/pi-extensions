@@ -18,9 +18,9 @@ import { describe, matches, parseRule, type Rule, tildePath } from "../src/rules
 import { admitTool, type ToolIdentity, toolSource } from "../src/admit.ts";
 import { commitKeeps, type Keep } from "../src/keep.ts";
 import { type BoundaryShadow, cardsFor, predictedCrossings, sessionFolders } from "../src/boundary.ts";
-import { LOG_TYPE, type LogEntry, logEntries, logEntry, retryId, type Route, runEndEntry, statsText, type UserChoice, userChoice } from "../src/log.ts";
+import { type BoxCostEntry, LOG_TYPE, type LogEntry, logEntries, logEntry, retryId, type Route, runEndEntry, statsText, type UserChoice, userChoice } from "../src/log.ts";
 import { boxable } from "../src/box/boxable.ts";
-import { type ParseResult, parseCommand, resolveIn, resolveToolPath } from "../src/parse.ts";
+import { type ParseResult, parseCommand, resolveIn, resolveToolPath, type SimpleCommand } from "../src/parse.ts";
 import {
 	describeScript,
 	hashScript,
@@ -40,6 +40,7 @@ import { filterReaderOutput, grepHits, type HiddenLists, READER_TOOLS, type Read
 import { gitPreflight } from "../src/box/git-preflight.ts";
 import { runRoots } from "../src/box/roots.ts";
 import { type BoxDeps, describeWalls, finishBox, planBox, reboxable, startBox } from "../src/box/run.ts";
+import { measureBoxCost, PROBE_EVERY } from "../src/box/cost.ts";
 import { pickBackend } from "../src/box/select.ts";
 import { BoxState, sweepBox, type WallRecord } from "../src/box/state.ts";
 import { answerKinds, verifiedTargets, type WallTarget } from "../src/box/walls.ts";
@@ -239,6 +240,8 @@ export interface GuardOptions {
 	checkpoints?: CheckpointStore;
 	/** The Seatbelt box's scratch volume. Default: ensureScratch with the image under ~/.pi/agent/pi-guard, mounted at ~/.pi-guard-scratch. */
 	scratch?: () => Promise<Scratch>;
+	/** SPEC-boundary T21: runs the box-cost probe's wrapped `true`. Default: bash. Tests pass a fake one. */
+	boxCostRun?: (cmd: string) => Promise<{ code: number | null }>;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -328,6 +331,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			const policy = buildPolicy(e, { caches: false, processEnv: process.env, scratch: box.scratch });
 			res = await backend.selfTest({ ...policy, writable: [...policy.writable, probe] }, probe);
 			if (res.ok) box.shell = res.shell ?? DEFAULT_SHELL;
+			// SPEC-boundary T21: the box-cost probe starts its box under this policy and never builds one of its own.
+			if (res.ok) box.probePolicy = policy;
 		} catch (err) {
 			res = { ok: false, detail: String(err) };
 		} finally {
@@ -881,6 +886,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		let out: { content?: never; structuredContent?: never; details?: never } | undefined;
 		let resultText: string | undefined;
 		let notRun: string | undefined;
+		/** SPEC-boundary T21: this result reset the secret scans; its commands, for the box-cost probe. */
+		let rescanned = false;
+		let hostCommands: SimpleCommand[] | undefined;
 		if (run) {
 			// Restores input.command to the original before the monitor reads it below.
 			const res = await finishBox(boxDeps, event.toolCallId, run, { input, content: event.content, structuredContent: (event as { structuredContent?: unknown }).structuredContent }, (m) => ctx.hasUI && ctx.ui.notify(m, "warning"));
@@ -898,7 +906,11 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			// every command was provably read-only (trial 01a2637e: each rescan of a folder of repos cost seconds).
 			const { env: e } = setup(ctx);
 			const cmds = prepare({ tool: "bash", input }, { env: e, cwd: ctx.cwd }).parsed?.commands;
-			if (!cmds?.length || !cmds.every((c) => !c.dynamic && tagsOf(c, e).has("readonly"))) resetSecretScans();
+			hostCommands = cmds;
+			if (!cmds?.length || !cmds.every((c) => !c.dynamic && tagsOf(c, e).has("readonly"))) {
+				resetSecretScans();
+				rescanned = true;
+			}
 		}
 		// SPEC-boundary V35, B29: grep and find results lose their lines from hidden files before the model sees them.
 		if ((event.toolName === "grep" || event.toolName === "find") && !run) {
@@ -944,6 +956,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			if (kept.written.length) refreshStatus(ctx);
 		}
 		await box.finished(event.toolCallId);
+		// SPEC-boundary T21: after the call's own work, a sampled host bash call gets the box-cost probe. Not awaited: the
+		// result is returned unchanged and on time.
+		if (allowedGated && event.toolName === "bash" && !run && !notRun && !ctx.signal?.aborted) sampleBoxCost(event.toolCallId, ctx, hostCommands, rescanned);
 		if (!ran.delete(event.toolCallId)) return out;
 		const { store: st, monitor: mon, env: e } = setup(ctx);
 		if (GATED_TOOLS.has(event.toolName)) mon.noteWrote(event.toolCallId, observationOf(event.toolName, input, ctx.cwd, e));
@@ -1147,6 +1162,23 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		else log.boxNot = r;
 		if (r !== "boxed") return plan.follows ? `after a sandboxed run this call must run in the sandbox, and it can't: ${r}` : `not sandboxed: ${r}`;
 		return "boxed";
+	}
+
+	/**
+	 * SPEC-boundary T21: one eligible host call in PROBE_EVERY starts measureBoxCost, unawaited, and logs a box-cost entry.
+	 * A call that just reset the secret scans passes its turn to the next eligible call: the next boxed run rescans, and
+	 * the probe should not add disk work to that moment.
+	 */
+	function sampleBoxCost(toolCallId: string, ctx: ExtensionContext, commands: SimpleCommand[] | undefined, rescanned: boolean): void {
+		if (!box.configured || !boxDeps.backend) return;
+		box.probeCount++;
+		if (box.probeCount < PROBE_EVERY || rescanned) return;
+		box.probeCount = 0;
+		const { env: e } = setup(ctx);
+		const entry = (c: object) => pi.appendEntry(LOG_TYPE, { type: "box-cost", toolCallId, ...c } as BoxCostEntry);
+		void measureBoxCost(boxDeps, e, commands, { policy: box.probePolicy, run: opts.boxCostRun })
+			.then(entry)
+			.catch((err: unknown) => entry({ skipped: `error: ${err instanceof Error ? err.message : String(err)}` }));
 	}
 
 	/** Starts a boxed run, boxed to the repos the command touches, with their grants (plus extra exact paths) writable. "boxed", or why it could not start. */
