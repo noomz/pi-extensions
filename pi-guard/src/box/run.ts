@@ -20,7 +20,8 @@ import { buildPolicy, forgetSecretScan, forgetSecretScansUnder } from "./policy.
 import { workDirs } from "./roots.ts";
 import { type BoxedRun, type BoxState, goFile, STOPPED_EXIT, WAIT_S, waitedMarker, waitPrelude, writeGo } from "./state.ts";
 import type { BoxBackend, BoxPolicy, Wall } from "./types.ts";
-import { denialEvidence, logWalls, networkDenied, verifiedTargets, wallTarget } from "./walls.ts";
+import { denialEvidence, logWalls, networkDenied, recordedOf, verifiedTargets, wallTarget } from "./walls.ts";
+import { markOf, RECORD_SETTLE_MS, wallDenial } from "./seatbelt.ts";
 import { relatedKeys } from "./related.ts";
 
 export interface BoxDeps {
@@ -248,6 +249,7 @@ export async function startBox(
 		wrappedRun,
 		follows: a.follows,
 		runId,
+		...(backend.name === "seatbelt" ? { mark: markOf(runId) } : {}),
 		cwd: a.cwd,
 		workDirs: workDirs(a.env, a.d.parsed?.commands),
 		baseline: snap?.ok ? snap.baseline : new Map(),
@@ -432,11 +434,16 @@ export async function finishBox(
 		const failed = exitCodeOf(event, output) !== 0;
 		// An EPERM line naming no path is read from the log even when the run exited 0: herdr's refused socket under a pipe.
 		const unknown = seen.some((w) => w.kind === "other" && w.unknown);
-		const denials = run.watch && (candidates.length || failed || unknown) ? await run.watch.collect().catch(() => []) : [];
+		// T21: a watched run is always collected, for the log; only a run whose walls need the log waits the full settle
+		// time, and only then do the walls read it, write and network records only (refused reads, execs, Mach lookups never).
+		const needLog = candidates.length > 0 || failed || unknown;
+		const all = run.watch ? await run.watch.collect(needLog ? undefined : RECORD_SETTLE_MS).catch(() => []) : [];
+		const denials = needLog ? all.filter(wallDenial) : [];
 		const end = Date.now();
 		run.watch?.stop();
-		const recorded = new Set(candidates.length ? denialEvidence(denials, candidates, run.startedAt, end) : []);
-		for (const [i, w] of seen.entries()) if (w.kind === "path" && recorded.has(w.path)) seen[i] = { ...w, evidence: "sandbox-log" };
+		const recorded = run.watch ? recordedOf(all, run.startedAt, end, run.mark) : undefined;
+		const evidenced = new Set(candidates.length ? denialEvidence(denials, candidates, run.startedAt, end) : []);
+		for (const [i, w] of seen.entries()) if (w.kind === "path" && evidenced.has(w.path)) seen[i] = { ...w, evidence: "sandbox-log" };
 		if (failed && !seen.some((w) => w.kind === "network") && networkDenied(denials, run.startedAt, end)) seen.push({ kind: "network" });
 		// With a log, it replaces the unknown lines: what it recorded, or nothing (a line that only quoted the words).
 		if (unknown && run.watch) {
@@ -462,7 +469,7 @@ export async function finishBox(
 			if (!verifiedTargets(rec, run.env)) for (const k of keys.units) state.wallUnits.add(k);
 			for (const p of keys.programs) state.wallPrograms.add(p);
 		}
-		return { content, entry: { type: "box-result", toolCallId, walls, held, conflicts, tampered }, ...(notRun ? { notRun } : {}) };
+		return { content, entry: { type: "box-result", toolCallId, walls, held, conflicts, tampered, ...(recorded ? { recorded } : {}) }, ...(notRun ? { notRun } : {}) };
 	} finally {
 		run.wrappedRun.cleanup();
 		state.boxed.delete(toolCallId);

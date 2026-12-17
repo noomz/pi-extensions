@@ -114,10 +114,25 @@ export interface Denial {
 }
 
 export interface DenialWatch {
-	/** Waits briefly for late records, stops the watcher and returns the write denials it saw. */
-	collect(): Promise<Denial[]>;
+	/**
+	 * Waits settleMs (default 300 ms) for late records, stops the watcher and returns every record it kept: write and
+	 * network denials for the walls, and marked or setuid records for the log only (T21).
+	 */
+	collect(settleMs?: number): Promise<Denial[]>;
 	/** Stops the watcher. Safe to call more than once. */
 	stop(): void;
+}
+
+/**
+ * A kernel record logged beside a boxed run's walls (SPEC-boundary T21): a refused read, exec, Mach lookup or write.
+ * Never a wall, a card or text for the agent. attributed: the kernel tagged it with this run's own mark; false for
+ * another box's record in the same window and for a setuid exec (its record names no run).
+ */
+export interface DenialRecord {
+	op: string;
+	target: string;
+	process: string;
+	attributed: boolean;
 }
 
 export type BoxVerdict = { ok: true } | { ok: false; why: BoxRefusal };

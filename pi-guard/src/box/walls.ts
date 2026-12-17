@@ -7,7 +7,7 @@ import path from "node:path";
 import { gitControlPaths, gitPaths, protectedRel } from "../code-bearing.ts";
 import { type Env, isGuardPath, isSecretPath, physical, within } from "../effects.ts";
 import type { WallRecord } from "./state.ts";
-import type { BoxPolicy, Denial, Wall } from "./types.ts";
+import type { BoxPolicy, Denial, DenialRecord, Wall } from "./types.ts";
 
 export interface WallTarget {
 	kind: string;
@@ -98,6 +98,23 @@ export function logWalls(denials: Denial[], start: number, end: number): Wall[] 
 /** Spec §6: the kernel refused an outbound connection inside the run's window [start, end], by any process. */
 export function networkDenied(denials: Denial[], start: number, end: number): boolean {
 	return denials.some((d) => d.op === "network-outbound" && d.time !== undefined && d.time >= start && d.time <= end);
+}
+
+/**
+ * SPEC-boundary T21, I.record: the records logged beside a run's walls. Kept: a record inside the run's window [start,
+ * end] that carries a pi-guard mark, or a refused setuid exec from any process (its record has no mark and names the
+ * caller, not the setuid program), never a device write. attributed only for the kernel's own record with exactly this
+ * run's mark: the mark is the text after the record's first newline, so a newline in a target path cannot pass it.
+ */
+export function recordedOf(denials: Denial[], start: number, end: number, mark: string | undefined): DenialRecord[] {
+	const out: DenialRecord[] = [];
+	for (const d of denials) {
+		if (d.time === undefined || d.time < start || d.time > end) continue;
+		if (d.op.startsWith("file-write") && d.path.startsWith("/dev/")) continue;
+		if (d.op === "forbidden-exec-sugid") out.push({ op: d.op, target: "", process: d.process, attributed: false });
+		else if (d.mark?.startsWith("PG-")) out.push({ op: d.op, target: d.path, process: d.process, attributed: mark !== undefined && d.kernel === true && d.mark === mark });
+	}
+	return out;
 }
 
 /** Spec §13: after 3 allows and no denies for a kind in a project, the card's focus starts on Always. */

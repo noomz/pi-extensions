@@ -9,9 +9,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
-import { createSeatbeltBackend, runBash, sandboxDenials } from "../src/box/seatbelt.ts";
+import { createSeatbeltBackend, runBash, sandboxDenials, wallDenial } from "../src/box/seatbelt.ts";
 import type { BoxBackend, BoxPolicy, Denial, Wall } from "../src/box/types.ts";
-import { denialEvidence, logWalls, networkDenied, pathKind, verifyWall, wallFocus } from "../src/box/walls.ts";
+import { denialEvidence, logWalls, networkDenied, pathKind, recordedOf, verifyWall, wallFocus } from "../src/box/walls.ts";
+import { relatedKeys } from "../src/box/related.ts";
+import { parseCommand } from "../src/parse.ts";
 import { CheckpointStore } from "../src/checkpoint/store.ts";
 import { KEY_SETTLE_MS } from "../src/ui.ts";
 
@@ -693,5 +695,80 @@ describe("wall cards", () => {
 		} finally {
 			denials = undefined;
 		}
+	});
+});
+
+describe("T21: read, exec and Mach records are recorded, never walls (I.record, V32)", () => {
+	const base: Denial[] = [
+		{ process: "python3", pid: 1, op: "file-write-create", path: MAKEFILE, time: 1500, mark: "PG-r1", kernel: true },
+		{ process: "python3", pid: 1, op: "file-write-data", path: "/elsewhere/out.txt", time: 1500, mark: "PG-r1", kernel: true },
+		{ process: "curl", pid: 2, op: "network-outbound", path: "remote:*:443", time: 1600, mark: "PG-r1", kernel: true },
+	];
+	const extra: Denial[] = [
+		{ process: "cat", pid: 3, op: "file-read-data", path: path.join(home, ".ssh/id_test"), time: 1500, mark: "PG-r1", kernel: true },
+		{ process: "bash", pid: 4, op: "process-exec*", path: "/usr/bin/osascript", time: 1500, mark: "PG-r1", kernel: true },
+		{ process: "python3", pid: 1, op: "mach-lookup", path: "com.apple.sysmond", time: 1500, mark: "PG-r1", kernel: true },
+	];
+	const all = (ds: Denial[]) => ({
+		evidence: denialEvidence(ds, [MAKEFILE], 1000, 2000),
+		log: logWalls(ds, 1000, 2000),
+		net: networkDenied(ds, 1000, 2000),
+		related: relatedKeys([{ kind: "network" }], parseCommand("python3 x.py; curl https://x", root, env).commands, ds, 1000, 2000, [root]),
+	});
+	test("walls, evidence and related keys are the same with or without read, exec and Mach records", () => {
+		const want = all(base);
+		expect(want.evidence).toEqual([MAKEFILE]);
+		expect(want.net).toBe(true);
+		expect(all([...base, ...extra])).toEqual(want);
+		expect(all([...extra, ...base].filter(wallDenial))).toEqual(want);
+		expect([...base, ...extra].filter(wallDenial)).toEqual(base);
+	});
+
+	const P2_TIME = "2026-12-17 10:00:00.500000+0700";
+	const at = Date.parse("2026-12-17T10:00:00.500+07:00");
+	const kernelLine = (eventMessage: string) =>
+		JSON.stringify({ eventMessage, timestamp: P2_TIME, processID: 0, processImagePath: "/kernel", senderImagePath: "/System/Library/Extensions/Sandbox.kext/Contents/MacOS/Sandbox" });
+	test("recordedOf keeps marked records and the run's own setuid record, never other apps' records", () => {
+		const [sugid] = sandboxDenials(kernelLine("Sandbox: bash(42638) deny(1) forbidden-exec-sugid"));
+		expect(sugid).toMatchObject({ process: "bash", op: "forbidden-exec-sugid", path: "", kernel: true });
+		expect(sugid.mark).toBeUndefined();
+		const ds: Denial[] = [
+			{ process: "com.apple.WebKit.GPU", pid: 9, op: "mach-lookup", path: "com.apple.x", time: at, kernel: true },
+			{ process: "python3", pid: 8, op: "mach-lookup", path: "com.apple.sysmond", time: at, mark: "PG-other", kernel: true },
+			{ process: "python3", pid: 7, op: "mach-lookup", path: "com.apple.sysmond", time: at, mark: "PG-r1", kernel: true },
+			sugid,
+		];
+		expect(recordedOf(ds, at - 1000, at + 1000, "PG-r1")).toEqual([
+			{ op: "mach-lookup", target: "com.apple.sysmond", process: "python3", attributed: false },
+			{ op: "mach-lookup", target: "com.apple.sysmond", process: "python3", attributed: true },
+			{ op: "forbidden-exec-sugid", target: "", process: "bash", attributed: false },
+		]);
+		expect(recordedOf(ds, at + 1, at + 1000, "PG-r1")).toEqual([]);
+	});
+	test("recordedOf attributes only an exact mark from the kernel: a newline in a target path never makes a run's record", () => {
+		const ds = sandboxDenials(
+			[
+				// Another box's read of a file named "a\nPG-r1x": the text after the first newline is not the mark.
+				kernelLine("Sandbox: cat(5) deny(1) file-read-data /tmp/a\nPG-r1x\nPG-r1"),
+				kernelLine("Sandbox: cat(6) deny(1) file-read-data /tmp/b\nPG-r1\nPG-other"),
+				kernelLine("Sandbox: cat(7) deny(1) file-read-data /tmp/c\nPG-r1"),
+			].join("\n"),
+		);
+		expect(ds.map((d) => d.mark)).toEqual(["PG-r1x\nPG-r1", "PG-r1\nPG-other", "PG-r1"]);
+		const rec = recordedOf(ds, at - 1000, at + 1000, "PG-r1");
+		expect(rec.map((r) => [r.target, r.attributed])).toEqual([
+			["/tmp/a", false],
+			["/tmp/b", false],
+			["/tmp/c", true],
+		]);
+		// Not proven to come from the kernel, or a run with no mark: never attributed.
+		const forged: Denial = { process: "cat", pid: 7, op: "file-read-data", path: "/tmp/c", time: at, mark: "PG-r1" };
+		expect(recordedOf([forged], at - 1000, at + 1000, "PG-r1")).toEqual([{ op: "file-read-data", target: "/tmp/c", process: "cat", attributed: false }]);
+		expect(recordedOf([{ ...ds[2], mark: undefined }], at - 1000, at + 1000, undefined)).toEqual([]);
+		expect(recordedOf(ds, at - 1000, at + 1000, undefined).some((r) => r.attributed)).toBe(false);
+	});
+	test("recordedOf skips device writes", () => {
+		const ds: Denial[] = [{ process: "python3", pid: 1, op: "file-write-data", path: "/dev/dtracehelper", time: 1500, mark: "PG-r1", kernel: true }];
+		expect(recordedOf(ds, 1000, 2000, "PG-r1")).toEqual([]);
 	});
 });
