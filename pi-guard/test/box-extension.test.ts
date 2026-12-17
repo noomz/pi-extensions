@@ -1560,3 +1560,36 @@ describe("T21: box cost after host calls", () => {
 		expect(br?.policyMs).toBeGreaterThanOrEqual(0);
 	});
 });
+
+describe("F7 (review 2026-12-17): a hostile history cannot keep session_start from setting up the box", () => {
+	const msg = (message: unknown) => ({ type: "message", message }) as unknown as (typeof entries)[number];
+	async function resumeBoxes(history: (typeof entries)[number][], id: string) {
+		entries.length = 0;
+		entries.push(...history);
+		// pi's extension runner catches a handler's throw and goes on, so the call after it shows what session_start set up.
+		await start(undefined, mkCtx(), true).catch(() => undefined);
+		const c = call(PY, id);
+		expect(await toolCall(c, mkCtx())).toBeUndefined();
+		expect(c.input.command).toStartWith("FAKEBOX ");
+	}
+
+	test("an earlier grep of an overlong path", async () => {
+		const long = `/${"a".repeat(300)}/b`;
+		await resumeBoxes([
+			msg({ role: "assistant", content: [{ type: "toolCall", id: "lg1", name: "grep", arguments: { pattern: "x", path: long } }] }),
+			msg({ role: "toolResult", toolCallId: "lg1", content: [{ type: "text", text: "b:1: x" }] }),
+		], "f7a");
+	});
+
+	test("a log entry whose data is not an object", async () => {
+		await resumeBoxes([{ type: "custom", customType: "pi-guard", data: "x" }], "f7c");
+	});
+
+	test("a logged crossing of an unknown kind", async () => {
+		await resumeBoxes([
+			{ type: "custom", customType: "pi-guard", data: { v: 1, toolCallId: "uk1", tool: "bash", stage: "box", decision: "allow", outcome: "allow" } },
+			{ type: "custom", customType: "pi-guard", data: { type: "box-result", toolCallId: "uk1", boundary: { confidence: "observed", cards: 1, crossings: [{ kind: "no-such-kind" }] } } },
+		], "f7b");
+	});
+});
+

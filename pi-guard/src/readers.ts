@@ -9,7 +9,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { type Env, isSecretPath, physical, within } from "./effects.ts";
+import { type Env, isSecretPath, physical, SECRET_BASENAME, within } from "./effects.ts";
 import { resolveToolPath } from "./parse.ts";
 
 export type ReaderTool = "grep" | "find" | "ls";
@@ -29,7 +29,12 @@ const uniq = (xs: string[]) => [...new Set(xs)];
 
 /** p as spelled and as the file system resolves it. */
 function spellings(p: string): string[] {
-	const real = physical(p);
+	let real: string | null;
+	try {
+		real = physical(p);
+	} catch {
+		return [p];
+	}
 	return real && real !== p ? [p, real] : [p];
 }
 
@@ -39,87 +44,227 @@ export function readerRoot(input: Record<string, unknown>, cwd: string, home: st
 	return resolveToolPath(raw, cwd, home) ?? undefined;
 }
 
-/** Both spellings of p are at or under pi's skill folder: the hidden entries that hold that folder do not apply. */
-function inSkills(ps: string[], env: Env): boolean {
-	const skills = spellings(path.join(env.home, READABLE_SKILLS));
-	return ps.every((p) => skills.some((k) => within(p, k)));
+/** What one reader call has resolved already (review F13): home, ~/.pi and the root once, each path and line once. */
+interface Scope {
+	lists: HiddenLists;
+	env: Env;
+	homes: string[];
+	/** The ~/.pi entry in each spelling: only it spares pi's skill folder. */
+	pi: string[];
+	hidden: Map<string, boolean>;
 }
 
-/** The rule 1 or rule 2 entry p is at or under, or undefined. */
-function hiddenEntry(ps: string[], lists: HiddenLists, env: Env): string | undefined {
-	const skills = inSkills(ps, env) ? spellings(path.join(env.home, READABLE_SKILLS)) : [];
-	for (const e of [...lists.fixed, ...lists.configured]) {
-		if (skills.some((k) => within(k, e))) continue;
-		if (ps.some((p) => within(p, e))) return e;
+function scopeOf(lists: HiddenLists, env: Env): Scope {
+	const homes = spellings(env.home);
+	const pi = uniq([...homes.map((h) => path.join(h, ".pi")), ...spellings(path.join(env.home, ".pi"))]);
+	return { lists, env, homes, pi, hidden: new Map() };
+}
+
+/**
+ * The rule 1 or rule 2 entry p is at or under, or undefined. pi's skill folder is readable although ~/.pi is hidden:
+ * when the path as given is under <~/.pi>/agent/skills, each spelling at or under it, read literally, is spared the ~/.pi
+ * entry and no other. So a skill folder
+ * that is itself a link into ~/.pi/agent/sessions spares nothing (review F6), and one that links to a repo needs no
+ * sparing.
+ */
+function hiddenEntry(ps: string[], s: Scope): string | undefined {
+	const under = (p: string, e: string) => within(p, path.join(e, READABLE_SKILLS.slice(".pi/".length)));
+	// Only a path given under the skill folder is spared: a link to it from elsewhere is refused by its real path.
+	const spared = s.pi.some((e) => under(ps[0], e));
+	for (const e of [...s.lists.fixed, ...s.lists.configured]) {
+		for (const p of ps) {
+			if (!within(p, e)) continue;
+			if (spared && s.pi.includes(e) && under(p, e)) continue;
+			return e;
+		}
 	}
 	return undefined;
+}
+
+/** Rules 1 to 3 on the spelled and the real path, once per path and call. A path that cannot be checked is hidden. */
+function hiddenIn(p: string, s: Scope): boolean {
+	let v = s.hidden.get(p);
+	if (v === undefined) {
+		try {
+			const ps = spellings(p);
+			v = hiddenEntry(ps, s) !== undefined || ps.some((x) => isSecretPath(x, s.env, foldCase));
+		} catch {
+			v = true;
+		}
+		s.hidden.set(p, v);
+	}
+	return v;
 }
 
 /** Rules 1 to 3, on the spelled and the real path. */
 export function readerHidden(p: string, lists: HiddenLists, env: Env): boolean {
-	const ps = spellings(p);
-	return hiddenEntry(ps, lists, env) !== undefined || ps.some((s) => isSecretPath(s, env, foldCase));
+	return hiddenIn(p, scopeOf(lists, env));
 }
 
 /** p with home written as ~. */
-function shown(p: string, env: Env): string {
-	for (const h of spellings(env.home)) if (within(p, h)) return `~${p.slice(h.length)}`;
+function shown(p: string, s: Scope): string {
+	for (const h of s.homes) if (within(p, h)) return `~${p.slice(h.length)}`;
 	return p;
 }
 
-/** The refusal text for a reader of root, or undefined when it may run. */
+/** The refusal text for a reader of root, or undefined when it may run. A root that cannot be checked is refused. */
 export function readerRefusal(tool: ReaderTool, root: string, lists: HiddenLists, env: Env): string | undefined {
-	const ps = spellings(root);
-	const entry = hiddenEntry(ps, lists, env);
-	if (entry !== undefined) return `■ refused by pi-guard: ${tool} ${shown(root, env)} is at or under ${shown(entry, env)}, which pi-guard keeps hidden from every tool. Use a folder outside it.`;
-	if (ps.some((s) => isSecretPath(s, env, foldCase))) return `■ refused by pi-guard: ${tool} ${shown(root, env)} is a secret file, which pi-guard keeps hidden from every tool.`;
-	// Rule 2 entries never refuse from above: a credential env var can point into the project. Their lines are filtered.
-	if (tool === "grep") {
-		const above = lists.fixed.find((e) => ps.some((s) => within(e, s)));
-		if (above !== undefined) return `■ refused by pi-guard: grep of ${shown(root, env)} would search ${shown(above, env)}, which pi-guard keeps hidden from every tool. Search a narrower folder.`;
+	try {
+		const s = scopeOf(lists, env);
+		const ps = spellings(root);
+		const entry = hiddenEntry(ps, s);
+		if (entry !== undefined) return `■ refused by pi-guard: ${tool} ${shown(root, s)} is at or under ${shown(entry, s)}, which pi-guard keeps hidden from every tool. Use a folder outside it.`;
+		if (ps.some((x) => isSecretPath(x, env, foldCase))) return `■ refused by pi-guard: ${tool} ${shown(root, s)} is a secret file, which pi-guard keeps hidden from every tool.`;
+		// Rule 2 entries never refuse from above: a credential env var can point into the project. Their lines are filtered.
+		if (tool === "grep") {
+			const above = lists.fixed.find((e) => ps.some((x) => within(e, x)));
+			if (above !== undefined) return `■ refused by pi-guard: grep of ${shown(root, s)} would search ${shown(above, s)}, which pi-guard keeps hidden from every tool. Search a narrower folder.`;
+		}
+		return undefined;
+	} catch {
+		return `■ refused by pi-guard: ${tool} ${root.slice(0, 200)} could not be checked against the paths pi-guard keeps hidden.`;
 	}
-	return undefined;
 }
 
-/** A grep root that is a file: pi then names it by its basename, so a line's path resolves next to it. */
-function rootIsFile(root: string): boolean {
-	return fs.statSync(root, { throwIfNoEntry: false })?.isFile() ?? false;
+/** A grep root that is a file: pi then names it by its basename, so a line's path resolves next to it. Unknown on error. */
+function rootKind(root: string): "file" | "dir" | "unknown" {
+	try {
+		const st = fs.statSync(root, { throwIfNoEntry: false });
+		return st === undefined ? "unknown" : st.isFile() ? "file" : "dir";
+	} catch {
+		return "unknown";
+	}
+}
+
+/** The folders a grep line's path is relative to: the root, or the folder of a file root, or both when unknown. */
+function grepBases(root: string): string[] {
+	const kind = rootKind(root);
+	return kind === "file" ? [path.dirname(root)] : kind === "dir" ? [root] : [root, path.dirname(root)];
 }
 
 const GREP_SEP = /:\d+: |-\d+- /g;
 
-/** Every path one grep line may name: <rel>:<n>: <text> or <rel>-<n>- <text>, at each place a separator can stand. */
-function lineReadings(line: string, root: string, file: boolean): string[] {
-	const base = file ? path.dirname(root) : root;
-	const out: string[] = [];
+/** Every path text one grep line may start with: <rel>:<n>: <text> or <rel>-<n>- <text>, at each place a separator can stand. */
+function lineRels(line: string): { rels: string[]; shaped: boolean } {
+	const rels: string[] = [];
+	let shaped = false;
 	GREP_SEP.lastIndex = 0;
 	for (let m = GREP_SEP.exec(line); m; m = GREP_SEP.exec(line)) {
-		if (m.index > 0) out.push(path.resolve(base, line.slice(0, m.index)));
+		shaped = true;
+		if (m.index > 0) rels.push(line.slice(0, m.index));
 		GREP_SEP.lastIndex = m.index + 1;
 	}
-	return out;
+	return { rels, shaped };
 }
 
 /** Absolute paths named by grep output lines, every reading of each line. */
 export function grepHits(text: string, root: string): string[] {
-	const file = rootIsFile(root);
-	return uniq(text.split("\n").flatMap((l) => lineReadings(l, root, file)));
+	const bases = grepBases(root);
+	const out = new Set<string>();
+	for (const line of new Set(text.split("\n"))) for (const rel of lineRels(line).rels) for (const b of bases) out.add(path.resolve(b, rel));
+	return [...out];
 }
 
-/** The result without its lines from hidden files, and one line saying how many it left out. */
+/** pi's own text for a search that matched nothing (grep.js, find.js). */
+export const NO_MATCH = { grep: "No matches found", find: "No files found matching pattern" } as const;
+
+/**
+ * How pi's grep may have lost a path when it printed it (review F4). formatPath names a file by its basename when its path
+ * under the root starts with ".." (a folder such as "..vault"), and writes every backslash as a slash.
+ */
+interface GrepView {
+	bases: string[];
+	/** The root holds an entry whose name starts with "..": a line with no slash may name a file anywhere below it. */
+	bareAmbiguous: boolean;
+	/** Hidden entries under the root whose names hold a backslash, as pi would print them. */
+	slashed: string[];
+}
+
+function grepView(root: string, s: Scope): GrepView {
+	const kind = rootKind(root);
+	const bases = grepBases(root);
+	let bareAmbiguous = kind !== "file";
+	if (kind === "dir") {
+		try {
+			bareAmbiguous = fs.readdirSync(root).some((n) => n.startsWith(".."));
+		} catch {
+			bareAmbiguous = true;
+		}
+	}
+	const slashed: string[] = [];
+	for (const e of [...s.lists.fixed, ...s.lists.configured]) {
+		if (!e.includes("\\")) continue;
+		for (const b of uniq(bases.flatMap(spellings))) {
+			const rel = path.relative(b, e);
+			if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) slashed.push(path.join(b, rel.replace(/\\/g, "/")));
+		}
+	}
+	return { bases, bareAmbiguous, slashed };
+}
+
+/** A path text from a grep line names a hidden file in some reading. */
+function relHidden(rel: string, v: GrepView, s: Scope): boolean {
+	if (v.bareAmbiguous && !rel.includes("/")) return true;
+	const parts = rel.split("/");
+	// Each slash may have been a backslash in the file's own name: test every such name against the secret names.
+	for (let k = 0; k < parts.length - 1; k++) {
+		const name = parts.slice(k).join("\\");
+		if (SECRET_BASENAME.some((re) => re.test(foldCase ? name.toLowerCase() : name))) return true;
+	}
+	for (const b of v.bases) {
+		const p = path.resolve(b, rel);
+		if (v.slashed.some((e) => within(p, e)) || hiddenIn(p, s)) return true;
+	}
+	return false;
+}
+
+/**
+ * The result without its lines from hidden files. When no result line is left, pi's own no-match text, so a search that
+ * matched only hidden files reads as one that matched nothing (owner decision A as amended, review F5). pi's notice
+ * block after the results is kept when results are.
+ *
+ * A grep line that has no <rel>:<n>: shape among lines that have it is part of a file name with a newline in it: it goes,
+ * and so does the line after it, whose path is only the tail of that name.
+ */
 export function filterReaderOutput(tool: "grep" | "find", text: string, root: string, lists: HiddenLists, env: Env): { text: string; dropped: number } {
-	const lines = text.split("\n");
-	const trailing = lines.length > 1 && lines.at(-1) === "";
+	if (text === NO_MATCH[tool]) return { text, dropped: 0 };
+	const s = scopeOf(lists, env);
+	const notice = /\n\n\[[^\n]*\]\n?$/.exec(text);
+	const body = notice ? text.slice(0, notice.index) : text;
+	const lines = body.split("\n");
+	const trailing = !notice && lines.length > 1 && lines.at(-1) === "";
 	if (trailing) lines.pop();
-	const file = tool === "grep" && rootIsFile(root);
-	const hidden = (line: string): boolean => {
-		if (tool === "grep") return lineReadings(line, root, file).some((p) => readerHidden(p, lists, env));
-		const rel = line.replace(/\/+$/, "");
-		return rel.trim() !== "" && readerHidden(path.resolve(root, rel), lists, env);
-	};
-	const kept = lines.filter((l) => !hidden(l));
+	const keep: boolean[] = [];
+	if (tool === "grep") {
+		const v = grepView(root, s);
+		const read = lines.map(lineRels);
+		const anyShaped = read.some((r) => r.shaped);
+		const verdict = new Map<string, boolean>();
+		let tail = false;
+		for (const [i, line] of lines.entries()) {
+			const { rels, shaped } = read[i];
+			if (anyShaped && !shaped) {
+				keep.push(false);
+				tail = true;
+				continue;
+			}
+			let hidden = verdict.get(line);
+			if (hidden === undefined) {
+				hidden = shaped && (rels.length === 0 || rels.some((r) => relHidden(r, v, s)));
+				verdict.set(line, hidden);
+			}
+			keep.push(!hidden && !tail);
+			tail = false;
+		}
+	} else {
+		for (const line of lines) {
+			const rel = line.replace(/\/+$/, "");
+			keep.push(rel.trim() === "" || !hiddenIn(path.resolve(root, rel), s));
+		}
+	}
+	const kept = lines.filter((_, i) => keep[i]);
 	const dropped = lines.length - kept.length;
 	if (dropped === 0) return { text, dropped };
-	const unit = tool === "grep" ? (dropped === 1 ? "line" : "lines") : dropped === 1 ? "path" : "paths";
-	return { text: `${[...kept, `[pi-guard left out ${dropped} ${unit} from hidden files]`].join("\n")}${trailing ? "\n" : ""}`, dropped };
+	if (!kept.some((l) => l.trim() !== "")) return { text: NO_MATCH[tool], dropped };
+	return { text: `${kept.join("\n")}${trailing ? "\n" : ""}${notice ? notice[0] : ""}`, dropped };
 }

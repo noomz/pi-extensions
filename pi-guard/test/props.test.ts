@@ -13,9 +13,9 @@ import { lifecycleOf } from "../src/route.ts";
 import { allowCovers, bindGrant, grantFor, keptExactly } from "../src/grants.ts";
 import { candidate } from "../src/offers.ts";
 import { callEnv, gateOf } from "../src/gate.ts";
-import { CREDENTIAL_PATHS, flagsOf, isSecretPath, physical, within } from "../src/effects.ts";
+import { CREDENTIAL_PATHS, flagsOf, isSecretPath, physical, SECRET_BASENAME, within } from "../src/effects.ts";
 import { buildPolicy, configuredHidden, fixedHidden, HIDDEN_DIRS, HIDDEN_FILES, NEVER_WRITTEN } from "../src/box/policy.ts";
-import { filterReaderOutput, type HiddenLists, type ReaderTool, readerRefusal } from "../src/readers.ts";
+import { filterReaderOutput, type HiddenLists, NO_MATCH, type ReaderTool, readerRefusal } from "../src/readers.ts";
 import { analyse, type Call, type Decision, decidePaused, owedOf, prepare, stateFor } from "../src/decide.ts";
 import { buildRequest } from "../src/request.ts";
 import { commandGroups } from "../src/parse.ts";
@@ -727,6 +727,7 @@ const readerFixture = (() => {
 		fs.writeFileSync(path.join(home, f), "placeholder\n");
 	}
 	fs.symlinkSync(path.join(home, ".ssh"), path.join(home, ".pi/agent/skills/keys"));
+	fs.symlinkSync(path.join(home, ".pi/agent/sessions"), path.join(home, ".pi/agent/skills/sess"));
 	fs.symlinkSync(path.join(home, ".aws"), path.join(proj, "keys"));
 	fs.symlinkSync(path.join(home, ".pi/agent/skills"), path.join(proj, "link-skills"));
 	const credentialEnv = { AWS_SHARED_CREDENTIALS_FILE: path.join(proj, "creds.ini"), DOCKER_CONFIG: path.join(home, "dk") };
@@ -736,11 +737,14 @@ const readerFixture = (() => {
 	const sp = (p: string) => [...new Set([p, physical(p) ?? p])];
 	const fixed = [...HIDDEN_DIRS, ...HIDDEN_FILES, ...CREDENTIAL_PATHS].flatMap((r) => sp(path.join(home, r)));
 	const configured = Object.values(credentialEnv).flatMap(sp);
-	const skills = sp(path.join(home, ".pi/agent/skills"));
+	// Review F6: only the ~/.pi entry spares the skill folder, only for a path given under it, and only for a spelling read
+	// literally under <entry>/agent/skills.
+	const pis = [...new Set([...sp(home).map((h) => path.join(h, ".pi")), ...sp(path.join(home, ".pi"))])];
 	const fold = process.platform === "darwin";
+	const underSkills = (s: string, e: string) => within(s, path.join(e, "agent/skills"));
 	const atOrUnder = (ps: string[]) => {
-		const exempt = ps.every((s) => skills.some((k) => within(s, k)));
-		return [...fixed, ...configured].some((e) => !(exempt && skills.some((k) => within(k, e))) && ps.some((s) => within(s, e)));
+		const spared = pis.some((e) => underSkills(ps[0], e));
+		return [...fixed, ...configured].some((e) => ps.some((s) => within(s, e) && !(spared && pis.includes(e) && underSkills(s, e))));
 	};
 	const hidden = (p: string) => {
 		const ps = sp(p);
@@ -751,7 +755,7 @@ const readerFixture = (() => {
 })();
 afterAll(() => fs.rmSync(readerFixture.home, { recursive: true, force: true }));
 
-const READER_SEGMENTS = ["proj", "src", "a.ts", ".ssh", "id_ed25519", "id_ed25519.pub", ".pi", "agent", "skills", "sessions", "x", "SKILL.md", "keys", "link-skills", ".env", ".env.example", ".aws", "credentials", "creds.ini", "dk", "Library", "Keychains", "notes.txt"];
+const READER_SEGMENTS = ["proj", "src", "a.ts", ".ssh", "id_ed25519", "id_ed25519.pub", ".pi", "agent", "skills", "sessions", "x", "SKILL.md", "keys", "sess", "link-skills", ".env", ".env.example", ".aws", "credentials", "creds.ini", "dk", "Library", "Keychains", "notes.txt"];
 
 test("V35 (T21): a reader is refused exactly when its root is hidden or secret, or is above a fixed hidden entry for grep", () => {
 	const { home, henv, lists, refused } = readerFixture;
@@ -777,42 +781,45 @@ test("V35 (T21): a reader is refused exactly when its root is hidden or secret, 
 	expect(seen.runs).toBeGreaterThan(0);
 }, TIMEOUT);
 
-test("V35 (T21): a filtered grep or find result keeps exactly the lines with no hidden reading", () => {
+test("V35 (T21): a filtered grep or find result keeps exactly the lines with no hidden reading, or reads as no match", () => {
 	const { home, proj, henv, lists, hidden } = readerFixture;
-	const seen = { dropped: 0, clean: 0, odd: 0 };
+	const seen = { dropped: 0, clean: 0, none: 0, odd: 0 };
 	const name = fc.oneof(fc.constantFrom(...READER_SEGMENTS), fc.constantFrom("a:3: b", ".env-2- x", "c-12- d:4: e", "f:1:g"));
 	const rel = fc.array(name, { minLength: 1, maxLength: 3 }).map((segs) => segs.join("/"));
 	const notice = fc.constantFrom("", "[100 matches limit reached. Use limit=200 for more, or refine pattern]", "[1000 results limit reached]");
-	const grepLine = fc.oneof(
-		fc.tuple(rel, fc.nat(99), fc.constantFrom(": ", "- "), fc.constantFrom("K=v", "x:3: y", "")).map(([r, n, sep, t]) => `${r}${sep[0]}${n}${sep} ${t}`.replace(/ {2}/, " ")),
-		notice,
-	);
-	const findLine = fc.oneof(rel, rel.map((r) => `${r}/`), notice);
-	// The oracle reads a grep line at every index where ":<n>: " or "-<n>- " starts, as a path relative to the search folder.
-	const readings = (line: string, base: string) => {
+	const grepLine = fc.tuple(rel, fc.nat(99), fc.constantFrom(": ", "- "), fc.constantFrom("K=v", "x:3: y", "")).map(([r, n, sep, t]) => `${r}${sep[0]}${n}${sep} ${t}`.replace(/ {2}/, " "));
+	const findLine = fc.oneof(rel, rel.map((r) => `${r}/`));
+	// The oracle reads a grep line at every index where ":<n>: " or "-<n>- " starts, as a path relative to the search folder,
+	// and, since pi prints a backslash as a slash, also with each trailing run of slashes read as backslashes in one name.
+	const readings = (line: string) => {
 		const out: string[] = [];
-		for (let i = 1; i < line.length; i++) if (/^(:\d+: |-\d+- )/.test(line.slice(i))) out.push(path.resolve(base, line.slice(0, i)));
+		for (let i = 1; i < line.length; i++) if (/^(:\d+: |-\d+- )/.test(line.slice(i))) out.push(line.slice(0, i));
 		return out;
 	};
+	const slashedSecret = (r: string) => {
+		const parts = r.split("/");
+		return parts.slice(0, -1).some((_, k) => SECRET_BASENAME.some((re) => re.test(fold(parts.slice(k).join("\\")))));
+	};
+	const fold = (s: string) => (process.platform === "darwin" ? s.toLowerCase() : s);
 	const roots = fc.constantFrom({ root: proj, file: false }, { root: home, file: false }, { root: path.join(home, ".pi/agent/skills"), file: false }, { root: path.join(proj, "src/a.ts"), file: true });
 	fc.assert(
-		fc.property(fc.constantFrom<"grep" | "find">("grep", "find"), roots, fc.array(fc.oneof(grepLine, findLine), { maxLength: 8 }), fc.boolean(), (tool, { root, file }, raw, trailing) => {
+		fc.property(fc.constantFrom<"grep" | "find">("grep", "find"), roots, fc.array(fc.oneof(grepLine, findLine), { maxLength: 8 }), notice, fc.boolean(), (tool, { root, file }, raw, note, trailing) => {
 			if (tool === "find" && file) return true;
-			const lines = raw.map((l) => (tool === "grep" ? l : l.replace(/^(\S+?):(\d+): .*$/, "$1")));
-			const text = lines.join("\n") + (trailing && lines.length ? "\n" : "");
+			const lines = raw.map((l) => (tool === "grep" ? (readings(l).length ? l : `${l}:1: K`) : l.replace(/^(\S+?):(\d+): .*$/, "$1")));
+			if (!lines.length) return true;
+			const text = lines.join("\n") + (note ? `\n\n${note}` : trailing ? "\n" : "");
 			const base = file ? path.dirname(root) : root;
-			const isHidden = (l: string) => tool === "grep" ? readings(l, base).some(hidden) : l.replace(/\/+$/, "").trim() !== "" && hidden(path.resolve(root, l.replace(/\/+$/, "")));
-			const body = text.split("\n");
-			if (body.length > 1 && body.at(-1) === "") body.pop();
-			const kept = body.filter((l) => !isHidden(l));
+			const isHidden = (l: string) =>
+				tool === "grep" ? readings(l).some((r) => hidden(path.resolve(base, r)) || slashedSecret(r)) : hidden(path.resolve(root, l.replace(/\/+$/, "")));
+			const kept = lines.filter((l) => !isHidden(l));
 			const r = filterReaderOutput(tool, text, root, lists, henv);
-			const n = body.length - kept.length;
+			const n = lines.length - kept.length;
 			if (r.dropped !== n) throw new Error(`${tool} ${root} ${JSON.stringify(text)}: dropped ${r.dropped}, oracle ${n}`);
-			const unit = tool === "grep" ? (n === 1 ? "line" : "lines") : n === 1 ? "path" : "paths";
-			const want = n === 0 ? text : [...kept, `[pi-guard left out ${n} ${unit} from hidden files]`].join("\n") + (text.endsWith("\n") && body.length < text.split("\n").length ? "\n" : "");
+			const want = n === 0 ? text : kept.length === 0 ? NO_MATCH[tool] : kept.join("\n") + (note ? `\n\n${note}` : trailing ? "\n" : "");
 			if (r.text !== want) throw new Error(`${tool} ${root} ${JSON.stringify(text)}: got ${JSON.stringify(r.text)}, oracle ${JSON.stringify(want)}`);
-			if (n > 0) seen.dropped++;
-			else seen.clean++;
+			if (n === 0) seen.clean++;
+			else if (kept.length === 0) seen.none++;
+			else seen.dropped++;
 			if (raw.some((l) => /[a-z.]:\d+: \S*[:-]\d+[:-] |-\d+- .*:\d+: /.test(l))) seen.odd++;
 			return true;
 		}),
@@ -820,6 +827,7 @@ test("V35 (T21): a filtered grep or find result keeps exactly the lines with no 
 	);
 	expect(seen.dropped).toBeGreaterThan(0);
 	expect(seen.clean).toBeGreaterThan(0);
+	expect(seen.none).toBeGreaterThan(0);
 	expect(seen.odd).toBeGreaterThan(0);
 }, TIMEOUT);
 

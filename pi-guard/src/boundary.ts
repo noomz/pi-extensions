@@ -214,8 +214,9 @@ export function cardsFor(crossings: readonly Crossing[], seen: ReadonlySet<strin
 		const key = crossingKey(c);
 		if (done.has(key)) continue;
 		done.add(key);
-		const rule = KEEP[c.kind];
-		if (rule.card === "never") continue;
+		const rule = KEEP[c.kind] as KeepRule | undefined;
+		// A crossing of a kind this build does not know (a hostile or newer history) is not counted.
+		if (!rule || rule.card === "never") continue;
 		if (rule.standing && standing.has(key)) continue;
 		if (rule.card === "session" && next.has(key)) continue;
 		if (c.kind === "secret" && !failed) continue;

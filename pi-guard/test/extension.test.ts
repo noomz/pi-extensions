@@ -1354,7 +1354,7 @@ describe("extension wiring", () => {
 			const input = { pattern: "**", path: home };
 			expect(await run("find", input, "rh4", ctx)).toBeUndefined();
 			const out = await result("find", input, "rh4", ".ssh/id_ed25519\nproj/a.ts", ctx);
-			expect(out?.content?.[0]?.text).toBe("proj/a.ts\n[pi-guard left out 1 path from hidden files]");
+			expect(out?.content?.[0]?.text).toBe("proj/a.ts");
 		});
 
 		test("grep at the repo root with glob .env: no .env line reaches the agent and the session is not marked", async () => {
@@ -1362,8 +1362,10 @@ describe("extension wiring", () => {
 			await handlers.get("session_start")?.({}, ctx);
 			const input = { pattern: "K", path: ".", glob: ".env" };
 			expect(await run("grep", input, "rh5", ctx)).toBeUndefined();
-			const out = await result("grep", input, "rh5", ".env:1: K=v", ctx);
-			expect(out?.content?.map((b) => b.text).join("\n")).toBe("[pi-guard left out 1 line from hidden files]");
+			const out = await result("grep", input, "rh5", ".env:1: K=v", ctx, { matchLimitReached: 100 });
+			// Review F5: the same result as no match at all, details included (pi's no-match result has none).
+			expect(out?.content?.map((b) => b.text).join("\n")).toBe("No matches found");
+			expect(out?.details).toEqual({});
 			expect(await taintOf(ctx, "rh5p")).toBeNull();
 		});
 
@@ -1378,6 +1380,21 @@ describe("extension wiring", () => {
 			expect(out?.details?.truncation?.content).not.toContain(".env");
 			expect(out?.details?.truncation?.content).toContain("src/a.ts:1: K");
 			expect(out?.content?.[0]?.text).not.toContain(".env");
+		});
+
+		test("review F11: a filter that throws gives no lines, as no match, not the raw result", async () => {
+			const ctx = mkCtx({ hasUI: true });
+			await handlers.get("session_start")?.({}, ctx);
+			const input = { pattern: "K" };
+			expect(await run("grep", input, "rh11", ctx)).toBeUndefined();
+			const content = [{ type: "text", get text(): string {
+				throw new Error("boom");
+			} }];
+			const out = (await handlers.get("tool_result")?.({ toolName: "grep", toolCallId: "rh11", input, content, details: { truncation: { truncated: true, content: ".env:1: K=v" } }, isError: false }, ctx)) as
+				| { content?: { text: string }[]; details?: unknown }
+				| undefined;
+			expect(out?.content?.map((b) => b.text)).toEqual(["No matches found"]);
+			expect(out?.details).toEqual({});
 		});
 
 		test("grep with no path from the home folder is refused, ls and find of home run", async () => {
@@ -1402,7 +1419,7 @@ describe("extension wiring", () => {
 				const input = { pattern: "**", path: home };
 				expect(await run("find", input, "rh8b", ctx)).toBeUndefined();
 				const out = await result("find", input, "rh8b", ".ssh/id_ed25519\nproj/a.ts", ctx);
-				expect(out?.content?.[0]?.text).toBe("proj/a.ts\n[pi-guard left out 1 path from hidden files]");
+				expect(out?.content?.[0]?.text).toBe("proj/a.ts");
 			} finally {
 				await guard().handler("on", ctx);
 			}
