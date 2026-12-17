@@ -14,6 +14,7 @@ import { markOf, RECORD_SETTLE_MS } from "../src/box/seatbelt.ts";
 import { CheckpointStore } from "../src/checkpoint/store.ts";
 import { KEY_SETTLE_MS } from "../src/ui.ts";
 import { logEntries } from "../src/log.ts";
+import type { BoundaryShadow } from "../src/boundary.ts";
 import { RuleStore } from "../src/store.ts";
 
 const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-box-home-")));
@@ -1433,5 +1434,38 @@ describe("T21: refused exec, read and Mach lookup are recorded, never walls", ()
 		expect(ctx.rendered.length).toBe(0);
 		expect(c2.input.command).toStartWith("FAKEBOX ");
 		await toolResult(result(c2));
+	});
+	test("a boxed call's box-result carries an observed boundary from its recorded denials", async () => {
+		await start();
+		records = (mark) => [
+			{ process: "python3", pid: 6, op: "mach-lookup", path: "com.apple.sysmond", time: Date.now(), mark, kernel: true },
+			{ process: "cat", pid: 7, op: "file-read-data", path: path.join(home, ".ssh/id_x"), time: Date.now(), mark, kernel: true },
+			{ process: "python3", pid: 8, op: "file-write-create", path: "/elsewhere/other", time: Date.now(), mark: "PG-other-run", kernel: true },
+			{ process: "bash", pid: 9, op: "forbidden-exec-sugid", path: "", time: Date.now() },
+		];
+		const c = call(PY, "t21b1");
+		await toolCall(c);
+		expect(logOf("t21b1").find((d) => d.v === 1)?.boundary).toBeUndefined();
+		const res = await toolResult(result(c, "done"));
+		const observed: BoundaryShadow = { confidence: "observed", crossings: [{ kind: "mach", service: "com.apple.sysmond" }, { kind: "never", path: path.join(home, ".ssh/id_x") }, { kind: "door", program: "?", args: [] }], cards: 1 };
+		expect((boxResult("t21b1") as { boundary?: unknown }).boundary).toEqual(observed);
+		expect(logEntries(entries).find((e) => e.toolCallId === "t21b1")?.boundary).toEqual(observed);
+		// Log only: no wall, no text for the agent.
+		expect(boxResult("t21b1")?.walls).toEqual([]);
+		expect(res?.content).toBeUndefined();
+		records = () => [];
+	});
+
+	test("a boundary that cannot be computed leaves the boxed run's result as it was", async () => {
+		await start();
+		// A record with no target: the shadow throws on it, the run's result and walls stay as without it.
+		records = (mark) => [{ process: "python3", pid: 10, op: "file-read-data", path: undefined as never, time: Date.now(), mark, kernel: true }];
+		const c = call(PY, "t21b2");
+		await toolCall(c);
+		const res = await toolResult(result(c, "done"));
+		expect((boxResult("t21b2") as { boundary?: unknown }).boundary).toBeUndefined();
+		expect(boxResult("t21b2")?.walls).toEqual([]);
+		expect(res?.content).toBeUndefined();
+		records = () => [];
 	});
 });

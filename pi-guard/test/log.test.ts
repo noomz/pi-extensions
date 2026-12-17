@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { type Decision, owedOf, prepare } from "../src/decide.ts";
 import type { Env } from "../src/effects.ts";
-import { LOG_TYPE, logEntries, logEntry, retryId, runEndEntry, statsText, unitRecords as unitRecordsOf, userChoice } from "../src/log.ts";
+import { LOG_TYPE, type LogEntry, logEntries, logEntry, retryId, runEndEntry, statsText, unitRecords as unitRecordsOf, userChoice } from "../src/log.ts";
 import { buildRequest, type Request } from "../src/request.ts";
 import { describe as describeRule, parseRule, type Rule } from "../src/rules.ts";
 
@@ -147,5 +147,26 @@ describe("run-end (SPEC-decidable V22)", () => {
 	test("an entry with no run-end is unchanged; run-end has no v, so it is not a gated call", () => {
 		const e = allowed("d");
 		expect(logEntries([custom(e), custom(runEndEntry("zz", "ran"))])).toEqual([e]);
+	});
+});
+
+describe("boundary shadow (I.shadow, T21)", () => {
+	const allowedWith = (id: string, boundary?: LogEntry["boundary"]) =>
+		logEntry({ tool: "bash", toolCallId: id, label: "curl https://h.example", d: decision("curl https://h.example", { decision: "allow" }), outcome: "allow", ms: 1, ...(boundary ? { boundary } : {}) });
+	const boxResult = (id: string, boundary?: LogEntry["boundary"]) => ({ type: "box-result", toolCallId: id, walls: [], held: [], conflicts: [], tampered: false, recorded: [], ...(boundary ? { boundary } : {}) });
+	const predicted: LogEntry["boundary"] = { confidence: "predicted", crossings: [{ kind: "host", target: "h.example" }], cards: 1 };
+	const observed: LogEntry["boundary"] = { confidence: "observed", crossings: [{ kind: "mach", service: "com.apple.sysmond" }], cards: 0 };
+	test("logEntries merges an observed boundary from box-result over a predicted one", () => {
+		expect(allowedWith("p", predicted).boundary).toEqual(predicted);
+		const [a, b, c] = logEntries([custom(allowedWith("a", predicted)), custom(allowedWith("b")), custom(allowedWith("c", predicted)), custom(boxResult("a", observed)), custom(boxResult("b", observed)), custom(boxResult("c"))]);
+		expect(a.boundary).toEqual(observed);
+		expect(b.boundary).toEqual(observed);
+		// A box-result with no boundary leaves the entry's own.
+		expect(c.boundary).toEqual(predicted);
+	});
+	test("entries without boundary still parse", () => {
+		const old = allowedWith("old");
+		expect(old.boundary).toBeUndefined();
+		expect(logEntries([custom(old), custom(boxResult("old")), custom(runEndEntry("old", "ran"))])).toEqual([{ ...old, status: "ran" }]);
 	});
 });

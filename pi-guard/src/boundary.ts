@@ -1,0 +1,226 @@
+/**
+ * SPEC-decidable I.shadow, boundary shadow (SPEC-boundary T21): what a call would cross under the session-boundary
+ * redesign, and how many cards that would cost under I.keep. Log only: nothing here decides a call, changes a card or a
+ * tool result. Predicted from the parsed request for a call that runs on the host; observed from the kernel records of a
+ * boxed run (I.record).
+ */
+import path from "node:path";
+import { lifetimeWhy } from "./admit.ts";
+import { HOST_ONLY } from "./box/boxable.ts";
+import { fixedHidden } from "./box/policy.ts";
+import { inRepo } from "./box/roots.ts";
+import type { DenialRecord } from "./box/types.ts";
+import { redact } from "./context.ts";
+import { type Env, egressHost, liveRoots, physical, scratchRoots, tagsOf, within } from "./effects.ts";
+import type { ParseResult, SimpleCommand } from "./parse.ts";
+import { hostname, transportEndpoints } from "./remote.ts";
+
+export type Crossing =
+	| { kind: "folder"; path: string }
+	| { kind: "protected"; path: string }
+	| { kind: "secret"; path: string }
+	| { kind: "never"; path: string }
+	| { kind: "host"; target: string }
+	| { kind: "port"; port: string }
+	| { kind: "socket"; path: string }
+	| { kind: "machine"; name: string }
+	| { kind: "door"; program: string; args: string[] }
+	| { kind: "helper" }
+	| { kind: "push" }
+	| { kind: "job"; why: string }
+	| { kind: "mach"; service: string };
+export type Confidence = "observed" | "predicted";
+export interface BoundaryShadow {
+	confidence: Confidence;
+	crossings: Crossing[];
+	cards: number;
+}
+export interface KeepRule {
+	card: "once" | "session" | "never";
+	standing: boolean;
+}
+
+/** SPEC-boundary I.keep as data: how often a crossing asks, and whether /guard keep may make it standing. */
+export const KEEP: Record<Crossing["kind"], KeepRule> = {
+	folder: { card: "session", standing: true },
+	protected: { card: "session", standing: true },
+	host: { card: "session", standing: true },
+	socket: { card: "session", standing: true },
+	machine: { card: "session", standing: true },
+	secret: { card: "session", standing: false },
+	port: { card: "session", standing: false },
+	door: { card: "once", standing: true },
+	helper: { card: "once", standing: true },
+	push: { card: "once", standing: false },
+	never: { card: "never", standing: false },
+	job: { card: "never", standing: false },
+	mach: { card: "never", standing: false },
+};
+
+export function crossingKey(c: Crossing): string {
+	switch (c.kind) {
+		case "folder":
+		case "protected":
+		case "secret":
+		case "never":
+		case "socket":
+			return `${c.kind}:${c.path}`;
+		case "host":
+			return `host:${c.target}`;
+		case "port":
+			return `port:${c.port}`;
+		case "machine":
+			return `machine:${c.name}`;
+		case "door":
+			return `door:${JSON.stringify([c.program, ...c.args])}`;
+		case "job":
+			return `job:${c.why}`;
+		case "mach":
+			return `mach:${c.service}`;
+		default:
+			return c.kind;
+	}
+}
+
+/**
+ * I.boundary: the folder pi started in and its live worktrees when that folder is in a git repo; none otherwise. live:
+ * the worktrees the call's own check already found (decide.ts analyse sets env.roots = liveRoots(env)), so the shadow
+ * does not read every worktree again on the tool_call path.
+ */
+export function sessionFolders(env: Env, live?: readonly string[]): string[] {
+	return inRepo(env.root) ? [...new Set([env.root, ...(live ?? liveRoots(env))])] : [];
+}
+
+const HELPERS = new Set(["ps", "pgrep"]);
+const MACHINE = new Set(["ssh", "scp", "rsync", "sftp"]);
+const LOOPBACK = /^(localhost|127(\.\d+){3}|::1|\[::1\])$/i;
+const DEFAULT_PORT: Record<string, string> = { http: "80", https: "443" };
+
+/** p, as spelled or by its real path, is at or under one of roots. */
+const inside = (p: string, roots: readonly string[]) => {
+	if (roots.some((r) => within(p, r))) return true;
+	const real = physical(p);
+	return real !== null && roots.some((r) => within(real, r));
+};
+
+/** The first URL argument's host and port (as written), for a net command with no ssh-style host. */
+function urlOf(c: SimpleCommand): { scheme: string; host: string; port?: string } | undefined {
+	for (const a of c.args) {
+		const m = /^([a-z][a-z0-9+.-]*):\/\/(?:[^@/?#]*@)?(\[[^\]]+\]|[^/:?#]+)(?::(\d+))?/i.exec(a);
+		if (m) return { scheme: m[1].toLowerCase(), host: m[2], ...(m[3] ? { port: m[3] } : {}) };
+	}
+	return undefined;
+}
+
+const door = (program: string, args: readonly string[]): Crossing => ({ kind: "door", program, args: args.map((a) => redact(a)) });
+
+function netCrossing(c: SimpleCommand): Crossing {
+	const ssh = egressHost(c);
+	if (ssh !== undefined) return { kind: "host", target: hostname(ssh) };
+	const url = urlOf(c);
+	if (!url) return { kind: "host", target: "?" };
+	if (LOOPBACK.test(url.host)) return { kind: "port", port: url.port ?? DEFAULT_PORT[url.scheme] ?? "?" };
+	return { kind: "host", target: url.port ? `${url.host}:${url.port}` : url.host };
+}
+
+const writesFile = (op: string) => op.includes(">") || op === "<>";
+
+/** The first rule that matches one command (the rules are exclusive), or undefined. */
+function commandCrossing(c: SimpleCommand, folders: readonly string[], env: Env, why: string | undefined): Crossing | undefined {
+	if (HELPERS.has(c.program)) return { kind: "helper" };
+	if (Object.hasOwn(HOST_ONLY, c.program)) return door(c.program, c.args);
+	if (MACHINE.has(c.program)) {
+		const remote = transportEndpoints(c)[0];
+		if (remote !== undefined) return { kind: "machine", name: hostname(remote) };
+	}
+	const tags = tagsOf(c, env);
+	if (tags.has("push")) return { kind: "push" };
+	if (tags.has("publish")) return door(c.program, c.args);
+	if (tags.has("net")) return netCrossing(c);
+	const scratch = scratchRoots(env);
+	for (const r of c.redirects) {
+		const t = r.target;
+		if (t === null || t.startsWith("&") || !writesFile(r.op) || t.startsWith("/dev/")) continue;
+		if (inside(t, folders) || inside(t, scratch)) continue;
+		return { kind: "folder", path: path.dirname(t) };
+	}
+	if (!tags.has("readonly") && c.cwd !== null && !inside(c.cwd, folders)) return { kind: "folder", path: c.cwd };
+	if (why !== undefined && (c.background || c.via.includes("nohup"))) return { kind: "job", why };
+	return undefined;
+}
+
+/** What a call that runs on the host would cross, read from its parsed request alone: at most one crossing a command. */
+export function predictedCrossings(parsed: ParseResult | undefined, folders: readonly string[], env: Env): Crossing[] {
+	if (!parsed) return [];
+	const lifetime = lifetimeWhy({ parsed });
+	const why = lifetime === undefined ? undefined : redact(lifetime);
+	const out: Crossing[] = [];
+	for (const c of parsed.commands) {
+		const x = commandCrossing(c, folders, env, why);
+		if (x) out.push(x);
+	}
+	// A job no single command starts (a service start): the call outlives, so it is a job.
+	if (why !== undefined && !out.some((x) => x.kind === "job")) out.push({ kind: "job", why });
+	return out;
+}
+
+function networkCrossing(target: string): Crossing {
+	const sock = /^(?:remote:)?(?:unix(?:-socket)?:)?(\/.*)$/.exec(target);
+	if (sock) return { kind: "socket", path: sock[1] };
+	const m = /^(?:remote:)?(.*):([^:]+)$/.exec(target);
+	if (!m) return { kind: "host", target };
+	const addr = m[1].replace(/^\[(.*)\]$/, "$1");
+	return LOOPBACK.test(addr) ? { kind: "port", port: m[2] } : { kind: "host", target: `${addr}:${m[2]}` };
+}
+
+/**
+ * What a boxed run crossed, from its kernel records (I.record): the records the kernel tagged with this run, and every
+ * setuid exec record (it names the caller, never the setuid program, and carries no mark). programs: the run's parsed
+ * command programs.
+ */
+export function observedCrossings(recorded: readonly DenialRecord[], programs: readonly string[], folders: readonly string[], env: Env): Crossing[] {
+	let hidden: string[] | undefined;
+	const out: Crossing[] = [];
+	for (const r of recorded) {
+		if (r.op === "forbidden-exec-sugid") {
+			out.push(programs.some((p) => HELPERS.has(p)) ? { kind: "helper" } : door("?", []));
+			continue;
+		}
+		if (!r.attributed) continue;
+		if (r.op.startsWith("file-write")) out.push(inside(r.target, folders) ? { kind: "protected", path: r.target } : { kind: "folder", path: path.dirname(r.target) });
+		else if (r.op === "network-outbound") out.push(networkCrossing(r.target));
+		else if (r.op === "mach-lookup") out.push({ kind: "mach", service: r.target });
+		else if (r.op.startsWith("process-exec")) {
+			const program = path.basename(r.target);
+			out.push(HELPERS.has(program) ? { kind: "helper" } : door(program, []));
+		} else if (r.op.startsWith("file-read")) {
+			hidden ??= fixedHidden(env);
+			out.push(inside(r.target, hidden) ? { kind: "never", path: r.target } : { kind: "secret", path: r.target });
+		}
+	}
+	return out;
+}
+
+/**
+ * I.keep: the cards a call's crossings would cost. Deduped by key within the call. No card for a "never" kind, a
+ * standing key, a session kind the session already carded (either answer holds for the session), or a refused secret
+ * read in a run that did not fail. A carded session crossing joins the returned seen set.
+ */
+export function cardsFor(crossings: readonly Crossing[], seen: ReadonlySet<string>, standing: ReadonlySet<string>, failed: boolean): { cards: number; seen: Set<string> } {
+	const next = new Set(seen);
+	const done = new Set<string>();
+	let cards = 0;
+	for (const c of crossings) {
+		const key = crossingKey(c);
+		if (done.has(key)) continue;
+		done.add(key);
+		const rule = KEEP[c.kind];
+		if (rule.card === "never") continue;
+		if (rule.standing && standing.has(key)) continue;
+		if (rule.card === "session" && next.has(key)) continue;
+		if (c.kind === "secret" && !failed) continue;
+		cards++;
+		if (rule.card === "session") next.add(key);
+	}
+	return { cards, seen: next };
+}

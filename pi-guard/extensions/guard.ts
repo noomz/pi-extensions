@@ -17,6 +17,7 @@ import { defaultWhat, type OfferPlan, planOffers, type Where } from "../src/offe
 import { describe, matches, parseRule, type Rule, tildePath } from "../src/rules.ts";
 import { admitTool, type ToolIdentity, toolSource } from "../src/admit.ts";
 import { commitKeeps, type Keep } from "../src/keep.ts";
+import { type BoundaryShadow, cardsFor, predictedCrossings, sessionFolders } from "../src/boundary.ts";
 import { LOG_TYPE, type LogEntry, logEntries, logEntry, retryId, type Route, runEndEntry, statsText, type UserChoice, userChoice } from "../src/log.ts";
 import { boxable } from "../src/box/boxable.ts";
 import { type ParseResult, parseCommand, resolveIn, resolveToolPath } from "../src/parse.ts";
@@ -50,6 +51,8 @@ import { CheckpointStore } from "../src/checkpoint/store.ts";
 
 /** Session entries that change the monitor's state (clears, vouches); replayed on session_start. */
 const STATE_TYPE = "pi-guard-state";
+/** I.keep: nothing is standing before /guard keep exists (T22), so the boundary shadow counts every first use. */
+const NO_STANDING: ReadonlySet<string> = new Set();
 type StateEntry = { clear: "secret" } | { vouch: string } | { egress: string };
 
 /** A tool result pi-guard blocked: the call never ran. */
@@ -282,7 +285,16 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	const boxDir = path.join(home, ".pi", "agent", "pi-guard", "box");
 	const checkpointBase = path.join(home, ".pi", "agent", "pi-guard", "checkpoints");
 	const checkpoints = opts.checkpoints ?? new CheckpointStore(checkpointBase, { home });
-	const boxDeps: BoxDeps = { backend: undefined, store: checkpoints, lockBase: checkpointBase, boxDir, state: box };
+	/** SPEC-decidable I.shadow (T21): crossing keys the session's boundary shadow has carded; rebuilt from the branch at session_start. Log only. */
+	let boundarySeen = new Set<string>();
+	const boxDeps: BoxDeps = {
+		backend: undefined,
+		store: checkpoints,
+		lockBase: checkpointBase,
+		boxDir,
+		state: box,
+		boundary: { seen: () => boundarySeen, next: (s) => void (boundarySeen = s) },
+	};
 
 	/** Spec 2026-12-10 §7: walks a session that died left behind (links.ts). A root one cannot finish stays out of the box. */
 	async function finishWalks(ctx: ExtensionContext): Promise<void> {
@@ -807,8 +819,12 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		resetSecretScans();
 		const { store: st, monitor: mon, env: e } = setup(ctx);
 		replayBranch(ctx, st, mon, e);
+		const logged = logEntries(ctx.sessionManager.getBranch());
 		// Box what follows lasts for the session: a resumed or forked branch that holds a boxed run stays tainted.
-		box.tainted = logEntries(ctx.sessionManager.getBranch()).some((x) => x.stage === "box");
+		box.tainted = logged.some((x) => x.stage === "box");
+		// I.shadow (T21): what the branch already crossed is carded once; a refused secret read's failure is not logged, so it counts as not carded.
+		boundarySeen = new Set();
+		for (const x of logged) if (x.boundary) boundarySeen = cardsFor(x.boundary.crossings, boundarySeen, NO_STANDING, false).seen;
 		boxDeps.backend = undefined;
 		if (st.settings.sandbox === "on") {
 			box.configured = true;
@@ -1059,6 +1075,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			const seen = answered.get(rid);
 			if (log.user === "deny") answered.set(rid, "refused");
 			else if (log.user && log.user !== "cancel") answered.set(rid, "approved");
+			// I.shadow (T21): a call not boxed gets the boundary predicted from its parsed request; a boxed one's is observed at its result.
+			const boundary = log.box ? undefined : predictedBoundary(log.d?.parsed, e);
 			pi.appendEntry(
 				LOG_TYPE,
 				logEntry({
@@ -1082,10 +1100,23 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					request: log.request,
 					owed: log.owed,
 					shadow: { input: original, ...(seen ? { seen } : {}) },
+					...(boundary ? { boundary } : {}),
 				}),
 			);
 		}
 	});
+
+	/** SPEC-decidable I.shadow (T21): the predicted boundary shadow of a call, and the session's next seen set. Log only: undefined when it cannot be computed. */
+	function predictedBoundary(parsed: ParseResult | undefined, e: Env): BoundaryShadow | undefined {
+		try {
+			const crossings = predictedCrossings(parsed, sessionFolders(e, e.roots), e);
+			const r = cardsFor(crossings, boundarySeen, NO_STANDING, false);
+			boundarySeen = r.seen;
+			return { confidence: "predicted", crossings, cards: r.cards };
+		} catch {
+			return undefined;
+		}
+	}
 
 	/**
 	 * Spec §5, §14: run a boxable ask, or an allowed call after a boxed run, in the box. Returns "boxed" when input.command

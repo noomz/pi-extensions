@@ -9,6 +9,8 @@ import type { Decision, Prepared } from "../decide.ts";
 import { protectedRel } from "../code-bearing.ts";
 import { type Env, physical, within } from "../effects.ts";
 import type { BoxResultEntry } from "../log.ts";
+import { type BoundaryShadow, cardsFor, observedCrossings, sessionFolders } from "../boundary.ts";
+import { parseCommand } from "../parse.ts";
 import { withStoreLock } from "../checkpoint/lock.ts";
 import { type Checkpoint, type CheckpointStore, hashRoot, type SnapResult } from "../checkpoint/store.ts";
 import { boxable, cardedAfterBox, followsBox, hostOnly } from "./boxable.ts";
@@ -34,6 +36,8 @@ export interface BoxDeps {
 	state: BoxState;
 	/** How long a checkpoint that missed its budget may go on in the background (default WARM_CAP_MS). */
 	warmCapMs?: number;
+	/** SPEC-decidable I.shadow (T21): the session's seen set for the boundary shadow, read and replaced by finishBox. Log only. */
+	boundary?: { seen(): ReadonlySet<string>; next(seen: Set<string>): void };
 }
 
 /** Spec 2026-12-11 warm-up §D4: open-design (14k files) needed about 12 s. */
@@ -367,6 +371,22 @@ function fullOutputOf(event: { structuredContent?: unknown }): string | undefine
  * store and root lock, collect walls (output, held changes, conflicts), record them, clean up and return the log entry.
  * Every "other" wall from the apply also gets a warning: those changes did not land.
  */
+/**
+ * SPEC-decidable I.shadow (T21): the boundary shadow of a boxed run, from its kernel records and the programs of the
+ * agent's command. Log only: undefined when it cannot be computed, and it changes no wall, card or result.
+ */
+function observedBoundary(deps: BoxDeps, run: BoxedRun, command: string, recorded: BoxResultEntry["recorded"] & {}, failed: boolean): BoundaryShadow | undefined {
+	try {
+		const programs = parseCommand(command, run.cwd, run.env).commands.map((c) => path.basename(c.program));
+		const crossings = observedCrossings(recorded, programs, sessionFolders(run.env), run.env);
+		const r = cardsFor(crossings, deps.boundary?.seen() ?? new Set(), new Set(), failed);
+		deps.boundary?.next(r.seen);
+		return { confidence: "observed", crossings, cards: r.cards };
+	} catch {
+		return undefined;
+	}
+}
+
 export async function finishBox(
 	deps: BoxDeps,
 	toolCallId: string,
@@ -469,7 +489,8 @@ export async function finishBox(
 			if (!verifiedTargets(rec, run.env)) for (const k of keys.units) state.wallUnits.add(k);
 			for (const p of keys.programs) state.wallPrograms.add(p);
 		}
-		return { content, entry: { type: "box-result", toolCallId, walls, held, conflicts, tampered, ...(recorded ? { recorded } : {}) }, ...(notRun ? { notRun } : {}) };
+		const boundary = recorded && observedBoundary(deps, run, String(event.input.command), recorded, failed);
+		return { content, entry: { type: "box-result", toolCallId, walls, held, conflicts, tampered, ...(recorded ? { recorded } : {}), ...(boundary ? { boundary } : {}) }, ...(notRun ? { notRun } : {}) };
 	} finally {
 		run.wrappedRun.cleanup();
 		state.boxed.delete(toolCallId);
