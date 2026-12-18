@@ -241,7 +241,7 @@ export interface GuardOptions {
 	/** The Seatbelt box's scratch volume. Default: ensureScratch with the image under ~/.pi/agent/pi-guard, mounted at ~/.pi-guard-scratch. */
 	scratch?: () => Promise<Scratch>;
 	/** SPEC-boundary T21: runs the box-cost probe's wrapped `true`. Default: bash. Tests pass a fake one. */
-	boxCostRun?: (cmd: string) => Promise<{ code: number | null }>;
+	boxCostRun?: (cmd: string, signal: AbortSignal) => Promise<{ code: number | null; timedOut?: boolean }>;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -804,6 +804,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	// killed); run.ts stops it at process exit.
 	pi.on("session_shutdown", async () => {
 		box.warming?.abort();
+		// Gemini review G10: the box-cost probe's children stop with the session, and it logs nothing after it.
+		box.generation++;
+		box.probe?.abort();
 	});
 
 	pi.on("before_agent_start", async (event, ctx) => {
@@ -1215,10 +1218,17 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		if (box.probeCount < PROBE_EVERY || rescanned) return;
 		box.probeCount = 0;
 		const { env: e } = setup(ctx);
-		const entry = (c: object) => pi.appendEntry(LOG_TYPE, { type: "box-cost", toolCallId, ...c } as BoxCostEntry);
-		void measureBoxCost(boxDeps, e, commands, { policy: box.probePolicy, run: opts.boxCostRun })
-			.then(entry)
-			.catch((err: unknown) => entry({ skipped: `error: ${err instanceof Error ? err.message : String(err)}` }));
+		// Gemini review G10: an entry goes only into the session the probe started in, and a failing append is dropped.
+		const generation = box.generation;
+		const entry = (c: object) => {
+			if (box.generation !== generation) return;
+			try {
+				pi.appendEntry(LOG_TYPE, { type: "box-cost", toolCallId, ...c } as BoxCostEntry);
+			} catch {}
+		};
+		void measureBoxCost(boxDeps, e, commands, { policy: box.probePolicy, run: opts.boxCostRun }).then(entry, (err: unknown) =>
+			entry({ skipped: `error: ${err instanceof Error ? err.message : String(err)}` }),
+		);
 	}
 
 	/** Starts a boxed run, boxed to the repos the command touches, with their grants (plus extra exact paths) writable. "boxed", or why it could not start. */

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { isCodeBearingPath } from "./code-bearing.ts";
-import { neverWrittenEntries, personOnly, SECRET_FILE } from "./box/policy.ts";
+import { configuredHidden, hiddenEntries, neverWrittenEntries, personOnly, SECRET_FILE } from "./box/policy.ts";
 import { type Env, foldName, inProject, isSecretPath, offLimitsRoot, physical, within } from "./effects.ts";
 
 export interface TrustedDir {
@@ -34,6 +34,9 @@ function overlapsProtectedDir(spelled: string, real: string, env: Env): boolean 
 	// SPEC-boundary I.never: every NEVER_WRITTEN entry is a protected dir too, spelled and real (cached, folded).
 	const ps = [spelled, real].map(foldName);
 	if (neverWrittenEntries(env).some((e) => ps.some((p) => within(p, e) || within(e, p)))) return true;
+	// Gemini review G11: a folder holding a hidden, credential or configured-hidden target (~/.cargo/credentials.toml linked
+	// into ~/dotfiles) is no folder to trust either.
+	if ([...hiddenEntries(env), ...configuredHidden(env).map(foldName)].some((e) => ps.some((p) => within(p, e) || within(e, p)))) return true;
 	const dirs = [...protectedDirs.map((d) => path.join(env.home, d)), ...(env.pathDirs ?? [])];
 	if (env.gnupgHome) dirs.push(path.isAbsolute(env.gnupgHome) ? env.gnupgHome : `${env.root}/${env.gnupgHome}`);
 	if (env.xdgConfigHome && path.isAbsolute(env.xdgConfigHome)) dirs.push(`${env.xdgConfigHome}/autostart`);
@@ -77,6 +80,8 @@ interface FileReview {
 
 function fileReview(p: string, real: string, env: Env): FileReview | undefined {
 	if (isSecretPath(p, env, true) || isSecretPath(real, env, true)) return { why: SECRET_FILE, by: "human" };
+	const only = personOnly(p, env) ?? personOnly(real, env);
+	if (only) return { why: only, by: "human" };
 	const st = fs.lstatSync(real, { throwIfNoEntry: false });
 	if (st && (!st.isFile() || st.nlink !== 1)) return { why: "not a single regular file", by: "human" };
 	return undefined;

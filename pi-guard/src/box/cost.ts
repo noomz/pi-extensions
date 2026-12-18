@@ -33,7 +33,7 @@ export interface BoxCost {
 	policy: "self-test";
 }
 
-export type BoxCostSkip = "not-seatbelt" | "busy" | "locked" | "no-root" | "no-policy" | "too-many-files" | "too-slow" | "aborted" | (string & {});
+export type BoxCostSkip = "not-seatbelt" | "busy" | "locked" | "no-root" | "cold-root" | "no-policy" | "too-many-files" | "too-slow" | "start-failed" | "aborted" | (string & {});
 
 class Aborted extends Error {}
 
@@ -46,7 +46,7 @@ export async function measureBoxCost(
 	deps: BoxDeps,
 	env: Env,
 	commands: SimpleCommand[] | undefined,
-	opts: { policy: BoxPolicy | undefined; run?: (cmd: string) => Promise<{ code: number | null }> },
+	opts: { policy: BoxPolicy | undefined; run?: (cmd: string, signal: AbortSignal) => Promise<{ code: number | null; timedOut?: boolean }> },
 ): Promise<BoxCost | { skipped: BoxCostSkip }> {
 	const { backend, state } = deps;
 	if (backend?.name !== "seatbelt") return { skipped: "not-seatbelt" };
@@ -93,15 +93,22 @@ export async function measureBoxCost(
 		}
 		live();
 		const w = backend.wrap("true", env.root, policy, { shell: state.shell.path, runId: `cost-${randomBytes(4).toString("hex")}` });
-		let startMs: number;
+		// Gemini review G10: an abort kills the child (runBash's signal); the profile is removed only once the child is gone,
+		// while the probe itself returns at once. A start that failed or ran past its cap is no box start.
+		const t = performance.now();
+		let running: Promise<{ code: number | null; timedOut?: boolean }>;
 		try {
-			const t = performance.now();
-			await orAbort(opts.run ? opts.run(w.command) : runBash(w.command, env.root, START_MAX_MS));
-			startMs = Math.round(performance.now() - t);
-		} finally {
+			running = opts.run ? opts.run(w.command, signal) : runBash(w.command, env.root, START_MAX_MS, signal);
+		} catch (e) {
 			w.cleanup();
+			throw e;
 		}
+		void running.then(w.cleanup, w.cleanup);
+		const res = await orAbort(running);
+		const startMs = Math.round(performance.now() - t);
 		live();
+		if (res.timedOut) return { skipped: "too-slow" };
+		if (res.code !== 0) return { skipped: "start-failed" };
 		return { ...(watchMs === undefined ? {} : { watchMs }), startMs, ...(checkpoint ?? {}), policy: "self-test" };
 	} catch (e) {
 		if (e instanceof Aborted || signal.aborted) return { skipped: "aborted" };

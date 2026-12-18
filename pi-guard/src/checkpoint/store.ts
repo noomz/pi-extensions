@@ -29,7 +29,7 @@ export interface Checkpoint {
 	removed: number;
 }
 
-export type SnapFailure = "too-broad" | "too-many-files" | "too-slow" | "git-failed" | "locked";
+export type SnapFailure = "too-broad" | "too-many-files" | "too-slow" | "git-failed" | "locked" | "cold-root";
 export type SnapResult =
 	| {
 			ok: true;
@@ -48,15 +48,20 @@ export interface SnapOptions {
 	budgetMs?: number;
 	signal?: AbortSignal;
 	/**
-	 * SPEC-boundary T21: measure, commit nothing. Under the store lock each root's index is copied to <hash>.dry and
-	 * listed with stage()'s caps against its own <hash>.dry.exclude; then, without the lock, git adds to the copy only
-	 * and its tree is compared with the root's newest checkpoint. The real index and exclude file are never written.
+	 * SPEC-boundary T21: measure, commit nothing. Under the store lock each root's index is copied into the run's own temp
+	 * dir (<base>/dry-XXXXXX, outside indexes/ and the stale-lock sweep) and listed with stage()'s caps against the run's
+	 * own exclude file; then, without the lock, git adds to the copy only and its tree is compared with the root's newest
+	 * checkpoint. Gemini review G6: git writes its objects into the temp dir (the store's objects are an alternate, read
+	 * only), the budget kills git when it runs out, and a root with no checkpoint yet is skipped ("cold-root"): its first
+	 * add would hash the whole tree. The real index, exclude file and objects are never written.
 	 */
 	dryRun?: boolean;
 	/** Overrides the store's lockTimeoutMs for this call; 0 returns "locked" at once when the lock is held. */
 	lockTimeoutMs?: number;
 	/** Tests only: called with each dry index copy right after the copy, before git adds to it. */
 	onDryIndex?: (indexPath: string) => void;
+	/** Tests only: awaited once the dry run released the lock, before its git add. */
+	onDryUnlocked?: () => Promise<void> | void;
 }
 
 export interface StoreOptions {
@@ -187,7 +192,8 @@ interface Run {
 interface Listed {
 	root: string;
 	hash: string;
-	dry: boolean;
+	/** A dry run's temp dir (index copy, exclude file, objects), or undefined for a real stage(). */
+	dry: string | undefined;
 	nested: Set<string>;
 	lsErr: string;
 }
@@ -379,31 +385,40 @@ export class CheckpointStore {
 		const canon = [...new Set(roots.map(canonical))];
 		const budgetMs = opts.budgetMs ?? this.max.budgetMs;
 		const signal = opts.signal;
+		// Gemini review G6: the budget is enforced while git runs, not only after it exits: its timer kills git.
+		const budget = new AbortController();
+		const cancel = () => budget.abort();
+		if (signal?.aborted) cancel();
+		signal?.addEventListener("abort", cancel, { once: true });
+		let timer: ReturnType<typeof setTimeout> | undefined;
 		const stopped = () => {
 			if (signal?.aborted) throw new SnapStop("too-slow", "cap");
+			if (budget.signal.aborted) throw new SnapStop("too-slow", "budget");
 		};
-		const copies = canon.map((r) => path.join(this.base, "indexes", `${hashRoot(r)}.dry`));
 		let t0 = 0;
 		const overBudget = () => performance.now() - t0 > budgetMs;
+		let dir: string | undefined;
 		try {
 			// Under the lock: the copy (a real stage() may be rewriting the index) and the listing with its caps.
 			const listed = await this.locked(
 				["store"],
 				async () => {
 					t0 = performance.now();
+					timer = setTimeout(cancel, budgetMs);
 					stopped();
 					this.checkRoots(canon);
+					// A root with no checkpoint yet: its first add hashes the whole tree, a one-time cost (G6, P0.6).
+					for (const r of canon) if (!fs.existsSync(path.join(this.base, "indexes", hashRoot(r)))) throw new SnapStop("cold-root", r);
 					await this.ensureStore();
-					fs.mkdirSync(path.join(this.base, "indexes"), { recursive: true });
+					dir = fs.mkdtempSync(path.join(this.base, "dry-"));
+					fs.mkdirSync(path.join(dir, "objects"));
 					const out: Listed[] = [];
-					for (const [i, r] of canon.entries()) {
-						const real = path.join(this.base, "indexes", hashRoot(r));
-						fs.rmSync(`${copies[i]}.lock`, { force: true });
-						if (fs.existsSync(real)) fs.copyFileSync(real, copies[i]);
-						else fs.rmSync(copies[i], { force: true });
-						opts.onDryIndex?.(copies[i]);
+					for (const r of canon) {
+						const copy = path.join(dir, hashRoot(r));
+						fs.copyFileSync(path.join(this.base, "indexes", hashRoot(r)), copy);
+						opts.onDryIndex?.(copy);
 						out.push(
-							await this.listRoot(r, overBudget, signal, true).catch((e: unknown) => {
+							await this.listRoot(r, overBudget, budget.signal, dir).catch((e: unknown) => {
 								stopped();
 								throw e;
 							}),
@@ -414,12 +429,14 @@ export class CheckpointStore {
 				},
 				opts.lockTimeoutMs,
 			);
-			// Without the lock: git adds to the copies only; the real index, exclude file and refs are not touched.
+			await opts.onDryUnlocked?.();
+			// Without the lock: git adds to the copies only, with its new objects in the run's own dir; the real index,
+			// exclude file, objects and refs are not touched.
 			const changed: string[] = [];
 			const nested = new Set<string>();
 			const unreadable: string[] = [];
 			for (const l of listed) {
-				const s = await this.finishStage(l, overBudget, signal).catch((e: unknown) => {
+				const s = await this.finishStage(l, overBudget, budget.signal).catch((e: unknown) => {
 					stopped();
 					throw e;
 				});
@@ -430,7 +447,9 @@ export class CheckpointStore {
 			}
 			return { changed, nested: [...nested], unreadable };
 		} finally {
-			for (const c of copies) for (const f of [c, `${c}.lock`, `${c}.exclude`]) fs.rmSync(f, { force: true });
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", cancel);
+			if (dir) fs.rmSync(dir, { recursive: true, force: true });
 		}
 	}
 
@@ -473,8 +492,21 @@ export class CheckpointStore {
 		return { checkpoints: out, nested: [...nested], unreadable };
 	}
 
-	/** A killed git can leave its lock files behind. Under the exclusive store lock none of them is live. */
+	/**
+	 * A killed git can leave its lock files behind. Under the exclusive store lock none of them is live. A dry run's temp
+	 * dir (dry-*) is used outside the lock, so only one older than DRY_STALE_MS (a crashed process's) is removed.
+	 */
 	private clearStaleLocks(): void {
+		let top: string[] = [];
+		try {
+			top = fs.readdirSync(this.base);
+		} catch {}
+		for (const name of top) {
+			if (!name.startsWith("dry-")) continue;
+			const p = path.join(this.base, name);
+			const st = fs.statSync(p, { throwIfNoEntry: false });
+			if (st && Date.now() - st.mtimeMs > DRY_STALE_MS) fs.rmSync(p, { recursive: true, force: true });
+		}
 		for (const dir of [path.join(this.base, "indexes"), this.gitDir, path.join(this.gitDir, "refs", "pi-guard")]) {
 			let names: string[] = [];
 			try {
@@ -486,18 +518,18 @@ export class CheckpointStore {
 
 	/** Bring one root's index up to date and compute its tree. `staged` is undefined when nothing changed. */
 	private async stage(root: string, overBudget: () => boolean, signal?: AbortSignal): Promise<{ staged: Staged | undefined; nested: string[]; unreadable: string[] }> {
-		return this.finishStage(await this.listRoot(root, overBudget, signal, false), overBudget, signal);
+		return this.finishStage(await this.listRoot(root, overBudget, signal, undefined), overBudget, signal);
 	}
 
 	/**
 	 * stage()'s first half: write the exclude file, list the files, apply the caps (maxFiles, maxFileMb, budget) and drop
-	 * unstored files from the index. With dry, against <hash>.dry.exclude and the index copy <hash>.dry.
+	 * unstored files from the index. With dry (a dry run's temp dir), against its own exclude file and index copy there.
 	 */
-	private async listRoot(root: string, overBudget: () => boolean, signal: AbortSignal | undefined, dry: boolean): Promise<Listed> {
+	private async listRoot(root: string, overBudget: () => boolean, signal: AbortSignal | undefined, dry: string | undefined): Promise<Listed> {
 		const hash = hashRoot(root);
 		const git = (args: string[], o: { input?: string; ok?: number[] } = {}) => this.git(root, hash, args, { ...o, signal, dry });
-		const excludes = path.join(this.base, "indexes", `${hash}${dry ? ".dry" : ""}.exclude`);
-		fs.mkdirSync(path.join(this.base, "indexes"), { recursive: true });
+		const excludes = dry ? path.join(dry, `${hash}.exclude`) : path.join(this.base, "indexes", `${hash}.exclude`);
+		if (!dry) fs.mkdirSync(path.join(this.base, "indexes"), { recursive: true });
 		const ignore = readIfSmall(path.join(root, ".gitignore"));
 		fs.writeFileSync(excludes, ignore);
 		const ls = await git(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
@@ -506,7 +538,13 @@ export class CheckpointStore {
 		const unstored: string[] = [];
 		const nested = new Set<string>();
 		let files = 0;
-		for (const rel of listed) {
+		for (const [i, rel] of listed.entries()) {
+			// Gemini review G6: a dry run runs on pi's event loop. It yields every 1000 entries and stops at its caps there.
+			if (dry && i % 1000 === 999) {
+				await new Promise((r) => setImmediate(r));
+				if (files > this.max.maxFiles) throw new SnapStop("too-many-files", `over ${this.max.maxFiles} files in ${root}`);
+				if (overBudget() || signal?.aborted) throw new SnapStop("too-slow", "listing");
+			}
 			// An untracked nested repo is listed as "dir/".
 			if (rel.endsWith("/")) nested.add(rel.slice(0, -1));
 			if (isGuardFile(rel)) {
@@ -644,7 +682,7 @@ export class CheckpointStore {
 	}
 
 	/** Run git against the store, with no user config, hooks or fsmonitor. */
-	private git(root: string | undefined, hash: string | undefined, args: string[], o: { input?: string; ok?: number[]; magicPathspecs?: true; signal?: AbortSignal; dry?: boolean } = {}): Promise<Run> {
+	private git(root: string | undefined, hash: string | undefined, args: string[], o: { input?: string; ok?: number[]; magicPathspecs?: true; signal?: AbortSignal; dry?: string } = {}): Promise<Run> {
 		const env: Record<string, string> = {};
 		for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !k.startsWith("GIT_")) env[k] = v;
 		Object.assign(env, {
@@ -664,10 +702,15 @@ export class CheckpointStore {
 		const config = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.ignoreCase=false", "-c", "core.quotepath=false", "-c", "core.autocrlf=false", "-c", "gc.auto=0", "-c", "commit.gpgsign=false"];
 		if (root && hash) {
 			env.GIT_WORK_TREE = root;
-			// A dry run (snapshot's dryRun) works on its own copy of the index and its own exclude file.
-			const name = o.dry ? `${hash}.dry` : hash;
-			env.GIT_INDEX_FILE = path.join(this.base, "indexes", name);
-			config.push("-c", `core.excludesFile=${path.join(this.base, "indexes", `${name}.exclude`)}`);
+			// A dry run (snapshot's dryRun) works in its own dir: its index copy, its exclude file, and new objects there, with
+			// the store's objects read as an alternate (Gemini review G6).
+			const dir = o.dry ?? path.join(this.base, "indexes");
+			env.GIT_INDEX_FILE = path.join(dir, hash);
+			config.push("-c", `core.excludesFile=${path.join(dir, `${hash}.exclude`)}`);
+			if (o.dry) {
+				env.GIT_OBJECT_DIRECTORY = path.resolve(o.dry, "objects");
+				env.GIT_ALTERNATE_OBJECT_DIRECTORIES = path.resolve(this.gitDir, "objects");
+			}
 		}
 		if (o.magicPathspecs) env.GIT_LITERAL_PATHSPECS = "0";
 		return new Promise((resolve, reject) => {
@@ -696,6 +739,9 @@ export class CheckpointStore {
 		});
 	}
 }
+
+/** A dry run's temp dir older than this is a crashed process's: dry runs end within their budget and GIT_TIMEOUT_MS. */
+const DRY_STALE_MS = 10 * 60_000;
 
 function refOf(hash: string): string {
 	return `refs/pi-guard/${hash}`;

@@ -121,6 +121,8 @@ export interface BoxResultEntry {
 	notRun?: string;
 	/** SPEC-boundary T21: the kernel records of the run's window (refused reads, execs, Mach lookups, marked writes). Log only. */
 	recorded?: DenialRecord[];
+	/** Gemini review G9: log-only records past the watch's cap were dropped from recorded (walls never are). */
+	recordsTruncated?: true;
 	/** SPEC-decidable I.shadow (T21): the boundary shadow observed from recorded; logEntries merges it into the LogEntry. */
 	boundary?: BoundaryShadow;
 	/** SPEC-boundary T21: how long the run's buildPolicy took (ms). Its cost is measured here, never by the box-cost probe. */

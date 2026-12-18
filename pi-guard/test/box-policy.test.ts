@@ -8,7 +8,9 @@ import { BUILD_CACHE_DIRS, buildPolicy, EXEC_DIRS, forgetSecretScan, forgetSecre
 import { seatbeltProfile } from "../src/box/seatbelt.ts";
 import type { Wall } from "../src/box/types.ts";
 import { wallTarget } from "../src/box/walls.ts";
-import { projectFileReview } from "../src/trusted-dirs.ts";
+import { projectFileReview, trustedDir, trustedFile } from "../src/trusted-dirs.ts";
+import { analyse } from "../src/decide.ts";
+import { TraceMonitor } from "../src/monitor.ts";
 import { CREDENTIAL_PATHS, type Env, isSecretPath, SECRET_BASENAME } from "../src/effects.ts";
 
 const top = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "box-policy-")));
@@ -356,5 +358,70 @@ describe("review F9, F12 (T21): never-written paths against exact grants and sym
 		// A path through a file (ENOTDIR) or one too long resolves to nothing and does not throw.
 		expect(neverWritten(path.join(f.root, "Makefile/x"), f.env)).toBe(false);
 		expect(neverWritten(path.join(f.root, "x".repeat(300), "y"), f.env)).toBe(false);
+	});
+});
+
+describe("Gemini review G7 (T21): a home entry's parent that is a file or unreadable never throws", () => {
+	test("with ~/.ccs, ~/.pyenv and ~/.config regular files and ~/.volta mode 000, a write to a project file decides and buildPolicy builds", () => {
+		const f = fixture();
+		for (const n of [".ccs", ".pyenv", ".config"]) {
+			fs.rmSync(path.join(f.home, n), { recursive: true, force: true });
+			write(path.join(f.home, n), "a file, not a dir");
+		}
+		const locked = path.join(f.home, ".volta");
+		fs.mkdirSync(locked, { recursive: true });
+		fs.chmodSync(locked, 0o000);
+		try {
+			const file = path.join(f.root, "src/a.ts");
+			expect(() => projectFileReview(file, f.env)).not.toThrow();
+			expect(neverWritten(file, f.env)).toBe(false);
+			const a = analyse({ tool: "write", input: { path: file, content: "x" } }, { env: { ...f.env }, cwd: f.root, rules: [], monitor: new TraceMonitor(f.env) });
+			expect(a.final?.stage ?? "not-final").not.toBe("error");
+			const p = buildPolicy(f.env, { caches: true, processEnv: {} });
+			// Conservative: the entries below a file are still listed read-only and hidden, as spelled.
+			expect(p.readOnly).toContain(path.join(f.home, ".ccs/shared/settings.json"));
+			expect(p.hidden).toContain(path.join(f.home, ".config/gh"));
+			expect(p.readOnlyDirs).not.toContain(path.join(f.home, ".volta/tools"));
+			// Control: an entry under a real dir still decides as before.
+			expect(neverWritten(path.join(f.home, ".zshrc"), f.env)).toBe(true);
+		} finally {
+			fs.chmodSync(locked, 0o755);
+		}
+	});
+});
+
+describe("Gemini review G8, G11 (T21): configured credential spellings and folder offers", () => {
+	test("G8: a relative configured credential file is person-only as resolved, by its APFS aliases, and through a dangling link", () => {
+		const f = fixture();
+		const env: Env = { ...f.env, credentialEnv: { AWS_SHARED_CREDENTIALS_FILE: "./creds/aws" } };
+		expect(projectFileReview(path.join(f.root, "creds/aws"), env)?.by).toBe("human");
+		if (process.platform === "darwin") {
+			expect(projectFileReview(path.join(f.root, "creds/AWS"), env)?.by).toBe("human");
+			// Long s (U+017F): APFS opens it as "s".
+			expect(projectFileReview(path.join(f.root, `creds/aw${String.fromCodePoint(0x17f)}`), env)?.by).toBe("human");
+		}
+		// Control: a sibling is an ordinary project file.
+		expect(projectFileReview(path.join(f.root, "creds/notes.txt"), env)?.by).not.toBe("human");
+		fs.mkdirSync(path.join(f.home, "creds"), { recursive: true });
+		fs.symlinkSync(path.join(f.root, "plain.toml"), path.join(f.home, "creds/aws"));
+		const linked: Env = { ...f.env, credentialEnv: { AWS_SHARED_CREDENTIALS_FILE: "~/creds/aws" } };
+		expect(isSecretPath(path.join(f.root, "plain.toml"), linked, true)).toBe(true);
+		expect(projectFileReview(path.join(f.root, "plain.toml"), linked)?.by).toBe("human");
+	});
+
+	test("G11: no folder or file trust for a folder holding a hidden or configured-hidden target", () => {
+		const f = fixture();
+		write(path.join(f.home, "dotfiles/cargo.toml"), "placeholder");
+		write(path.join(f.home, "dotfiles/notes.md"), "n");
+		fs.symlinkSync(path.join(f.home, "dotfiles/cargo.toml"), path.join(f.home, ".cargo/credentials.toml"));
+		write(path.join(f.home, "plain/readme.md"), "r");
+		expect(trustedDir(path.join(f.home, "plain"), f.env)).toBeDefined();
+		expect(trustedDir(path.join(f.home, "dotfiles"), f.env)).toBeUndefined();
+		const dir = { path: path.join(f.home, "dotfiles") };
+		expect(trustedFile(path.join(f.home, "dotfiles/cargo.toml"), dir, f.env)).toBe(false);
+		write(path.join(f.home, "stuff/aws"), "placeholder");
+		const configured: Env = { ...f.env, credentialEnv: { AWS_SHARED_CREDENTIALS_FILE: path.join(f.home, "stuff/aws") } };
+		expect(trustedDir(path.join(f.home, "stuff"), configured)).toBeUndefined();
+		expect(trustedDir(path.join(f.home, "plain"), configured)).toBeDefined();
 	});
 });

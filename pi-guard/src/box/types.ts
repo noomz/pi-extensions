@@ -121,6 +121,8 @@ export interface DenialWatch {
 	collect(settleMs?: number): Promise<Denial[]>;
 	/** Stops the watcher. Safe to call more than once. */
 	stop(): void;
+	/** Gemini review G9: log-only records past the watch's cap were dropped (walls never are). */
+	readonly truncated?: boolean;
 }
 
 /**
@@ -133,6 +135,8 @@ export interface DenialRecord {
 	target: string;
 	process: string;
 	attributed: boolean;
+	/** Gemini review G9: how many records of the run had these four fields, when more than one. */
+	count?: number;
 }
 
 export type BoxVerdict = { ok: true } | { ok: false; why: BoxRefusal };

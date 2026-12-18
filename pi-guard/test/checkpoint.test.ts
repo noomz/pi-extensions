@@ -645,6 +645,7 @@ describe("dry run (T21 box cost)", () => {
 	test("a dry-run snapshot with lockTimeoutMs 0 returns locked while another holds the lock", async () => {
 		const { store, base } = setup();
 		const root = project();
+		await snap(store, [root]);
 		let release!: () => void;
 		const gate = new Promise<void>((r) => (release = r));
 		let held!: () => void;
@@ -682,18 +683,24 @@ describe("dry run (T21 box cost)", () => {
 	});
 
 	test("a dry run over maxFiles reports too-many-files and hashes nothing", async () => {
-		const { store, base } = setup({ maxFiles: 5 });
+		const { store: seed, base, home } = setup();
 		const files: Record<string, string> = {};
 		for (let i = 0; i < 20; i++) files[`f${i}.txt`] = `unique dry ${i} ${Math.random()}\n`;
 		const root = project(files);
-		const before = objects(base);
-		expect(await store.snapshot([root], "cost", { dryRun: true })).toMatchObject({ ok: false, why: "too-many-files" });
-		expect(objects(base)).toBe(before);
-		expect(await store.list(root)).toHaveLength(0);
-		// A real stage() writes the root's exclude file before it lists; the dry run writes only its own, and removes it.
+		// A warm root (G6: a cold one is skipped before listing), then a store with maxFiles 5 on the same base.
+		await snap(seed, [root]);
+		for (let i = 0; i < 20; i++) fs.writeFileSync(path.join(root, `f${i}.txt`), `changed dry ${i} ${Math.random()}\n`);
+		const store = new CheckpointStore(base, { home, maxFiles: 5 });
 		const indexes = path.join(base, "indexes");
-		expect(fs.existsSync(path.join(indexes, `${hashRoot(root)}.exclude`))).toBe(false);
+		const exclude = path.join(indexes, `${hashRoot(root)}.exclude`);
+		const before = { objects: objects(base), exclude: read(exclude) };
+		expect(await store.snapshot([root], "cost", { dryRun: true })).toMatchObject({ ok: false, why: "too-many-files" });
+		expect(objects(base)).toBe(before.objects);
+		expect(await store.list(root)).toHaveLength(1);
+		// A real stage() rewrites the root's exclude file before it lists; the dry run writes only its own, and removes it.
+		expect(read(exclude)).toBe(before.exclude);
 		expect(fs.readdirSync(indexes).filter((f) => f.includes(".dry"))).toEqual([]);
+		expect(fs.readdirSync(base).filter((f) => f.includes("dry"))).toEqual([]);
 	});
 
 	test("a dry run starts from a copy of the real index, stat data included", async () => {
@@ -714,5 +721,122 @@ describe("dry run (T21 box cost)", () => {
 		expect(seen).toHaveLength(1);
 		expect(seen[0].copy).not.toBe(real);
 		expect(seen[0].same).toBe(true);
+	});
+
+	test("G6: a root with no checkpoint yet is skipped as cold-root, before any git add", async () => {
+		const { store, base } = setup();
+		const warm = project();
+		await snap(store, [warm]);
+		const cold = project({ "c.txt": `cold ${Math.random()}\n` });
+		const before = objects(base);
+		let copied = 0;
+		expect(await store.snapshot([cold], "cost", { dryRun: true, onDryIndex: () => void copied++ })).toMatchObject({ ok: false, why: "cold-root" });
+		expect(copied).toBe(0);
+		expect(objects(base)).toBe(before);
+		expect(await store.list(cold)).toHaveLength(0);
+	});
+
+	test("G6: a warm dry run with changed files writes no object into the shared store", async () => {
+		const { store, base } = setup();
+		const root = project();
+		await snap(store, [root]);
+		fs.writeFileSync(path.join(root, "a.txt"), `changed ${Math.random()}\n`);
+		fs.writeFileSync(path.join(root, "new.txt"), `new ${Math.random()}\n`);
+		const before = objects(base);
+		expect(await store.snapshot([root], "cost", { dryRun: true })).toMatchObject({ ok: true, changed: [root] });
+		expect(objects(base)).toBe(before);
+		expect(fs.readdirSync(base).filter((f) => f.includes("dry"))).toEqual([]);
+		// The next real snapshot still stores the change.
+		expect((await snap(store, [root])).checkpoints).toHaveLength(1);
+	});
+
+	test("G6: two dry runs on one root, the second inside the first's unlocked part, keep their own copies", async () => {
+		const { store, base } = setup();
+		const root = project();
+		await snap(store, [root]);
+		fs.writeFileSync(path.join(root, "a.txt"), "two\n");
+		const copies: string[] = [];
+		let inner: unknown;
+		let copyKept: boolean | undefined;
+		const outer = await store.snapshot([root], "cost", {
+			dryRun: true,
+			// The inner run happens inside the outer's budget: a generous one, so load cannot turn this into too-slow.
+			budgetMs: 60_000,
+			onDryIndex: (c) => void copies.push(c),
+			onDryUnlocked: async () => {
+				inner = await store.snapshot([root], "cost", { dryRun: true, onDryIndex: (c) => void copies.push(c) });
+				copyKept = fs.existsSync(copies[0]);
+			},
+		});
+		expect(outer).toMatchObject({ ok: true, changed: [root] });
+		expect(inner).toMatchObject({ ok: true, changed: [root] });
+		expect(copies).toHaveLength(2);
+		expect(copies[0]).not.toBe(copies[1]);
+		expect(copyKept).toBe(true);
+		for (const c of copies) expect(c.startsWith(path.join(base, "indexes") + path.sep)).toBe(false);
+	});
+
+	test("G6: a real snapshot (its stale-lock sweep) during a dry run leaves the dry run's files alone", async () => {
+		const { store, base, home } = setup();
+		const root = project();
+		const other = project({ "o.txt": "o\n" });
+		await snap(store, [root]);
+		fs.writeFileSync(path.join(root, "a.txt"), "two\n");
+		const copies: string[] = [];
+		let kept: boolean | undefined;
+		const r = await store.snapshot([root], "cost", {
+			dryRun: true,
+			budgetMs: 60_000,
+			onDryIndex: (c) => {
+				copies.push(c);
+				// A lock file a killed or running git would hold: the sweep below must not reach it.
+				fs.writeFileSync(`${c}.lock`, "");
+			},
+			onDryUnlocked: async () => {
+				const second = new CheckpointStore(base, { home });
+				expect((await second.snapshot([other], "real")).ok).toBe(true);
+				kept = fs.existsSync(copies[0]) && fs.existsSync(`${copies[0]}.lock`);
+				fs.rmSync(`${copies[0]}.lock`, { force: true });
+			},
+		});
+		expect(kept).toBe(true);
+		expect(r).toMatchObject({ ok: true, changed: [root] });
+	});
+
+	test("G6: a slow git is killed at the dry run's budget", async () => {
+		const { store } = setup();
+		const root = project();
+		await snap(store, [root]);
+		fs.writeFileSync(path.join(root, "a.txt"), "two\n");
+		const bin = fresh("bin");
+		const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+		// git add sleeps; exec, so the killed process is the sleeper itself.
+		fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh\nfor a in "$@"; do [ "$a" = add ] && { : > '${bin}/used'; exec sleep 30; }; done\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
+		const PATH = process.env.PATH;
+		process.env.PATH = `${bin}:${PATH}`;
+		try {
+			const t = performance.now();
+			const r = await store.snapshot([root], "cost", { dryRun: true, budgetMs: 1500 });
+			expect(r).toMatchObject({ ok: false, why: "too-slow", detail: "budget" });
+			expect(performance.now() - t).toBeLessThan(5000);
+			expect(fs.existsSync(path.join(bin, "used"))).toBe(true);
+		} finally {
+			process.env.PATH = PATH;
+		}
+	}, 40_000);
+
+	test("G6: a real snapshot removes a crashed dry run's old temp dir, never a live one", async () => {
+		const { store, base } = setup();
+		const root = project();
+		await snap(store, [root]);
+		const old = path.join(base, "dry-crashed");
+		const live = path.join(base, "dry-live");
+		for (const d of [old, live]) fs.mkdirSync(path.join(d, "objects"), { recursive: true });
+		const past = new Date(Date.now() - 3_600_000);
+		fs.utimesSync(old, past, past);
+		fs.writeFileSync(path.join(root, "a.txt"), "two\n");
+		await snap(store, [root]);
+		expect(fs.existsSync(old)).toBe(false);
+		expect(fs.existsSync(live)).toBe(true);
 	});
 });

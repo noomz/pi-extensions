@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { gitControlPaths, gitPaths } from "../code-bearing.ts";
-import { CREDENTIAL_PATHS, credentialDirs, credentialFiles, credentialPath, type Env, foldName, isSecretPath, liveRoots, physical, scratchRoots, SECRET_BASENAME, SECRET_DIRS, within } from "../effects.ts";
+import { CREDENTIAL_PATHS, credentialDirs, credentialFiles, credentialPath, destination, type Env, foldName, isSecretPath, liveRoots, physical, scratchRoots, SECRET_BASENAME, SECRET_DIRS, within } from "../effects.ts";
 import { expandHome } from "../parse.ts";
 import type { Scratch } from "./scratch.ts";
 import type { BoxPolicy } from "./types.ts";
@@ -31,43 +31,6 @@ export const NEVER_WRITTEN: readonly string[] = [
 	".hammerspoon", ".config/herdr", ".config/exmen", ".config/kitty",
 	".pyenv/versions", ".volta/tools", ".nvm",
 ];
-
-/**
- * Where a write through the dangling link at or above p would land: the missing target, resolved as far as it exists.
- * undefined when nothing on p's path is a dangling link.
- */
-function destination(p: string): string | undefined {
-	const tail: string[] = [];
-	for (let a = p; a !== path.dirname(a); a = path.dirname(a)) {
-		let link: boolean;
-		try {
-			link = fs.lstatSync(a, { throwIfNoEntry: false })?.isSymbolicLink() === true;
-		} catch {
-			// ENOTDIR (a path through a file), ENAMETOOLONG, EACCES: no link there to follow.
-			return undefined;
-		}
-		if (link && physical(a) === null) {
-			let cur = a;
-			for (let hops = 0; hops < 40; hops++) {
-				let to: string;
-				try {
-					to = fs.readlinkSync(cur);
-				} catch {
-					return undefined;
-				}
-				const next = path.resolve(path.dirname(cur), to);
-				const r = physical(next);
-				if (r !== null) return path.join(r, ...tail);
-				const dir = physical(path.dirname(next));
-				if (dir === null) return path.join(next, ...tail);
-				cur = path.join(dir, path.basename(next));
-			}
-			return undefined;
-		}
-		tail.unshift(path.basename(a));
-	}
-	return undefined;
-}
 
 /** p as spelled, as the file system resolves it, or, through a dangling link, the file a write would create. */
 function spellings(p: string): string[] {
@@ -119,14 +82,19 @@ function chainDirs(p: string, out: Set<string>): void {
 /** Per list and home: the dirs whose mtimes are the key, the key, and the folded entries read under it. */
 const inventories = new Map<string, { dirs: string[]; key: string; entries: string[] }>();
 
-const isDir = (d: string) => {
+/**
+ * stat or lstat of p, undefined when it cannot be read: ENOENT, and also ENOTDIR (a parent is a file), EACCES and ELOOP
+ * (Gemini review G7). A caller treats it as absent; the lists keep their entries as spelled, so that stays conservative.
+ */
+function statOf(p: string, link = false): fs.Stats | undefined {
 	try {
-		return fs.statSync(d, { throwIfNoEntry: false })?.isDirectory() === true;
+		return link ? fs.lstatSync(p, { throwIfNoEntry: false }) : fs.statSync(p, { throwIfNoEntry: false });
 	} catch {
-		return false;
+		return undefined;
 	}
-};
-const mtimes = (dirs: string[]) => dirs.map((d) => fs.statSync(d, { throwIfNoEntry: false })?.mtimeMs ?? -1).join(",");
+}
+const isDir = (d: string) => statOf(d)?.isDirectory() === true;
+const mtimes = (dirs: string[]) => dirs.map((d) => statOf(d)?.mtimeMs ?? -1).join(",");
 
 /**
  * list's entries under env.home, each spelled and resolved (a dangling link: the file it would create), folded
@@ -187,7 +155,8 @@ export function underHiddenEntry(p: string, env: Env): boolean {
 	return under(folded(p), hiddenEntries(env));
 }
 
-const hiddenEntries = (env: Env) => inventory("hidden", [...HIDDEN_DIRS, ...HIDDEN_FILES, ...CREDENTIAL_PATHS], env);
+/** HIDDEN_DIRS, HIDDEN_FILES and CREDENTIAL_PATHS under home, spelled and resolved, folded (cached per home). */
+export const hiddenEntries = (env: Env) => inventory("hidden", [...HIDDEN_DIRS, ...HIDDEN_FILES, ...CREDENTIAL_PATHS], env);
 
 export const NEVER_CHANGED = "path pi-guard never lets a tool change on its own";
 export const SECRET_FILE = "secret-like file";
@@ -246,7 +215,7 @@ const shallowScans = new Map<string, string[]>();
 
 function scanDir(d: string): { files: string[]; dirs: string[] } {
 	// A dir's mtime changes when an entry is added, removed or renamed in it, by any process (review 24).
-	const mtimeMs = fs.statSync(d, { throwIfNoEntry: false })?.mtimeMs ?? -1;
+	const mtimeMs = statOf(d)?.mtimeMs ?? -1;
 	const cached = dirScans.get(d);
 	if (cached && cached.mtimeMs === mtimeMs) return cached;
 	let entries: fs.Dirent[] = [];
@@ -323,7 +292,7 @@ export function resetSecretScans(): void {
  */
 function rootGitEntry(root: string): string[] {
 	const p = path.join(root, ".git");
-	return fs.lstatSync(p, { throwIfNoEntry: false })?.isDirectory() ? [] : [p];
+	return statOf(p, true)?.isDirectory() ? [] : [p];
 }
 
 /** Spec §8, §12, §14: what a boxed command may touch, from the guard's view of the session. */
@@ -378,7 +347,7 @@ export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: stri
 		readOnlyDirs: uniq([...exec, ...relativePath, ...roots.flatMap((r) => {
 			const hooks = gitPaths(r)?.[2];
 			return hooks ? [hooks, real(hooks)] : [];
-		}), ...never.filter((p) => fs.lstatSync(p, { throwIfNoEntry: false })?.isDirectory())]),
+		}), ...never.filter((p) => statOf(p, true)?.isDirectory())]),
 		// Review F9: an exact grant is emitted after the read-only denies and wins there, so it never names a person-only path.
 		allowExact: (opts.allowExact ?? []).filter((p) => personOnly(p, env) === undefined),
 		hidden,

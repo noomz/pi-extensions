@@ -245,3 +245,16 @@ describe("cost per call (I.shadow: log only, must not slow tool_call)", () => {
 		expect(perCall).toBeLessThan(1);
 	});
 });
+
+describe("Gemini review G9 (T21): deduped records and crossings", () => {
+	const env: Env = { root: "/nowhere/proj", home: "/nowhere", cdpath: false };
+	test("observedCrossings keeps one crossing per key; unattributedSetuid counts deduped records by their count", () => {
+		const recorded: DenialRecord[] = [
+			{ op: "mach-lookup", target: "com.apple.lsd", process: "cc", attributed: true, count: 40 },
+			{ op: "mach-lookup", target: "com.apple.lsd", process: "ld", attributed: true },
+			{ op: "forbidden-exec-sugid", target: "", process: "bash", attributed: false, count: 3 },
+		];
+		expect(observedCrossings(recorded, ["make"], [], env)).toEqual([{ kind: "mach", service: "com.apple.lsd" }]);
+		expect(unattributedSetuid(recorded)).toBe(3);
+	});
+});

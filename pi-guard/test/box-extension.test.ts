@@ -935,6 +935,8 @@ describe("the seatbelt box's scratch volume", () => {
 	let attach: () => Promise<Scratch> = async () => scratch;
 	beforeAll(async () => {
 		for (const d of [scratch.tmp, scratch.cache, scratch.bin]) fs.mkdirSync(d, { recursive: true });
+		// A warm root: the probe skips a root with no checkpoint yet (Gemini review G6), as on a test run filtered to this block.
+		expect((await store.snapshot([root], "warm")).ok).toBe(true);
 		const mod = await import("../extensions/guard.ts");
 		mod.createGuard(pi as never, { home, now: () => clock, defer, box: { ...fake, name: "seatbelt" }, checkpoints: store, scratch: () => attach() });
 	});
@@ -1475,12 +1477,14 @@ describe("T21: box cost after host calls", () => {
 	const vol = path.join(home, "vol-cost");
 	const scratch: Scratch = { mount: vol, dev: fs.statSync(home).dev, writable: path.join(vol, "w"), tmp: path.join(vol, "w/tmp"), cache: path.join(vol, "w/cache"), bin: path.join(vol, "bin") };
 	/** The probe's box start: runs the wrapped "true". Tests swap it to hold the probe in its start. */
-	let costRun: (cmd: string) => Promise<{ code: number | null }> = async () => ({ code: 0 });
+	let costRun: (cmd: string, signal?: AbortSignal) => Promise<{ code: number | null }> = async () => ({ code: 0 });
 	const costed: BoxBackend = { ...fake, name: "seatbelt", watch: async () => ({ stop() {}, collect: async () => [] }) };
 	beforeAll(async () => {
 		for (const d of [scratch.tmp, scratch.cache, scratch.bin]) fs.mkdirSync(d, { recursive: true });
+		// A warm root: the probe skips a root with no checkpoint yet (Gemini review G6), as on a run filtered to this block.
+		expect((await store.snapshot([root], "warm")).ok).toBe(true);
 		const mod = await import("../extensions/guard.ts");
-		mod.createGuard(pi as never, { home, now: () => clock, defer, box: costed, checkpoints: store, scratch: async () => scratch, boxCostRun: (cmd) => costRun(cmd) });
+		mod.createGuard(pi as never, { home, now: () => clock, defer, box: costed, checkpoints: store, scratch: async () => scratch, boxCostRun: (cmd, signal) => costRun(cmd, signal) });
 	});
 	const costs = () => entries.map((e) => e.data as Record<string, unknown>).filter((d) => d.type === "box-cost");
 	/** The probe runs after the result is returned, on real git: wait for its entries (n = 0: a short wait for none). */
@@ -1550,6 +1554,55 @@ describe("T21: box cost after host calls", () => {
 		expect(await settled(1)).toEqual([{ type: "box-cost", toolCallId: "ab10", skipped: "aborted" }]);
 		await toolResult(result(boxed));
 		costRun = async () => ({ code: 0 });
+	}, LONG);
+
+	test("G10: a probe from an old session never logs into the new session", async () => {
+		let inStart!: () => void;
+		const started = new Promise<void>((r) => (inStart = r));
+		costRun = () => (inStart(), new Promise(() => {}));
+		await start(RULES);
+		for (let i = 1; i <= 10; i++) await host("cat a.txt", `og${i}`);
+		await started;
+		// A new session aborts the probe; its "aborted" result belongs to the old session.
+		await start(RULES);
+		expect(await settled(0)).toEqual([]);
+		costRun = async () => ({ code: 0 });
+	}, LONG);
+
+	test("G10: session_shutdown aborts a running probe and logs nothing after it", async () => {
+		let inStart!: () => void;
+		const started = new Promise<void>((r) => (inStart = r));
+		let probeSignal: AbortSignal | undefined;
+		costRun = (_cmd, signal) => ((probeSignal = signal), inStart(), new Promise(() => {}));
+		await start(RULES);
+		for (let i = 1; i <= 10; i++) await host("cat a.txt", `sd${i}`);
+		await started;
+		await handlers.get("session_shutdown")?.({}, mkCtx());
+		expect(probeSignal?.aborted).toBe(true);
+		expect(await settled(0)).toEqual([]);
+		costRun = async () => ({ code: 0 });
+	}, LONG);
+
+	test("G10: an appendEntry that throws for the probe's entry is caught", async () => {
+		costRun = async () => ({ code: 0 });
+		const original = pi.appendEntry;
+		let thrown = 0;
+		pi.appendEntry = (customType: string, data: unknown) => {
+			if ((data as { type?: string }).type === "box-cost") {
+				thrown++;
+				throw new Error("session closed");
+			}
+			original(customType, data);
+		};
+		try {
+			await start(RULES);
+			for (let i = 1; i <= 10; i++) await host("cat a.txt", `ae${i}`);
+			for (let i = 0; i < 200 && thrown === 0; i++) await sleep(25);
+			await sleep(100);
+			expect(thrown).toBeGreaterThanOrEqual(1);
+		} finally {
+			pi.appendEntry = original;
+		}
 	}, LONG);
 
 	test("a box-result entry carries policyMs", async () => {
