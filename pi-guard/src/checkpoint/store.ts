@@ -29,7 +29,7 @@ export interface Checkpoint {
 	removed: number;
 }
 
-export type SnapFailure = "too-broad" | "too-many-files" | "too-slow" | "git-failed" | "locked" | "cold-root";
+export type SnapFailure = "too-broad" | "too-many-files" | "too-slow" | "git-failed" | "locked" | "cold-root" | "store-not-ready";
 export type SnapResult =
 	| {
 			ok: true;
@@ -409,7 +409,8 @@ export class CheckpointStore {
 					this.checkRoots(canon);
 					// A root with no checkpoint yet: its first add hashes the whole tree, a one-time cost (G6, P0.6).
 					for (const r of canon) if (!fs.existsSync(path.join(this.base, "indexes", hashRoot(r)))) throw new SnapStop("cold-root", r);
-					await this.ensureStore();
+					// Codex review 2, C13: a dry run only checks the store; creating or repairing it is a real snapshot's work.
+					if (!this.storeReady()) throw new SnapStop("store-not-ready", this.gitDir);
 					dir = fs.mkdtempSync(path.join(this.base, "dry-"));
 					fs.mkdirSync(path.join(dir, "objects"));
 					const out: Listed[] = [];
@@ -659,11 +660,17 @@ export class CheckpointStore {
 		return found;
 	}
 
+	/** The store exists and its shared exclude file is as ensureStore writes it; read only (Codex review 2, C13). */
+	private storeReady(): boolean {
+		if (!fs.statSync(path.join(this.gitDir, "HEAD"), { throwIfNoEntry: false })?.isFile()) return false;
+		return readIfSmall(path.join(this.gitDir, "info", "exclude")) === STORE_EXCLUDES;
+	}
+
 	private async ensureStore(): Promise<void> {
 		fs.mkdirSync(this.base, { recursive: true, mode: 0o700 });
 		if (!fs.existsSync(path.join(this.gitDir, "HEAD"))) await this.git(undefined, undefined, ["init", "--bare", "-q"]);
 		const exclude = path.join(this.gitDir, "info", "exclude");
-		const text = `${[...DEFAULT_EXCLUDES, ".git"].join("\n")}\n`;
+		const text = STORE_EXCLUDES;
 		try {
 			if (fs.readFileSync(exclude, "utf8") === text) return;
 		} catch {}
@@ -740,6 +747,9 @@ export class CheckpointStore {
 	}
 }
 
+/** The store's shared info/exclude, as ensureStore writes it. */
+const STORE_EXCLUDES = `${[...DEFAULT_EXCLUDES, ".git"].join("\n")}\n`;
+
 /** A dry run's temp dir older than this is a crashed process's: dry runs end within their budget and GIT_TIMEOUT_MS. */
 const DRY_STALE_MS = 10 * 60_000;
 
@@ -758,11 +768,29 @@ function relativeIn(root: string, p: string): string {
 	return rel.split(path.sep).join("/");
 }
 
-function readIfSmall(file: string): string {
+/**
+ * A regular file's text when it holds at most 1 MB, else "". Codex review 2, C7: opened without blocking and checked on
+ * the descriptor, so a FIFO or a device in its place reads as "" at once instead of stopping pi's event loop.
+ */
+export function readIfSmall(file: string): string {
+	let fd: number | undefined;
 	try {
-		return fs.statSync(file).size <= MB ? fs.readFileSync(file, "utf8") : "";
+		fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+		const st = fs.fstatSync(fd);
+		if (!st.isFile() || st.size > MB) return "";
+		// One byte past the size it reported: a file that grew since is not read whole, and reads as "".
+		const buf = Buffer.alloc(st.size + 1);
+		let len = 0;
+		for (let got = 1; got > 0 && len < buf.length; len += got) got = fs.readSync(fd, buf, len, buf.length - len, null);
+		return len > st.size ? "" : buf.subarray(0, len).toString("utf8");
 	} catch {
 		return "";
+	} finally {
+		if (fd !== undefined) {
+			try {
+				fs.closeSync(fd);
+			} catch {}
+		}
 	}
 }
 

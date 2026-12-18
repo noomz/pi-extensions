@@ -121,7 +121,10 @@ export interface DenialWatch {
 	collect(settleMs?: number): Promise<Denial[]>;
 	/** Stops the watcher. Safe to call more than once. */
 	stop(): void;
-	/** Gemini review G9: log-only records past the watch's cap were dropped (walls never are). */
+	/**
+	 * Records were dropped: log-only ones past the watch's cap (Gemini review G9), distinct wall records past theirs, or
+	 * collect returned before the stopped stream drained (Codex review 2, C10, C11).
+	 */
 	readonly truncated?: boolean;
 }
 

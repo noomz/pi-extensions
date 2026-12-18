@@ -11,7 +11,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { configuredHiddenDirs } from "./box/policy.ts";
-import { type Env, isSecretPath, physical, SECRET_BASENAME, volumeAlias, within } from "./effects.ts";
+import { type Env, isSecretPath, physical, SECRET_BASENAME, volumeAlias, withPathCache, within } from "./effects.ts";
 import { resolveToolPath } from "./parse.ts";
 
 export type ReaderTool = "grep" | "find" | "ls";
@@ -159,6 +159,11 @@ function grepBases(root: string): string[] {
 
 const GREP_SEP = /:\d+: |-\d+- /g;
 const HAS_GREP_SEP = /:\d+: |-\d+- /;
+/**
+ * Codex review 2, C12: the most path readings one grep line may have. A line with more cannot be read cheaply and is
+ * dropped from the result, as one that cannot be checked.
+ */
+const MAX_READINGS = 8;
 
 /** Every path text one grep line may start with: <rel>:<n>: <text> or <rel>-<n>- <text>, at each place a separator can stand. */
 function lineRels(line: string): { rels: string[]; shaped: boolean } {
@@ -311,6 +316,10 @@ const exists = (p: string) => {
  */
 export function filterReaderOutput(tool: "grep" | "find", text: string, root: string, lists: HiddenLists, env: Env): { text: string; dropped: number } {
 	if (text === NO_MATCH[tool]) return { text, dropped: 0 };
+	return withPathCache(() => filterLines(tool, text, root, lists, env));
+}
+
+function filterLines(tool: "grep" | "find", text: string, root: string, lists: HiddenLists, env: Env): { text: string; dropped: number } {
 	const s = scopeOf(lists, env);
 	const candidate = /\n\n\[([^\n]*)\]\n?$/.exec(text);
 	const notice = candidate && isPiNotice(tool, candidate[1]) ? candidate : null;
@@ -321,13 +330,17 @@ export function filterReaderOutput(tool: "grep" | "find", text: string, root: st
 	const keep: boolean[] = [];
 	let bases = [root];
 	let ownRels = (i: number): string[] => [lines[i].replace(/\/+$/, "")];
-	let joinRels = (text: string, _from: number): string[] => [text.replace(/\/+$/, "")];
+	/** null: too many readings to check (C12), read as joined. */
+	let joinRels = (text: string, _from: number): string[] | null => [text.replace(/\/+$/, "")];
 	if (tool === "grep") {
 		const v = grepView(root, s);
 		bases = v.bases;
 		const read = lines.map(lineRels);
 		ownRels = (i) => read[i].rels;
-		joinRels = (text, from) => lineRels(text).rels.filter((r) => r.length >= from);
+		joinRels = (text, from) => {
+			const rels = lineRels(text).rels.filter((r) => r.length >= from);
+			return rels.length > MAX_READINGS ? null : rels;
+		};
 		const anyShaped = read.some((r) => r.shaped);
 		const verdict = new Map<string, boolean>();
 		let tail = false;
@@ -340,7 +353,7 @@ export function filterReaderOutput(tool: "grep" | "find", text: string, root: st
 			}
 			let hidden = verdict.get(line);
 			if (hidden === undefined) {
-				hidden = shaped && (rels.length === 0 || rels.some((r) => relHidden(r, v, s)));
+				hidden = shaped && (rels.length === 0 || rels.length > MAX_READINGS || rels.some((r) => relHidden(r, v, s)));
 				verdict.set(line, hidden);
 			}
 			keep.push(!hidden && !tail);
@@ -370,7 +383,8 @@ export function filterReaderOutput(tool: "grep" | "find", text: string, root: st
 			let joined = false;
 			for (let j = Math.max(chain, i - JOIN_LINES); j < i && !joined; j++) {
 				const t = lines.slice(j, i + 1).join("\n");
-				joined = joinRels(t, t.length - lines[i].length).some(found);
+				const rels = joinRels(t, t.length - lines[i].length);
+				joined = rels === null || rels.some(found);
 			}
 			if (joined || !ownRels(i).some(found)) {
 				keep[i] = false;

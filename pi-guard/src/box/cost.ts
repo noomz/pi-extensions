@@ -96,14 +96,20 @@ export async function measureBoxCost(
 		// Gemini review G10: an abort kills the child (runBash's signal); the profile is removed only once the child is gone,
 		// while the probe itself returns at once. A start that failed or ran past its cap is no box start.
 		const t = performance.now();
+		// Codex review 2, C8: the profile's removal runs detached; a failure there is dropped, never an unhandled rejection.
+		const cleanup = () => {
+			try {
+				w.cleanup();
+			} catch {}
+		};
 		let running: Promise<{ code: number | null; timedOut?: boolean }>;
 		try {
 			running = opts.run ? opts.run(w.command, signal) : runBash(w.command, env.root, START_MAX_MS, signal);
 		} catch (e) {
-			w.cleanup();
+			cleanup();
 			throw e;
 		}
-		void running.then(w.cleanup, w.cleanup);
+		void running.then(cleanup, cleanup);
 		const res = await orAbort(running);
 		const startMs = Math.round(performance.now() - t);
 		live();

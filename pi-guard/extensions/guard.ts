@@ -10,7 +10,7 @@ import type { Component, TuiMouseEvent, TuiMouseEventResult } from "@earendil-wo
 import { analyse, type ClassifyFn, type Decision, DEFAULT_THRESHOLDS, decide, decidePaused, GATED_TOOLS, type Owed, owedOf, prepare, type Thresholds } from "../src/decide.ts";
 import { buildRequest, type Request } from "../src/request.ts";
 import { lifecycleOf } from "../src/route.ts";
-import { type Env, inProject, onlySetsDir, pathDirsOf, physical, scratchRoots, tagsOf, within, worktreesOf } from "../src/effects.ts";
+import { type Env, inProject, onlySetsDir, pathDirsOf, physical, scratchRoots, tagsOf, withPathCache, within, worktreesOf } from "../src/effects.ts";
 import { hasBinaryPatch, pushSummary, readGitDiff, readGitInfo, reviewTarget } from "../src/git-review.ts";
 import { observationOf, TraceMonitor } from "../src/monitor.ts";
 import { defaultWhat, type OfferPlan, planOffers, type Where } from "../src/offers.ts";
@@ -399,7 +399,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					// Its root, and for grep every file its result names: a session written before T21 holds unfiltered lines.
 					const root = readerRoot(call.input, ctx.cwd, e.home);
 					mon.observe({ tool: call.name, path: root });
-					if (call.name === "grep" && root) for (const p of grepHits(text, root)) mon.observe({ tool: "grep", path: p }, false);
+					if (call.name === "grep" && root) withPathCache(() => grepHits(text, root).forEach((p) => mon.observe({ tool: "grep", path: p }, false)));
 				} else if (call.name === "bash" && typeof call.input.command === "string") {
 					mon.observe({ tool: "bash", parsed: parseCommand(call.input.command, ctx.cwd, e) });
 				} else mon.observe({ tool: call.name });
@@ -914,7 +914,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		if (run) {
 			// Restores input.command to the original before the monitor reads it below.
 			const res = await finishBox(boxDeps, event.toolCallId, run, { input, content: event.content, structuredContent: (event as { structuredContent?: unknown }).structuredContent }, (m) => ctx.hasUI && ctx.ui.notify(m, "warning"));
-			pi.appendEntry(LOG_TYPE, res.entry);
+			// Codex review 2, C9: a run that finished after a session reset logs nothing into the new session.
+			if (!res.stale) pi.appendEntry(LOG_TYPE, res.entry);
 			notRun = res.notRun;
 			if (res.content) {
 				baseContent = res.content;
@@ -938,47 +939,50 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		// error result (pi-guard's refusal, or pi's own error) names no file's lines and is left as it is (Gemini review G12).
 		if ((event.toolName === "grep" || event.toolName === "find") && !run && event.isError !== true) {
 			const tool = event.toolName;
-			const { monitor: mon, env: e } = setup(ctx);
-			let root: string | undefined;
-			let shown: string;
-			let content: unknown[] | undefined;
-			let details: unknown;
-			try {
-				// Gemini review G1: a root pi-guard cannot resolve is never read against cwd: the result reads as no match.
-				root = readerRoot(input, ctx.cwd, e.home);
-				if (root === undefined) throw new Error("unresolved reader root");
-				const lists = readerLists(e);
-				const filtered = filterReaderOutput(tool, textOf(event.content), root, lists, e);
-				shown = filtered.text;
-				// The session file keeps details, and at the byte cap truncation.content is the unfiltered output: filtered on its own.
-				const old = (event as { details?: unknown }).details as { truncation?: { content?: unknown } } | undefined;
-				const truncation = old?.truncation;
-				const inDetails = truncation && typeof truncation.content === "string" ? filterReaderOutput(tool, truncation.content, root, lists, e) : undefined;
-				// A result left with no line reads as no match, details too: pi's no-match result has none (review F5).
-				if (filtered.dropped > 0 && shown === NO_MATCH[tool]) details = {};
-				else if (inDetails && inDetails.dropped > 0) details = { ...old, truncation: { ...truncation, content: inDetails.text } };
-				if (filtered.dropped > 0) {
-					const others = Array.isArray(event.content) ? (event.content as { type?: string }[]).filter((b) => b?.type !== "text") : [];
-					content = [{ type: "text", text: shown }, ...others];
-				}
-			} catch {
-				// Review F11: a filter that fails shows nothing, as a search that matched nothing; pi would keep the raw text.
-				shown = NO_MATCH[tool];
-				content = [{ type: "text", text: shown }];
-				details = {};
-			}
-			resultText = shown;
-			if (content) baseContent = content;
-			if (content || details !== undefined) out = { ...(content ? { content: content as never } : {}), ...(details !== undefined ? { details: details as never } : {}) };
-			if (tool === "grep" && root !== undefined) {
-				const before = mon.taint;
+			// Codex review 2, C12: the filter and the monitor share one call's path resolutions.
+			withPathCache(() => {
+				const { monitor: mon, env: e } = setup(ctx);
+				let root: string | undefined;
+				let shown: string;
+				let content: unknown[] | undefined;
+				let details: unknown;
 				try {
-					for (const p of grepHits(shown, root)) mon.observe({ tool: "grep", path: p }, false);
+					// Gemini review G1: a root pi-guard cannot resolve is never read against cwd: the result reads as no match.
+					root = readerRoot(input, ctx.cwd, e.home);
+					if (root === undefined) throw new Error("unresolved reader root");
+					const lists = readerLists(e);
+					const filtered = filterReaderOutput(tool, textOf(event.content), root, lists, e);
+					shown = filtered.text;
+					// The session file keeps details, and at the byte cap truncation.content is the unfiltered output: filtered on its own.
+					const old = (event as { details?: unknown }).details as { truncation?: { content?: unknown } } | undefined;
+					const truncation = old?.truncation;
+					const inDetails = truncation && typeof truncation.content === "string" ? filterReaderOutput(tool, truncation.content, root, lists, e) : undefined;
+					// A result left with no line reads as no match, details too: pi's no-match result has none (review F5).
+					if (filtered.dropped > 0 && shown === NO_MATCH[tool]) details = {};
+					else if (inDetails && inDetails.dropped > 0) details = { ...old, truncation: { ...truncation, content: inDetails.text } };
+					if (filtered.dropped > 0) {
+						const others = Array.isArray(event.content) ? (event.content as { type?: string }[]).filter((b) => b?.type !== "text") : [];
+						content = [{ type: "text", text: shown }, ...others];
+					}
 				} catch {
-					/* nothing more to observe (review F7) */
+					// Review F11: a filter that fails shows nothing, as a search that matched nothing; pi would keep the raw text.
+					shown = NO_MATCH[tool];
+					content = [{ type: "text", text: shown }];
+					details = {};
 				}
-				if (mon.taint !== before) refreshStatus(ctx);
-			}
+				resultText = shown;
+				if (content) baseContent = content;
+				if (content || details !== undefined) out = { ...(content ? { content: content as never } : {}), ...(details !== undefined ? { details: details as never } : {}) };
+				if (tool === "grep" && root !== undefined) {
+					const before = mon.taint;
+					try {
+						for (const p of grepHits(shown, root)) mon.observe({ tool: "grep", path: p }, false);
+					} catch {
+						/* nothing more to observe (review F7) */
+					}
+					if (mon.taint !== before) refreshStatus(ctx);
+				}
+			});
 		}
 		// SPEC-decidable V22: a boxed run whose wrapper stopped before its command (deferred checkpoint failed, release
 		// failed, gave up waiting) is logged not-run; a run the user stopped (Esc) started and is logged aborted.

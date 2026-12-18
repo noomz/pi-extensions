@@ -72,6 +72,7 @@ export function inProject(p: string, env: Env): boolean {
  * through a dangling link creates its target.
  */
 export function physical(p: string): string | null {
+	if (pathMemo) return physicalMemo(p, pathMemo);
 	const tail: string[] = [];
 	for (let head = p; ; head = path.posix.dirname(head)) {
 		try {
@@ -81,6 +82,57 @@ export function physical(p: string): string | null {
 			if (fs.lstatSync(head, { throwIfNoEntry: false })) return null;
 			tail.unshift(path.posix.basename(head));
 		}
+	}
+}
+
+/** withPathCache's memo: each path's lstat outcome and each existing path's real path. */
+let pathMemo: { lstat: Map<string, "found" | "missing" | "error">; real: Map<string, string | null> } | undefined;
+
+/**
+ * Codex review 2, C12: runs fn (synchronous) with physical() memoized, so one reader call's filter and monitor resolve
+ * each path and each folder once. A missing leaf costs one lstat, not a realpath; an existing folder one realpath.
+ */
+export function withPathCache<T>(fn: () => T): T {
+	if (pathMemo) return fn();
+	pathMemo = { lstat: new Map(), real: new Map() };
+	try {
+		return fn();
+	} finally {
+		pathMemo = undefined;
+	}
+}
+
+/** physical() through the memo: the same answer, the deepest existing ancestor found by lstat first. */
+function physicalMemo(p: string, m: NonNullable<typeof pathMemo>): string | null {
+	const tail: string[] = [];
+	for (let head = p; ; head = path.posix.dirname(head)) {
+		let st = m.lstat.get(head);
+		if (st === undefined) {
+			try {
+				fs.lstatSync(head);
+				st = "found";
+			} catch (e) {
+				st = (e as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "error";
+			}
+			m.lstat.set(head, st);
+		}
+		if (st === "error") return null;
+		if (st === "missing") {
+			if (head === "/") return null;
+			tail.unshift(path.posix.basename(head));
+			continue;
+		}
+		let real = m.real.get(head);
+		if (real === undefined) {
+			// A dangling link (ENOENT here) or any other failure: null, as physical() returns.
+			try {
+				real = fs.realpathSync.native(head);
+			} catch {
+				real = null;
+			}
+			m.real.set(head, real);
+		}
+		return real === null ? null : path.posix.join(real, ...tail);
 	}
 }
 

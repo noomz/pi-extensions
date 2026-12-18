@@ -206,6 +206,7 @@ export async function startBox(
 	a: { d: Decision; command: string; cwd: string; env: Env; toolCallId: string; follows: boolean; allowExact?: string[]; roots: string[] },
 ): Promise<{ ok: true; run: BoxedRun } | Fail> {
 	const { backend, state } = deps;
+	const generation = state.generation;
 	if (!backend) return fail("no sandbox on this system");
 	// SPEC-boundary T21: a box-cost probe gives way at once, so this call never shares the disk or the store lock with it.
 	state.probe?.abort();
@@ -266,6 +267,7 @@ export async function startBox(
 		onDisk: snap?.ok ? snap.onDisk : new Map(),
 		watch,
 		startedAt,
+		generation,
 		policyMs,
 		...(before.size ? { waits: true } : {}),
 	};
@@ -404,8 +406,11 @@ export async function finishBox(
 	run: BoxedRun,
 	event: { input: Record<string, unknown>; content: unknown; structuredContent?: unknown },
 	warn: (m: string) => void,
-): Promise<{ content?: unknown[]; entry: BoxResultEntry; notRun?: string }> {
+): Promise<{ content?: unknown[]; entry: BoxResultEntry; notRun?: string; stale?: true }> {
 	const { state, backend } = deps;
+	// Codex review 2, C9: after a session reset (or shutdown) during one of the awaits below, the run's walls change no
+	// state of the new session, and its entry is not appended (stale).
+	const current = () => state.generation === run.generation;
 	const tampered = event.input.command !== run.wrapped;
 	if (tampered) warn("pi-guard: the sandboxed command was replaced before it ran (another extension's tool_call hook?). It may have run outside the sandbox.");
 	event.input.command = run.original;
@@ -492,18 +497,21 @@ export async function finishBox(
 			const hitRoot = protectedRoot(run, walls);
 			const partial = hitRoot && { protectedHit: true, checkpointId: run.checkpoints.find((c) => c.root === hitRoot)?.id ?? run.baseline.get(hitRoot) };
 			content = [...(Array.isArray(event.content) ? event.content : []), { type: "text", text: sep + blockedLine(walls, partial || undefined) }];
-			// The checkpoint before the run: a new one, or the root's newest when nothing changed since.
-			const rec = { walls, checkpointId: run.checkpoints[0]?.id ?? run.baseline.get(run.root), root: run.root, policy: run.policy };
-			state.needsOutside.set(run.original, rec);
-			const keys = relatedKeys(walls, run.commands, denials, run.startedAt, end, run.policy.roots);
-			// A wall the wall card can grant in the box keeps that card: a plain card would offer to run it unboxed instead.
-			if (!verifiedTargets(rec, run.env)) for (const k of keys.units) state.wallUnits.add(k);
-			for (const p of keys.programs) state.wallPrograms.add(p);
+			if (current()) {
+				// The checkpoint before the run: a new one, or the root's newest when nothing changed since.
+				const rec = { walls, checkpointId: run.checkpoints[0]?.id ?? run.baseline.get(run.root), root: run.root, policy: run.policy };
+				state.needsOutside.set(run.original, rec);
+				const keys = relatedKeys(walls, run.commands, denials, run.startedAt, end, run.policy.roots);
+				// A wall the wall card can grant in the box keeps that card: a plain card would offer to run it unboxed instead.
+				if (!verifiedTargets(rec, run.env)) for (const k of keys.units) state.wallUnits.add(k);
+				for (const p of keys.programs) state.wallPrograms.add(p);
+			}
 		}
 		const boundary = recorded && observedBoundary(deps, run, String(event.input.command), recorded, failed);
-		return { content, entry: { type: "box-result", toolCallId, walls, held, conflicts, tampered, ...policyMsOf(run), ...(recorded ? { recorded } : {}), ...(run.watch?.truncated ? { recordsTruncated: true as const } : {}), ...(boundary ? { boundary } : {}) }, ...(notRun ? { notRun } : {}) };
+		return { content, entry: { type: "box-result", toolCallId, walls, held, conflicts, tampered, ...policyMsOf(run), ...(recorded ? { recorded } : {}), ...(run.watch?.truncated ? { recordsTruncated: true as const } : {}), ...(boundary ? { boundary } : {}) }, ...(notRun ? { notRun } : {}), ...(current() ? {} : { stale: true as const }) };
 	} finally {
 		run.wrappedRun.cleanup();
-		state.boxed.delete(toolCallId);
+		// A reset cleared the map; a newer run may hold this id now.
+		if (state.boxed.get(toolCallId) === run) state.boxed.delete(toolCallId);
 	}
 }
