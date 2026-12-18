@@ -227,4 +227,40 @@ describe("measureBoxCost", () => {
 		expect(aliveAtCleanup).toBe(false);
 		expect(alive(pid)).toBe(false);
 	});
+
+	test("Gemini review 2, G2-7: an abort kills the box start's own children too, not only its shell", async () => {
+		const deps = depsOf();
+		const env = envOf(repo);
+		expect((await deps.store.snapshot([repo], "first")).ok).toBe(true);
+		const pidFile = path.join(home, `kid-${n}`);
+		let aliveAtCleanup: boolean | undefined;
+		const alive = (pid: number) => {
+			try {
+				process.kill(pid, 0);
+				return true;
+			} catch {
+				return false;
+			}
+		};
+		// No exec: sleep is a child of the shell, as sandbox-exec is in a real box start. Its output goes elsewhere, so the
+		// shell's pipes close when the shell dies even if the child lives on.
+		deps.backend = {
+			...(deps.backend as BoxBackend),
+			wrap: () => ({ command: `sleep 30 >/dev/null 2>&1 & echo $! > '${pidFile}'; wait`, cleanup: () => void (aliveAtCleanup = alive(Number(fs.readFileSync(pidFile, "utf8")))), mode: "in-place" }),
+		};
+		const p = measureBoxCost(deps, env, cmds("cat a.txt", env), { policy: POLICY });
+		for (let i = 0; i < 200 && !fs.existsSync(pidFile); i++) await Bun.sleep(10);
+		await Bun.sleep(20);
+		const pid = Number(fs.readFileSync(pidFile, "utf8"));
+		expect(alive(pid)).toBe(true);
+		deps.state.probe?.abort();
+		try {
+			expect(await p).toEqual({ skipped: "aborted" });
+			for (let i = 0; i < 200 && aliveAtCleanup === undefined; i++) await Bun.sleep(10);
+			expect(aliveAtCleanup).toBe(false);
+			expect(alive(pid)).toBe(false);
+		} finally {
+			if (alive(pid)) process.kill(pid, "SIGKILL");
+		}
+	});
 });

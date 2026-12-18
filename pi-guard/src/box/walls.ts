@@ -118,20 +118,23 @@ export function recordedOf(denials: Denial[], start: number, end: number, mark: 
 	const out: DenialRecord[] = [];
 	// Gemini review G9: one record per (op, target, process, attributed), with a count past one.
 	const seen = new Map<string, DenialRecord>();
-	const add = (r: DenialRecord) => {
+	const add = (r: DenialRecord, n: number) => {
 		const key = [r.op, r.target, r.process, r.attributed].join("\0");
 		const had = seen.get(key);
-		if (had) had.count = (had.count ?? 1) + 1;
+		if (had) had.count = (had.count ?? 1) + n;
 		else {
-			seen.set(key, r);
-			out.push(r);
+			const first = n > 1 ? { ...r, count: n } : r;
+			seen.set(key, first);
+			out.push(first);
 		}
 	};
 	for (const d of denials) {
-		if (d.time === undefined || d.time < start || d.time > end) continue;
+		// A folded record (G2-4) counts when its span from first to last time meets the run's window.
+		if (d.time === undefined || (d.lastTime ?? d.time) < start || d.time > end) continue;
 		if (d.op.startsWith("file-write") && d.path.startsWith("/dev/")) continue;
-		if (d.op === "forbidden-exec-sugid") add({ op: d.op, target: "", process: d.process, attributed: false });
-		else if (d.mark?.startsWith("PG-")) add({ op: d.op, target: d.path, process: d.process, attributed: mark !== undefined && d.kernel === true && d.mark === mark });
+		const n = d.count ?? 1;
+		if (d.op === "forbidden-exec-sugid") add({ op: d.op, target: "", process: d.process, attributed: false }, n);
+		else if (d.mark?.startsWith("PG-")) add({ op: d.op, target: d.path, process: d.process, attributed: mark !== undefined && d.kernel === true && d.mark === mark }, n);
 	}
 	return out;
 }

@@ -831,6 +831,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		suggester.reset();
 		counters.auto = counters.asking = counters.blocked = 0;
 		box.reset();
+		// Gemini review 2, G2-3: a call of the old session that ends now is not this session's to log or observe.
+		ran.clear();
 		sweepBox(boxDir);
 		resetSecretScans();
 		const { store: st, monitor: mon, env: e } = setup(ctx);
@@ -902,6 +904,10 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		activeScriptRuns.delete(event.toolCallId);
 		const wasAskedInline = askedInline.delete(event.toolCallId);
 		const allowedGated = ran.has(event.toolCallId) && GATED_TOOLS.has(event.toolName);
+		// Gemini review 2, G2-3: a session reset during one of the awaits below makes this result stale: it logs nothing,
+		// starts no probe and feeds no monitor of the new session.
+		const generation = box.generation;
+		const stale = () => box.generation !== generation;
 		const input = event.input as Record<string, unknown>;
 		const run = box.boxed.get(event.toolCallId);
 		let baseContent: unknown = event.content;
@@ -994,7 +1000,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		// persist would rewrite the rules file from its stale list. So it is dropped.
 		const keeps = held && live && held.store === live.store && held.monitor === live.monitor ? held.keeps : [];
 		if (held && keeps.length === 0 && ctx.hasUI) ctx.ui.notify("pi-guard: the session's rules were set up again while the call ran, so nothing from its approval was kept", "warning");
-		if (allowedGated) {
+		if (allowedGated && !stale()) {
 			const status = notRun ? "not-run" : ctx.signal?.aborted ? "aborted" : "ran";
 			const kept = commitKeeps(status, keeps);
 			if (ctx.hasUI && kept.failed) ctx.ui.notify(`pi-guard: not saved (${kept.failed.what}: ${kept.failed.reason}); nothing from that answer was kept`, "warning");
@@ -1005,6 +1011,10 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		await box.finished(event.toolCallId);
 		// SPEC-boundary T21: after the call's own work, a sampled host bash call gets the box-cost probe. Not awaited: the
 		// result is returned unchanged and on time.
+		if (stale()) {
+			ran.delete(event.toolCallId);
+			return out;
+		}
 		if (allowedGated && event.toolName === "bash" && !run && !notRun && !ctx.signal?.aborted) sampleBoxCost(event.toolCallId, ctx, hostCommands, rescanned);
 		if (!ran.delete(event.toolCallId)) return out;
 		const { store: st, monitor: mon, env: e } = setup(ctx);
@@ -1222,7 +1232,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	 * the probe should not add disk work to that moment.
 	 */
 	function sampleBoxCost(toolCallId: string, ctx: ExtensionContext, commands: SimpleCommand[] | undefined, rescanned: boolean): void {
-		if (!box.configured || !boxDeps.backend) return;
+		// Gemini review 2, G2-6: with the box or the guard switched off, no probe runs.
+		if (paused || !box.enabled || !box.configured || !boxDeps.backend) return;
 		box.probeCount++;
 		if (box.probeCount < PROBE_EVERY || rescanned) return;
 		box.probeCount = 0;

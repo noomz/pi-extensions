@@ -3,6 +3,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { codeBearingFilenames, protectedRel, settingsDirectories } from "../code-bearing.ts";
 import { scratchEnv } from "./scratch.ts";
 import type { BoxBackend, BoxPolicy, BoxShell, Denial, DenialWatch, Wall, WrapOptions, Wrapped } from "./types.ts";
@@ -154,11 +155,6 @@ function secretDirs(policy: BoxPolicy): string[] {
 	return dirs.filter((d) => !dirs.some((o) => o !== d && under(d, o)));
 }
 
-/** The readOnly entries the protected name regexes do not cover: they stay literal lines. */
-function readOnlyLiterals(policy: BoxPolicy): string[] {
-	return policy.readOnly.filter((p) => !policy.roots.some((r) => under(p, r) && protectedRel(p.slice(r.length + 1))));
-}
-
 /** Dirs strictly inside a writable dir that hold a read-only literal: renaming or replacing one would move the path. */
 function readOnlyAncestors(policy: BoxPolicy, literals: string[]): string[] {
 	const out = new Set<string>();
@@ -218,7 +214,9 @@ export function seatbeltProfile(policy: BoxPolicy, mark?: string): string {
 	// One regex per name: sandbox-exec fails with "Error reading string" on one long alternation (probed).
 	const named = [...policy.roots, ...policy.shared];
 	const prot = protectedRegex(policy.roots, policy.shared);
-	const literals = readOnlyLiterals(policy);
+	// Every read-only path stays a literal line, also one a protected name already covers (Gemini review 2, G2-1): a
+	// never-written link target such as <root>/dotfiles/Makefile needs its folders above kept from rename or replace too.
+	const literals = policy.readOnly;
 	const inRoots = `(require-any ${sub(named).join(" ")})`;
 	return [
 		"(version 1)",
@@ -406,16 +404,18 @@ export const LOGGED_MAX = { lines: 5000, bytes: 4 << 20 };
 export const WALL_MAX = { lines: 2000, bytes: 4 << 20 };
 
 /**
- * The raw lines a watch keeps, each read as sandboxDenials reads it (Codex review 2, C11: by the record's own operation,
- * not by words anywhere in the line). A wall record (wallDenial) is kept once per (op, target, process, mark), up to
- * wallMax; a marked or setuid record for the log only up to max (G9), as is a repeat of a marked wall record, for the
- * log's counts. Past either cap a line is dropped and truncated is set. Bytes are UTF-8 bytes.
+ * The records a watch keeps, each parsed once as sandboxDenials reads it (Codex review 2, C11: by the record's own
+ * operation, not by words anywhere in the line). Records with the same (op, target, process, mark) are one entry with a
+ * count and the time of the first and the last (Gemini review 2, G2-4): a repeat takes no room, so a loop of one denial
+ * can neither fill a cap nor evict another kind. A distinct wall record (wallDenial) is kept up to wallMax; a distinct
+ * marked or setuid record for the log only up to max (G9). Past either cap a new record is dropped and truncated is set.
+ * Bytes are the UTF-8 bytes of each entry's first line.
  */
 export class KeptLog {
-	private kept: string[] = [];
+	private kept = new Map<string, Denial>();
 	private lines = 0;
 	private bytes = 0;
-	private walls = new Set<string>();
+	private walls = 0;
 	private wallBytes = 0;
 	truncated = false;
 	constructor(
@@ -427,31 +427,40 @@ export class KeptLog {
 		if (!l.includes("deny(")) return;
 		const d = sandboxDenials(l)[0];
 		if (!d) return;
-		const size = Buffer.byteLength(l, "utf8");
+		const wall = wallDenial(d);
 		const marked = d.mark?.startsWith("PG-") === true;
-		if (wallDenial(d)) {
-			const key = [d.op, d.path, d.process, d.mark ?? "", d.kernel, d.time === undefined].join("\0");
-			if (!this.walls.has(key)) {
-				if (this.walls.size + 1 <= this.wallMax.lines && this.wallBytes + size <= this.wallMax.bytes) {
-					this.walls.add(key);
-					this.wallBytes += size;
-					this.kept.push(l);
-					return;
-				}
-				this.truncated = true;
+		if (!wall && !marked && d.op !== "forbidden-exec-sugid") return;
+		const key = [d.op, d.path, d.process, d.mark ?? "", d.kernel, d.time === undefined].join("\0");
+		const had = this.kept.get(key);
+		if (had) {
+			had.count = (had.count ?? 1) + 1;
+			if (d.time !== undefined && had.time !== undefined) {
+				if (d.time < had.time) [had.lastTime, had.time] = [had.lastTime ?? had.time, d.time];
+				else if (d.time > (had.lastTime ?? had.time)) had.lastTime = d.time;
 			}
-			if (!marked) return;
-		} else if (!marked && d.op !== "forbidden-exec-sugid") return;
-		if (this.lines + 1 > this.max.lines || this.bytes + size > this.max.bytes) {
-			this.truncated = true;
 			return;
 		}
-		this.lines++;
-		this.bytes += size;
-		this.kept.push(l);
+		const size = Buffer.byteLength(l, "utf8");
+		if (wall) {
+			if (this.walls + 1 > this.wallMax.lines || this.wallBytes + size > this.wallMax.bytes) {
+				this.truncated = true;
+				return;
+			}
+			this.walls++;
+			this.wallBytes += size;
+		} else {
+			if (this.lines + 1 > this.max.lines || this.bytes + size > this.max.bytes) {
+				this.truncated = true;
+				return;
+			}
+			this.lines++;
+			this.bytes += size;
+		}
+		this.kept.set(key, d);
 	}
-	get text(): string {
-		return this.kept.length ? `${this.kept.join("\n")}\n` : "";
+	/** The kept records, in the order each was first seen. */
+	denials(): Denial[] {
+		return [...this.kept.values()].map((d) => ({ ...d }));
 	}
 }
 
@@ -470,6 +479,8 @@ export function watchSandboxLog(readyMs = READY_MS, spawnLog: () => ReturnType<t
 			return resolve(undefined);
 		}
 		const kept = new KeptLog();
+		// Gemini review 2, G2-9: a character split between two reads is decoded whole.
+		const dec = new StringDecoder("utf8");
 		let partial = "";
 		let seen = "";
 		let ready = false;
@@ -500,9 +511,9 @@ export function watchSandboxLog(readyMs = READY_MS, spawnLog: () => ReturnType<t
 					});
 					if (!closed) incomplete = true;
 				}
-				kept.add(partial);
+				kept.add(partial + dec.end());
 				partial = "";
-				return sandboxDenials(kept.text);
+				return kept.denials();
 			},
 			get truncated() {
 				return kept.truncated || incomplete;
@@ -524,10 +535,11 @@ export function watchSandboxLog(readyMs = READY_MS, spawnLog: () => ReturnType<t
 		const cap = setTimeout(stop, MAX_WATCH_MS);
 		cap.unref?.();
 		child.stdout?.on("data", (d: Buffer) => {
-			const lines = (partial + d.toString("utf8")).split("\n");
+			const text = dec.write(d);
+			const lines = (partial + text).split("\n");
 			partial = lines.pop() ?? "";
 			for (const l of lines) kept.add(l);
-			isReady(d.toString("utf8"));
+			isReady(text);
 		});
 		child.stderr?.on("data", (d: Buffer) => isReady(d.toString("utf8")));
 		child.on("error", () => {
@@ -551,10 +563,19 @@ export function watchSandboxLog(readyMs = READY_MS, spawnLog: () => ReturnType<t
  */
 export function runBash(command: string, cwd: string, ms: number, signal?: AbortSignal): Promise<{ code: number | null; out: string; timedOut: boolean }> {
 	return new Promise((resolve) => {
-		const child = spawn("/bin/bash", ["-c", command], { cwd, stdio: ["ignore", "pipe", "pipe"] });
+		// Gemini review 2, G2-7: its own process group, so a kill reaches what bash started (sandbox-exec, a self-test's
+		// commands), not only bash.
+		const child = spawn("/bin/bash", ["-c", command], { cwd, stdio: ["ignore", "pipe", "pipe"], detached: true });
 		let out = "";
 		let timedOut = false;
-		const kill = () => child.kill("SIGKILL");
+		const kill = () => {
+			try {
+				if (child.pid === undefined) throw new Error("no pid");
+				process.kill(-child.pid, "SIGKILL");
+			} catch {
+				child.kill("SIGKILL");
+			}
+		};
 		const timer = setTimeout(() => {
 			timedOut = true;
 			kill();
