@@ -207,7 +207,8 @@ describe("review F13: the filter's file system work is bounded", () => {
 
 
 describe("Gemini review G1, G3, G4 and newline names (T21): the filter fails closed", () => {
-	// A credential folder inside the project, as DOCKER_CONFIG can name one: its lines are filtered, the reader runs.
+	// A credential folder inside the project, as DOCKER_CONFIG can name one: its lines are filtered (a grep at or above it
+	// is refused, Codex review 2, C6: test/codex-review2.test.ts; these tests call the filter directly).
 	const ce = { DOCKER_CONFIG: path.join(proj, "dk") };
 	const cenv = { ...env, credentialEnv: ce };
 	const clists: HiddenLists = { fixed: fixedHidden(cenv), configured: configuredHidden(cenv, ce) };

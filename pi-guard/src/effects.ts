@@ -331,14 +331,21 @@ export const CREDENTIAL_PATHS: readonly string[] = [
  */
 const foldNames = process.platform === "darwin";
 export const apfsKey = (p: string) => p.normalize("NFKC").toUpperCase().toLowerCase();
-export const foldName = (p: string) => (foldNames ? apfsKey(p) : p);
+/**
+ * Codex review 2, C2: macOS mounts the data volume at / and at /System/Volumes/Data (as hardDenyFile reads it), so a
+ * path in the second spelling is compared in the first. Elsewhere p as it is.
+ */
+export const volumeAlias = (p: string) => (foldNames && /^\/system\/volumes\/data(\/|$)/i.test(p) ? p.slice("/System/Volumes/Data".length) || "/" : p);
+export const foldName = (p: string) => (foldNames ? apfsKey(volumeAlias(p)) : p);
 /** Each home's CREDENTIAL_PATHS entries, under home as spelled and as resolved, folded. Read once per home. */
 const credentialEntries = new Map<string, string[]>();
 
 /**
- * p is at or under a CREDENTIAL_PATHS entry of home (env.home, else os.homedir()). On darwin the comparison folds case
- * whatever the caller asks: physical() folds only the part of a path that exists, so ~/.CARGO/credentials.toml keeps its
- * spelling when .cargo is absent, while APFS would open .cargo.
+ * p is at or under a CREDENTIAL_PATHS entry of home (env.home, else os.homedir()), as the entry is spelled under home or
+ * its real path, or as it resolves: a linked entry's target, a dangling one's destination (Codex review 2, C5; from the
+ * per-home inventory, read again when a link on the entry's chain changes). On darwin the comparison folds case whatever
+ * the caller asks: physical() folds only the part of a path that exists, so ~/.CARGO/credentials.toml keeps its spelling
+ * when .cargo is absent, while APFS would open .cargo.
  */
 export function credentialPath(p: string, env?: Env): boolean {
 	const home = env?.home ?? os.homedir();
@@ -349,7 +356,28 @@ export function credentialPath(p: string, env?: Env): boolean {
 		credentialEntries.set(home, entries);
 	}
 	const q = foldName(p);
-	return entries.some((e) => within(q, e));
+	return entries.some((e) => within(q, e)) || credentialTargets(home).some((e) => within(q, e));
+}
+
+/**
+ * The credential inventory of home, checked against its mtimes once per synchronous turn: isSecretPath runs for every
+ * path of every command, and a stat under an automounted /home costs milliseconds. The next tool call, a later turn,
+ * reads it again.
+ */
+let credentialTurn: Map<string, string[]> | undefined;
+function credentialTargets(home: string): string[] {
+	if (!credentialTurn) {
+		credentialTurn = new Map();
+		queueMicrotask(() => {
+			credentialTurn = undefined;
+		});
+	}
+	let entries = credentialTurn.get(home);
+	if (!entries) {
+		entries = inventory("credential", CREDENTIAL_PATHS, { home });
+		credentialTurn.set(home, entries);
+	}
+	return entries;
 }
 
 export const SECRET_DIRS = ["/.ssh/", "/.aws/", "/.gnupg/", "/.config/gcloud/", "/.kube/", "/.docker/"];
@@ -396,29 +424,151 @@ export function destination(p: string): string | undefined {
 	return undefined;
 }
 
+/** p as spelled, as the file system resolves it, or, through a dangling link, the file a write would create. */
+export function spellings(p: string): string[] {
+	const r = physical(p);
+	const d = r === null ? destination(p) : undefined;
+	return [...new Set([p, ...(r !== null ? [r] : d !== undefined ? [d] : [])])];
+}
+
+const unique = (xs: string[]) => [...new Set(xs)];
+
 /**
- * p is a configured credential location (credentialFiles, credentialDirs, KUBECONFIG, GNUPGHOME), or under a configured
- * dir. Gemini review G8: a relative location resolves (path.resolve), names compare folded on darwin (an absent ./creds/aws
- * is opened as ./creds/AWS), and a dangling configured link names the file a write through it would create.
+ * Every dir a resolution of p walks through, each hop of each link included: a link added, removed or retargeted on that
+ * chain, or a missing name created, changes one of their mtimes.
  */
-function configuredSecret(p: string, env?: Env): boolean {
-	const vars = env?.credentialEnv ?? process.env;
-	let mine: string[] | undefined;
-	const self = () => (mine ??= [...new Set([p, physical(p)].filter((x): x is string => x !== null).map(foldName))]);
-	function at(location: string | undefined, directory = false): boolean {
-		if (!location) return false;
-		const expanded = expandHome(location, env?.home ?? os.homedir());
-		if (!expanded) return false;
-		const dirs = path.isAbsolute(expanded) ? [""] : new Set([process.cwd(), env?.root ?? process.cwd()]);
-		for (const dir of dirs) {
-			const file = path.resolve(dir || "/", expanded);
-			const places = [file, physical(file) ?? destination(file)].filter((x): x is string => x !== undefined).map(foldName);
-			if (self().some((q) => places.some((t) => (directory ? within(q, t) : q === t)))) return true;
+function chainDirs(p: string, out: Set<string>): void {
+	let parts = p.split("/").filter(Boolean);
+	let cur = "/";
+	for (let hops = 0; parts.length && hops < 40; ) {
+		const name = parts.shift() as string;
+		if (name === ".") continue;
+		if (name === "..") {
+			cur = path.dirname(cur);
+			continue;
 		}
-		return false;
+		out.add(cur);
+		const next = path.join(cur, name);
+		let st: fs.Stats | undefined;
+		let to = "";
+		try {
+			st = fs.lstatSync(next, { throwIfNoEntry: false });
+			if (st?.isSymbolicLink()) to = fs.readlinkSync(next);
+		} catch {
+			return;
+		}
+		if (!st) return;
+		if (st.isSymbolicLink()) {
+			hops++;
+			parts = [...to.split("/").filter(Boolean), ...parts];
+			if (to.startsWith("/")) cur = "/";
+			continue;
+		}
+		cur = next;
 	}
-	return credentialFiles.some(key => at(vars[key])) || (vars.KUBECONFIG?.split(path.delimiter).some(file => at(file)) ?? false) ||
-		credentialDirs.some(key => at(vars[key], true)) || at(env?.gnupgHome, true);
+}
+
+/** Per list and home: the dirs whose mtimes are the key, the key, and the folded entries read under it. */
+const inventories = new Map<string, { dirs: string[]; key: string; entries: string[] }>();
+
+/**
+ * stat or lstat of p, undefined when it cannot be read: ENOENT, and also ENOTDIR (a parent is a file), EACCES and ELOOP
+ * (Gemini review G7). A caller treats it as absent; the lists keep their entries as spelled, so that stays conservative.
+ */
+export function statOf(p: string, link = false): fs.Stats | undefined {
+	try {
+		return link ? fs.lstatSync(p, { throwIfNoEntry: false }) : fs.statSync(p, { throwIfNoEntry: false });
+	} catch {
+		return undefined;
+	}
+}
+const isDir = (d: string) => statOf(d)?.isDirectory() === true;
+const mtimes = (dirs: string[]) => dirs.map((d) => statOf(d)?.mtimeMs ?? -1).join(",");
+
+/**
+ * list's entries under env.home, each spelled and resolved (a dangling link: the file it would create), folded
+ * (foldName). Read again when a tracked dir changed: home, the dirs between home and each entry, and every dir the
+ * resolution of an entry that is or passes through a link walks through, so a link retargeted further along its chain
+ * is seen too (review F12). Edit and write checks call this on every subject.
+ */
+export function inventory(name: string, list: readonly string[], env: { home: string }): string[] {
+	const id = `${name}\0${env.home}`;
+	const c = inventories.get(id);
+	if (c && c.key === mtimes(c.dirs)) return c.entries;
+	const home = physical(env.home) ?? env.home;
+	if (!isDir(env.home)) {
+		// A home that does not exist (a test's): every entry is absent, so physical() of each is home resolved plus the
+		// entry, and only home appearing changes that. Skips a walk per entry (slow under an automounted /home).
+		const entries = unique(list.flatMap((e) => [path.join(env.home, e), path.join(home, e)]).map(foldName));
+		inventories.set(id, { dirs: [env.home], key: mtimes([env.home]), entries });
+		return entries;
+	}
+	const dirs = new Set([env.home]);
+	const linked: string[] = [];
+	for (const e of list) {
+		const parts = e.split("/");
+		for (let i = 1; i < parts.length; i++) dirs.add(path.join(env.home, ...parts.slice(0, i)));
+		const h = path.join(env.home, e);
+		if (physical(h) !== path.join(home, e)) {
+			linked.push(h);
+			chainDirs(h, dirs);
+		}
+	}
+	// The key is read before the entries: a change after it shows as a new key on the next call.
+	const tracked = [...dirs];
+	const key = mtimes(tracked);
+	const entries = unique(list.flatMap((e) => spellings(path.join(env.home, e))).map(foldName));
+	inventories.set(id, { dirs: tracked, key, entries });
+	return entries;
+}
+
+/** A configured credential location (Codex review 2, C1, C5): a file, or a dir whose whole tree is credential. */
+export interface ConfiguredCredential {
+	directory: boolean;
+	/** The location as written (made absolute), its lexical form, and where the OS opens each: links followed before "..", or a dangling link's destination. */
+	places: string[];
+}
+
+/**
+ * The configured credential locations: credentialFiles, each KUBECONFIG entry, credentialDirs and GNUPGHOME. A relative
+ * one is read against pi's cwd and the project root, a value with newlines whole and by line. Codex review 2, C1: the
+ * written spelling is resolved by realpath as the OS opens it, so a link followed by ".." lands where the OS lands;
+ * path.resolve() first would drop the link. Gemini review G8: names compare folded on darwin (an absent ./creds/aws is
+ * opened as ./creds/AWS), and a dangling configured link names the file a write through it would create.
+ */
+export function configuredCredentials(env?: Env, vars: NodeJS.ProcessEnv = env?.credentialEnv ?? process.env): ConfiguredCredential[] {
+	const home = env?.home ?? os.homedir();
+	const out: ConfiguredCredential[] = [];
+	const add = (location: string | undefined, directory: boolean) => {
+		if (!location) return;
+		for (const one of new Set([location, ...location.split("\n")])) {
+			const expanded = expandHome(one, home);
+			if (!expanded) continue;
+			const dirs = path.isAbsolute(expanded) ? [""] : [...new Set([process.cwd(), env?.root ?? process.cwd()])];
+			for (const dir of dirs) {
+				const written = dir ? `${dir}/${expanded}` : expanded;
+				const lexical = path.resolve(written);
+				const opened = [...new Set([written, lexical])].map((x) => physical(x) ?? destination(x)).filter((x): x is string => x !== undefined);
+				out.push({ directory, places: [...new Set([written, lexical, ...opened])] });
+			}
+		}
+	};
+	for (const key of credentialFiles) add(vars[key], false);
+	for (const file of vars.KUBECONFIG?.split(path.delimiter) ?? []) add(file, false);
+	for (const key of credentialDirs) add(vars[key], true);
+	add(env?.gnupgHome, true);
+	return out;
+}
+
+/** p, as spelled or resolved, is a configured credential file or at or under a configured credential dir. */
+function configuredSecret(p: string, env?: Env): boolean {
+	const configured = configuredCredentials(env);
+	if (configured.length === 0) return false;
+	const self = [...new Set([p, physical(p)].filter((x): x is string => x !== null).map(foldName))];
+	return configured.some(({ directory, places }) => places.some((t) => {
+		const k = foldName(t);
+		return self.some((q) => (directory ? within(q, k) : q === k));
+	}));
 }
 
 export function isSecretPath(p: string, env?: Env, foldCase = false): boolean {

@@ -35,7 +35,7 @@ import {
 } from "../src/scripts.ts";
 import { inlineBlockHint, inlineResultTip, isInlineCodeCall, SCRIPT_GUIDELINE, SuggestionTracker } from "../src/suggest.ts";
 import { originOwnerOf, untrustedSource } from "../src/provenance.ts";
-import { buildPolicy, configuredHidden, fixedHidden, forgetSecretScan, resetSecretScans } from "../src/box/policy.ts";
+import { buildPolicy, configuredHidden, configuredHiddenDirs, fixedHidden, forgetSecretScan, resetSecretScans } from "../src/box/policy.ts";
 import { filterReaderOutput, grepHits, type HiddenLists, NO_MATCH, READER_TOOLS, type ReaderTool, readerRefusal, readerRoot, unresolvedRefusal } from "../src/readers.ts";
 import { gitPreflight } from "../src/box/git-preflight.ts";
 import { runRoots } from "../src/box/roots.ts";
@@ -59,7 +59,7 @@ type StateEntry = { clear: "secret" } | { vouch: string } | { egress: string };
 /** A tool result pi-guard blocked: the call never ran. */
 const blockedText = (t: string) => t.startsWith("pi-guard:") || t.startsWith("■ blocked by pi-guard");
 /** SPEC-boundary V35: what grep, find and ls may not show, read per call (credential env vars can change). */
-const readerLists = (e: Env): HiddenLists => ({ fixed: fixedHidden(e), configured: configuredHidden(e) });
+const readerLists = (e: Env): HiddenLists => ({ fixed: fixedHidden(e), configured: configuredHidden(e), configuredDirs: configuredHiddenDirs(e) });
 import { folderScope, folderTrustRefusal, trustedDir, trustedFile, TrustedDirs, type TrustedDir } from "../src/trusted-dirs.ts";
 import { RuleStore, type Scope } from "../src/store.ts";
 import {

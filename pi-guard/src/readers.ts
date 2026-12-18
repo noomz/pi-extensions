@@ -3,13 +3,15 @@
  *
  * A path is hidden from the readers when, as spelled or as the file system resolves it, it is at or under a fixed hidden
  * entry (rule 1, fixedHidden), at or under a configured credential path (rule 2, configuredHidden), or isSecretPath holds
- * (rule 3). A reader whose root is hidden is refused, and grep is refused above a fixed entry, since pi's own process would
+ * (rule 3). A reader whose root is hidden is refused, and grep is refused above a fixed entry or a configured credential
+ * dir (Codex review 2, C6), since pi's own process would
  * read it (pi runs rg --hidden). Otherwise the reader runs and its result loses every line that names a hidden path before
  * the model sees it, as a boxed rg could not read those files (owner decision A, 2026-12-17).
  */
 import fs from "node:fs";
 import path from "node:path";
-import { type Env, isSecretPath, physical, SECRET_BASENAME, within } from "./effects.ts";
+import { configuredHiddenDirs } from "./box/policy.ts";
+import { type Env, isSecretPath, physical, SECRET_BASENAME, volumeAlias, within } from "./effects.ts";
 import { resolveToolPath } from "./parse.ts";
 
 export type ReaderTool = "grep" | "find" | "ls";
@@ -22,6 +24,8 @@ export interface HiddenLists {
 	fixed: readonly string[];
 	/** Rule 2: configuredHidden. */
 	configured: readonly string[];
+	/** The rule 2 entries that are dirs (configuredHiddenDirs): grep is refused at or above them. Read from env when absent. */
+	configuredDirs?: readonly string[];
 }
 
 const foldCase = process.platform === "darwin";
@@ -69,12 +73,16 @@ function scopeOf(lists: HiddenLists, env: Env): Scope {
  */
 function hiddenEntry(ps: string[], s: Scope): string | undefined {
 	const under = (p: string, e: string) => within(p, path.join(e, READABLE_SKILLS.slice(".pi/".length)));
+	// Codex review 2, C2: paths and entries compare with a /System/Volumes/Data spelling read as the plain one.
+	const qs = ps.map(volumeAlias);
+	const pi = s.pi.map(volumeAlias);
 	// Only a path given under the skill folder is spared: a link to it from elsewhere is refused by its real path.
-	const spared = s.pi.some((e) => under(ps[0], e));
+	const spared = pi.some((e) => under(qs[0], e));
 	for (const e of [...s.lists.fixed, ...s.lists.configured]) {
-		for (const p of ps) {
-			if (!within(p, e)) continue;
-			if (spared && s.pi.includes(e) && under(p, e)) continue;
+		const k = volumeAlias(e);
+		for (const p of qs) {
+			if (!within(p, k)) continue;
+			if (spared && pi.includes(k) && under(p, k)) continue;
 			return e;
 		}
 	}
@@ -120,9 +128,11 @@ export function readerRefusal(tool: ReaderTool, root: string, lists: HiddenLists
 		const entry = hiddenEntry(ps, s);
 		if (entry !== undefined) return `■ refused by pi-guard: ${tool} ${shown(root, s)} is at or under ${shown(entry, s)}, which pi-guard keeps hidden from every tool. Use a folder outside it.`;
 		if (ps.some((x) => isSecretPath(x, env, foldCase))) return `■ refused by pi-guard: ${tool} ${shown(root, s)} is a secret file, which pi-guard keeps hidden from every tool.`;
-		// Rule 2 entries never refuse from above: a credential env var can point into the project. Their lines are filtered.
+		// A configured credential file never refuses from above: a credential env var can point into the project, and its
+		// lines are filtered. A configured credential dir does (Codex review 2, C6): pi's own search would read its tree.
 		if (tool === "grep") {
-			const above = lists.fixed.find((e) => ps.some((x) => within(e, x)));
+			const dirs = lists.configuredDirs ?? configuredHiddenDirs(env);
+			const above = [...lists.fixed, ...dirs].find((e) => ps.some((x) => within(volumeAlias(e), volumeAlias(x))));
 			if (above !== undefined) return `■ refused by pi-guard: grep of ${shown(root, s)} would search ${shown(above, s)}, which pi-guard keeps hidden from every tool. Search a narrower folder.`;
 		}
 		return undefined;
@@ -252,6 +262,34 @@ export function isPiNotice(tool: "grep" | "find", text: string): boolean {
 	return false;
 }
 
+/**
+ * Codex review 2, C3: whether a result line can be a piece of a fixed or configured hidden name that holds a newline,
+ * printed relative to one of bases (as written, with backslashes as slashes, or as its basename): a line of the name
+ * before its last newline, or a line that starts with the part after it, followed by nothing, a "/" or a grep separator.
+ */
+function newlineFragments(basesOf: () => string[], s: Scope): (line: string) => boolean {
+	const named = [...s.lists.fixed, ...s.lists.configured].filter((e) => e.includes("\n"));
+	if (named.length === 0) return () => false;
+	const bases = basesOf();
+	const whole = new Set<string>();
+	const heads = new Set<string>();
+	for (const e of named) {
+		for (const b of bases) {
+			for (const x of spellings(e)) {
+				const rel = path.relative(b, x);
+				if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) continue;
+				for (const r of new Set([rel, rel.replace(/\\/g, "/"), path.basename(rel)])) {
+					const parts = r.split("\n");
+					for (const part of parts.slice(0, -1)) whole.add(part);
+					heads.add(parts.at(-1) as string);
+				}
+			}
+		}
+	}
+	if (whole.size === 0) return () => false;
+	return (line) => whole.has(line) || [...heads].some((h) => line.startsWith(h) && /^(?:$|\/|[:-]\d+[:-] )/.test(line.slice(h.length)));
+}
+
 /** How many lines back a line is joined to the dropped lines before it (a name with more newlines than this is cut). */
 const JOIN_LINES = 64;
 
@@ -314,6 +352,9 @@ export function filterReaderOutput(tool: "grep" | "find", text: string, root: st
 			keep.push(rel.trim() === "" || !hiddenIn(path.resolve(root, rel), s));
 		}
 	}
+	// Codex review 2, C3: a hidden name with a newline in it prints as lines that may each look like a whole result.
+	const frags = newlineFragments(() => (tool === "grep" ? grepView(root, s).spelled : spellings(root)), s);
+	for (let i = 0; i < lines.length; i++) if (keep[i] && frags(lines[i])) keep[i] = false;
 	// A name with a newline in it spans lines, and a separator before its newline hides that from the shape test: a line
 	// after dropped lines may be the rest of a hidden name. It stays only when its own path exists and no path that
 	// joins it to those lines does (so a visible file named like the rest of a hidden name does not let it through).

@@ -1,8 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { gitControlPaths, gitPaths } from "../code-bearing.ts";
-import { CREDENTIAL_PATHS, credentialDirs, credentialFiles, credentialPath, destination, type Env, foldName, isSecretPath, liveRoots, physical, scratchRoots, SECRET_BASENAME, SECRET_DIRS, within } from "../effects.ts";
-import { expandHome } from "../parse.ts";
+import { configuredCredentials, credentialDirs, credentialFiles, CREDENTIAL_PATHS, credentialPath, type Env, foldName, inventory, isSecretPath, liveRoots, physical, scratchRoots, SECRET_BASENAME, SECRET_DIRS, spellings, statOf, within } from "../effects.ts";
 import type { Scratch } from "./scratch.ts";
 import type { BoxPolicy } from "./types.ts";
 
@@ -32,105 +31,9 @@ export const NEVER_WRITTEN: readonly string[] = [
 	".pyenv/versions", ".volta/tools", ".nvm",
 ];
 
-/** p as spelled, as the file system resolves it, or, through a dangling link, the file a write would create. */
-function spellings(p: string): string[] {
-	const r = physical(p);
-	const d = r === null ? destination(p) : undefined;
-	return uniq([p, ...(r !== null ? [r] : d !== undefined ? [d] : [])]);
-}
-
 /** Each NEVER_WRITTEN entry under env.home, as spelled and as the file system resolves it (a symlinked entry gives both; a dangling one, the file it would create). */
 export function neverWrittenPaths(env: Env): string[] {
 	return uniq(NEVER_WRITTEN.flatMap((e) => spellings(path.join(env.home, e))));
-}
-
-/**
- * Every dir a resolution of p walks through, each hop of each link included: a link added, removed or retargeted on that
- * chain, or a missing name created, changes one of their mtimes.
- */
-function chainDirs(p: string, out: Set<string>): void {
-	let parts = p.split("/").filter(Boolean);
-	let cur = "/";
-	for (let hops = 0; parts.length && hops < 40; ) {
-		const name = parts.shift() as string;
-		if (name === ".") continue;
-		if (name === "..") {
-			cur = path.dirname(cur);
-			continue;
-		}
-		out.add(cur);
-		const next = path.join(cur, name);
-		let st: fs.Stats | undefined;
-		let to = "";
-		try {
-			st = fs.lstatSync(next, { throwIfNoEntry: false });
-			if (st?.isSymbolicLink()) to = fs.readlinkSync(next);
-		} catch {
-			return;
-		}
-		if (!st) return;
-		if (st.isSymbolicLink()) {
-			hops++;
-			parts = [...to.split("/").filter(Boolean), ...parts];
-			if (to.startsWith("/")) cur = "/";
-			continue;
-		}
-		cur = next;
-	}
-}
-
-/** Per list and home: the dirs whose mtimes are the key, the key, and the folded entries read under it. */
-const inventories = new Map<string, { dirs: string[]; key: string; entries: string[] }>();
-
-/**
- * stat or lstat of p, undefined when it cannot be read: ENOENT, and also ENOTDIR (a parent is a file), EACCES and ELOOP
- * (Gemini review G7). A caller treats it as absent; the lists keep their entries as spelled, so that stays conservative.
- */
-function statOf(p: string, link = false): fs.Stats | undefined {
-	try {
-		return link ? fs.lstatSync(p, { throwIfNoEntry: false }) : fs.statSync(p, { throwIfNoEntry: false });
-	} catch {
-		return undefined;
-	}
-}
-const isDir = (d: string) => statOf(d)?.isDirectory() === true;
-const mtimes = (dirs: string[]) => dirs.map((d) => statOf(d)?.mtimeMs ?? -1).join(",");
-
-/**
- * list's entries under env.home, each spelled and resolved (a dangling link: the file it would create), folded
- * (foldName). Read again when a tracked dir changed: home, the dirs between home and each entry, and every dir the
- * resolution of an entry that is or passes through a link walks through, so a link retargeted further along its chain
- * is seen too (review F12). Edit and write checks call this on every subject.
- */
-function inventory(name: string, list: readonly string[], env: Env): string[] {
-	const id = `${name}\0${env.home}`;
-	const c = inventories.get(id);
-	if (c && c.key === mtimes(c.dirs)) return c.entries;
-	const home = real(env.home);
-	if (!isDir(env.home)) {
-		// A home that does not exist (a test's): every entry is absent, so physical() of each is home resolved plus the
-		// entry, and only home appearing changes that. Skips a walk per entry (slow under an automounted /home).
-		const entries = uniq(list.flatMap((e) => [path.join(env.home, e), path.join(home, e)]).map(foldName));
-		inventories.set(id, { dirs: [env.home], key: mtimes([env.home]), entries });
-		return entries;
-	}
-	const dirs = new Set([env.home]);
-	const linked: string[] = [];
-	for (const e of list) {
-		const parts = e.split("/");
-		for (let i = 1; i < parts.length; i++) dirs.add(path.join(env.home, ...parts.slice(0, i)));
-		const h = path.join(env.home, e);
-		if (physical(h) !== path.join(home, e)) {
-			linked.push(h);
-			chainDirs(h, dirs);
-		}
-	}
-	// The key is read before the entries: a change after it shows as a new key on the next call.
-	const tracked = [...dirs];
-	const key = mtimes(tracked);
-	const entries = uniq(list.flatMap((e) => spellings(path.join(env.home, e))).map(foldName));
-	inventories.set(id, { dirs: tracked, key, entries });
-	return entries;
 }
 
 /** neverWrittenPaths(env), folded, from the per-home inventory. */
@@ -188,19 +91,22 @@ const uniq = (xs: string[]) => [...new Set(xs)];
 export function fixedHidden(env: Env): string[] {
 	return uniq([...HIDDEN_DIRS, ...HIDDEN_FILES, ...CREDENTIAL_PATHS].flatMap((r) => {
 		const h = path.join(env.home, r);
-		return [h, path.join(real(env.home), r), real(h)];
+		// Codex review 2, C5: a linked entry gives its target, a dangling one the file a write through it would create.
+		return [h, path.join(real(env.home), r), ...spellings(h)];
 	}));
 }
 
 /**
- * Rule 2 of the hidden list: the paths credentialFiles, credentialDirs and KUBECONFIG name in penv, and env.gnupgHome,
- * each as spelled and as the file system resolves it.
+ * Rule 2 of the hidden list: the configured credential locations (configuredCredentials: credentialFiles, credentialDirs
+ * and KUBECONFIG in penv, and env.gnupgHome), each as written, lexically and as the OS opens it (Codex review 2, C1).
  */
 export function configuredHidden(env: Env, penv: NodeJS.ProcessEnv = env.credentialEnv ?? process.env): string[] {
-	const configured = [...credentialFiles, ...credentialDirs, "KUBECONFIG"].flatMap((k) =>
-		(penv[k]?.split(k === "KUBECONFIG" ? path.delimiter : "\n") ?? []).map((v) => expandHome(v, env.home)).filter((v): v is string => !!v).map((v) => path.resolve(env.root, v)));
-	const gnupg = env.gnupgHome ? [path.resolve(env.root, expandHome(env.gnupgHome, env.home) ?? env.gnupgHome)] : [];
-	return uniq([...configured, ...gnupg].flatMap((p) => [p, real(p)]));
+	return uniq(configuredCredentials(env, penv).flatMap((c) => c.places).filter((p) => path.resolve(p) === p));
+}
+
+/** The rule 2 locations that are dirs (credentialDirs, GNUPGHOME): grep is refused at or above them (Codex review 2, C6). */
+export function configuredHiddenDirs(env: Env, penv: NodeJS.ProcessEnv = env.credentialEnv ?? process.env): string[] {
+	return uniq(configuredCredentials(env, penv).filter((c) => c.directory).flatMap((c) => c.places).filter((p) => path.resolve(p) === p));
 }
 
 /**
