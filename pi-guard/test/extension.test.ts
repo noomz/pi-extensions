@@ -2518,4 +2518,13 @@ describe("boundary shadow (I.shadow, T21): log only", () => {
 		await handlers.get("tool_call")?.(call("curl https://h.example", "bd4"), fresh);
 		expect(boundaryOf("bd4")?.boundary?.cards).toBe(1);
 	});
+	test("Codex review 2, C16: an edit outside the session folders logs a predicted folder crossing from its path", async () => {
+		entries.length = 0;
+		const ctx = mkCtx({ hasUI: true, keys: ["y"] });
+		await handlers.get("session_start")?.({}, ctx);
+		// Outside the session folders and every scratch dir (the system temp dir is one); the edit is only gated, never run.
+		const file = "/outside-c16/notes/a.md";
+		await handlers.get("tool_call")?.({ toolName: "edit", toolCallId: "bd-edit", input: { path: file, edits: [] } }, ctx);
+		expect(boundaryOf("bd-edit")?.boundary).toEqual({ confidence: "predicted", crossings: [{ kind: "folder", path: path.dirname(file) }], cards: 1 });
+	});
 });

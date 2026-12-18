@@ -17,7 +17,7 @@ import { defaultWhat, type OfferPlan, planOffers, type Where } from "../src/offe
 import { describe, matches, parseRule, type Rule, tildePath } from "../src/rules.ts";
 import { admitTool, type ToolIdentity, toolSource } from "../src/admit.ts";
 import { commitKeeps, type Keep } from "../src/keep.ts";
-import { type BoundaryShadow, cardsFor, predictedCrossings, sessionFolders } from "../src/boundary.ts";
+import { type BoundaryShadow, cardsFor, fileCrossings, predictedCrossings, sessionFolders } from "../src/boundary.ts";
 import { type BoxCostEntry, LOG_TYPE, type LogEntry, logEntries, logEntry, retryId, type Route, runEndEntry, statsText, type UserChoice, userChoice } from "../src/log.ts";
 import { boxable } from "../src/box/boxable.ts";
 import { type ParseResult, parseCommand, resolveIn, resolveToolPath, type SimpleCommand } from "../src/parse.ts";
@@ -1138,7 +1138,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			if (log.user === "deny") answered.set(rid, "refused");
 			else if (log.user && log.user !== "cancel") answered.set(rid, "approved");
 			// I.shadow (T21): a call not boxed gets the boundary predicted from its parsed request; a boxed one's is observed at its result.
-			const boundary = log.box ? undefined : predictedBoundary(log.d?.parsed, e);
+			const boundary = log.box ? undefined : predictedBoundary(event.toolName, original, log.d?.parsed, e, ctx.cwd);
 			pi.appendEntry(
 				LOG_TYPE,
 				logEntry({
@@ -1168,10 +1168,15 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		}
 	});
 
-	/** SPEC-decidable I.shadow (T21): the predicted boundary shadow of a call, and the session's next seen set. Log only: undefined when it cannot be computed. */
-	function predictedBoundary(parsed: ParseResult | undefined, e: Env): BoundaryShadow | undefined {
+	/**
+	 * SPEC-decidable I.shadow (T21): the predicted boundary shadow of a call, and the session's next seen set. Log only:
+	 * undefined when it cannot be computed. Codex review 2, C16: an edit or write call has no shell parse; its path is read.
+	 */
+	function predictedBoundary(tool: string, input: Record<string, unknown>, parsed: ParseResult | undefined, e: Env, cwd: string): BoundaryShadow | undefined {
 		try {
-			const crossings = predictedCrossings(parsed, sessionFolders(e, e.roots), e);
+			const folders = sessionFolders(e, e.roots);
+			const file = (tool === "edit" || tool === "write") && typeof input.path === "string" ? (resolveToolPath(input.path, cwd, e.home) ?? undefined) : undefined;
+			const crossings = tool === "edit" || tool === "write" ? fileCrossings(file, folders, e) : predictedCrossings(parsed, folders, e);
 			const r = cardsFor(crossings, boundarySeen, NO_STANDING, false);
 			boundarySeen = r.seen;
 			return { confidence: "predicted", crossings, cards: r.cards };

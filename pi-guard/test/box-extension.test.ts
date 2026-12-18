@@ -1349,6 +1349,8 @@ describe("T21: refused exec, read and Mach lookup are recorded, never walls", ()
 	const settles: (number | undefined)[] = [];
 	/** startBox wraps before it starts the watch (run.ts): the watch takes the run id the wrap just saw. */
 	let lastRunId = "";
+	/** Codex review 2, C16: the watch fails to start. */
+	let noWatch = false;
 	const watching: BoxBackend = {
 		...fake,
 		name: "seatbelt",
@@ -1357,6 +1359,7 @@ describe("T21: refused exec, read and Mach lookup are recorded, never walls", ()
 			return fake.wrap(command, cwd, policy, o);
 		},
 		watch: async () => {
+			if (noWatch) throw new Error("log stream did not start");
 			const mark = markOf(lastRunId);
 			return { stop() {}, collect: async (ms?: number) => (settles.push(ms), records(mark)) };
 		},
@@ -1457,6 +1460,37 @@ describe("T21: refused exec, read and Mach lookup are recorded, never walls", ()
 		expect(boxResult("t21b1")?.walls).toEqual([]);
 		expect(res?.content).toBeUndefined();
 		records = () => [];
+	});
+
+	test("Codex review 2, C16: a boxed run whose watch failed gets a predicted boundary marked predicted-fallback", async () => {
+		const cmd = PY;
+		// What the command's parse predicts (it crosses nothing), marked as a fallback for a failed observation.
+		const fallback: BoundaryShadow = { confidence: "predicted-fallback", crossings: [], cards: 0 };
+		await start();
+		// The watch started, its collect failed.
+		records = () => {
+			throw new Error("log stream died");
+		};
+		const c1 = call(cmd, "t21f1");
+		await toolCall(c1);
+		expect(c1.input.command).toStartWith("FAKEBOX ");
+		const res = await toolResult(result(c1, "done"));
+		expect((boxResult("t21f1") as { boundary?: unknown }).boundary).toEqual(fallback);
+		expect(boxResult("t21f1")?.walls).toEqual([]);
+		expect(res?.content).toBeUndefined();
+		records = () => [];
+		// The watch never started.
+		await start();
+		noWatch = true;
+		try {
+			const c2 = call(cmd, "t21f2");
+			await toolCall(c2);
+			expect(c2.input.command).toStartWith("FAKEBOX ");
+			await toolResult(result(c2, "done"));
+			expect((boxResult("t21f2") as { boundary?: unknown }).boundary).toEqual(fallback);
+		} finally {
+			noWatch = false;
+		}
 	});
 
 	test("a boundary that cannot be computed leaves the boxed run's result as it was", async () => {
