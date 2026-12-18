@@ -205,3 +205,95 @@ describe("review F13: the filter's file system work is bounded", () => {
 	});
 });
 
+
+describe("Gemini review G1, G3, G4 and newline names (T21): the filter fails closed", () => {
+	// A credential folder inside the project, as DOCKER_CONFIG can name one: its lines are filtered, the reader runs.
+	const ce = { DOCKER_CONFIG: path.join(proj, "dk") };
+	const cenv = { ...env, credentialEnv: ce };
+	const clists: HiddenLists = { fixed: fixedHidden(cenv), configured: configuredHidden(cenv, ce) };
+	const grep = (text: string, root = proj) => filterReaderOutput("grep", text, root, clists, cenv).text;
+	const find = (text: string, root = proj) => filterReaderOutput("find", text, root, clists, cenv).text;
+	const LIMIT = "\n\n[100 matches limit reached. Use limit=200 for more, or refine pattern]";
+
+	test("G1: a file:// path with a host gives no root", () => {
+		expect(readerRoot({ path: "file://../../.config/rclone" }, proj, home)).toBeUndefined();
+	});
+
+	test("G3: a hidden file named a\\n\\n[b whose line ends in ] is not pi's notice", () => {
+		expect(grep("dk/a\n\n[b:1: TOKEN=secret]")).toBe(NO_GREP);
+		expect(grep("src/a.ts:1: ok\ndk/a\n\n[b:1: TOKEN=secret]")).toBe("src/a.ts:1: ok");
+		// A plain .env, in a folder whose name holds the notice's start.
+		expect(grep("a\n\n[b/.env:1: TOKEN=secret]")).toBe(NO_GREP);
+		expect(grep("src/a.ts:1: ok\na\n\n[b/.env:1: TOKEN=secret]")).toBe("src/a.ts:1: ok");
+	});
+
+	test("G3: pi's real notices are kept after a visible line, and near misses are not notices", () => {
+		expect(grep(`src/a.ts:1: ok\n.env:1: K${LIMIT}`)).toBe(`src/a.ts:1: ok${LIMIT}`);
+		for (const n of ["[50.0KB limit reached]", "[Some lines truncated to 500 chars. Use read tool to see full lines]", "[7 matches limit reached. Use limit=14 for more, or refine pattern. 50.0KB limit reached. Some lines truncated to 500 chars. Use read tool to see full lines]"]) {
+			expect(grep(`src/a.ts:1: ok\n.env:1: K\n\n${n}`)).toBe(`src/a.ts:1: ok\n\n${n}`);
+		}
+		expect(find(`src/a.ts\n.env\n\n[1000 results limit reached]`)).toBe("src/a.ts\n\n[1000 results limit reached]");
+		expect(find(`src/a.ts\n.env\n\n[9 results limit reached. Use limit=18 for more, or refine pattern. 50.0KB limit reached]`)).toBe("src/a.ts\n\n[9 results limit reached. Use limit=18 for more, or refine pattern. 50.0KB limit reached]");
+		// Wrong doubling, a find notice on grep, a grep separator inside: each is a file name, so its line goes.
+		for (const n of ["[100 matches limit reached. Use limit=300 for more, or refine pattern]", "[1000 results limit reached]", "[50.0KB limit reached:1: x]", "[b:1: TOKEN=secret]"]) {
+			expect(grep(`src/a.ts:1: ok\ndk/a\n\n${n}`)).toBe("src/a.ts:1: ok");
+		}
+	});
+
+	test("G3: the notice strings are pi's own (grep.js, find.js, truncate.js)", async () => {
+		const dir = path.join(import.meta.dir, "../node_modules/@earendil-works/pi-coding-agent/dist/core/tools");
+		const t = (await import(path.join(dir, "truncate.js"))) as { formatSize: (n: number) => string; DEFAULT_MAX_BYTES: number; GREP_MAX_LINE_LENGTH: number };
+		expect(t.formatSize(t.DEFAULT_MAX_BYTES)).toBe("50.0KB");
+		expect(t.GREP_MAX_LINE_LENGTH).toBe(500);
+		const g = fs.readFileSync(path.join(dir, "grep.js"), "utf8");
+		const f = fs.readFileSync(path.join(dir, "find.js"), "utf8");
+		for (const s of ["`${effectiveLimit} matches limit reached. Use limit=${effectiveLimit * 2} for more, or refine pattern`", "`${formatSize(DEFAULT_MAX_BYTES)} limit reached`", "`Some lines truncated to ${GREP_MAX_LINE_LENGTH} chars. Use read tool to see full lines`", 'output += `\\n\\n[${notices.join(". ")}]`']) expect(g).toContain(s);
+		for (const s of ["`${effectiveLimit} results limit reached`", "`${effectiveLimit} results limit reached. Use limit=${effectiveLimit * 2} for more, or refine pattern`", "`${formatSize(DEFAULT_MAX_BYTES)} limit reached`", 'resultOutput += `\\n\\n[${notices.join(". ")}]`']) expect(f).toContain(s);
+		expect(g.match(/notices\.push\(/g)?.length).toBe(3);
+		expect(f.match(/notices\.push\(/g)?.length).toBe(4);
+	});
+
+	test("a hidden name with a separator before its newline: the rest of the name is no visible line", () => {
+		expect(grep("dk/a:3: b\nc:1: TOKEN=s1")).toBe(NO_GREP);
+		expect(grep("src/a.ts:1: ok\ndk/a:3: b\nc:1: TOKEN=s1")).toBe("src/a.ts:1: ok");
+		expect(find("dk/a:3: b\nc")).toBe(NO_FIND);
+		expect(find("dk/x\n\n[y]")).toBe(NO_FIND);
+		expect(find("src/a.ts\ndk/a\nb")).toBe("src/a.ts");
+		// A visible line after a hidden one stays when its own file exists.
+		expect(grep(".env:1: K\nsrc/a.ts:1: ok")).toBe("src/a.ts:1: ok");
+		expect(find(".env\nsrc/a.ts")).toBe("src/a.ts");
+	});
+
+	test("the rest of a hidden name stays hidden when a visible file has that name too", () => {
+		const made = [path.join(proj, "c"), path.join(proj, "dk", "a:3: b\nc")];
+		for (const p of made) {
+			fs.mkdirSync(path.dirname(p), { recursive: true });
+			fs.writeFileSync(p, "placeholder\n");
+		}
+		try {
+			expect(grep("dk/a:3: b\nc:1: TOKEN=s1")).toBe(NO_GREP);
+			expect(find("dk/a:3: b\nc")).toBe(NO_FIND);
+			// Control: with no such hidden name, the visible file's line stays.
+			fs.rmSync(made[1]);
+			expect(grep(".env:1: K\nc:1: ok")).toBe("c:1: ok");
+		} finally {
+			for (const p of made) fs.rmSync(p, { force: true });
+		}
+	});
+
+	test("G4: a backslash name in a credential path, root and entry spelled through different links", () => {
+		const real = fs.realpathSync(proj);
+		const a = path.join(real, "cre\\ds.ini");
+		const b = path.join(proj, "cr2\\ds.ini");
+		for (const p of [a, b]) fs.writeFileSync(p, "placeholder\n");
+		try {
+			const e2 = { ...env, credentialEnv: { AWS_SHARED_CREDENTIALS_FILE: a, AWS_CONFIG_FILE: b } };
+			const l2: HiddenLists = { fixed: fixedHidden(e2), configured: configuredHidden(e2, e2.credentialEnv) };
+			for (const root of [proj, real]) {
+				expect(filterReaderOutput("grep", "src/a.ts:1: ok\ncre/ds.ini:1: K=x\ncr2/ds.ini:1: K=y", root, l2, e2).text).toBe("src/a.ts:1: ok");
+			}
+		} finally {
+			for (const p of [a, b]) fs.rmSync(p, { force: true });
+		}
+	});
+});

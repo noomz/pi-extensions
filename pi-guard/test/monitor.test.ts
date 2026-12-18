@@ -241,3 +241,22 @@ describe("context and envelope", () => {
 		expect(run(`git -C ${ROOT} status`).final?.stage).toBe("builtin");
 	});
 });
+
+describe("Gemini review G12: the monitor folds case on macOS", () => {
+	test.if(process.platform === "darwin")("a read of .ENV or ID_RSA marks the session, as .env and id_rsa do", () => {
+		for (const name of [".ENV", ".Env.Local", "ID_RSA", ".SSH/config-key"]) {
+			const m = new TraceMonitor(env);
+			const p = name.includes("/") ? `${env.home}/${name}` : `${ROOT}/${name}`;
+			m.observe({ tool: "read", path: p });
+			expect([name, m.taint]).toEqual([name, `read ${p}`]);
+		}
+		const m = new TraceMonitor(env);
+		m.observe({ tool: "grep", path: `${ROOT}/.ENV` });
+		expect(m.taint).toBe(`grep ${ROOT}/.ENV`);
+	});
+	test.if(process.platform !== "darwin")("elsewhere case stays exact", () => {
+		const m = new TraceMonitor(env);
+		m.observe({ tool: "read", path: `${ROOT}/.ENV` });
+		expect(m.taint).toBeNull();
+	});
+});

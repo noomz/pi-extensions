@@ -1298,13 +1298,15 @@ describe("extension wiring", () => {
 	describe("SPEC-boundary V35, B29: every reader tool follows the hidden list and feeds the monitor", () => {
 		const made = [path.join(home, ".ssh"), path.join(home, ".pi", "agent", "skills"), path.join(home, ".pi", "agent", "sessions")];
 		beforeAll(() => {
-			for (const [rel, text] of [[".ssh/id_ed25519", "placeholder"], [".pi/agent/skills/x/SKILL.md", "# x"], [".pi/agent/sessions/s.jsonl", "{}"], ["proj/.env", ""]]) {
+			// proj/a.ts and proj/src/a.ts: the visible files the results below name exist, as every file pi prints does.
+			for (const [rel, text] of [[".ssh/id_ed25519", "placeholder"], [".pi/agent/skills/x/SKILL.md", "# x"], [".pi/agent/sessions/s.jsonl", "{}"], ["proj/.env", ""], ["proj/a.ts", ""], ["proj/src/a.ts", ""]]) {
 				fs.mkdirSync(path.dirname(path.join(home, rel)), { recursive: true });
 				fs.writeFileSync(path.join(home, rel), text);
 			}
 		});
 		afterAll(() => {
 			for (const d of made) fs.rmSync(d, { recursive: true, force: true });
+			for (const f of ["proj/a.ts", "proj/src/a.ts"]) fs.rmSync(path.join(home, f), { force: true });
 		});
 		const guard = () => commands.get("guard") as { handler: (a: string, c: unknown) => Promise<void> };
 		const run = async (toolName: string, input: Record<string, unknown>, id: string, ctx: unknown) =>
@@ -1444,6 +1446,35 @@ describe("extension wiring", () => {
 			const ctx = { ...mkCtx({ hasUI: true }), sessionManager: { getBranch: () => branch } };
 			await handlers.get("session_start")?.({}, ctx);
 			expect(await taintOf(ctx, "rh10p")).toBeNull();
+		});
+
+		test("Gemini review G1: a reader whose root cannot be resolved is refused, and its result is no match", async () => {
+			const ctx = mkCtx({ hasUI: true });
+			await handlers.get("session_start")?.({}, ctx);
+			for (const [toolName, p] of [["grep", "file://../../.config/rclone"], ["find", "file://../../.ssh"], ["ls", "file://../../.pi/agent/sessions"]]) {
+				const r = await run(toolName, { pattern: "x", path: p }, `rg1-${toolName}`, ctx);
+				expect([toolName, r?.block]).toEqual([toolName, true]);
+				expect(r?.reason?.startsWith("■ refused by pi-guard")).toBe(true);
+				expect(last()).toMatchObject({ stage: "hidden", outcome: "block" });
+			}
+			// Were the result to arrive anyway, it is never read against the session's folder.
+			const input = { pattern: "pass", path: "file://../../.config/rclone" };
+			const out = await result("grep", input, "rg1-r", "rclone.conf:1: pass = placeholder", ctx, { truncation: { truncated: true, content: "rclone.conf:1: pass = placeholder" } });
+			expect(out?.content?.map((b) => b.text)).toEqual(["No matches found"]);
+			expect(out?.details).toEqual({});
+			const f = await result("find", { pattern: "*", path: "file://../../.ssh" }, "rg1-f", "id_ed25519", ctx);
+			expect(f?.content?.map((b) => b.text)).toEqual(["No files found matching pattern"]);
+		});
+
+		test("Gemini review G12: a refused or failed reader result is left as it is", async () => {
+			const ctx = mkCtx({ hasUI: true });
+			await handlers.get("session_start")?.({}, ctx);
+			const reason = "■ refused by pi-guard: grep ~/proj/a:1: b is at or under ~/.ssh, which pi-guard keeps hidden from every tool.";
+			const input = { pattern: "K", path: "a:1: b" };
+			for (const [toolName, text] of [["grep", reason], ["grep", "rg: a:1: b: Permission denied (os error 13)"], ["find", "a:1: b: Permission denied"]]) {
+				const out = (await handlers.get("tool_result")?.({ toolName, toolCallId: `rg12-${toolName}`, input, content: [{ type: "text", text }], isError: true }, ctx)) as { content?: unknown } | undefined;
+				expect([toolName, text, out?.content]).toEqual([toolName, text, undefined]);
+			}
 		});
 	});
 
