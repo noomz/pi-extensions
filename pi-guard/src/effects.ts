@@ -359,20 +359,61 @@ const SSH_PUBLIC = /^(config|known_hosts(\.old)?|authorized_keys|.+\.pub)$/;
 export const credentialFiles = ["AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "GOOGLE_APPLICATION_CREDENTIALS", "NETRC", "PGPASSFILE"];
 export const credentialDirs = ["DOCKER_CONFIG", "AZURE_CONFIG_DIR", "GH_CONFIG_DIR", "GNUPGHOME"];
 
+/**
+ * Where a write through the dangling link at or above p would land: the missing target, resolved as far as it exists.
+ * undefined when nothing on p's path is a dangling link.
+ */
+export function destination(p: string): string | undefined {
+	const tail: string[] = [];
+	for (let a = p; a !== path.dirname(a); a = path.dirname(a)) {
+		let link: boolean;
+		try {
+			link = fs.lstatSync(a, { throwIfNoEntry: false })?.isSymbolicLink() === true;
+		} catch {
+			// ENOTDIR (a path through a file), ENAMETOOLONG, EACCES: no link there to follow.
+			return undefined;
+		}
+		if (link && physical(a) === null) {
+			let cur = a;
+			for (let hops = 0; hops < 40; hops++) {
+				let to: string;
+				try {
+					to = fs.readlinkSync(cur);
+				} catch {
+					return undefined;
+				}
+				const next = path.resolve(path.dirname(cur), to);
+				const r = physical(next);
+				if (r !== null) return path.join(r, ...tail);
+				const dir = physical(path.dirname(next));
+				if (dir === null) return path.join(next, ...tail);
+				cur = path.join(dir, path.basename(next));
+			}
+			return undefined;
+		}
+		tail.unshift(path.basename(a));
+	}
+	return undefined;
+}
+
+/**
+ * p is a configured credential location (credentialFiles, credentialDirs, KUBECONFIG, GNUPGHOME), or under a configured
+ * dir. Gemini review G8: a relative location resolves (path.resolve), names compare folded on darwin (an absent ./creds/aws
+ * is opened as ./creds/AWS), and a dangling configured link names the file a write through it would create.
+ */
 function configuredSecret(p: string, env?: Env): boolean {
 	const vars = env?.credentialEnv ?? process.env;
-	let real: string | null | undefined;
+	let mine: string[] | undefined;
+	const self = () => (mine ??= [...new Set([p, physical(p)].filter((x): x is string => x !== null).map(foldName))]);
 	function at(location: string | undefined, directory = false): boolean {
 		if (!location) return false;
 		const expanded = expandHome(location, env?.home ?? os.homedir());
 		if (!expanded) return false;
 		const dirs = path.isAbsolute(expanded) ? [""] : new Set([process.cwd(), env?.root ?? process.cwd()]);
 		for (const dir of dirs) {
-			const file = dir ? `${dir}/${expanded}` : expanded;
-			if (directory ? within(p, file) : p === file) return true;
-			if (real === undefined) real = physical(p);
-			const target = physical(file);
-			if (real !== null && target !== null && (directory ? within(real, target) : real === target)) return true;
+			const file = path.resolve(dir || "/", expanded);
+			const places = [file, physical(file) ?? destination(file)].filter((x): x is string => x !== undefined).map(foldName);
+			if (self().some((q) => places.some((t) => (directory ? within(q, t) : q === t)))) return true;
 		}
 		return false;
 	}

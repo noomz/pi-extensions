@@ -205,7 +205,8 @@ function networkCrossing(target: string): Crossing {
  * exec record carries no mark and names the caller, so any process's can land in the window: it is no crossing of the
  * run (review F14), counted apart by unattributedSetuid. programs: the run's parsed command programs.
  */
-export const unattributedSetuid = (recorded: readonly DenialRecord[]) => recorded.filter((r) => r.op === "forbidden-exec-sugid" && !r.attributed).length;
+export const unattributedSetuid = (recorded: readonly DenialRecord[]) =>
+	recorded.filter((r) => r.op === "forbidden-exec-sugid" && !r.attributed).reduce((n, r) => n + (r.count ?? 1), 0);
 
 export function observedCrossings(recorded: readonly DenialRecord[], programs: readonly string[], folders: readonly string[], env: Env): Crossing[] {
 	let hidden: string[] | undefined;
@@ -224,7 +225,14 @@ export function observedCrossings(recorded: readonly DenialRecord[], programs: r
 			out.push(inside(r.target, hidden) ? { kind: "never", path: r.target } : { kind: "secret", path: r.target });
 		}
 	}
-	return out;
+	// Gemini review G9: one crossing per key; cardsFor counts a key once anyway.
+	const keys = new Set<string>();
+	return out.filter((c) => {
+		const k = crossingKey(c);
+		if (keys.has(k)) return false;
+		keys.add(k);
+		return true;
+	});
 }
 
 /**

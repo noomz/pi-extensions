@@ -9,7 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
-import { createSeatbeltBackend, runBash, sandboxDenials, wallDenial } from "../src/box/seatbelt.ts";
+import { createSeatbeltBackend, KeptLog, runBash, sandboxDenials, wallDenial } from "../src/box/seatbelt.ts";
 import type { BoxBackend, BoxPolicy, Denial, Wall } from "../src/box/types.ts";
 import { denialEvidence, logWalls, networkDenied, pathKind, recordedOf, verifyWall, wallFocus } from "../src/box/walls.ts";
 import { relatedKeys } from "../src/box/related.ts";
@@ -821,5 +821,32 @@ describe("sandboxDenials: a newline at the end of a target cannot pass the run's
 			expect(recordedOf(ds, at - 1000, at + 1000, "PG-run1")).toEqual([{ op: "file-write-create", target: "/repo/.vscode/tasks.json", process: "touch", attributed: true }]);
 			expect(denialEvidence(ds, ["/repo/.vscode/tasks.json"], at - 1000, at + 1000)).toEqual(["/repo/.vscode/tasks.json"]);
 		}
+	});
+});
+
+describe("Gemini review G9 (T21): the record log is bounded and deduped, walls untouched", () => {
+	const rec = (op: string, target: string, process = "cc", mark = "PG-r1", time = 5): Denial => ({ op, path: target, process, pid: 1, time, mark, kernel: true });
+	test("recordedOf keeps one record per (op, target, process, attributed), with a count past one", () => {
+		const denials = [rec("mach-lookup", "com.apple.lsd"), rec("mach-lookup", "com.apple.lsd"), rec("mach-lookup", "com.apple.lsd"), rec("mach-lookup", "com.apple.lsd", "ld"), rec("mach-lookup", "com.apple.lsd", "cc", "PG-other")];
+		expect(recordedOf(denials, 0, 10, "PG-r1")).toEqual([
+			{ op: "mach-lookup", target: "com.apple.lsd", process: "cc", attributed: true, count: 3 },
+			{ op: "mach-lookup", target: "com.apple.lsd", process: "ld", attributed: true },
+			{ op: "mach-lookup", target: "com.apple.lsd", process: "cc", attributed: false },
+		]);
+	});
+
+	test("a capped watch buffer keeps every wall line and flags what it dropped", () => {
+		const line = (msg: string) => JSON.stringify({ eventMessage: msg, timestamp: "2026-12-18 10:00:00.000000+0700", processID: 0, processImagePath: "/kernel", senderImagePath: "/System/Library/Extensions/Sandbox.kext/Contents/MacOS/Sandbox" });
+		const log = new KeptLog({ lines: 10, bytes: 1 << 20 });
+		for (let i = 0; i < 50; i++) log.add(line(`Sandbox: cc(${i}) deny(1) mach-lookup com.apple.lsd\nPG-r1`));
+		log.add(line("Sandbox: cc(9) deny(1) file-write-create /repo/.git/hooks/x\nPG-r1"));
+		log.add(line("Sandbox: cc(9) deny(1) network-outbound remote:*:443"));
+		expect(log.truncated).toBe(true);
+		const kept = sandboxDenials(log.text);
+		expect(kept.filter((d) => d.op === "mach-lookup")).toHaveLength(10);
+		expect(kept.map((d) => d.op).filter((o) => o !== "mach-lookup")).toEqual(["file-write-create", "network-outbound"]);
+		const small = new KeptLog({ lines: 10, bytes: 1 << 20 });
+		small.add(line("Sandbox: cc(1) deny(1) mach-lookup com.apple.lsd\nPG-r1"));
+		expect(small.truncated).toBe(false);
 	});
 });

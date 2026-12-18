@@ -140,6 +140,8 @@ describe("measureBoxCost", () => {
 	test("a boxed run that starts aborts the probe: it skips as aborted", async () => {
 		const deps = depsOf();
 		const env = envOf(repo);
+		// A warm root: a cold one is skipped before the box start (Gemini review G6).
+		expect((await deps.store.snapshot([repo], "first")).ok).toBe(true);
 		let started!: () => void;
 		const inRun = new Promise<void>((r) => (started = r));
 		const p = measureBoxCost(deps, env, cmds("cat a.txt", env), { policy: POLICY, run: () => (started(), new Promise(() => {})) });
@@ -153,6 +155,8 @@ describe("measureBoxCost", () => {
 	test("aborted while the watch starts: the watch is stopped once it is ready", async () => {
 		const deps = depsOf();
 		const env = envOf(repo);
+		// A warm root: a cold one is skipped before the box start (Gemini review G6).
+		expect((await deps.store.snapshot([repo], "first")).ok).toBe(true);
 		let ready!: (w: { stop(): void; collect(): Promise<never[]> }) => void;
 		let asked!: () => void;
 		const watching = new Promise<void>((r) => (asked = r));
@@ -181,5 +185,46 @@ describe("measureBoxCost", () => {
 			expect(s.run.policyMs).toBeGreaterThanOrEqual(0);
 			s.run.wrappedRun.cleanup();
 		}
+	});
+
+	test("G10: a box start that exits non-zero is start-failed, one that times out is too-slow; neither logs a startMs", async () => {
+		const env = envOf(repo);
+		const failed = depsOf();
+		expect((await failed.store.snapshot([repo], "first")).ok).toBe(true);
+		expect(await measureBoxCost(failed, env, cmds("cat a.txt", env), { policy: POLICY, run: async () => ({ code: 65 }) })).toEqual({ skipped: "start-failed" });
+		const slow = depsOf();
+		expect((await slow.store.snapshot([repo], "first")).ok).toBe(true);
+		expect(await measureBoxCost(slow, env, cmds("cat a.txt", env), { policy: POLICY, run: async () => ({ code: null, timedOut: true }) })).toEqual({ skipped: "too-slow" });
+		expect(slow.state.probe).toBeUndefined();
+	});
+
+	test("G10: an abort mid-run kills the real box-start child, and the profile is cleaned up only after it is gone", async () => {
+		const deps = depsOf();
+		const env = envOf(repo);
+		expect((await deps.store.snapshot([repo], "first")).ok).toBe(true);
+		const pidFile = path.join(home, `pid-${n}`);
+		let aliveAtCleanup: boolean | undefined;
+		const alive = (pid: number) => {
+			try {
+				process.kill(pid, 0);
+				return true;
+			} catch {
+				return false;
+			}
+		};
+		deps.backend = {
+			...(deps.backend as BoxBackend),
+			wrap: () => ({ command: `echo $$ > '${pidFile}'; exec sleep 30`, cleanup: () => void (aliveAtCleanup = alive(Number(fs.readFileSync(pidFile, "utf8")))), mode: "in-place" }),
+		};
+		const p = measureBoxCost(deps, env, cmds("cat a.txt", env), { policy: POLICY });
+		for (let i = 0; i < 200 && !fs.existsSync(pidFile); i++) await Bun.sleep(10);
+		await Bun.sleep(20);
+		const pid = Number(fs.readFileSync(pidFile, "utf8"));
+		expect(alive(pid)).toBe(true);
+		deps.state.probe?.abort();
+		expect(await p).toEqual({ skipped: "aborted" });
+		for (let i = 0; i < 200 && aliveAtCleanup === undefined; i++) await Bun.sleep(10);
+		expect(aliveAtCleanup).toBe(false);
+		expect(alive(pid)).toBe(false);
 	});
 });

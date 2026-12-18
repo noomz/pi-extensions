@@ -110,9 +110,12 @@ export class BoxState {
 	probePolicy?: BoxPolicy;
 	/** SPEC-boundary T21: eligible host calls since the last probe (one in PROBE_EVERY is sampled). */
 	probeCount = 0;
+	/** Gemini review G10: bumped by reset() and at session shutdown; a probe logs only into the session it started in. */
+	generation = 0;
 	private waiting = new Map<string, { before: Set<string>; release: () => Promise<void> }>();
 
 	reset(): void {
+		this.generation++;
 		this.warming?.abort();
 		this.warming = undefined;
 		this.probe?.abort();

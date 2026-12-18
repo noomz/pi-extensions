@@ -397,9 +397,42 @@ export function sandboxDenials(ndjson: string): Denial[] {
 	return out;
 }
 
-/** A raw ndjson line the watch keeps: today's wall kinds, a run mark (the message after an escaped newline), or a setuid exec. */
-const keptLine = (l: string) =>
-	(l.includes("deny(") && (l.includes("file-write") || l.includes("network-outbound"))) || l.includes("\\nPG-") || l.includes("forbidden-exec-sugid");
+/** A raw ndjson line of today's wall kinds: kept whatever the cap, as before T21. */
+const wallLine = (l: string) => l.includes("deny(") && (l.includes("file-write") || l.includes("network-outbound"));
+/** A raw ndjson line kept for the log only (T21): a run mark (the message after an escaped newline) or a setuid exec. */
+const loggedLine = (l: string) => l.includes("\\nPG-") || l.includes("forbidden-exec-sugid");
+
+/** Gemini review G9: the log-only lines a watch keeps, per run. A build can deny thousands of Mach lookups and reads. */
+export const LOGGED_MAX = { lines: 5000, bytes: 4 << 20 };
+
+/**
+ * The raw lines a watch keeps: every wall line, and log-only lines up to max (G9). Past it, log-only lines are dropped
+ * and truncated is set; walls and their evidence are never dropped.
+ */
+export class KeptLog {
+	private kept: string[] = [];
+	private lines = 0;
+	private bytes = 0;
+	truncated = false;
+	constructor(private max = LOGGED_MAX) {}
+	add(l: string): void {
+		if (wallLine(l)) {
+			this.kept.push(l);
+			return;
+		}
+		if (!loggedLine(l)) return;
+		if (this.lines + 1 > this.max.lines || this.bytes + l.length > this.max.bytes) {
+			this.truncated = true;
+			return;
+		}
+		this.lines++;
+		this.bytes += l.length;
+		this.kept.push(l);
+	}
+	get text(): string {
+		return this.kept.length ? `${this.kept.join("\n")}\n` : "";
+	}
+}
 
 /**
  * Spec §14: a per-run watch of the sandbox's denial records (`log stream`; `log show` does not return them on macOS
@@ -415,7 +448,7 @@ export function watchSandboxLog(readyMs = READY_MS): Promise<DenialWatch | undef
 		} catch {
 			return resolve(undefined);
 		}
-		let kept = "";
+		const kept = new KeptLog();
 		let partial = "";
 		let seen = "";
 		let ready = false;
@@ -432,7 +465,12 @@ export function watchSandboxLog(readyMs = READY_MS): Promise<DenialWatch | undef
 			async collect(settleMs = SETTLE_MS) {
 				if (!dead) await new Promise((r) => setTimeout(r, settleMs));
 				stop();
-				return sandboxDenials(kept + partial);
+				kept.add(partial);
+				partial = "";
+				return sandboxDenials(kept.text);
+			},
+			get truncated() {
+				return kept.truncated;
 			},
 		};
 		const isReady = (text: string) => {
@@ -453,7 +491,7 @@ export function watchSandboxLog(readyMs = READY_MS): Promise<DenialWatch | undef
 		child.stdout?.on("data", (d: Buffer) => {
 			const lines = (partial + d.toString("utf8")).split("\n");
 			partial = lines.pop() ?? "";
-			for (const l of lines) if (keptLine(l)) kept += `${l}\n`;
+			for (const l of lines) kept.add(l);
 			isReady(d.toString("utf8"));
 		});
 		child.stderr?.on("data", (d: Buffer) => isReady(d.toString("utf8")));
@@ -470,24 +508,31 @@ export function watchSandboxLog(readyMs = READY_MS): Promise<DenialWatch | undef
 	});
 }
 
-/** Runs command under bash; a run past ms is killed and reported as timedOut. */
-export function runBash(command: string, cwd: string, ms: number): Promise<{ code: number | null; out: string; timedOut: boolean }> {
+/**
+ * Runs command under bash; a run past ms is killed and reported as timedOut. An aborted signal kills it too (Gemini review
+ * G10); the promise settles only once the child is gone.
+ */
+export function runBash(command: string, cwd: string, ms: number, signal?: AbortSignal): Promise<{ code: number | null; out: string; timedOut: boolean }> {
 	return new Promise((resolve) => {
 		const child = spawn("/bin/bash", ["-c", command], { cwd, stdio: ["ignore", "pipe", "pipe"] });
 		let out = "";
 		let timedOut = false;
+		const kill = () => child.kill("SIGKILL");
 		const timer = setTimeout(() => {
 			timedOut = true;
-			child.kill("SIGKILL");
+			kill();
 		}, ms);
+		if (signal?.aborted) kill();
+		signal?.addEventListener("abort", kill, { once: true });
+		const done = () => (clearTimeout(timer), signal?.removeEventListener("abort", kill));
 		child.stdout.on("data", (d) => (out += d));
 		child.stderr.on("data", (d) => (out += d));
 		child.on("error", (e) => {
-			clearTimeout(timer);
+			done();
 			resolve({ code: null, out: String(e), timedOut });
 		});
 		child.on("close", (code) => {
-			clearTimeout(timer);
+			done();
 			resolve({ code, out, timedOut });
 		});
 	});

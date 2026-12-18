@@ -383,8 +383,10 @@ function fullOutputOf(event: { structuredContent?: unknown }): string | undefine
  */
 function observedBoundary(deps: BoxDeps, run: BoxedRun, command: string, recorded: BoxResultEntry["recorded"] & {}, failed: boolean): BoundaryShadow | undefined {
 	try {
-		const programs = parseCommand(command, run.cwd, run.env).commands.map((c) => path.basename(c.program));
-		const crossings = observedCrossings(recorded, programs, sessionFolders(run.env), run.env);
+		// Gemini review G9: the commands and live worktrees the call's own check found, not parsed and walked again.
+		const commands = run.commands.length ? run.commands : parseCommand(command, run.cwd, run.env).commands;
+		const programs = commands.map((c) => path.basename(c.program));
+		const crossings = observedCrossings(recorded, programs, sessionFolders(run.env, run.env.roots), run.env);
 		const r = cardsFor(crossings, deps.boundary?.seen() ?? new Set(), new Set(), failed);
 		deps.boundary?.next(r.seen);
 		const unattributed = unattributedSetuid(recorded);
@@ -499,7 +501,7 @@ export async function finishBox(
 			for (const p of keys.programs) state.wallPrograms.add(p);
 		}
 		const boundary = recorded && observedBoundary(deps, run, String(event.input.command), recorded, failed);
-		return { content, entry: { type: "box-result", toolCallId, walls, held, conflicts, tampered, ...policyMsOf(run), ...(recorded ? { recorded } : {}), ...(boundary ? { boundary } : {}) }, ...(notRun ? { notRun } : {}) };
+		return { content, entry: { type: "box-result", toolCallId, walls, held, conflicts, tampered, ...policyMsOf(run), ...(recorded ? { recorded } : {}), ...(run.watch?.truncated ? { recordsTruncated: true as const } : {}), ...(boundary ? { boundary } : {}) }, ...(notRun ? { notRun } : {}) };
 	} finally {
 		run.wrappedRun.cleanup();
 		state.boxed.delete(toolCallId);
