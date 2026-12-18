@@ -2468,7 +2468,7 @@ describe("boundary shadow (I.shadow, T21): log only", () => {
 		await handlers.get("session_start")?.({}, ctx);
 		expect(await handlers.get("tool_call")?.(call("curl https://h.example", "bd1"), ctx)).toBeUndefined();
 		expect(await handlers.get("tool_call")?.(call("curl https://h.example", "bd2"), ctx)).toBeUndefined();
-		const host = [{ kind: "host" as const, target: "h.example" }];
+		const host = [{ kind: "host" as const, target: "h.example:443" }];
 		expect(boundaryOf("bd1")?.boundary).toEqual({ confidence: "predicted", crossings: host, cards: 1 });
 		expect(boundaryOf("bd2")?.boundary).toEqual({ confidence: "predicted", crossings: host, cards: 0 });
 		// Log only: the shadow says 0 cards, yet the call is asked on its card as before.

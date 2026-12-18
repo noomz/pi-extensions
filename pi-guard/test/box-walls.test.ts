@@ -772,3 +772,33 @@ describe("T21: read, exec and Mach records are recorded, never walls (I.record, 
 		expect(recordedOf(ds, 1000, 2000, "PG-r1")).toEqual([]);
 	});
 });
+
+describe("sandboxDenials: a target path cannot forge a header (review F8)", () => {
+	const kernel = { processID: 0, processImagePath: "/kernel", senderImagePath: "/System/Library/Extensions/Sandbox.kext/Contents/MacOS/Sandbox", timestamp: "2026-12-17 10:00:00.500000+0700" };
+	const at = Date.parse("2026-12-17T10:00:00.500+07:00");
+	const line = (eventMessage: string) => JSON.stringify({ ...kernel, eventMessage });
+	test("a refused read whose path embeds a second header is never write evidence", () => {
+		const ds = sandboxDenials(line("Sandbox: cat(99) deny(1) file-read-data /path/to/name(7) deny(1) file-write-create /repo/Makefile\nPG-run"));
+		for (const d of ds) expect(d.op).toBe("file-read-data");
+		expect(ds.some((d) => d.path === "/repo/Makefile")).toBe(false);
+		expect(denialEvidence(ds, ["/repo/Makefile"], at - 1000, at + 1000)).toEqual([]);
+		expect(ds.filter(wallDenial)).toEqual([]);
+	});
+	test("a header in a short process name is ambiguous too: no record", () => {
+		expect(sandboxDenials(line("Sandbox: a(1) deny(1) file-write-data /x(99) deny(1) file-read-data /y\nPG-run"))).toEqual([]);
+	});
+	test("an operation that is no Sandbox operation token is no record", () => {
+		expect(sandboxDenials(line("Sandbox: cat(9) deny(1) Not-An-Op /x"))).toEqual([]);
+	});
+	test("a process name with spaces and parentheses still parses (lazy up to the one header)", () => {
+		const [d] = sandboxDenials(line("Sandbox: Google Chrome Helper (Renderer)(812) deny(1) file-write-create /Users/x/proj/My Makefile\nPG-r1"));
+		expect(d).toMatchObject({ process: "Google Chrome Helper (Renderer)", pid: 812, op: "file-write-create", path: "/Users/x/proj/My Makefile", mark: "PG-r1" });
+	});
+	test("a write record cut at a newline in its path, or with no target, is no evidence", () => {
+		const ds = sandboxDenials([line("Sandbox: cp(5) deny(1) file-write-create /repo/Makefile\nbackup\nPG-run"), line("Sandbox: cp(6) deny(1) file-write-create /repo/Other\nnot-a-mark"), line("Sandbox: cp(7) deny(1) file-write-create")].join("\n"));
+		expect(denialEvidence(ds, ["/repo/Makefile", "/repo/Other", ""], at - 1000, at + 1000)).toEqual([]);
+		// The run's own mark after the path keeps it evidence.
+		const ok = sandboxDenials(line("Sandbox: cp(8) deny(1) file-write-create /repo/Makefile\nPG-run"));
+		expect(denialEvidence(ok, ["/repo/Makefile"], at - 1000, at + 1000)).toEqual(["/repo/Makefile"]);
+	});
+});

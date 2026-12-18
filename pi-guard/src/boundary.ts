@@ -7,11 +7,11 @@
 import path from "node:path";
 import { lifetimeWhy } from "./admit.ts";
 import { HOST_ONLY } from "./box/boxable.ts";
-import { fixedHidden } from "./box/policy.ts";
+import { fixedHidden, personOnly } from "./box/policy.ts";
 import { inRepo } from "./box/roots.ts";
 import type { DenialRecord } from "./box/types.ts";
 import { redact } from "./context.ts";
-import { type Env, egressHost, liveRoots, physical, scratchRoots, tagsOf, within } from "./effects.ts";
+import { type Env, egressHost, liveRoots, pathArgs, physical, positional, redirectTargets, scratchRoots, tagsOf, within, writeTargets } from "./effects.ts";
 import type { ParseResult, SimpleCommand } from "./parse.ts";
 import { hostname, transportEndpoints } from "./remote.ts";
 
@@ -34,6 +34,8 @@ export interface BoundaryShadow {
 	confidence: Confidence;
 	crossings: Crossing[];
 	cards: number;
+	/** Review F14: setuid exec records in the run's window that no mark ties to this run (logged in recorded, never a crossing). */
+	unattributed?: number;
 }
 export interface KeepRule {
 	card: "once" | "session" | "never";
@@ -119,46 +121,71 @@ function netCrossing(c: SimpleCommand): Crossing {
 	if (ssh !== undefined) return { kind: "host", target: hostname(ssh) };
 	const url = urlOf(c);
 	if (!url) return { kind: "host", target: "?" };
-	if (LOOPBACK.test(url.host)) return { kind: "port", port: url.port ?? DEFAULT_PORT[url.scheme] ?? "?" };
-	return { kind: "host", target: url.port ? `${url.host}:${url.port}` : url.host };
+	const port = url.port ?? DEFAULT_PORT[url.scheme];
+	if (LOOPBACK.test(url.host)) return { kind: "port", port: port ?? "?" };
+	// Review F15: one key per host and port, the scheme's default port spelled out, as the kernel's record names it.
+	return { kind: "host", target: port ? `${url.host}:${port}` : url.host };
 }
 
-const writesFile = (op: string) => op.includes(">") || op === "<>";
+/**
+ * Review F15, SPEC-boundary I.door: a copy to another machine is an upload, asked on its own beside the machine. scp and
+ * rsync upload when the last operand is remote; sftp may put files either way.
+ */
+function uploads(c: SimpleCommand): boolean {
+	if (c.program === "sftp") return true;
+	const last = positional(c).at(-1);
+	return last !== undefined && transportEndpoints({ ...c, args: [last] }).length > 0;
+}
 
-/** The first rule that matches one command (the rules are exclusive), or undefined. */
-function commandCrossing(c: SimpleCommand, folders: readonly string[], env: Env, why: string | undefined): Crossing | undefined {
-	if (HELPERS.has(c.program)) return { kind: "helper" };
-	if (Object.hasOwn(HOST_ONLY, c.program)) return door(c.program, c.args);
+/** Copy and link writers read their sources: only the last operand is written (mv removes its sources, so it writes them). */
+const COPIERS = new Set(["cp", "ln", "install", "rsync"]);
+function writtenPaths(c: SimpleCommand, env: Env): (string | null)[] {
+	if (!COPIERS.has(c.program)) return writeTargets(c, env);
+	const last = pathArgs(c, env).at(-1);
+	return [...redirectTargets(c), ...(last === undefined ? [] : [last])];
+}
+
+/**
+ * A write target as a crossing: a never-written or person-only path is never opened (I.never), else the folder holding
+ * it; a command that writes its own working tree (git checkout) crosses that folder.
+ */
+const writeCrossing = (t: string, c: SimpleCommand, env: Env): Crossing =>
+	personOnly(t, env) !== undefined ? { kind: "never", path: t } : { kind: "folder", path: t === c.cwd ? t : path.dirname(t) };
+
+/** The crossings of the first rule that matches one command (the rules are exclusive). */
+function commandCrossing(c: SimpleCommand, folders: readonly string[], env: Env, why: string | undefined): Crossing[] {
+	if (HELPERS.has(c.program)) return [{ kind: "helper" }];
+	if (Object.hasOwn(HOST_ONLY, c.program)) return [door(c.program, c.args)];
 	if (MACHINE.has(c.program)) {
 		const remote = transportEndpoints(c)[0];
-		if (remote !== undefined) return { kind: "machine", name: hostname(remote) };
+		if (remote !== undefined) return [{ kind: "machine", name: hostname(remote) }, ...(c.program !== "ssh" && uploads(c) ? [door(c.program, c.args)] : [])];
 	}
 	const tags = tagsOf(c, env);
-	if (tags.has("push")) return { kind: "push" };
-	if (tags.has("publish")) return door(c.program, c.args);
-	if (tags.has("net")) return netCrossing(c);
+	if (tags.has("push")) return [{ kind: "push" }];
+	if (tags.has("publish")) return [door(c.program, c.args)];
+	if (tags.has("net")) return [netCrossing(c)];
+	// Review F15: every parsed write target (a writer's operands and the output redirects), not the redirects only.
 	const scratch = scratchRoots(env);
-	for (const r of c.redirects) {
-		const t = r.target;
-		if (t === null || t.startsWith("&") || !writesFile(r.op) || t.startsWith("/dev/")) continue;
-		if (inside(t, folders) || inside(t, scratch)) continue;
-		return { kind: "folder", path: path.dirname(t) };
+	const writes: Crossing[] = [];
+	for (const t of writtenPaths(c, env)) {
+		if (t === null || t.startsWith("/dev/")) continue;
+		const x = writeCrossing(t, c, env);
+		if (x.kind === "folder" && (inside(t, folders) || inside(t, scratch))) continue;
+		writes.push(x);
 	}
-	if (!tags.has("readonly") && c.cwd !== null && !inside(c.cwd, folders)) return { kind: "folder", path: c.cwd };
-	if (why !== undefined && (c.background || c.via.includes("nohup"))) return { kind: "job", why };
-	return undefined;
+	if (writes.length) return writes;
+	if (!tags.has("readonly") && c.cwd !== null && !inside(c.cwd, folders)) return [{ kind: "folder", path: c.cwd }];
+	if (why !== undefined && (c.background || c.via.includes("nohup"))) return [{ kind: "job", why }];
+	return [];
 }
 
-/** What a call that runs on the host would cross, read from its parsed request alone: at most one crossing a command. */
+/** What a call that runs on the host would cross, read from its parsed request alone: one rule's crossings a command. */
 export function predictedCrossings(parsed: ParseResult | undefined, folders: readonly string[], env: Env): Crossing[] {
 	if (!parsed) return [];
 	const lifetime = lifetimeWhy({ parsed });
 	const why = lifetime === undefined ? undefined : redact(lifetime);
 	const out: Crossing[] = [];
-	for (const c of parsed.commands) {
-		const x = commandCrossing(c, folders, env, why);
-		if (x) out.push(x);
-	}
+	for (const c of parsed.commands) out.push(...commandCrossing(c, folders, env, why));
 	// A job no single command starts (a service start): the call outlives, so it is a job.
 	if (why !== undefined && !out.some((x) => x.kind === "job")) out.push({ kind: "job", why });
 	return out;
@@ -174,20 +201,19 @@ function networkCrossing(target: string): Crossing {
 }
 
 /**
- * What a boxed run crossed, from its kernel records (I.record): the records the kernel tagged with this run, and every
- * setuid exec record (it names the caller, never the setuid program, and carries no mark). programs: the run's parsed
- * command programs.
+ * What a boxed run crossed, from its kernel records (I.record): only the records the kernel tagged with this run. A setuid
+ * exec record carries no mark and names the caller, so any process's can land in the window: it is no crossing of the
+ * run (review F14), counted apart by unattributedSetuid. programs: the run's parsed command programs.
  */
+export const unattributedSetuid = (recorded: readonly DenialRecord[]) => recorded.filter((r) => r.op === "forbidden-exec-sugid" && !r.attributed).length;
+
 export function observedCrossings(recorded: readonly DenialRecord[], programs: readonly string[], folders: readonly string[], env: Env): Crossing[] {
 	let hidden: string[] | undefined;
 	const out: Crossing[] = [];
 	for (const r of recorded) {
-		if (r.op === "forbidden-exec-sugid") {
-			out.push(programs.some((p) => HELPERS.has(p)) ? { kind: "helper" } : door("?", []));
-			continue;
-		}
 		if (!r.attributed) continue;
-		if (r.op.startsWith("file-write")) out.push(inside(r.target, folders) ? { kind: "protected", path: r.target } : { kind: "folder", path: path.dirname(r.target) });
+		if (r.op === "forbidden-exec-sugid") out.push(programs.some((p) => HELPERS.has(p)) ? { kind: "helper" } : door("?", []));
+		else if (r.op.startsWith("file-write")) out.push(personOnly(r.target, env) !== undefined ? { kind: "never", path: r.target } : inside(r.target, folders) ? { kind: "protected", path: r.target } : { kind: "folder", path: path.dirname(r.target) });
 		else if (r.op === "network-outbound") out.push(networkCrossing(r.target));
 		else if (r.op === "mach-lookup") out.push({ kind: "mach", service: r.target });
 		else if (r.op.startsWith("process-exec")) {
