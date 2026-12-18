@@ -45,6 +45,8 @@ export interface BoxedRun {
 	mark?: string;
 	/** When the run's window starts, for matching denial records (ms since the epoch). */
 	startedAt: number;
+	/** Codex review 2, C9: BoxState.generation when startBox began; finishBox changes no session state of a later one. */
+	generation: number;
 	/** SPEC-boundary T21: how long startBox's buildPolicy took (ms); finishBox logs it on box-result. */
 	policyMs?: number;
 	/** Set when the release failed: the wrapper printed this and stopped before the command ran. */

@@ -345,6 +345,8 @@ export const READY_MS = 2_000;
 const SETTLE_MS = 300;
 /** The wait for a run whose walls need no log: its records only (P2 measured them at most 1.4 ms after their time). */
 export const RECORD_SETTLE_MS = 20;
+/** How long collect waits for a stopped stream to drain its last records (Codex review 2, C10). */
+const DRAIN_MS = 200;
 /** A stream nobody stopped ends after this long. */
 const MAX_WATCH_MS = 4 * 60 * 60 * 1000;
 
@@ -397,36 +399,55 @@ export function sandboxDenials(ndjson: string): Denial[] {
 	return out;
 }
 
-/** A raw ndjson line of today's wall kinds: kept whatever the cap, as before T21. */
-const wallLine = (l: string) => l.includes("deny(") && (l.includes("file-write") || l.includes("network-outbound"));
-/** A raw ndjson line kept for the log only (T21): a run mark (the message after an escaped newline) or a setuid exec. */
-const loggedLine = (l: string) => l.includes("\\nPG-") || l.includes("forbidden-exec-sugid");
 
 /** Gemini review G9: the log-only lines a watch keeps, per run. A build can deny thousands of Mach lookups and reads. */
 export const LOGGED_MAX = { lines: 5000, bytes: 4 << 20 };
+/** Codex review 2, C11: the distinct wall records a watch keeps, per run (walls and their evidence). */
+export const WALL_MAX = { lines: 2000, bytes: 4 << 20 };
 
 /**
- * The raw lines a watch keeps: every wall line, and log-only lines up to max (G9). Past it, log-only lines are dropped
- * and truncated is set; walls and their evidence are never dropped.
+ * The raw lines a watch keeps, each read as sandboxDenials reads it (Codex review 2, C11: by the record's own operation,
+ * not by words anywhere in the line). A wall record (wallDenial) is kept once per (op, target, process, mark), up to
+ * wallMax; a marked or setuid record for the log only up to max (G9), as is a repeat of a marked wall record, for the
+ * log's counts. Past either cap a line is dropped and truncated is set. Bytes are UTF-8 bytes.
  */
 export class KeptLog {
 	private kept: string[] = [];
 	private lines = 0;
 	private bytes = 0;
+	private walls = new Set<string>();
+	private wallBytes = 0;
 	truncated = false;
-	constructor(private max = LOGGED_MAX) {}
+	constructor(
+		private max = LOGGED_MAX,
+		private wallMax = WALL_MAX,
+	) {}
 	add(l: string): void {
-		if (wallLine(l)) {
-			this.kept.push(l);
-			return;
-		}
-		if (!loggedLine(l)) return;
-		if (this.lines + 1 > this.max.lines || this.bytes + l.length > this.max.bytes) {
+		// Every record line holds "deny(": the rest are skipped before they are parsed.
+		if (!l.includes("deny(")) return;
+		const d = sandboxDenials(l)[0];
+		if (!d) return;
+		const size = Buffer.byteLength(l, "utf8");
+		const marked = d.mark?.startsWith("PG-") === true;
+		if (wallDenial(d)) {
+			const key = [d.op, d.path, d.process, d.mark ?? "", d.kernel, d.time === undefined].join("\0");
+			if (!this.walls.has(key)) {
+				if (this.walls.size + 1 <= this.wallMax.lines && this.wallBytes + size <= this.wallMax.bytes) {
+					this.walls.add(key);
+					this.wallBytes += size;
+					this.kept.push(l);
+					return;
+				}
+				this.truncated = true;
+			}
+			if (!marked) return;
+		} else if (!marked && d.op !== "forbidden-exec-sugid") return;
+		if (this.lines + 1 > this.max.lines || this.bytes + size > this.max.bytes) {
 			this.truncated = true;
 			return;
 		}
 		this.lines++;
-		this.bytes += l.length;
+		this.bytes += size;
 		this.kept.push(l);
 	}
 	get text(): string {
@@ -440,11 +461,11 @@ export class KeptLog {
  * Kept: write and network-outbound denial lines (the walls' evidence), and every line that carries a pi-guard run mark
  * or is a refused setuid exec (logged only, T21). Other apps' records never enter.
  */
-export function watchSandboxLog(readyMs = READY_MS): Promise<DenialWatch | undefined> {
+export function watchSandboxLog(readyMs = READY_MS, spawnLog: () => ReturnType<typeof spawn> = () => spawn("/usr/bin/log", ["stream", "--style", "ndjson", "--predicate", 'sender == "Sandbox"'], { stdio: ["ignore", "pipe", "pipe"] })): Promise<DenialWatch | undefined> {
 	return new Promise((resolve) => {
 		let child: ReturnType<typeof spawn>;
 		try {
-			child = spawn("/usr/bin/log", ["stream", "--style", "ndjson", "--predicate", 'sender == "Sandbox"'], { stdio: ["ignore", "pipe", "pipe"] });
+			child = spawnLog();
 		} catch {
 			return resolve(undefined);
 		}
@@ -453,6 +474,11 @@ export function watchSandboxLog(readyMs = READY_MS): Promise<DenialWatch | undef
 		let seen = "";
 		let ready = false;
 		let dead = false;
+		/** The child closed: its stdout is drained. */
+		let closed = false;
+		let onClosed = () => {};
+		/** collect() returned before the stream drained (Codex review 2, C10). */
+		let incomplete = false;
 		const stop = () => {
 			if (dead) return;
 			dead = true;
@@ -465,12 +491,21 @@ export function watchSandboxLog(readyMs = READY_MS): Promise<DenialWatch | undef
 			async collect(settleMs = SETTLE_MS) {
 				if (!dead) await new Promise((r) => setTimeout(r, settleMs));
 				stop();
+				// Codex review 2, C10: records still in the pipe arrive after the kill; wait for the close (bounded), then
+				// parse the last partial line too.
+				if (!closed) {
+					await new Promise<void>((r) => {
+						const t = setTimeout(r, DRAIN_MS);
+						onClosed = () => (clearTimeout(t), r());
+					});
+					if (!closed) incomplete = true;
+				}
 				kept.add(partial);
 				partial = "";
 				return sandboxDenials(kept.text);
 			},
 			get truncated() {
-				return kept.truncated;
+				return kept.truncated || incomplete;
 			},
 		};
 		const isReady = (text: string) => {
@@ -500,6 +535,8 @@ export function watchSandboxLog(readyMs = READY_MS): Promise<DenialWatch | undef
 			if (!ready) resolve(undefined);
 		});
 		child.on("close", () => {
+			closed = true;
+			onClosed();
 			dead = true;
 			clearTimeout(timer);
 			clearTimeout(cap);
@@ -578,8 +615,16 @@ export function createSeatbeltBackend(opts: { profileDir?: string; shells?: stri
 		const dir = profileDir();
 		fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 		const file = path.join(dir, `${o.runId}.sb`);
-		fs.writeFileSync(file, seatbeltProfile(policy, markOf(o.runId)), { mode: 0o600 });
-		fs.chmodSync(file, 0o600);
+		// Codex review 2, C8: a profile that could not be written whole or made private is removed before the error goes on.
+		try {
+			fs.writeFileSync(file, seatbeltProfile(policy, markOf(o.runId)), { mode: 0o600 });
+			fs.chmodSync(file, 0o600);
+		} catch (e) {
+			try {
+				fs.rmSync(file, { force: true });
+			} catch {}
+			throw e;
+		}
 		const script = o.prefix ? `${o.prefix}\n${command}` : command;
 		// With a scratch volume: TMPDIR and caches on it, and its mktemp first on PATH (the wrapper's own PATH follows).
 		const s = policy.scratch;
