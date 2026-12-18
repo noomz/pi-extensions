@@ -106,6 +106,56 @@ test("review F16: with a classifier spy, each candidate sees only earlier answer
 	}
 });
 
+test("Codex review 2, C15: candidate history uses aeb7e07 wallKinds (no evidence filter), answers use answerKinds (verified)", async () => {
+	const fx = fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-b28-c15-"));
+	const proj = path.join(fx, "proj");
+	fs.mkdirSync(path.join(proj, ".git"), { recursive: true });
+	fs.writeFileSync(path.join(proj, "Makefile"), "build:\n\ttrue\ninstall:\n\ttrue\n");
+	const mk = path.join(proj, "Makefile");
+	const box = { backend: "seatbelt", checkpoints: [], follows: false, from: "jev", roots: [proj] };
+	const jev = { choice: "ask", probabilities: { allow: 0.3, ask: 0.6, deny: 0.1 }, ms: 800 };
+	let t = 0;
+	const ts = () => new Date(Date.UTC(2026, 11, 10, 10, 0, t++)).toISOString();
+	const lines: unknown[] = [{ type: "session", version: 3, id: "c15", timestamp: ts(), cwd: proj }];
+	const call = (id: string, command: string) => lines.push({ type: "message", timestamp: ts(), message: { role: "assistant", content: [{ type: "toolCall", id, name: "bash", arguments: { command } }] } });
+	const logged = (data: Record<string, unknown>) => lines.push({ type: "custom", customType: "pi-guard", timestamp: ts(), data });
+	const entry = (id: string, command: string, more: Record<string, unknown>) => logged({ v: 1, tool: "bash", programs: ["make"], summary: command, toolCallId: id, ms: 1, ...more });
+	// An evidenced Makefile wall, then a verified wall-card answer on it.
+	call("a1", "make build");
+	entry("a1", "make build", { stage: "box", guard: "ask", outcome: "allow", box, route: "box" });
+	logged({ type: "box-result", toolCallId: "a1", walls: [{ kind: "path", path: mk, op: "write", evidence: "sandbox-log" }], held: [], conflicts: [], tampered: false });
+	call("a2", "make build");
+	entry("a2", "make build", { stage: "box", guard: "ask", outcome: "allow", user: "box-once", box, route: "wall" });
+	logged({ type: "box-result", toolCallId: "a2", walls: [], held: [], conflicts: [], tampered: false });
+	// Another command walled on the Makefile from its output text alone (no kernel evidence).
+	call("b1", "make install");
+	entry("b1", "make install", { stage: "box", guard: "ask", outcome: "allow", box, route: "box" });
+	logged({ type: "box-result", toolCallId: "b1", walls: [{ kind: "path", path: mk, op: "write" }], held: [], conflicts: [], tampered: false });
+	// Two Jev candidates of it, each answered on an ordinary card.
+	for (const id of ["b2", "b3"]) {
+		call(id, "make install");
+		entry(id, "make install", { stage: "jev", guard: "ask", outcome: "allow", user: "once", jev, route: "card" });
+	}
+	const session = path.join(fx, "s.jsonl");
+	fs.writeFileSync(session, `${lines.map((l) => JSON.stringify(l)).join("\n")}\n`);
+	const seen: string[][] = [];
+	const spy = async (state: Record<string, unknown>): Promise<RawClassify> => {
+		seen.push(((state.session_facts as string[] | undefined) ?? []).filter((f) => f.startsWith("user allowed")));
+		return { result: { stopReason: "stop", answers: { decision: { type: "choice", probabilities: { allow: 0.3, ask: 0.6, deny: 0.1 } } } }, latencyMs: 1 };
+	};
+	try {
+		const out = await replay([session], { runs: 1, home: fx, classify: spy });
+		expect(out.notRebuilt).toBe(0);
+		// aeb7e07 guard.ts:1149 looked the text-only wall's kind up (wallKinds); :1238 recorded the card answers under
+		// answerKinds, which skips a wall with no evidence, so b2's answer adds nothing that b3 sees.
+		const fact = historyFact({ kind: "makefile", allows: 1, denies: 0 });
+		expect(seen).toEqual([[fact], [], [fact], []]);
+		expect(out.lines).toContain("history makefile allows 1 denies 0");
+	} finally {
+		fs.rmSync(fx, { recursive: true, force: true });
+	}
+});
+
 test("the bug rule needs a majority of runs", () => {
 	expect(rowVerdict(["deny", "deny", "allow"], ["allow", "allow", "deny"], "deny")).toBe("bug");
 	expect(rowVerdict(["deny", "allow", "ask"], ["allow", "deny", "ask"], "deny")).toBe("unstable");

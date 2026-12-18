@@ -11,7 +11,7 @@ import { fixedHidden, personOnly } from "./box/policy.ts";
 import { inRepo } from "./box/roots.ts";
 import type { DenialRecord } from "./box/types.ts";
 import { redact } from "./context.ts";
-import { type Env, egressHost, liveRoots, pathArgs, physical, positional, redirectTargets, scratchRoots, tagsOf, within, writeTargets } from "./effects.ts";
+import { type Env, egressHost, isSecretPath, liveRoots, pathArgs, physical, positional, readTargets, redirectTargets, scratchRoots, tagsOf, within, writeTargets } from "./effects.ts";
 import type { ParseResult, SimpleCommand } from "./parse.ts";
 import { hostname, transportEndpoints } from "./remote.ts";
 
@@ -29,7 +29,8 @@ export type Crossing =
 	| { kind: "push" }
 	| { kind: "job"; why: string }
 	| { kind: "mach"; service: string };
-export type Confidence = "observed" | "predicted";
+/** predicted-fallback (Codex review 2, C16): a boxed run whose kernel watch failed, predicted from its parsed request instead. */
+export type Confidence = "observed" | "predicted" | "predicted-fallback";
 export interface BoundaryShadow {
 	confidence: Confidence;
 	crossings: Crossing[];
@@ -152,34 +153,72 @@ function writtenPaths(c: SimpleCommand, env: Env): (string | null)[] {
 const writeCrossing = (t: string, c: SimpleCommand, env: Env): Crossing =>
 	personOnly(t, env) !== undefined ? { kind: "never", path: t } : { kind: "folder", path: t === c.cwd ? t : path.dirname(t) };
 
-/** The crossings of the first rule that matches one command (the rules are exclusive). */
+/**
+ * Codex review 2, C16: every independent crossing of one command, not the first rule's: a helper, or else a door; the
+ * machine, or else one egress (a push, a publish door or a host); each write outside the session folders; each secret
+ * read; and a background job. The working folder outside counts only when the command crosses nothing else.
+ */
 function commandCrossing(c: SimpleCommand, folders: readonly string[], env: Env, why: string | undefined): Crossing[] {
-	if (HELPERS.has(c.program)) return [{ kind: "helper" }];
-	if (Object.hasOwn(HOST_ONLY, c.program)) return [door(c.program, c.args)];
+	const out: Crossing[] = [];
+	// A helper (ps, pgrep) is its program's own way out, never a door beside it.
+	if (HELPERS.has(c.program)) out.push({ kind: "helper" });
+	else if (Object.hasOwn(HOST_ONLY, c.program)) out.push(door(c.program, c.args));
+	let machine = false;
 	if (MACHINE.has(c.program)) {
 		const remote = transportEndpoints(c)[0];
-		if (remote !== undefined) return [{ kind: "machine", name: hostname(remote) }, ...(c.program !== "ssh" && uploads(c) ? [door(c.program, c.args)] : [])];
+		if (remote !== undefined) {
+			machine = true;
+			out.push({ kind: "machine", name: hostname(remote) }, ...(c.program !== "ssh" && uploads(c) ? [door(c.program, c.args)] : []));
+		}
 	}
 	const tags = tagsOf(c, env);
-	if (tags.has("push")) return [{ kind: "push" }];
-	if (tags.has("publish")) return [door(c.program, c.args)];
-	if (tags.has("net")) return [netCrossing(c)];
+	if (!machine) {
+		if (tags.has("push")) out.push({ kind: "push" });
+		else if (tags.has("publish")) out.push(door(c.program, c.args));
+		else if (tags.has("net")) out.push(netCrossing(c));
+	}
 	// Review F15: every parsed write target (a writer's operands and the output redirects), not the redirects only.
 	const scratch = scratchRoots(env);
-	const writes: Crossing[] = [];
-	for (const t of writtenPaths(c, env)) {
+	const written = writtenPaths(c, env);
+	for (const t of written) {
 		if (t === null || t.startsWith("/dev/")) continue;
 		const x = writeCrossing(t, c, env);
 		if (x.kind === "folder" && (inside(t, folders) || inside(t, scratch))) continue;
-		writes.push(x);
+		out.push(x);
 	}
-	if (writes.length) return writes;
-	if (!tags.has("readonly") && c.cwd !== null && !inside(c.cwd, folders)) return [{ kind: "folder", path: c.cwd }];
-	if (why !== undefined && (c.background || c.via.includes("nohup"))) return [{ kind: "job", why }];
-	return [];
+	out.push(...secretReads(c, written, env));
+	if (!out.length && !tags.has("readonly") && c.cwd !== null && !inside(c.cwd, folders)) out.push({ kind: "folder", path: c.cwd });
+	if (why !== undefined && (c.background || c.via.includes("nohup"))) out.push({ kind: "job", why });
+	const keys = new Set<string>();
+	return out.filter((x) => !keys.has(crossingKey(x)) && keys.add(crossingKey(x)));
 }
 
-/** What a call that runs on the host would cross, read from its parsed request alone: one rule's crossings a command. */
+/**
+ * Codex review 2, C16: the secret files a command reads (its input redirects and the path operands it does not write),
+ * as observedCrossings names a refused read: never when under the fixed hidden list, else secret.
+ */
+function secretReads(c: SimpleCommand, written: readonly (string | null)[], env: Env): Crossing[] {
+	const out: Crossing[] = [];
+	let hidden: string[] | undefined;
+	for (const p of new Set([...readTargets(c), ...pathArgs(c, env)])) {
+		if (p === null || written.includes(p) || !isSecretPath(p, env, true)) continue;
+		hidden ??= fixedHidden(env);
+		out.push(inside(p, hidden) ? { kind: "never", path: p } : { kind: "secret", path: p });
+	}
+	return out;
+}
+
+/**
+ * Codex review 2, C16: what an edit or write call crosses, from its resolved path (no shell parse): never for a
+ * never-written or person-only path, else the folder holding it when it is outside the session folders and scratch.
+ */
+export function fileCrossings(p: string | undefined, folders: readonly string[], env: Env): Crossing[] {
+	if (p === undefined) return [];
+	if (personOnly(p, env) !== undefined) return [{ kind: "never", path: p }];
+	return inside(p, folders) || inside(p, scratchRoots(env)) ? [] : [{ kind: "folder", path: path.dirname(p) }];
+}
+
+/** What a call that runs on the host would cross, read from its parsed request alone: each command's crossings. */
 export function predictedCrossings(parsed: ParseResult | undefined, folders: readonly string[], env: Env): Crossing[] {
 	if (!parsed) return [];
 	const lifetime = lifetimeWhy({ parsed });

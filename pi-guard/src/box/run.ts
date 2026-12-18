@@ -9,7 +9,7 @@ import type { Decision, Prepared } from "../decide.ts";
 import { protectedRel } from "../code-bearing.ts";
 import { type Env, physical, within } from "../effects.ts";
 import type { BoxResultEntry } from "../log.ts";
-import { type BoundaryShadow, cardsFor, observedCrossings, sessionFolders, unattributedSetuid } from "../boundary.ts";
+import { type BoundaryShadow, cardsFor, observedCrossings, predictedCrossings, sessionFolders, unattributedSetuid } from "../boundary.ts";
 import { parseCommand } from "../parse.ts";
 import { withStoreLock } from "../checkpoint/lock.ts";
 import { type Checkpoint, type CheckpointStore, hashRoot, type SnapResult } from "../checkpoint/store.ts";
@@ -398,6 +398,21 @@ function observedBoundary(deps: BoxDeps, run: BoxedRun, command: string, recorde
 	}
 }
 
+/**
+ * Codex review 2, C16: the boundary shadow of a boxed run whose kernel watch failed (it did not start, or its records
+ * could not be collected): predicted from the agent's command, marked predicted-fallback. Log only, like the above.
+ */
+function fallbackBoundary(deps: BoxDeps, run: BoxedRun, failed: boolean): BoundaryShadow | undefined {
+	try {
+		const crossings = predictedCrossings(parseCommand(run.original, run.cwd, run.env), sessionFolders(run.env, run.env.roots), run.env);
+		const r = cardsFor(crossings, deps.boundary?.seen() ?? new Set(), new Set(), failed);
+		deps.boundary?.next(r.seen);
+		return { confidence: "predicted-fallback", crossings, cards: r.cards };
+	} catch {
+		return undefined;
+	}
+}
+
 const policyMsOf = (run: BoxedRun) => (run.policyMs === undefined ? {} : { policyMs: run.policyMs });
 
 export async function finishBox(
@@ -473,7 +488,13 @@ export async function finishBox(
 		// T21: a watched run is always collected, for the log; only a run whose walls need the log waits the full settle
 		// time, and only then do the walls read it, write and network records only (refused reads, execs, Mach lookups never).
 		const needLog = candidates.length > 0 || failed || unknown;
-		const all = run.watch ? await run.watch.collect(needLog ? undefined : RECORD_SETTLE_MS).catch(() => []) : [];
+		let watchFailed = !!deps.backend?.watch && !run.watch;
+		const all = run.watch
+			? await run.watch.collect(needLog ? undefined : RECORD_SETTLE_MS).catch(() => {
+					watchFailed = true;
+					return [];
+				})
+			: [];
 		const denials = needLog ? all.filter(wallDenial) : [];
 		const end = Date.now();
 		run.watch?.stop();
@@ -507,7 +528,8 @@ export async function finishBox(
 				for (const p of keys.programs) state.wallPrograms.add(p);
 			}
 		}
-		const boundary = recorded && observedBoundary(deps, run, String(event.input.command), recorded, failed);
+		// Codex review 2, C16: a failed watch observed nothing; its shadow is predicted instead, and says so.
+		const boundary = watchFailed ? fallbackBoundary(deps, run, failed) : recorded && observedBoundary(deps, run, String(event.input.command), recorded, failed);
 		return { content, entry: { type: "box-result", toolCallId, walls, held, conflicts, tampered, ...policyMsOf(run), ...(recorded ? { recorded } : {}), ...(run.watch?.truncated ? { recordsTruncated: true as const } : {}), ...(boundary ? { boundary } : {}) }, ...(notRun ? { notRun } : {}), ...(current() ? {} : { stale: true as const }) };
 	} finally {
 		run.wrappedRun.cleanup();

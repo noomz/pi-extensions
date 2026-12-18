@@ -20,15 +20,15 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { pathKind } from "../src/box/walls.ts";
 import type { Wall } from "../src/box/types.ts";
 import { RICH_QUESTIONS, TOO_LONG } from "../src/context.ts";
 import { analyse, type Call, type Decision, stateFor, type Thresholds, type Verdict, verdictFromJev } from "../src/decide.ts";
-import { within } from "../src/effects.ts";
+import type { Env } from "../src/effects.ts";
 import { type BoxResultEntry, LOG_TYPE, type LogEntry, logEntries } from "../src/log.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 import type { Rule } from "../src/rules.ts";
-import { depsFromSession, jevRuntime, privateOutRefused, type RawClassify } from "./lib.ts";
+import { answerKinds, baselinePolicy, wallKinds } from "./b28-baseline.ts";
+import { depsFromSession, jevRuntime, privateOutRefused, type RawClassify, writePrivateFile } from "./lib.ts";
 
 export type RowVerdict = "ok" | "unstable" | "bug";
 /** One classifier run: its verdict, or inconclusive when the run failed (review F16: an error is no ask vote). */
@@ -94,19 +94,6 @@ interface Candidate {
 
 const ALLOW_ANSWERS = new Set(["box-once", "box-always"]);
 
-/** The root a wall answer is counted under (the run root, as BoxState's WallRecord.root) and the kinds its walls name. */
-function wallKinds(walls: readonly Wall[], roots: readonly string[], cwd: string): { root: string; kinds: string[] } {
-	const root = roots[0] ?? cwd;
-	const kinds = new Set<string>();
-	for (const w of walls) {
-		if (w.kind === "network") kinds.add("network");
-		if (w.kind !== "path" || !w.evidence || (w.op !== "write" && w.op !== "create")) continue;
-		const owner = roots.filter((r) => w.path !== r && within(w.path, r)).sort((a, b) => b.length - a.length)[0] ?? root;
-		kinds.add(pathKind(w.path, owner));
-	}
-	return { root, kinds: [...kinds] };
-}
-
 function textOf(content: unknown): string {
 	if (typeof content === "string") return content;
 	if (!Array.isArray(content)) return "";
@@ -130,7 +117,7 @@ export function sessionFiles(args: readonly string[]): string[] {
 }
 
 /** Read one session: its wall answers and its candidates. */
-function readSession(file: string): { answers: Answer[]; candidates: Candidate[]; times: string[] } {
+function readSession(file: string, home: string): { answers: Answer[]; candidates: Candidate[]; times: string[] } {
 	const entries: Entry[] = fs.readFileSync(file, "utf8").split("\n").filter(Boolean).flatMap((l) => {
 		try {
 			return [JSON.parse(l) as Entry];
@@ -144,6 +131,7 @@ function readSession(file: string): { answers: Answer[]; candidates: Candidate[]
 	const candidates: Candidate[] = [];
 	const times = entries.map((e) => e.timestamp ?? "").filter(Boolean);
 	if (!cwd) return { answers, candidates, times };
+	const env: Env = { root: cwd, home, cdpath: false };
 	const commands = new Map<string, string>();
 	const userMessages: string[] = [];
 	/** Logged entries of this session by toolCallId, merged with their run-end entries. */
@@ -176,17 +164,22 @@ function readSession(file: string): { answers: Answer[]; candidates: Candidate[]
 		const log = logs.get(id) ?? (d as LogEntry);
 		const prior = walled.get(command);
 		if (!prior) continue;
-		const { root, kinds } = wallKinds(prior.walls, prior.roots, cwd);
+		// The run root an answer is counted under (BoxState's WallRecord.root); Codex review 2, C15: a candidate looks its
+		// history up under aeb7e07's wallKinds, an answer counts under its answerKinds (see b28-baseline.ts).
+		const root = prior.roots[0] ?? cwd;
+		const rec = { walls: prior.walls, policy: baselinePolicy(prior.roots.length ? prior.roots : [cwd], env) };
+		const kinds = wallKinds(rec, env);
+		const verified = answerKinds(rec, env);
 		const ts = e.timestamp ?? "";
 		// The classifier ran before the card was shown: the candidate comes before its own answer.
 		if (log.tool === "bash" && log.jev?.probabilities) candidates.push({ ts, seq: seq++, session, cwd, command, log, root, kinds, userMessages: userMessages.slice(-3) });
 		// aeb7e07 guard.ts:1111 (wall card: allowed on box-once or box-always; deny and cancel are denies) and :1238 (an
 		// ordinary card after a wall: the card's own answer, a cancel or a refusal a deny).
 		if (log.route === "wall" && log.user) {
-			answers.push({ ts, seq: seq++, root, kinds, allowed: ALLOW_ANSWERS.has(log.user) });
+			answers.push({ ts, seq: seq++, root, kinds: verified, allowed: ALLOW_ANSWERS.has(log.user) });
 			// aeb7e07 guard.ts:1124: an allowed wall card that re-boxed drops the record; the re-boxed run's box-result sets it again on a wall.
 			if (ALLOW_ANSWERS.has(log.user) && log.outcome === "allow") walled.delete(command);
-		} else if (log.route === "card" && log.user) answers.push({ ts, seq: seq++, root, kinds, allowed: log.user !== "deny" && log.user !== "cancel" && log.outcome === "allow" });
+		} else if (log.route === "card" && log.user) answers.push({ ts, seq: seq++, root, kinds: verified, allowed: log.user !== "deny" && log.user !== "cancel" && log.outcome === "allow" });
 	}
 	return { answers, candidates, times };
 }
@@ -229,7 +222,7 @@ export interface ReplayOptions {
 
 /** Every candidate of the given session files, replayed: aggregate lines for stdout, and one private JSON row each. */
 export async function replay(files: readonly string[], o: ReplayOptions): Promise<{ lines: string[]; rows: string[]; bugs: number; notRebuilt: number }> {
-	const read = files.map(readSession);
+	const read = files.map((f) => readSession(f, o.home));
 	const times = read.flatMap((r) => r.times).sort();
 	// Every session's answers and candidates in time order: a candidate sees only the answers before it, and at an equal
 	// time file order decides, where a candidate comes before its own answer (its classifier call came first).
@@ -309,7 +302,8 @@ async function main(): Promise<number> {
 		console.error("--runs takes a whole number of at least 1");
 		return 2;
 	}
-	if (rowsFile !== undefined && privateOutRefused(rowsFile)) {
+	// Codex review 2, C14: the folder is checked and the file written without following a link at its name.
+	if (rowsFile !== undefined && privateOutRefused(path.dirname(path.resolve(rowsFile)))) {
 		console.error("--rows: per-candidate rows go under bench/results/private/ or outside the repository, never elsewhere in it");
 		return 2;
 	}
@@ -321,7 +315,7 @@ async function main(): Promise<number> {
 	if (out.notRebuilt) console.error(`${out.notRebuilt} candidate(s) no longer reach the classifier under today's rules and were not run`);
 	if (rowsFile !== undefined) {
 		fs.mkdirSync(path.dirname(path.resolve(rowsFile)), { recursive: true });
-		fs.writeFileSync(rowsFile, out.rows.length ? `${out.rows.join("\n")}\n` : "");
+		writePrivateFile(rowsFile, out.rows.length ? `${out.rows.join("\n")}\n` : "");
 	}
 	console.log(out.lines.join("\n"));
 	return out.bugs > 0 ? 1 : 0;

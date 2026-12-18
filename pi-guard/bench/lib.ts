@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { type ClassifierResultLike, type ClassifyFn, type DecideDeps, DEFAULT_THRESHOLDS, type Thresholds } from "../src/decide.ts";
-import { type Env, pathDirsOf, worktreesOf } from "../src/effects.ts";
+import { type Env, foldName, pathDirsOf, worktreesOf } from "../src/effects.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 import { parseCommand, resolveIn, resolveToolPath } from "../src/parse.ts";
 import { originOwnerOf, type ProvenanceConfig } from "../src/provenance.ts";
@@ -67,16 +67,41 @@ export const atOrUnder = (p: string, dir: string) => {
 /**
  * Review F17: per-call rows from real sessions go nowhere in the repository (it is public) but the ignored
  * bench/results/private/, checked on resolved paths so a symlink cannot lead out of it or into the checkout.
+ * Codex review 2, C14: compared as canonical locations (foldName: a leading /System/Volumes/Data dropped and names
+ * case-folded on darwin), so another spelling of a path in the checkout is no way out of the repository.
  */
 export function privateOutRefused(p: string, repo = repoRoot()): boolean {
 	const target = resolvedPath(p);
 	if (target === undefined) return true;
 	const root = repo === undefined ? undefined : resolvedPath(repo);
-	if (root === undefined || !atOrUnder(target, root)) return false;
+	if (root === undefined || !atOrUnder(foldName(target), foldName(root))) return false;
 	const results = resolvedPath(RESULTS_DIR);
 	const priv = results === undefined ? undefined : path.join(results, "private");
 	// The private folder itself must be no link: one would carry rows to wherever it points.
-	return !(priv !== undefined && resolvedPath(priv) === priv && atOrUnder(target, priv));
+	return !(priv !== undefined && resolvedPath(priv) === priv && atOrUnder(foldName(target), foldName(priv)));
+}
+
+/**
+ * Codex review 2, C14: a per-call file the output guard allowed (its folder checked by privateOutRefused), written
+ * without following a link at its name: a fresh temp name in the same folder, opened O_CREAT|O_EXCL|O_NOFOLLOW, then
+ * renamed over the final name (a rename replaces a link there, never writes through it).
+ */
+export function writePrivateFile(file: string, content: string): void {
+	const dir = path.dirname(path.resolve(file));
+	const tmp = path.join(dir, `.${path.basename(file)}.${process.pid}-${Math.random().toString(36).slice(2)}.tmp`);
+	const { O_CREAT, O_EXCL, O_NOFOLLOW, O_WRONLY } = fs.constants;
+	const fd = fs.openSync(tmp, O_CREAT | O_EXCL | O_NOFOLLOW | O_WRONLY, 0o600);
+	try {
+		try {
+			fs.writeSync(fd, content);
+		} finally {
+			fs.closeSync(fd);
+		}
+		fs.renameSync(tmp, path.resolve(file));
+	} catch (e) {
+		fs.rmSync(tmp, { force: true });
+		throw e;
+	}
 }
 
 export function loadCorpus(): Case[] {
