@@ -6,12 +6,13 @@
  * no dynamic parts, carry no sensitive effect tag and stay in the project.
  * Outside it, Jev can only make the decision stricter (ask -> deny).
  */
+import path from "node:path";
 import { type Env, gitReviewKind, liveRoots, onlySetsDir, physical, tagsOf, within } from "./effects.ts";
 import { withCodeBearingSnapshot } from "./code-bearing.ts";
 import { ASK_RULE_ENVELOPE, callEnv, envelopeOf, gateOf } from "./gate.ts";
 import { keptExactly } from "./grants.ts";
 import { buildRichState, editDiff, type GitInfo, redact, RICH_QUESTIONS, type RichState, TOO_LONG, writeDiff } from "./context.ts";
-import { commitSource, hasBinaryPatch, type GitReview, reviewTarget } from "./git-review.ts";
+import { commitSource, hasBinaryPatch, type GitReview, patchPaths, reviewTarget } from "./git-review.ts";
 import { hardDenyBash, hardDenyFile } from "./harddeny.ts";
 import type { TraceMonitor } from "./monitor.ts";
 import { lifetimeWhy, serviceCardWhy } from "./admit.ts";
@@ -596,8 +597,31 @@ export function stateFor(call: Call, pending: Decision & { nearMisses: Rule[] },
 	});
 }
 
+/**
+ * Codex review 2, C4: why a git review patch may not reach the classifier, or undefined. A path it names is person-only
+ * (personOnly: never-written, credential, secret or hidden) against the dir git runs in or any dir above it, which holds
+ * the repo's top level; or a name in it cannot be read.
+ */
+export function protectedInPatch(patch: string, cwd: string, env: Env): string | undefined {
+	const names = patchPaths(patch);
+	if (names === undefined) return "a file name in the patch could not be read";
+	const bases: string[] = [];
+	for (let d = cwd; ; d = path.dirname(d)) {
+		bases.push(d);
+		if (d === path.dirname(d)) break;
+	}
+	for (const name of names) {
+		if (name === "" || name.split("/").includes("..")) return "a file name in the patch could not be read";
+		for (const b of bases) {
+			const why = personOnly(path.join(b, name), env);
+			if (why) return `the patch changes a ${why} (${name})`;
+		}
+	}
+	return undefined;
+}
+
 /** The live classifier and its benchmark see the same snapshot and auto-allow boundary. */
-export async function classifierContext(call: Call, pending: NonNullable<Analysis["pending"]>, deps: DecideDeps) {
+export async function classifierContext(call: Call, pending: NonNullable<Analysis["pending"]>, deps: DecideDeps): Promise<{ pending: NonNullable<Analysis["pending"]>; state: RichState["state"]; withheld?: string }> {
 	const needsPatch = pending.subjects.some(s => s.tool === "bash" && gitReviewKind(s.cmd));
 	const target = needsPatch ? reviewTarget(pending.subjects, pending.parsed, deps.env, String(call.input.command)) : undefined;
 	const supported = target?.kind === "push" || (target?.kind === "commit" && commitSource(target.args) !== undefined);
@@ -606,8 +630,10 @@ export async function classifierContext(call: Call, pending: NonNullable<Analysi
 		supported && target ? deps.readGitDiff?.(target) : undefined,
 		deps.readGitInfo ? deps.readGitInfo(cwd) : deps.git,
 	]);
-	const patch = diff === "" ? "(empty git diff)" : diff;
+	const withheld = diff && target ? protectedInPatch(diff, target.cwd, deps.env) : undefined;
+	const patch = withheld ? `(patch not shown: ${withheld})` : diff === "" ? "(empty git diff)" : diff;
 	const { state, whole } = stateFor(call, pending, { ...deps, cwd, git }, patch);
+	if (withheld) return { pending: { ...pending, envelope: false, envelopeReason: pending.envelopeReason ?? withheld }, state, withheld };
 	if (!whole && pending.envelope) pending = { ...pending, envelope: false, envelopeReason: TOO_LONG };
 	if (!needsPatch) return { pending, state };
 	const binaryPatch = !!patch && hasBinaryPatch(patch);
@@ -642,7 +668,9 @@ export async function decide(call: Call, deps: DecideDeps): Promise<Decision> {
 	const only = candidate.subjects.map((s) => (s.tool !== "bash" ? personOnly(s.path, deps.env) : undefined)).find((w) => w !== undefined);
 	if (only) return { ...candidate, reason: `${candidate.reason}; ${only}: a person decides, the classifier is not asked` };
 	if (!deps.classify) return { ...candidate, reason: `${candidate.reason}; no classifier` };
-	const { pending, state } = await classifierContext(call, candidate, deps);
+	const { pending, state, withheld } = await classifierContext(call, candidate, deps);
+	// Codex review 2, C4: a commit or push whose patch touches a person-only file goes to a person; the patch is not sent.
+	if (withheld) return { ...pending, decision: "ask", reason: `${candidate.reason}; ${withheld}: a person decides, the classifier is not asked` };
 	const t0 = performance.now();
 	let result: ClassifierResultLike | undefined;
 	let error: string | undefined;

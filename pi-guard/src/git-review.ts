@@ -152,6 +152,41 @@ async function pushRange(cwd: string, args: string[]): Promise<string | undefine
 	return `${from.trim()}..${to.trim()}`;
 }
 
+/**
+ * Codex review 2, C4: every path a git patch names, from its diff --git, ---, +++, rename and copy header lines (with
+ * --no-renames a rename is a delete and an add). A diff --git name holding " b/" counts in every reading. Undefined when a
+ * name is C-quoted or a header line cannot be read: the caller treats the patch as touching a protected file.
+ */
+export function patchPaths(patch: string): string[] | undefined {
+	const out = new Set<string>();
+	let header = false;
+	for (const line of patch.split("\n")) {
+		if (line.startsWith("diff --git ")) {
+			header = true;
+			const rest = line.slice("diff --git ".length);
+			if (rest.includes('"') || !rest.startsWith("a/")) return undefined;
+			let found = false;
+			for (let i = rest.indexOf(" b/"); i >= 0; i = rest.indexOf(" b/", i + 1)) {
+				out.add(rest.slice(2, i));
+				out.add(rest.slice(i + 3));
+				found = true;
+			}
+			if (!found) return undefined;
+		} else if (line.startsWith("@@")) header = false;
+		else if (header && (line.startsWith("--- ") || line.startsWith("+++ "))) {
+			const name = line.slice(4).replace(/\t$/, "");
+			if (name === "/dev/null") continue;
+			if (!/^[ab]\//.test(name)) return undefined;
+			out.add(name.slice(2));
+		} else if (header && /^(rename|copy) (from|to) /.test(line)) {
+			const name = line.replace(/^(rename|copy) (from|to) /, "");
+			if (name.startsWith('"')) return undefined;
+			out.add(name);
+		}
+	}
+	return [...out];
+}
+
 function outgoingPatch(cwd: string, range: string) {
 	return git(cwd, ["log", "--format=", "--no-show-signature", "--root", "--patch", "--diff-merges=first-parent", ...patchOptions, range, "--"]);
 }
