@@ -9,7 +9,7 @@ import type { Decision, Prepared } from "../decide.ts";
 import { protectedRel } from "../code-bearing.ts";
 import { type Env, physical, within } from "../effects.ts";
 import type { BoxResultEntry } from "../log.ts";
-import { type BoundaryShadow, cardsFor, observedCrossings, sessionFolders } from "../boundary.ts";
+import { type BoundaryShadow, cardsFor, observedCrossings, sessionFolders, unattributedSetuid } from "../boundary.ts";
 import { parseCommand } from "../parse.ts";
 import { withStoreLock } from "../checkpoint/lock.ts";
 import { type Checkpoint, type CheckpointStore, hashRoot, type SnapResult } from "../checkpoint/store.ts";
@@ -387,7 +387,8 @@ function observedBoundary(deps: BoxDeps, run: BoxedRun, command: string, recorde
 		const crossings = observedCrossings(recorded, programs, sessionFolders(run.env), run.env);
 		const r = cardsFor(crossings, deps.boundary?.seen() ?? new Set(), new Set(), failed);
 		deps.boundary?.next(r.seen);
-		return { confidence: "observed", crossings, cards: r.cards };
+		const unattributed = unattributedSetuid(recorded);
+		return { confidence: "observed", crossings, cards: r.cards, ...(unattributed ? { unattributed } : {}) };
 	} catch {
 		return undefined;
 	}

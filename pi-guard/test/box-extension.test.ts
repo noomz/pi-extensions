@@ -1447,7 +1447,8 @@ describe("T21: refused exec, read and Mach lookup are recorded, never walls", ()
 		await toolCall(c);
 		expect(logOf("t21b1").find((d) => d.v === 1)?.boundary).toBeUndefined();
 		const res = await toolResult(result(c, "done"));
-		const observed: BoundaryShadow = { confidence: "observed", crossings: [{ kind: "mach", service: "com.apple.sysmond" }, { kind: "never", path: path.join(home, ".ssh/id_x") }, { kind: "door", program: "?", args: [] }], cards: 1 };
+		// Review F14: the unmarked setuid record is no crossing of this run; it is counted apart.
+		const observed: BoundaryShadow = { confidence: "observed", crossings: [{ kind: "mach", service: "com.apple.sysmond" }, { kind: "never", path: path.join(home, ".ssh/id_x") }], cards: 0, unattributed: 1 };
 		expect((boxResult("t21b1") as { boundary?: unknown }).boundary).toEqual(observed);
 		expect(logEntries(entries).find((e) => e.toolCallId === "t21b1")?.boundary).toEqual(observed);
 		// Log only: no wall, no text for the agent.

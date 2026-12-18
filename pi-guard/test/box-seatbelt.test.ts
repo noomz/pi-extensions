@@ -930,6 +930,24 @@ describe.if(process.platform === "darwin")("seatbelt real runs: SPEC-boundary I.
 		expect([r.code, r.out]).toEqual([0, "# rc\n"]);
 	});
 
+	test("review F10, box side: an APFS alias of a never-written name (long s, case) is refused like the name, absent or present", async () => {
+		const setup = (_root: string, home: string) => {
+			write(path.join(home, ".zshrc"), "# rc\n");
+		};
+		const f = fixture(setup);
+		const p = buildPolicy(f.env, { caches: false, processEnv: {}, roots: [f.home] });
+		for (const c of ["touch $HOME/.z\u{17f}hrc", "echo x >> $HOME/.z\u{17f}hrc", "touch $HOME/.z\u{17f}henv", "touch $HOME/.ZSHENV", "mkdir -p $HOME/Library/LaunchAgent\u{17f}"]) {
+			const r = await run(f, c, p);
+			expect([c, r.code === 0]).toEqual([c, false]);
+		}
+		expect(fs.readFileSync(path.join(f.home, ".zshrc"), "utf8")).toBe("# rc\n");
+		expect(fs.readdirSync(f.home).filter((n) => n.toLowerCase().includes("zshenv") || n.toLowerCase().startsWith(".z\u{17f}"))).toEqual([]);
+		expect(fs.existsSync(path.join(f.home, "Library/LaunchAgents"))).toBe(false);
+		// Control: an ordinary new file in home, and a non-ASCII name that is no alias, are still written.
+		const ok = await run(f, "touch $HOME/notes.txt $HOME/caf\u{e9}.txt", p);
+		expect(ok.code).toBe(0);
+	});
+
 	test("review F9: an exact grant on the file ~/.zshrc points to does not re-open it", async () => {
 		const setup = (root: string, home: string) => {
 			write(path.join(root, "dotfiles/Makefile"), "all:\n");

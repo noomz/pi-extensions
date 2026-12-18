@@ -77,12 +77,18 @@ export function answerKinds(rec: WallRecord, env: Env): string[] {
 }
 
 /**
+ * Review F8: the record's target is whole. The kernel puts the rule's message after the first newline; text there that
+ * is not one pi-guard mark means the target itself held a newline, and the parsed path is only its start.
+ */
+const wholeTarget = (d: Denial) => d.mark === undefined || /^PG-[^\s]+$/.test(d.mark);
+
+/**
  * Spec §14: the candidates a kernel denial record names, by any process of the run: a file-write denial on the same
  * canonical path, timestamped inside the run's own window [start, end]. Records without a time never count.
  */
 export function denialEvidence(denials: Denial[], candidates: string[], start: number, end: number): string[] {
 	const canon = (p: string) => physical(p) ?? p;
-	const seen = new Set(denials.filter((d) => d.op.startsWith("file-write") && d.time !== undefined && d.time >= start && d.time <= end).map((d) => canon(d.path)));
+	const seen = new Set(denials.filter((d) => d.op.startsWith("file-write") && d.path !== "" && wholeTarget(d) && d.time !== undefined && d.time >= start && d.time <= end).map((d) => canon(d.path)));
 	return candidates.filter((c) => seen.has(canon(c)));
 }
 

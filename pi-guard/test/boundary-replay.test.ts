@@ -59,3 +59,24 @@ test("--out inside bench/results but outside bench/results/private is refused", 
 	expect(rows).toHaveLength(7);
 	expect(rows[1].split("\t").slice(4, 9)).toEqual(["box", "observed", "folder:/home/dev/.tart/vms/x", "1", "0"]);
 });
+
+test("review F17: --out anywhere in the repository but bench/results/private is refused, symlinks and '..x' names included", () => {
+	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-bnd-f17-"));
+	const link = path.join(tmp, "link");
+	fs.symlinkSync(path.join(PKG, "src"), link);
+	const refused = [".", "tables-f17", "../tables-f17", "bench/results/..x", "BENCH/Results/tables-f17", path.join(link, "tables-f17"), link];
+	for (const out of refused) {
+		const r = run("--folder", repo, "--out", out, FIXTURE);
+		expect([out, r.code, r.out]).toEqual([out, 2, ""]);
+	}
+	for (const p of ["boundary-session.tsv", "tables-f17", "../tables-f17", "bench/results/..x", "bench/results/tables-f17", "src/tables-f17", "src/boundary-session.tsv"]) expect([p, fs.existsSync(path.join(PKG, p))]).toEqual([p, false]);
+	const priv = path.join(PKG, "bench/results/private/..x-f17");
+	try {
+		const ok = run("--folder", repo, "--out", "bench/results/private/..x-f17", FIXTURE);
+		expect(ok.code).toBe(0);
+		expect(fs.readdirSync(priv)).toEqual(["boundary-session.tsv"]);
+	} finally {
+		fs.rmSync(priv, { recursive: true, force: true });
+		fs.rmSync(tmp, { recursive: true, force: true });
+	}
+});

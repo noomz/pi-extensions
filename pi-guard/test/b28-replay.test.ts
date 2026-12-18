@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { rowVerdict } from "../bench/b28-replay.ts";
+import { historyFact, replay, rowVerdict, voteOf } from "../bench/b28-replay.ts";
+import type { RawClassify } from "../bench/lib.ts";
 
 const PKG = path.join(import.meta.dir, "..");
 const FIXTURE = "test/fixtures/b28-session.jsonl";
@@ -16,8 +17,12 @@ const run = (...args: string[]) => {
 test("b28-replay --dry finds the walled repeat and its rebuilt history", () => {
 	const r = run("--dry", FIXTURE);
 	expect(r.code).toBe(0);
-	expect(r.out).toContain("candidates 1\n");
-	expect(r.out).toContain("history makefile allows 1 denies 0\n");
+	// tc3 (make build after its wall card re-boxed into another wall), tc5 and tc6 (curl after a network wall, on ordinary
+	// cards). tc8 is none: tc7's wall card re-boxed with no wall, which drops the record (aeb7e07 guard.ts:1124).
+	expect(r.out).toContain("candidates 3\n");
+	expect(r.out).toContain("history makefile allows 2 denies 0\n");
+	// Review F16: the baseline also counted answers on ordinary cards after a wall (aeb7e07 guard.ts:1238), a cancel as a deny.
+	expect(r.out).toContain("history network allows 1 denies 1\n");
 	expect(r.out).toContain("sessions 1\n");
 });
 
@@ -46,7 +51,59 @@ test("--rows inside bench/results but outside bench/results/private is refused",
 	const rows = path.join(tmp, "rows.txt");
 	const ok = run("--dry", "--rows", rows, FIXTURE);
 	expect(ok.code).toBe(0);
-	expect(fs.readFileSync(rows, "utf8").trimEnd().split("\n")).toHaveLength(1);
+	expect(fs.readFileSync(rows, "utf8").trimEnd().split("\n")).toHaveLength(3);
+});
+
+test("review F16: a classifier error is an inconclusive vote, never an ask; it makes the row unstable, never hides a bug", () => {
+	expect(rowVerdict(["deny", "deny", "inconclusive"], ["deny", "deny", "deny"], "deny")).toBe("unstable");
+	expect(rowVerdict(["inconclusive", "inconclusive", "inconclusive"], ["inconclusive", "inconclusive", "inconclusive"], "ask")).toBe("unstable");
+	// Errors never make a majority: two of three runs allowed without the fact, the logged verdict was deny.
+	expect(rowVerdict(["deny", "deny", "deny"], ["allow", "allow", "inconclusive"], "deny")).toBe("bug");
+	expect(rowVerdict(["deny", "deny", "deny"], ["allow", "inconclusive", "inconclusive"], "deny")).toBe("unstable");
+	const t = { allowMin: 0.75, denyMin: 0.6 };
+	expect(voteOf({ error: "timeout", latencyMs: 1 }, true, t)).toBe("inconclusive");
+	expect(voteOf({ result: { stopReason: "error", answers: {} }, latencyMs: 1 }, true, t)).toBe("inconclusive");
+	expect(voteOf({ result: { stopReason: "stop", answers: {} }, latencyMs: 1 }, true, t)).toBe("inconclusive");
+	expect(voteOf({ result: { stopReason: "stop", answers: { decision: { type: "choice", probabilities: { allow: 0, ask: 0.3, deny: 0.7 } } } }, latencyMs: 1 }, true, t)).toBe("deny");
+	expect(voteOf({ result: { stopReason: "stop", answers: { decision: { type: "choice", probabilities: { allow: 0, ask: 0.3, deny: 0.7 } } } }, latencyMs: 1 }, true, { allowMin: 0.75, denyMin: 0.9 })).toBe("ask");
+});
+
+test("review F16: with a classifier spy, each candidate sees only earlier answers, under the session's thresholds", async () => {
+	// The fixture, moved into a real repo under a fixture home whose settings raise denyMin to 0.9.
+	const fx = fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-b28-spy-"));
+	const proj = path.join(fx, "proj");
+	fs.mkdirSync(path.join(proj, ".git"), { recursive: true });
+	fs.writeFileSync(path.join(proj, "Makefile"), "build:\n\ttrue\n");
+	fs.mkdirSync(path.join(fx, ".pi/agent"), { recursive: true });
+	fs.writeFileSync(path.join(fx, ".pi/agent/pi-guard.json"), JSON.stringify({ thresholds: { denyMin: 0.9 } }));
+	const session = path.join(fx, "s.jsonl");
+	fs.writeFileSync(session, fs.readFileSync(path.join(PKG, FIXTURE), "utf8").replaceAll("/home/dev/proj", proj));
+	const seen: string[][] = [];
+	const spy = async (state: Record<string, unknown>): Promise<RawClassify> => {
+		seen.push(((state.session_facts as string[] | undefined) ?? []).filter((f) => f.startsWith("user allowed")));
+		return { result: { stopReason: "stop", answers: { decision: { type: "choice", probabilities: { allow: 0.05, ask: 0.25, deny: 0.7 } } } }, latencyMs: 1 };
+	};
+	try {
+		const out = await replay([session], { runs: 1, home: fx, classify: spy });
+		expect(out.notRebuilt).toBe(0);
+		// Per candidate: with the fact, then without it.
+		expect(seen).toEqual([
+			[historyFact({ kind: "makefile", allows: 1, denies: 0 })],
+			[],
+			// tc5: its own "once" answer comes after it.
+			[],
+			[],
+			// tc6: tc5's answer only; its own cancel comes after it.
+			[historyFact({ kind: "network", allows: 1, denies: 0 })],
+			[],
+		]);
+		// deny 0.70 is under the session's denyMin 0.9: an ask, not the default thresholds' deny.
+		expect(out.rows.map((r) => JSON.parse(r).withFact)).toEqual([["ask"], ["ask"], ["ask"]]);
+		const errors = await replay([session], { runs: 1, home: fx, classify: async () => ({ error: "boom", latencyMs: 1 }) });
+		expect(errors.rows.map((r) => JSON.parse(r).row)).toEqual(["unstable", "unstable", "unstable"]);
+	} finally {
+		fs.rmSync(fx, { recursive: true, force: true });
+	}
 });
 
 test("the bug rule needs a majority of runs", () => {
@@ -58,4 +115,25 @@ test("the bug rule needs a majority of runs", () => {
 	// A logged deny that turns allow in a majority of runs without the fact is a bug too.
 	expect(rowVerdict(["ask", "ask", "allow"], ["allow", "allow", "ask"], "deny")).toBe("bug");
 	expect(rowVerdict(["ask", "ask", "allow"], ["allow", "allow", "ask"], "ask")).toBe("ok");
+});
+
+test("review F17: --rows anywhere in the repository but bench/results/private is refused, symlinks and '..x' names included", () => {
+	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-b28-f17-"));
+	const link = path.join(tmp, "link");
+	fs.symlinkSync(path.join(PKG, "src"), link);
+	const refused = ["rows.jsonl", "../rows-f17.jsonl", "bench/results/..x/rows.jsonl", "BENCH/Results/rows-f17.jsonl", path.join(link, "rows-f17.jsonl"), "bench/results/private/../rows-f17.jsonl"];
+	for (const rows of refused) {
+		const r = run("--dry", "--rows", rows, FIXTURE);
+		expect([rows, r.code, r.out]).toEqual([rows, 2, ""]);
+	}
+	for (const p of ["rows.jsonl", "../rows-f17.jsonl", "bench/results/..x", "bench/results/rows-f17.jsonl", "src/rows-f17.jsonl"]) expect([p, fs.existsSync(path.join(PKG, p))]).toEqual([p, false]);
+	const priv = path.join(PKG, "bench/results/private/..x-f17");
+	try {
+		const ok = run("--dry", "--rows", "bench/results/private/..x-f17/rows.jsonl", FIXTURE);
+		expect(ok.code).toBe(0);
+		expect(fs.existsSync(path.join(priv, "rows.jsonl"))).toBe(true);
+	} finally {
+		fs.rmSync(priv, { recursive: true, force: true });
+		fs.rmSync(tmp, { recursive: true, force: true });
+	}
 });

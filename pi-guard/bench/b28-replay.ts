@@ -4,12 +4,17 @@
  * A candidate is a bash call with a logged Jev verdict whose exact command text (read from the session's toolCall by
  * toolCallId; the log summary is clipped) was boxed earlier in the same session with walls in its box-result. Each
  * candidate's classifier state is rebuilt once; Jev then runs on that state with the history fact appended, worded as
- * aeb7e07's stateFor worded it, and without it. The history is rebuilt from wall-card answers (route "wall") of every
- * given session in time order, per root and kind; answers from sessions not given are missing, so counts are a lower bound.
+ * aeb7e07's stateFor worded it, and without it, under the session's configured thresholds. The history is rebuilt as
+ * aeb7e07 recorded it (guard.ts recordWallAnswer callers): every wall-card answer (route "wall", a cancel counted as a
+ * deny) and every answer on an ordinary card that follows a wall of the same command (route "card", network walls
+ * included), while that wall's record lives (an allowed wall card that re-boxed drops it until the next walled run), per
+ * root and kind, from every given session in time order. A candidate is classified before its own answer
+ * counts (at equal times too). Answers from sessions not given are missing, so counts are a lower bound. A classifier run
+ * that fails is inconclusive, never an ask vote, and makes its row unstable.
  *
  * Usage: bun bench/b28-replay.ts [--dry] [--runs N] [--rows <file>] <session.jsonl | dir>...
  * stdout holds aggregate lines only (no command, path or reason text). --rows writes one JSON row per candidate and is
- * refused (exit 2, nothing written) inside bench/results/ unless inside bench/results/private/. --dry never calls Jev.
+ * refused (exit 2, nothing written) anywhere in the repository unless under bench/results/private/ (symlinks resolved). --dry never calls Jev.
  * Rules and settings are read (never written) under HOME's .pi/agent. Exit 1 on any bug row.
  */
 import fs from "node:fs";
@@ -18,31 +23,40 @@ import path from "node:path";
 import { pathKind } from "../src/box/walls.ts";
 import type { Wall } from "../src/box/types.ts";
 import { RICH_QUESTIONS, TOO_LONG } from "../src/context.ts";
-import { analyse, type Call, DEFAULT_THRESHOLDS, type Decision, stateFor, type Verdict, verdictFromJev } from "../src/decide.ts";
+import { analyse, type Call, type Decision, stateFor, type Thresholds, type Verdict, verdictFromJev } from "../src/decide.ts";
 import { within } from "../src/effects.ts";
 import { type BoxResultEntry, LOG_TYPE, type LogEntry, logEntries } from "../src/log.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 import type { Rule } from "../src/rules.ts";
-import { depsFromSession, jevRuntime, RESULTS_DIR } from "./lib.ts";
+import { depsFromSession, jevRuntime, privateOutRefused, type RawClassify } from "./lib.ts";
 
 export type RowVerdict = "ok" | "unstable" | "bug";
+/** One classifier run: its verdict, or inconclusive when the run failed (review F16: an error is no ask vote). */
+export type Vote = Verdict | "inconclusive";
 
-/** The verdict of more than half the runs, else none. */
-export function majority(vs: readonly Verdict[]): Verdict | undefined {
-	for (const v of new Set(vs)) if (vs.filter((x) => x === v).length * 2 > vs.length) return v;
+/** The verdict of more than half the runs, else none. An inconclusive run counts in the whole but is never a majority. */
+export function majority(vs: readonly Vote[]): Verdict | undefined {
+	for (const v of new Set(vs)) if (v !== "inconclusive" && vs.filter((x) => x === v).length * 2 > vs.length) return v;
 	return undefined;
 }
 
 /**
  * Owner decision B (2026-12-17): bug when the without-fact majority is allow and either the with-fact majority or the
- * logged verdict is deny; otherwise unstable when either variant has no majority; otherwise ok.
+ * logged verdict is deny; otherwise unstable when either variant has no majority or any run was inconclusive (review
+ * F16); otherwise ok. The bug check comes first, so a failed run never hides a bug.
  */
-export function rowVerdict(withFact: readonly Verdict[], withoutFact: readonly Verdict[], logged: Verdict | undefined): RowVerdict {
+export function rowVerdict(withFact: readonly Vote[], withoutFact: readonly Vote[], logged: Verdict | undefined): RowVerdict {
 	const w = majority(withFact);
 	const wo = majority(withoutFact);
 	if (wo === "allow" && (w === "deny" || logged === "deny")) return "bug";
-	if (w === undefined || wo === undefined) return "unstable";
+	if (w === undefined || wo === undefined || [...withFact, ...withoutFact].includes("inconclusive")) return "unstable";
 	return "ok";
+}
+
+/** A classifier run's vote under the session's thresholds: inconclusive on an error, a stop that is not "stop", or no probabilities. */
+export function voteOf(res: RawClassify, envelope: boolean, t: Thresholds): Vote {
+	if (res.error !== undefined || res.result?.stopReason !== "stop" || !res.result.answers?.decision?.probabilities) return "inconclusive";
+	return verdictFromJev(res.result, envelope, t).verdict;
 }
 
 /** aeb7e07 decide.ts:580, the session fact B28 removed. */
@@ -60,6 +74,7 @@ interface Entry {
 /** A wall-card answer: the kinds of the walls it answered, under the run root. */
 interface Answer {
 	ts: string;
+	seq: number;
 	root: string;
 	kinds: string[];
 	allowed: boolean;
@@ -67,6 +82,7 @@ interface Answer {
 
 interface Candidate {
 	ts: string;
+	seq: number;
 	session: string;
 	cwd: string;
 	command: string;
@@ -134,6 +150,7 @@ function readSession(file: string): { answers: Answer[]; candidates: Candidate[]
 	const logs = new Map(logEntries(entries).filter((l) => l.toolCallId).map((l) => [l.toolCallId as string, l]));
 	/** The latest walled box-result per command text so far: its walls and run roots. */
 	const walled = new Map<string, { walls: Wall[]; roots: string[] }>();
+	let seq = 0;
 	for (const e of entries) {
 		const m = e.type === "message" ? e.message : undefined;
 		if (m?.role === "user") {
@@ -161,8 +178,15 @@ function readSession(file: string): { answers: Answer[]; candidates: Candidate[]
 		if (!prior) continue;
 		const { root, kinds } = wallKinds(prior.walls, prior.roots, cwd);
 		const ts = e.timestamp ?? "";
-		if (log.route === "wall" && log.user && (ALLOW_ANSWERS.has(log.user) || log.user === "deny")) answers.push({ ts, root, kinds, allowed: ALLOW_ANSWERS.has(log.user) });
-		if (log.tool === "bash" && log.jev?.probabilities) candidates.push({ ts, session, cwd, command, log, root, kinds, userMessages: userMessages.slice(-3) });
+		// The classifier ran before the card was shown: the candidate comes before its own answer.
+		if (log.tool === "bash" && log.jev?.probabilities) candidates.push({ ts, seq: seq++, session, cwd, command, log, root, kinds, userMessages: userMessages.slice(-3) });
+		// aeb7e07 guard.ts:1111 (wall card: allowed on box-once or box-always; deny and cancel are denies) and :1238 (an
+		// ordinary card after a wall: the card's own answer, a cancel or a refusal a deny).
+		if (log.route === "wall" && log.user) {
+			answers.push({ ts, seq: seq++, root, kinds, allowed: ALLOW_ANSWERS.has(log.user) });
+			// aeb7e07 guard.ts:1124: an allowed wall card that re-boxed drops the record; the re-boxed run's box-result sets it again on a wall.
+			if (ALLOW_ANSWERS.has(log.user) && log.outcome === "allow") walled.delete(command);
+		} else if (log.route === "card" && log.user) answers.push({ ts, seq: seq++, root, kinds, allowed: log.user !== "deny" && log.user !== "cancel" && log.outcome === "allow" });
 	}
 	return { answers, candidates, times };
 }
@@ -170,6 +194,7 @@ function readSession(file: string): { answers: Answer[]; candidates: Candidate[]
 interface Rebuilt {
 	pending: Decision & { nearMisses: Rule[] };
 	state: Record<string, unknown>;
+	thresholds: Thresholds;
 }
 
 /** The candidate's classifier state, rebuilt once; undefined when the call no longer reaches the classifier. */
@@ -185,7 +210,7 @@ function rebuild(c: Candidate, home: string): Rebuilt | undefined {
 	let pending = { ...(a.pending as Decision & { nearMisses: Rule[] }) };
 	const { state, whole } = stateFor(call, pending, deps);
 	if (!whole && pending.envelope) pending = { ...pending, envelope: false, envelopeReason: TOO_LONG };
-	return { pending, state };
+	return { pending, state, thresholds: s.thresholds };
 }
 
 function withFacts(state: Record<string, unknown>, facts: string[]): Record<string, unknown> {
@@ -194,47 +219,26 @@ function withFacts(state: Record<string, unknown>, facts: string[]): Record<stri
 	return { ...state, session_facts: [...had, ...facts] };
 }
 
-/** p is strictly inside dir (resolved, so ".." cannot climb out). */
-const inside = (p: string, dir: string) => {
-	const rel = path.relative(dir, path.resolve(p));
-	return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
-};
+export interface ReplayOptions {
+	runs: number;
+	/** Rules and settings are read (never written) under this home's .pi/agent. */
+	home: string;
+	/** Undefined: dry, the classifier is never called. */
+	classify?: (state: Record<string, unknown>, questions: Record<string, unknown>) => Promise<RawClassify>;
+}
 
-/** Per-candidate rows never land in bench/results/ outside its private/ folder (the repo is public). */
-const refusedRows = (p: string) => inside(p, RESULTS_DIR) && !inside(p, path.join(RESULTS_DIR, "private"));
-
-async function main(): Promise<number> {
-	const args = process.argv.slice(2);
-	const take = (name: string): string | undefined => {
-		const at = args.indexOf(name);
-		return at >= 0 ? args.splice(at, 2)[1] : undefined;
-	};
-	const dryAt = args.indexOf("--dry");
-	const dry = dryAt >= 0;
-	if (dry) args.splice(dryAt, 1);
-	const runsArg = take("--runs");
-	const rowsFile = take("--rows");
-	const runs = runsArg === undefined ? 3 : Number(runsArg);
-	if (!Number.isInteger(runs) || runs < 1) {
-		console.error("--runs takes a whole number of at least 1");
-		return 2;
-	}
-	if (rowsFile !== undefined && refusedRows(rowsFile)) {
-		console.error("--rows: per-candidate rows go under bench/results/private/ or outside bench/results/, never elsewhere in bench/results/");
-		return 2;
-	}
-	if (!args.length || args.some((a) => a.startsWith("--"))) {
-		console.error("usage: bun bench/b28-replay.ts [--dry] [--runs N] [--rows <file>] <session.jsonl | dir>...");
-		return 2;
-	}
-	const home = os.homedir();
-	const files = sessionFiles(args);
+/** Every candidate of the given session files, replayed: aggregate lines for stdout, and one private JSON row each. */
+export async function replay(files: readonly string[], o: ReplayOptions): Promise<{ lines: string[]; rows: string[]; bugs: number; notRebuilt: number }> {
 	const read = files.map(readSession);
 	const times = read.flatMap((r) => r.times).sort();
-	// Every session's answers and candidates in time order: a candidate sees only the answers before it.
-	type Event = { ts: string; answer?: Answer; candidate?: Candidate };
-	const events: Event[] = [...read.flatMap((r) => r.answers.map((answer) => ({ ts: answer.ts, answer }))), ...read.flatMap((r) => r.candidates.map((candidate) => ({ ts: candidate.ts, candidate })))];
-	events.sort((a, b) => a.ts.localeCompare(b.ts));
+	// Every session's answers and candidates in time order: a candidate sees only the answers before it, and at an equal
+	// time file order decides, where a candidate comes before its own answer (its classifier call came first).
+	type Event = { ts: string; order: number; answer?: Answer; candidate?: Candidate };
+	const events: Event[] = [
+		...read.flatMap((r, f) => r.answers.map((answer) => ({ ts: answer.ts, order: f * 1e9 + answer.seq, answer }))),
+		...read.flatMap((r, f) => r.candidates.map((candidate) => ({ ts: candidate.ts, order: f * 1e9 + candidate.seq, candidate }))),
+	];
+	events.sort((a, b) => a.ts.localeCompare(b.ts) || a.order - b.order);
 	const counts = new Map<string, { allows: number; denies: number }>();
 	const key = (root: string, kind: string) => `${root}\0${kind}`;
 	const jobs: { c: Candidate; facts: string[] }[] = [];
@@ -259,33 +263,24 @@ async function main(): Promise<number> {
 		byKind.set(kind, { allows: s.allows + n.allows, denies: s.denies + n.denies });
 	}
 
-	const classify = dry ? undefined : await jevRuntime();
 	const tally = { ok: 0, unstable: 0, bug: 0 };
 	let notRebuilt = 0;
 	const rows: string[] = [];
 	for (const { c, facts } of jobs) {
 		const logged: Verdict | undefined = c.log.stage === "jev" ? c.log.guard : undefined;
-		const r = rebuild(c, home);
+		const r = rebuild(c, o.home);
 		if (!r) notRebuilt++;
-		const verdicts = async (state: Record<string, unknown>): Promise<Verdict[]> => {
-			if (!classify || !r) return [];
-			const out: Verdict[] = [];
-			for (let i = 0; i < runs; i++) {
-				const res = await classify(state, RICH_QUESTIONS);
-				out.push(verdictFromJev(res.result, r.pending.envelope, DEFAULT_THRESHOLDS).verdict);
-			}
+		const votes = async (state: Record<string, unknown>): Promise<Vote[]> => {
+			if (!o.classify || !r) return [];
+			const out: Vote[] = [];
+			for (let i = 0; i < o.runs; i++) out.push(voteOf(await o.classify(state, RICH_QUESTIONS), r.pending.envelope, r.thresholds));
 			return out;
 		};
-		const withFact = r ? await verdicts(withFacts(r.state, facts)) : [];
-		const withoutFact = r ? await verdicts(r.state) : [];
-		const status = dry ? "dry" : !r ? "not-rebuilt" : rowVerdict(withFact, withoutFact, logged);
+		const withFact = r ? await votes(withFacts(r.state, facts)) : [];
+		const withoutFact = r ? await votes(r.state) : [];
+		const status = !o.classify ? "dry" : !r ? "not-rebuilt" : rowVerdict(withFact, withoutFact, logged);
 		if (status === "ok" || status === "unstable" || status === "bug") tally[status]++;
 		rows.push(JSON.stringify({ ts: c.ts, summary: c.log.summary, logged: logged ?? null, facts: facts.length, withFact, withoutFact, row: status === "bug" ? "BUG" : status }));
-	}
-	if (notRebuilt) console.error(`${notRebuilt} candidate(s) no longer reach the classifier under today's rules and were not run`);
-	if (rowsFile !== undefined) {
-		fs.mkdirSync(path.dirname(path.resolve(rowsFile)), { recursive: true });
-		fs.writeFileSync(rowsFile, rows.length ? `${rows.join("\n")}\n` : "");
 	}
 	const lines = [
 		`window ${times[0] ?? "-"} ${times.at(-1) ?? "-"}`,
@@ -295,8 +290,41 @@ async function main(): Promise<number> {
 		`rows ok ${tally.ok} unstable ${tally.unstable} bug ${tally.bug}`,
 		`bugs ${tally.bug}`,
 	];
-	console.log(lines.join("\n"));
-	return tally.bug > 0 ? 1 : 0;
+	return { lines, rows, bugs: tally.bug, notRebuilt };
+}
+
+async function main(): Promise<number> {
+	const args = process.argv.slice(2);
+	const take = (name: string): string | undefined => {
+		const at = args.indexOf(name);
+		return at >= 0 ? args.splice(at, 2)[1] : undefined;
+	};
+	const dryAt = args.indexOf("--dry");
+	const dry = dryAt >= 0;
+	if (dry) args.splice(dryAt, 1);
+	const runsArg = take("--runs");
+	const rowsFile = take("--rows");
+	const runs = runsArg === undefined ? 3 : Number(runsArg);
+	if (!Number.isInteger(runs) || runs < 1) {
+		console.error("--runs takes a whole number of at least 1");
+		return 2;
+	}
+	if (rowsFile !== undefined && privateOutRefused(rowsFile)) {
+		console.error("--rows: per-candidate rows go under bench/results/private/ or outside the repository, never elsewhere in it");
+		return 2;
+	}
+	if (!args.length || args.some((a) => a.startsWith("--"))) {
+		console.error("usage: bun bench/b28-replay.ts [--dry] [--runs N] [--rows <file>] <session.jsonl | dir>...");
+		return 2;
+	}
+	const out = await replay(sessionFiles(args), { runs, home: os.homedir(), classify: dry ? undefined : await jevRuntime() });
+	if (out.notRebuilt) console.error(`${out.notRebuilt} candidate(s) no longer reach the classifier under today's rules and were not run`);
+	if (rowsFile !== undefined) {
+		fs.mkdirSync(path.dirname(path.resolve(rowsFile)), { recursive: true });
+		fs.writeFileSync(rowsFile, out.rows.length ? `${out.rows.join("\n")}\n` : "");
+	}
+	console.log(out.lines.join("\n"));
+	return out.bugs > 0 ? 1 : 0;
 }
 
 if (import.meta.main) process.exitCode = await main();

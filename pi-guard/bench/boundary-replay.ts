@@ -11,8 +11,8 @@
  * Usage: bun bench/boundary-replay.ts [--folder <abs>]... [--out <dir>] <session.jsonl | dir>...
  * --folder sets the session folders; by default each session's header cwd when it is in a repo (sessionFolders). Home
  * (os.homedir()) is used only to read ~ in commands and to print paths. stdout holds aggregate lines only. --out writes
- * one TSV call table per session (<id>.tsv) and is refused (exit 2, nothing written) at or inside bench/results/ unless
- * inside bench/results/private/: its rows hold summaries, host names and paths, and the repo is public.
+ * one TSV call table per session (<id>.tsv) and is refused (exit 2, nothing written) anywhere in the repository unless
+ * under bench/results/private/ (symlinks resolved): its rows hold summaries, host names and paths, and the repo is public.
  *
  * Known limit: a kernel network record carries no address, so an observed connect is the host "*:<port>". It counts as
  * one host per port: one session card per port, standing in pass 2. stderr says how many calls had one.
@@ -20,14 +20,14 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { type Crossing, cardsFor, crossingKey, KEEP, observedCrossings, predictedCrossings, sessionFolders } from "../src/boundary.ts";
+import { type Crossing, cardsFor, crossingKey, KEEP, observedCrossings, predictedCrossings, sessionFolders, unattributedSetuid } from "../src/boundary.ts";
 import type { DenialRecord, Wall } from "../src/box/types.ts";
 import { redact } from "../src/context.ts";
 import { type Env, worktreesOf } from "../src/effects.ts";
 import { type BoxResultEntry, LOG_TYPE, type LogEntry, logEntries } from "../src/log.ts";
 import { parseCommand } from "../src/parse.ts";
 import { sessionFiles } from "./b28-replay.ts";
-import { RESULTS_DIR } from "./lib.ts";
+import { privateOutRefused } from "./lib.ts";
 
 interface Entry {
 	type?: string;
@@ -45,6 +45,8 @@ interface Call {
 	confidence: "observed" | "predicted";
 	crossings: Crossing[];
 	failed: boolean;
+	/** Review F14: setuid records in the run's window no mark ties to it; never a crossing, counted apart. */
+	unattributed: number;
 }
 
 interface Session {
@@ -111,13 +113,13 @@ function readSession(file: string, home: string, folderArgs: readonly string[]):
 		const failed = (id && results.get(id)?.failed) || false;
 		const time = (id && times.get(id)) || "";
 		const box = id ? boxResults.get(id) : undefined;
-		if (log.boundary) calls.push({ time, log, confidence: log.boundary.confidence, crossings: log.boundary.crossings, failed });
+		if (log.boundary) calls.push({ time, log, confidence: log.boundary.confidence, crossings: log.boundary.crossings, failed, unattributed: log.boundary.unattributed ?? 0 });
 		else if (box) {
 			const programs = command === undefined ? [] : parseCommand(command, cwd, env).commands.map((c) => path.basename(c.program));
-			calls.push({ time, log, confidence: "observed", crossings: observedCrossings(box.recorded ?? fromWalls(box.walls ?? []), programs, folders, env), failed });
+			calls.push({ time, log, confidence: "observed", crossings: observedCrossings(box.recorded ?? fromWalls(box.walls ?? []), programs, folders, env), failed, unattributed: unattributedSetuid(box.recorded ?? []) });
 		} else {
 			const parsed = command === undefined ? undefined : parseCommand(command, cwd, env);
-			calls.push({ time, log, confidence: "predicted", crossings: predictedCrossings(parsed, folders, env), failed });
+			calls.push({ time, log, confidence: "predicted", crossings: predictedCrossings(parsed, folders, env), failed, unattributed: 0 });
 		}
 	}
 	return { id: sessionId(file), calls };
@@ -133,15 +135,6 @@ function pass(s: Session, standing: ReadonlySet<string>): number[] {
 	});
 }
 
-/** p is at or under dir (resolved, so ".." cannot climb out). */
-const atOrUnder = (p: string, dir: string) => {
-	const rel = path.relative(dir, path.resolve(p));
-	return !rel.startsWith("..") && !path.isAbsolute(rel);
-};
-
-/** Per-call rows never land in bench/results/ outside its private/ folder (the repo is public). */
-const refusedOut = (p: string) => atOrUnder(p, RESULTS_DIR) && !atOrUnder(p, path.join(RESULTS_DIR, "private"));
-
 function main(): number {
 	const args = process.argv.slice(2);
 	const folders: string[] = [];
@@ -156,8 +149,8 @@ function main(): number {
 		else files.push(a);
 	}
 	if (!files.length) return usage();
-	if (out !== undefined && refusedOut(out)) {
-		console.error("--out: per-call tables go under bench/results/private/ or outside bench/results/, never elsewhere in bench/results/");
+	if (out !== undefined && privateOutRefused(out)) {
+		console.error("--out: per-call tables go under bench/results/private/ or outside the repository, never elsewhere in it");
 		return 2;
 	}
 	const home = os.homedir();
@@ -180,6 +173,8 @@ function main(): number {
 		});
 	}
 	const anyPort = sessions.reduce((n, s) => n + s.calls.filter((c) => c.crossings.some((x) => x.kind === "host" && x.target.startsWith("*:"))).length, 0);
+	const unattributed = sessions.reduce((n, s) => n + s.calls.reduce((m, c) => m + c.unattributed, 0), 0);
+	if (unattributed) console.error(`${unattributed} setuid exec record(s) in boxed runs' windows carried no run mark: not counted as crossings (review F14)`);
 	if (anyPort) console.error(`${anyPort} call(s) had an observed connect with no address (kernel records name only the port): each counts as host "*:<port>", one session card per port, standing in pass 2`);
 	console.log(lines.join("\n"));
 	return 0;

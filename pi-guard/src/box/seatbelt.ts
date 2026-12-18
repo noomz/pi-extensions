@@ -359,9 +359,16 @@ function logTime(s: unknown): number | undefined {
 /** A record the walls and their evidence read: a refused write or outbound connect. Every other kind is logged only (T21). */
 export const wallDenial = (d: Denial) => d.op.startsWith("file-write") || d.op === "network-outbound";
 
+/** The operation families Seatbelt names in a denial record; any other word in that place is no record. */
+const SANDBOX_OP = /^(?:file|network|mach|process|forbidden|iokit|sysctl|ipc|signal|system|user-preference|darwin-notification|distributed-notification|job-creation|lsopen|nvram|socket|pseudo-tty|hid|appleevent|authorization|boot-arg|dynamic-code|generic|storage|device|necp|fs|qtn|syscall)(?:-[a-z0-9]+)*\*?$/;
+/** One record header: "(pid) deny(n) ". */
+const HEADER = /\(\d+\) deny\(\d+\) /g;
+
 /**
  * Denials in `log stream|show --style ndjson` output from the Sandbox sender: "Sandbox: name(pid) deny(n) op[ target]",
  * then, after the first newline, the matched rule's message (the run's mark). Other lines are skipped.
+ * Review F8: a target path (or a process name) can hold header text, so a head with more than one "(pid) deny(n) " is
+ * ambiguous and is no record; the op must be a Sandbox operation word.
  */
 export function sandboxDenials(ndjson: string): Denial[] {
 	const out: Denial[] = [];
@@ -378,8 +385,9 @@ export function sandboxDenials(ndjson: string): Denial[] {
 		const head = nl < 0 ? r.eventMessage : r.eventMessage.slice(0, nl);
 		const mark = nl < 0 ? "" : r.eventMessage.slice(nl + 1).trim();
 		// The target is a path, or for network-outbound an address such as "remote:*:5432"; forbidden-exec-sugid has none.
-		const m = /^Sandbox: (.+)\((\d+)\) deny\(\d+\) (\S+)(?: (\S.*))?$/.exec(head);
-		if (!m) continue;
+		if ((head.match(HEADER) ?? []).length !== 1) continue;
+		const m = /^Sandbox: (.+?)\((\d+)\) deny\(\d+\) (\S+)(?: (\S.*))?$/.exec(head);
+		if (!m || !SANDBOX_OP.test(m[3])) continue;
 		// A boxed process can log "Sandbox: ..." text itself, but under its own pid, image and sender (P2).
 		const kernel = r.processID === 0 && r.processImagePath === "/kernel" && typeof r.senderImagePath === "string" && r.senderImagePath.endsWith("/Sandbox");
 		out.push({ process: m[1], pid: Number(m[2]), op: m[3], path: m[4] ?? "", time: logTime(r.timestamp), ...(mark ? { mark } : {}), kernel });

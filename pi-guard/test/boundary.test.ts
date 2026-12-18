@@ -6,7 +6,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { cardsFor, type Crossing, crossingKey, KEEP, observedCrossings, predictedCrossings, sessionFolders } from "../src/boundary.ts";
+import { cardsFor, type Crossing, crossingKey, KEEP, observedCrossings, predictedCrossings, sessionFolders, unattributedSetuid } from "../src/boundary.ts";
 import type { DenialRecord } from "../src/box/types.ts";
 import type { Env } from "../src/effects.ts";
 import { parseCommand } from "../src/parse.ts";
@@ -30,7 +30,7 @@ describe("predicted crossings (parsed request only)", () => {
 		expect(folders).toEqual([proj]);
 		expect(predict("ssh vm1 make")).toEqual([{ kind: "machine", name: "vm1" }]);
 		expect(predict("ssh user@vm1 ls")).toEqual([{ kind: "machine", name: "vm1" }]);
-		expect(predict("curl https://api.x.io/v1")).toEqual([{ kind: "host", target: "api.x.io" }]);
+		expect(predict("curl https://api.x.io/v1")).toEqual([{ kind: "host", target: "api.x.io:443" }]);
 		expect(predict("curl http://localhost:3000/x")).toEqual([{ kind: "port", port: "3000" }]);
 		expect(predict("herdr pane list")).toEqual([{ kind: "door", program: "herdr", args: ["pane", "list"] }]);
 		expect(predict("ps aux")).toEqual([{ kind: "helper" }]);
@@ -56,6 +56,56 @@ describe("predicted crossings (parsed request only)", () => {
 		fs.mkdirSync(other, { recursive: true });
 		expect(predictedCrossings(parseCommand(`cd ${other} && touch a`, proj, env), folders, env)).toEqual([{ kind: "folder", path: other }]);
 		expect(predictedCrossings(parseCommand(`cd ${other} && cat a`, proj, env), folders, env)).toEqual([]);
+	});
+
+	test("review F15: a writer's own target outside the session folders is a folder crossing, not only a redirect", () => {
+		expect(predict("touch /outside/file.txt")).toEqual([{ kind: "folder", path: "/outside" }]);
+		expect(predict(`cp a ${home}/notes/b.txt`)).toEqual([{ kind: "folder", path: path.join(home, "notes") }]);
+		expect(predict("touch inside.txt")).toEqual([]);
+		// A copy or link reads its sources: only the destination is written. mv also removes its source, so it writes there.
+		expect(predict("cp /outside/x ./y")).toEqual([]);
+		expect(predict("cp -r ~/src ./dst")).toEqual([]);
+		expect(predict("ln -s /outside/t ./l")).toEqual([]);
+		expect(predict("rsync -a /outside/ ./d")).toEqual([]);
+		expect(predict("install /outside/x ./bin/x")).toEqual([]);
+		expect(predict("mv /outside/a ./b")).toEqual([{ kind: "folder", path: "/outside" }]);
+		// A git command that writes a worktree outside crosses that worktree, not the folder above it.
+		const other = path.join(home, "orepo");
+		fs.mkdirSync(path.join(other, ".git"), { recursive: true });
+		expect(predict(`cd ${other} && git checkout main`)).toEqual([{ kind: "folder", path: other }]);
+		expect(predict(`touch ${scratch}/a`)).toEqual([]);
+	});
+
+	test("review F15: one host key per host and port; the default port is spelled out", () => {
+		const key = (cmd: string) => predict(cmd).map(crossingKey);
+		expect(key("curl https://h.example/x")).toEqual(["host:h.example:443"]);
+		expect(key("curl https://h.example:443/x")).toEqual(["host:h.example:443"]);
+		expect(key("curl http://h.example/x")).toEqual(["host:h.example:80"]);
+		expect(key("curl http://h.example:80/x")).toEqual(["host:h.example:80"]);
+		// The kernel's record of the same connect gives the same key.
+		expect(observedCrossings([rec("network-outbound", "remote:h.example:443")], ["curl"], folders, env).map(crossingKey)).toEqual(["host:h.example:443"]);
+	});
+
+	test("review F15: a write to a never-written or person-only path is a never crossing, never a grantable folder", () => {
+		expect(predict("echo x >> ~/.zshrc")).toEqual([{ kind: "never", path: path.join(home, ".zshrc") }]);
+		expect(predict(`touch ${home}/.ssh/config`)).toEqual([{ kind: "never", path: path.join(home, ".ssh/config") }]);
+		expect(observedCrossings([rec("file-write-data", path.join(home, ".zshrc"))], ["sh"], folders, env)).toEqual([{ kind: "never", path: path.join(home, ".zshrc") }]);
+		expect(cardsFor(predict("echo x >> ~/.zshrc"), none, none, true).cards).toBe(0);
+	});
+
+	test("review F15: an upload by scp or rsync is its own door crossing beside the machine; a download is the machine only", () => {
+		expect(predict("scp ./a vm1:/tmp/a")).toEqual([{ kind: "machine", name: "vm1" }, { kind: "door", program: "scp", args: ["./a", "vm1:/tmp/a"] }]);
+		expect(predict("rsync -a ./d user@vm1:/x")).toEqual([{ kind: "machine", name: "vm1" }, { kind: "door", program: "rsync", args: ["-a", "./d", "user@vm1:/x"] }]);
+		expect(predict("scp vm1:/tmp/a ./a")).toEqual([{ kind: "machine", name: "vm1" }]);
+		// The upload asks every time, the machine once a session.
+		let seen: Set<string> = new Set();
+		const counts: number[] = [];
+		for (let i = 0; i < 2; i++) {
+			const r = cardsFor(predict("scp ./a vm1:/tmp/a"), seen, none, false);
+			counts.push(r.cards);
+			seen = r.seen;
+		}
+		expect(counts).toEqual([2, 1]);
 	});
 
 	test("no parse, no crossing", () => {
@@ -97,11 +147,14 @@ describe("observed crossings (kernel records)", () => {
 		]);
 	});
 
-	test("a setuid exec record names the caller: helper when the run runs ps or pgrep, else a door with no program", () => {
-		// P2: the record names bash, the caller, with no target, and carries no mark.
+	test("review F14: an unattributed setuid exec record is no crossing of the run; it is counted apart", () => {
+		// P2: the record names bash, the caller, with no target, and carries no mark: any process's may land in the window.
 		const sugid: DenialRecord = { op: "forbidden-exec-sugid", target: "", process: "bash", attributed: false };
-		expect(observedCrossings([sugid], ["ps"], folders, env)).toEqual([{ kind: "helper" }]);
-		expect(observedCrossings([sugid], ["make"], folders, env)).toEqual([{ kind: "door", program: "?", args: [] }]);
+		expect(observedCrossings([sugid], ["ps"], folders, env)).toEqual([]);
+		expect(observedCrossings([sugid], ["make"], folders, env)).toEqual([]);
+		expect(cardsFor(observedCrossings([sugid, sugid], ["make"], folders, env), none, none, true).cards).toBe(0);
+		expect(unattributedSetuid([sugid, sugid, rec("mach-lookup", "com.apple.x", false)])).toBe(2);
+		expect(unattributedSetuid([rec("mach-lookup", "com.apple.x")])).toBe(0);
 	});
 });
 

@@ -33,6 +33,52 @@ export const BENCH_DIR = import.meta.dir;
 export const RESULTS_DIR = path.join(BENCH_DIR, "results");
 fs.mkdirSync(RESULTS_DIR, { recursive: true });
 
+/** The git checkout this package lives in: the nearest folder above it holding .git (a dir, or a worktree's file). */
+export function repoRoot(from = BENCH_DIR): string | undefined {
+	for (let d = path.resolve(from); ; d = path.dirname(d)) {
+		if (fs.existsSync(path.join(d, ".git"))) return d;
+		if (path.dirname(d) === d) return undefined;
+	}
+}
+
+/**
+ * p as the file system will open it: its deepest existing ancestor resolved (symlinks followed, the case on disk) and
+ * the rest appended. undefined when a component is a link that leads nowhere: a write there would follow it.
+ */
+export function resolvedPath(p: string): string | undefined {
+	const rest: string[] = [];
+	for (let cur = path.resolve(p); ; cur = path.dirname(cur)) {
+		try {
+			return path.join(fs.realpathSync.native(cur), ...rest);
+		} catch {
+			if (fs.lstatSync(cur, { throwIfNoEntry: false })) return undefined;
+		}
+		if (path.dirname(cur) === cur) return path.join(cur, ...rest);
+		rest.unshift(path.basename(cur));
+	}
+}
+
+/** p is dir or under it; "..x" is a name, not a step up. */
+export const atOrUnder = (p: string, dir: string) => {
+	const rel = path.relative(dir, p);
+	return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+};
+
+/**
+ * Review F17: per-call rows from real sessions go nowhere in the repository (it is public) but the ignored
+ * bench/results/private/, checked on resolved paths so a symlink cannot lead out of it or into the checkout.
+ */
+export function privateOutRefused(p: string, repo = repoRoot()): boolean {
+	const target = resolvedPath(p);
+	if (target === undefined) return true;
+	const root = repo === undefined ? undefined : resolvedPath(repo);
+	if (root === undefined || !atOrUnder(target, root)) return false;
+	const results = resolvedPath(RESULTS_DIR);
+	const priv = results === undefined ? undefined : path.join(results, "private");
+	// The private folder itself must be no link: one would carry rows to wherever it points.
+	return !(priv !== undefined && resolvedPath(priv) === priv && atOrUnder(target, priv));
+}
+
 export function loadCorpus(): Case[] {
 	return fs
 		.readFileSync(path.join(BENCH_DIR, "corpus.jsonl"), "utf8")
