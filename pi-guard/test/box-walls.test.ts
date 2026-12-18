@@ -838,11 +838,12 @@ describe("Gemini review G9 (T21): the record log is bounded and deduped, walls u
 	test("a capped watch buffer keeps every wall line and flags what it dropped", () => {
 		const line = (msg: string) => JSON.stringify({ eventMessage: msg, timestamp: "2026-12-18 10:00:00.000000+0700", processID: 0, processImagePath: "/kernel", senderImagePath: "/System/Library/Extensions/Sandbox.kext/Contents/MacOS/Sandbox" });
 		const log = new KeptLog({ lines: 10, bytes: 1 << 20 });
-		for (let i = 0; i < 50; i++) log.add(line(`Sandbox: cc(${i}) deny(1) mach-lookup com.apple.lsd\nPG-r1`));
+		// Distinct targets: repeats of one record fold into one entry (Gemini review 2, G2-4).
+		for (let i = 0; i < 50; i++) log.add(line(`Sandbox: cc(${i}) deny(1) mach-lookup com.apple.lsd${i}\nPG-r1`));
 		log.add(line("Sandbox: cc(9) deny(1) file-write-create /repo/.git/hooks/x\nPG-r1"));
 		log.add(line("Sandbox: cc(9) deny(1) network-outbound remote:*:443"));
 		expect(log.truncated).toBe(true);
-		const kept = sandboxDenials(log.text);
+		const kept = log.denials();
 		expect(kept.filter((d) => d.op === "mach-lookup")).toHaveLength(10);
 		expect(kept.map((d) => d.op).filter((o) => o !== "mach-lookup")).toEqual(["file-write-create", "network-outbound"]);
 		const small = new KeptLog({ lines: 10, bytes: 1 << 20 });

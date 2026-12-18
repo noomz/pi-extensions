@@ -272,16 +272,16 @@ describe("Codex review 2, C11: the record cap reads the record's own operation",
 		for (let i = 0; i < 10; i++) log.add(rec(`Sandbox: cat(${i}) deny(1) file-read-data /root/file-write-test-${i}\nPG-r1`));
 		log.add(rec("Sandbox: cat(1) deny(1) file-read-data /root/network-outbound\nPG-r1"));
 		expect(log.truncated).toBe(true);
-		expect(sandboxDenials(log.text)).toHaveLength(1);
+		expect(log.denials()).toHaveLength(1);
 	});
 
 	test("repeated wall records are kept once, and distinct ones up to their own bound", () => {
 		const log = new KeptLog({ lines: 10, bytes: 1 << 20 }, { lines: 3, bytes: 1 << 20 });
 		for (let i = 0; i < 20; i++) log.add(rec("Sandbox: curl(5) deny(1) network-outbound remote:*:443", `2026-12-18 10:00:0${i % 10}.000000+0700`));
-		expect(sandboxDenials(log.text)).toHaveLength(1);
+		expect(log.denials()).toHaveLength(1);
 		expect(log.truncated).toBe(false);
 		for (let i = 0; i < 5; i++) log.add(rec(`Sandbox: cc(9) deny(1) file-write-create /repo/w${i}`));
-		expect(sandboxDenials(log.text).filter((d) => d.op === "file-write-create")).toHaveLength(2);
+		expect(log.denials().filter((d) => d.op === "file-write-create")).toHaveLength(2);
 		expect(log.truncated).toBe(true);
 	});
 
@@ -290,7 +290,7 @@ describe("Codex review 2, C11: the record cap reads the record's own operation",
 		const log = new KeptLog({ lines: 10, bytes: line.length + 1 });
 		log.add(line);
 		expect(log.truncated).toBe(true);
-		expect(log.text).toBe("");
+		expect(log.denials()).toEqual([]);
 	});
 });
 

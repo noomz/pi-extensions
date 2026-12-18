@@ -722,7 +722,7 @@ test("V31: a tool not built-in is admitted only when every pi-recorded fact matc
 const readerFixture = (() => {
 	const home = fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-props-readers-"));
 	const proj = path.join(home, "proj");
-	for (const f of [".ssh/id_ed25519", ".aws/credentials", ".pi/agent/skills/x/SKILL.md", ".pi/agent/sessions/s.jsonl", "proj/src/a.ts", "proj/.env", "proj/creds.ini", "dk/config.json", "Library/Keychains/k.db"]) {
+	for (const f of [".ssh/id_ed25519", ".aws/credentials", ".pi/agent/skills/x/SKILL.md", ".pi/agent/sessions/s.jsonl", "proj/src/a.ts", "proj/.env", "proj/creds.ini", "proj/dk/config.json", "Library/Keychains/k.db"]) {
 		fs.mkdirSync(path.dirname(path.join(home, f)), { recursive: true });
 		fs.writeFileSync(path.join(home, f), "placeholder\n");
 	}
@@ -730,13 +730,15 @@ const readerFixture = (() => {
 	fs.symlinkSync(path.join(home, ".pi/agent/sessions"), path.join(home, ".pi/agent/skills/sess"));
 	fs.symlinkSync(path.join(home, ".aws"), path.join(proj, "keys"));
 	fs.symlinkSync(path.join(home, ".pi/agent/skills"), path.join(proj, "link-skills"));
-	const credentialEnv = { AWS_SHARED_CREDENTIALS_FILE: path.join(proj, "creds.ini"), DOCKER_CONFIG: path.join(home, "dk") };
+	// Gemini review 2, G2-8: the configured credential dir sits in the project, so only C6 refuses a grep above it.
+	const credentialEnv = { AWS_SHARED_CREDENTIALS_FILE: path.join(proj, "creds.ini"), DOCKER_CONFIG: path.join(proj, "dk") };
 	const henv = { root: proj, home, cdpath: false, credentialEnv };
 	const lists: HiddenLists = { fixed: fixedHidden(henv), configured: configuredHidden(henv, credentialEnv) };
 	// The oracle's own lists, from the source tables and the env, each spelled and real.
 	const sp = (p: string) => [...new Set([p, physical(p) ?? p])];
 	const fixed = [...HIDDEN_DIRS, ...HIDDEN_FILES, ...CREDENTIAL_PATHS].flatMap((r) => sp(path.join(home, r)));
 	const configured = Object.values(credentialEnv).flatMap(sp);
+	const configuredDirs = sp(credentialEnv.DOCKER_CONFIG);
 	// Review F6: only the ~/.pi entry spares the skill folder, only for a path given under it, and only for a spelling read
 	// literally under <entry>/agent/skills.
 	const pis = [...new Set([...sp(home).map((h) => path.join(h, ".pi")), ...sp(path.join(home, ".pi"))])];
@@ -750,19 +752,22 @@ const readerFixture = (() => {
 		const ps = sp(p);
 		return atOrUnder(ps) || ps.some((s) => isSecretPath(s, henv, fold));
 	};
-	const refused = (tool: string, root: string) => hidden(root) || (tool === "grep" && fixed.some((e) => sp(root).some((s) => within(e, s))));
-	return { home, proj, henv, lists, hidden, refused };
+	const above = (es: string[], root: string) => es.some((e) => sp(root).some((s) => within(e, s)));
+	const refused = (tool: string, root: string) => hidden(root) || (tool === "grep" && above([...fixed, ...configuredDirs], root));
+	/** A grep refused only for the configured credential dir below it (Codex review 2, C6). */
+	const onlyConfiguredBelow = (root: string) => !hidden(root) && !above(fixed, root) && above(configuredDirs, root);
+	return { home, proj, henv, lists, hidden, refused, onlyConfiguredBelow };
 })();
 afterAll(() => fs.rmSync(readerFixture.home, { recursive: true, force: true }));
 
 const READER_SEGMENTS = ["proj", "src", "a.ts", ".ssh", "id_ed25519", "id_ed25519.pub", ".pi", "agent", "skills", "sessions", "x", "SKILL.md", "keys", "sess", "link-skills", ".env", ".env.example", ".aws", "credentials", "creds.ini", "dk", "Library", "Keychains", "notes.txt"];
 
 test("V35 (T21): a reader is refused exactly when its root is hidden or secret, or is above a fixed hidden entry for grep", () => {
-	const { home, henv, lists, refused } = readerFixture;
-	const seen = { hidden: 0, above: 0, runs: 0 };
+	const { home, henv, lists, refused, onlyConfiguredBelow } = readerFixture;
+	const seen = { hidden: 0, above: 0, aboveConfigured: 0, runs: 0 };
 	const root = fc.oneof(
 		fc.array(fc.constantFrom(...READER_SEGMENTS), { maxLength: 4 }).map((segs) => path.join(home, ...segs)),
-		fc.constantFrom(path.dirname(home), "/", path.join(home, ".pi/agent/skills/keys/id_ed25519")),
+		fc.constantFrom(path.dirname(home), "/", path.join(home, ".pi/agent/skills/keys/id_ed25519"), path.join(home, "proj")),
 	);
 	fc.assert(
 		fc.property(fc.constantFrom<ReaderTool>("grep", "find", "ls"), root, (tool, r) => {
@@ -770,7 +775,10 @@ test("V35 (T21): a reader is refused exactly when its root is hidden or secret, 
 			const want = refused(tool, r);
 			if ((got !== undefined) !== want) throw new Error(`${tool} ${r}: refusal ${got ?? "none"}, oracle ${want}`);
 			if (!want) seen.runs++;
-			else if (tool === "grep" && !refused("ls", r)) seen.above++;
+			else if (tool === "grep" && !refused("ls", r)) {
+				seen.above++;
+				if (onlyConfiguredBelow(r)) seen.aboveConfigured++;
+			}
 			else seen.hidden++;
 			return true;
 		}),
@@ -778,6 +786,7 @@ test("V35 (T21): a reader is refused exactly when its root is hidden or secret, 
 	);
 	expect(seen.hidden).toBeGreaterThan(0);
 	expect(seen.above).toBeGreaterThan(0);
+	expect(seen.aboveConfigured).toBeGreaterThan(0);
 	expect(seen.runs).toBeGreaterThan(0);
 }, TIMEOUT);
 

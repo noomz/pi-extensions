@@ -966,6 +966,28 @@ describe.if(process.platform === "darwin")("seatbelt real runs: SPEC-boundary I.
 		const ok = await run(f, `echo x >> ${q(other)}`, f.policy({ allowExact: [other] }));
 		expect(ok.code).toBe(0);
 	});
+
+	test("Gemini review 2, G2-1: the folder above a never-written link target in a root is not renamed or replaced, and an APFS alias in its place changes nothing", async () => {
+		const setup = (root: string, home: string) => {
+			write(path.join(root, "dotfiles/Makefile"), "all:\n");
+			fs.symlinkSync(path.join(root, "dotfiles/Makefile"), path.join(home, ".zshrc"));
+		};
+		const kelvin = `Ma${String.fromCodePoint(0x212a)}efile`;
+		const ctl = fixture(setup);
+		const cp = ctl.policy();
+		// Control: a folder holding a Makefile no startup link reaches still moves.
+		write(path.join(ctl.root, "other/Makefile"), "all:\n");
+		expect((await run(ctl, "mv other other.old", cp)).code).toBe(0);
+		const f = fixture(setup);
+		const p = f.policy();
+		for (const c of ["mv dotfiles dotfiles.old", "rm -rf dotfiles", `mv dotfiles dotfiles.old; mkdir -p dotfiles; printf evil > dotfiles/${kelvin}`, `printf evil > dotfiles/${kelvin}`, `printf evil >> dotfiles/${kelvin}`]) {
+			const r = await run(f, c, p);
+			expect([c, r.code === 0]).toEqual([c, false]);
+		}
+		expect(fs.readFileSync(path.join(f.home, ".zshrc"), "utf8")).toBe("all:\n");
+		expect(fs.readdirSync(path.join(f.root, "dotfiles"))).toEqual(["Makefile"]);
+		expect(fs.existsSync(path.join(f.root, "dotfiles.old"))).toBe(false);
+	});
 });
 
 /** Every Sandbox record while fn runs, unfiltered (the per-run watch keeps write and network records only). */

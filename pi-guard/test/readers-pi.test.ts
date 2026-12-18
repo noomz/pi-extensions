@@ -193,3 +193,44 @@ describe.skipIf(!rg || !fd)("V35 property: names pi prints across lines, as base
 		expect(seen.newline).toBeGreaterThan(0);
 	}, 120_000);
 });
+
+describe.skipIf(!rg || !fd)("Gemini review 2, G2-2: configured credential files under a folder named ..x", () => {
+	test("grep: a credential file ..vault/cre\\ds.ini pi prints by its basename goes, also when its path is spelled through /System/Volumes/Data", async () => {
+		const proj = path.join(home, "p8");
+		const creds = put("p8/..vault/cre\\ds.ini", "K=SECRET-x\n");
+		put("p8/src/v.ts", "K=visible\n");
+		const raw = await piGrep(proj);
+		// pi 1.5.2 formatPath: a path under ".." is printed by its basename, backslash kept (only the relative form gets slashes).
+		expect(raw).toContain("cre\\ds.ini:1: K=SECRET-x");
+		for (const spelled of [creds, path.join("/System/Volumes/Data", creds)]) {
+			const { env, lists } = setup(proj, { AWS_SHARED_CREDENTIALS_FILE: spelled });
+			expect([spelled, filterReaderOutput("grep", raw, proj, lists, env).text]).toEqual([spelled, "src/v.ts:1: K=visible"]);
+		}
+	});
+
+	test("find: neither line of a credential file ..vault/notes<newline>key.txt stays", async () => {
+		const proj = path.join(home, "p9");
+		const creds = put("p9/..vault/notes\nkey.txt", "K=SECRET-y\n");
+		put("p9/src/v.ts", "K=visible\n");
+		const raw = await piRun("find", proj);
+		expect(raw.split("\n")).toContain("key.txt");
+		for (const spelled of [creds, path.join("/System/Volumes/Data", creds)]) {
+			const { env, lists } = setup(proj, { AWS_SHARED_CREDENTIALS_FILE: spelled });
+			const out = filterReaderOutput("find", raw, proj, lists, env).text.split("\n");
+			expect([spelled, out.filter((l) => l.includes("notes") || l.includes("key.txt"))]).toEqual([spelled, []]);
+			expect(out).toContain("src/v.ts");
+		}
+	});
+
+	test("grep and find: no line of a credential file stays whatever ..x folder, newline or backslash its path holds", async () => {
+		for (const [i, rel] of ["..n\nx/key.txt", "..n\nx/cre\\ds.ini", "a/..b\nc/d.txt", "..q\\r/s.txt"].entries()) {
+			const proj = path.join(home, `p10-${i}`);
+			const creds = put(`p10-${i}/${rel}`, "K=SECRET-z\n");
+			put(`p10-${i}/src/v.ts`, "K=visible\n");
+			const { env, lists } = setup(proj, { AWS_SHARED_CREDENTIALS_FILE: creds });
+			expect([rel, filterReaderOutput("grep", await piRun("grep", proj), proj, lists, env).text]).toEqual([rel, "src/v.ts:1: K=visible"]);
+			const found = filterReaderOutput("find", await piRun("find", proj), proj, lists, env).text.split("\n");
+			expect([rel, found.filter((l) => /key\.txt|ds\.ini|d\.txt|s\.txt|^x\/|^c\//.test(l))]).toEqual([rel, []]);
+		}
+	});
+});

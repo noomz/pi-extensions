@@ -203,6 +203,15 @@ interface GrepView {
 	slashed: string[];
 }
 
+/**
+ * x relative to base b when x is strictly inside b, else undefined. Gemini review 2, G2-2: a name inside b may start with
+ * ".." (a folder "..vault"), and either may be spelled through /System/Volumes/Data.
+ */
+function relUnder(b: string, x: string): string | undefined {
+	const rel = path.relative(volumeAlias(b), volumeAlias(x));
+	return rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel) ? rel : undefined;
+}
+
 function grepView(root: string, s: Scope): GrepView {
 	const kind = rootKind(root);
 	const bases = grepBases(root);
@@ -220,8 +229,8 @@ function grepView(root: string, s: Scope): GrepView {
 		if (!e.includes("\\")) continue;
 		for (const b of spelled) {
 			for (const x of spellings(e)) {
-				const rel = path.relative(b, x);
-				if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) slashed.push(path.join(b, rel.replace(/\\/g, "/")));
+				const rel = relUnder(b, x);
+				if (rel !== undefined) slashed.push(path.join(b, rel.replace(/\\/g, "/")));
 			}
 		}
 	}
@@ -281,8 +290,8 @@ function newlineFragments(basesOf: () => string[], s: Scope): (line: string) => 
 	for (const e of named) {
 		for (const b of bases) {
 			for (const x of spellings(e)) {
-				const rel = path.relative(b, x);
-				if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) continue;
+				const rel = relUnder(b, x);
+				if (rel === undefined) continue;
 				for (const r of new Set([rel, rel.replace(/\\/g, "/"), path.basename(rel)])) {
 					const parts = r.split("\n");
 					for (const part of parts.slice(0, -1)) whole.add(part);

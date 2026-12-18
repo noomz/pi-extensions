@@ -16,6 +16,7 @@ import { KEY_SETTLE_MS } from "../src/ui.ts";
 import { logEntries } from "../src/log.ts";
 import type { BoundaryShadow } from "../src/boundary.ts";
 import { RuleStore } from "../src/store.ts";
+import { TraceMonitor } from "../src/monitor.ts";
 
 const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-box-home-")));
 const root = path.join(home, "proj");
@@ -1351,6 +1352,8 @@ describe("T21: refused exec, read and Mach lookup are recorded, never walls", ()
 	let lastRunId = "";
 	/** Codex review 2, C16: the watch fails to start. */
 	let noWatch = false;
+	/** Gemini review 2, G2-3: runs inside collect, before the records are returned. */
+	let duringCollect = async () => {};
 	const watching: BoxBackend = {
 		...fake,
 		name: "seatbelt",
@@ -1361,7 +1364,14 @@ describe("T21: refused exec, read and Mach lookup are recorded, never walls", ()
 		watch: async () => {
 			if (noWatch) throw new Error("log stream did not start");
 			const mark = markOf(lastRunId);
-			return { stop() {}, collect: async (ms?: number) => (settles.push(ms), records(mark)) };
+			return {
+				stop() {},
+				collect: async (ms?: number) => {
+					settles.push(ms);
+					await duringCollect();
+					return records(mark);
+				},
+			};
 		},
 	};
 	beforeAll(async () => {
@@ -1493,6 +1503,55 @@ describe("T21: refused exec, read and Mach lookup are recorded, never walls", ()
 		}
 	});
 
+	test("Gemini review 2, G2-5: a watch whose collect failed logs no recorded list, only the predicted boundary", async () => {
+		await start();
+		records = () => {
+			throw new Error("log stream died");
+		};
+		const c = call(PY, "t21f3");
+		await toolCall(c);
+		await toolResult(result(c, "done"));
+		const r = boxResult("t21f3") as { recorded?: unknown; boundary?: BoundaryShadow };
+		expect(r.boundary?.confidence).toBe("predicted-fallback");
+		expect("recorded" in r).toBe(false);
+		records = () => [];
+	});
+
+	test("Gemini review 2, G2-3: a session reset during collect leaves the new session's boundary, log and monitor alone", async () => {
+		const read = (mark: string): Denial[] => [{ process: "cat", pid: 11, op: "file-read-data", path: path.join(root, ".env.g23"), time: Date.now(), mark, kernel: true }];
+		await start();
+		records = read;
+		const old = call(PY, "g23old");
+		await toolCall(old);
+		const wrote = spyOn(TraceMonitor.prototype, "noteWrote");
+		const untrusted = spyOn(TraceMonitor.prototype, "noteUntrusted");
+		duringCollect = async () => {
+			duringCollect = async () => {};
+			await start();
+		};
+		try {
+			// A failed run: its crossing would be carded, and so marked seen.
+			await toolResult(result(old, "cat: denied", old.input, 1));
+			expect(logOf("g23old")).toEqual([]);
+			expect(wrote).not.toHaveBeenCalled();
+			expect(untrusted).not.toHaveBeenCalled();
+		} finally {
+			duringCollect = async () => {};
+			wrote.mockRestore();
+			untrusted.mockRestore();
+		}
+		// The new session has not seen the crossing: its first failed run cards it, the next one does not (control).
+		for (const [id, cards] of [["g23new1", 1], ["g23new2", 0]] as const) {
+			const c = call(PY, id);
+			await toolCall(c);
+			await toolResult(result(c, "cat: denied", c.input, 1));
+			const b = (boxResult(id) as { boundary?: BoundaryShadow }).boundary;
+			expect([id, b?.crossings.map((x) => x.kind), b?.cards]).toEqual([id, ["secret"], cards]);
+			expect(logOf(id).some((d) => d.type === "run-end")).toBe(true);
+		}
+		records = () => [];
+	});
+
 	test("a boundary that cannot be computed leaves the boxed run's result as it was", async () => {
 		await start();
 		// A record with no target: the shadow throws on it, the run's result and walls stay as without it.
@@ -1549,6 +1608,17 @@ describe("T21: box cost after host calls", () => {
 		for (const d of got) expect(d).toMatchObject({ policy: "self-test" });
 		for (const d of got) for (const k of ["watchMs", "startMs", "checkpointMs", "changed"]) expect(d[k]).toBeGreaterThanOrEqual(0);
 	}, LONG);
+
+	for (const off of ["box off", "off"]) {
+		test(`Gemini review 2, G2-6: after /guard ${off}, host calls start no box-cost probe`, async () => {
+			costRun = async () => ({ code: 0 });
+			await start(RULES);
+			// /guard off asks first: this ctx says yes (as in "paused: no boxing and no follow card").
+			await commands.get("guard")?.handler(off, { ...mkCtx(), ui: { ...mkCtx().ui, confirm: async () => true }, mode: "rpc" });
+			for (let i = 1; i <= 10; i++) await host("cat a.txt", `g26${off.length}-${i}`);
+			expect(await settled(0)).toEqual([]);
+		}, LONG);
+	}
 
 	test("a host call that resets the secret scans never gets the probe; the next eligible call does", async () => {
 		costRun = async () => ({ code: 0 });

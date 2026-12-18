@@ -383,14 +383,15 @@ function fullOutputOf(event: { structuredContent?: unknown }): string | undefine
  * SPEC-decidable I.shadow (T21): the boundary shadow of a boxed run, from its kernel records and the programs of the
  * agent's command. Log only: undefined when it cannot be computed, and it changes no wall, card or result.
  */
-function observedBoundary(deps: BoxDeps, run: BoxedRun, command: string, recorded: BoxResultEntry["recorded"] & {}, failed: boolean): BoundaryShadow | undefined {
+function observedBoundary(deps: BoxDeps, run: BoxedRun, command: string, recorded: BoxResultEntry["recorded"] & {}, failed: boolean, current: boolean): BoundaryShadow | undefined {
 	try {
 		// Gemini review G9: the commands and live worktrees the call's own check found, not parsed and walked again.
 		const commands = run.commands.length ? run.commands : parseCommand(command, run.cwd, run.env).commands;
 		const programs = commands.map((c) => path.basename(c.program));
 		const crossings = observedCrossings(recorded, programs, sessionFolders(run.env, run.env.roots), run.env);
 		const r = cardsFor(crossings, deps.boundary?.seen() ?? new Set(), new Set(), failed);
-		deps.boundary?.next(r.seen);
+		// Gemini review 2, G2-3: after a session reset the new session's shadow is not this run's to change.
+		if (current) deps.boundary?.next(r.seen);
 		const unattributed = unattributedSetuid(recorded);
 		return { confidence: "observed", crossings, cards: r.cards, ...(unattributed ? { unattributed } : {}) };
 	} catch {
@@ -402,11 +403,11 @@ function observedBoundary(deps: BoxDeps, run: BoxedRun, command: string, recorde
  * Codex review 2, C16: the boundary shadow of a boxed run whose kernel watch failed (it did not start, or its records
  * could not be collected): predicted from the agent's command, marked predicted-fallback. Log only, like the above.
  */
-function fallbackBoundary(deps: BoxDeps, run: BoxedRun, failed: boolean): BoundaryShadow | undefined {
+function fallbackBoundary(deps: BoxDeps, run: BoxedRun, failed: boolean, current: boolean): BoundaryShadow | undefined {
 	try {
 		const crossings = predictedCrossings(parseCommand(run.original, run.cwd, run.env), sessionFolders(run.env, run.env.roots), run.env);
 		const r = cardsFor(crossings, deps.boundary?.seen() ?? new Set(), new Set(), failed);
-		deps.boundary?.next(r.seen);
+		if (current) deps.boundary?.next(r.seen);
 		return { confidence: "predicted-fallback", crossings, cards: r.cards };
 	} catch {
 		return undefined;
@@ -451,7 +452,7 @@ export async function finishBox(
 			if (notLanded.length) warn(`pi-guard: some sandboxed changes were not applied: ${describeWalls(notLanded)}`);
 			const sep = output && !output.endsWith("\n") ? "\n" : "";
 			const content = [...(Array.isArray(event.content) ? event.content : []), { type: "text", text: sep + notRunLine(notRun) }];
-			return { content, entry: { type: "box-result", toolCallId, walls, held, conflicts, tampered, notRun: notRun.replace(/^pi-guard sandbox: /, ""), ...policyMsOf(run) }, notRun };
+			return { content, entry: { type: "box-result", toolCallId, walls, held, conflicts, tampered, notRun: notRun.replace(/^pi-guard sandbox: /, ""), ...policyMsOf(run) }, notRun, ...(current() ? {} : { stale: true as const }) };
 		}
 		if (run.wrappedRun.mode === "overlay") {
 			for (const ov of run.wrappedRun.overlay ?? []) {
@@ -498,7 +499,8 @@ export async function finishBox(
 		const denials = needLog ? all.filter(wallDenial) : [];
 		const end = Date.now();
 		run.watch?.stop();
-		const recorded = run.watch ? recordedOf(all, run.startedAt, end, run.mark) : undefined;
+		// Gemini review 2, G2-5: a failed collect recorded nothing; [] would read as a watch that saw no denial.
+		const recorded = run.watch && !watchFailed ? recordedOf(all, run.startedAt, end, run.mark) : undefined;
 		const evidenced = new Set(candidates.length ? denialEvidence(denials, candidates, run.startedAt, end) : []);
 		for (const [i, w] of seen.entries()) if (w.kind === "path" && evidenced.has(w.path)) seen[i] = { ...w, evidence: "sandbox-log" };
 		if (failed && !seen.some((w) => w.kind === "network") && networkDenied(denials, run.startedAt, end)) seen.push({ kind: "network" });
@@ -529,7 +531,7 @@ export async function finishBox(
 			}
 		}
 		// Codex review 2, C16: a failed watch observed nothing; its shadow is predicted instead, and says so.
-		const boundary = watchFailed ? fallbackBoundary(deps, run, failed) : recorded && observedBoundary(deps, run, String(event.input.command), recorded, failed);
+		const boundary = watchFailed ? fallbackBoundary(deps, run, failed, current()) : recorded && observedBoundary(deps, run, String(event.input.command), recorded, failed, current());
 		return { content, entry: { type: "box-result", toolCallId, walls, held, conflicts, tampered, ...policyMsOf(run), ...(recorded ? { recorded } : {}), ...(run.watch?.truncated ? { recordsTruncated: true as const } : {}), ...(boundary ? { boundary } : {}) }, ...(notRun ? { notRun } : {}), ...(current() ? {} : { stale: true as const }) };
 	} finally {
 		run.wrappedRun.cleanup();

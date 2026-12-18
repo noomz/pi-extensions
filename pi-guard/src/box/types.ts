@@ -111,6 +111,10 @@ export interface Denial {
 	time?: number;
 	mark?: string;
 	kernel?: boolean;
+	/** Gemini review 2, G2-4: the watch folded this many identical records into this one (time is the first's), when more than one. */
+	count?: number;
+	/** The last folded record's time, when it differs from time. */
+	lastTime?: number;
 }
 
 export interface DenialWatch {
