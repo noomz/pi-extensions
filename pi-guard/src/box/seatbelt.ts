@@ -383,7 +383,9 @@ export function sandboxDenials(ndjson: string): Denial[] {
 		if (typeof r?.eventMessage !== "string") continue;
 		const nl = r.eventMessage.indexOf("\n");
 		const head = nl < 0 ? r.eventMessage : r.eventMessage.slice(0, nl);
-		const mark = nl < 0 ? "" : r.eventMessage.slice(nl + 1).trim();
+		// Gemini review G5: only one line end is taken off. A target that ends in a newline leaves one before the mark, so the
+		// mark is not the run's and the record is neither attributed nor whole.
+		const mark = nl < 0 ? "" : r.eventMessage.slice(nl + 1).replace(/\r?\n$/, "");
 		// The target is a path, or for network-outbound an address such as "remote:*:5432"; forbidden-exec-sugid has none.
 		if ((head.match(HEADER) ?? []).length !== 1) continue;
 		const m = /^Sandbox: (.+?)\((\d+)\) deny\(\d+\) (\S+)(?: (\S.*))?$/.exec(head);

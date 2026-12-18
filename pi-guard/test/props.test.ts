@@ -786,7 +786,12 @@ test("V35 (T21): a filtered grep or find result keeps exactly the lines with no 
 	const seen = { dropped: 0, clean: 0, none: 0, odd: 0 };
 	const name = fc.oneof(fc.constantFrom(...READER_SEGMENTS), fc.constantFrom("a:3: b", ".env-2- x", "c-12- d:4: e", "f:1:g"));
 	const rel = fc.array(name, { minLength: 1, maxLength: 3 }).map((segs) => segs.join("/"));
-	const notice = fc.constantFrom("", "[100 matches limit reached. Use limit=200 for more, or refine pattern]", "[1000 results limit reached]");
+	// pi's own notices, per tool (Gemini review G3: only these are notices).
+	const notice = fc.constantFrom(
+		{ grep: "", find: "" },
+		{ grep: "[100 matches limit reached. Use limit=200 for more, or refine pattern]", find: "[1000 results limit reached]" },
+		{ grep: "[50.0KB limit reached. Some lines truncated to 500 chars. Use read tool to see full lines]", find: "[7 results limit reached. Use limit=14 for more, or refine pattern. 50.0KB limit reached]" },
+	);
 	const grepLine = fc.tuple(rel, fc.nat(99), fc.constantFrom(": ", "- "), fc.constantFrom("K=v", "x:3: y", "")).map(([r, n, sep, t]) => `${r}${sep[0]}${n}${sep} ${t}`.replace(/ {2}/, " "));
 	const findLine = fc.oneof(rel, rel.map((r) => `${r}/`));
 	// The oracle reads a grep line at every index where ":<n>: " or "-<n>- " starts, as a path relative to the search folder,
@@ -803,7 +808,8 @@ test("V35 (T21): a filtered grep or find result keeps exactly the lines with no 
 	const fold = (s: string) => (process.platform === "darwin" ? s.toLowerCase() : s);
 	const roots = fc.constantFrom({ root: proj, file: false }, { root: home, file: false }, { root: path.join(home, ".pi/agent/skills"), file: false }, { root: path.join(proj, "src/a.ts"), file: true });
 	fc.assert(
-		fc.property(fc.constantFrom<"grep" | "find">("grep", "find"), roots, fc.array(fc.oneof(grepLine, findLine), { maxLength: 8 }), notice, fc.boolean(), (tool, { root, file }, raw, note, trailing) => {
+		fc.property(fc.constantFrom<"grep" | "find">("grep", "find"), roots, fc.array(fc.oneof(grepLine, findLine), { maxLength: 8 }), notice, fc.boolean(), (tool, { root, file }, raw, notes, trailing) => {
+			const note = notes[tool];
 			if (tool === "find" && file) return true;
 			const lines = raw.map((l) => (tool === "grep" ? (readings(l).length ? l : `${l}:1: K`) : l.replace(/^(\S+?):(\d+): .*$/, "$1")));
 			if (!lines.length) return true;
@@ -811,7 +817,34 @@ test("V35 (T21): a filtered grep or find result keeps exactly the lines with no 
 			const base = file ? path.dirname(root) : root;
 			const isHidden = (l: string) =>
 				tool === "grep" ? readings(l).some((r) => hidden(path.resolve(base, r)) || slashedSecret(r)) : hidden(path.resolve(root, l.replace(/\/+$/, "")));
-			const kept = lines.filter((l) => !isHidden(l));
+			// A name with a newline spans lines, so a line after dropped lines may be the rest of a hidden name: it stays only
+			// when its own file exists and no file named by it joined to those dropped lines exists.
+			const onDisk = (p: string) => {
+				try {
+					return fs.lstatSync(p, { throwIfNoEntry: false }) !== undefined;
+				} catch {
+					return false;
+				}
+			};
+			const own = (l: string) => (tool === "grep" ? readings(l).map((r) => path.resolve(base, r)) : [path.resolve(root, l.replace(/\/+$/, ""))]);
+			const joined = (t: string, from: number) => (tool === "grep" ? readings(t).filter((r) => r.length >= from).map((r) => path.resolve(base, r)) : [path.resolve(root, t.replace(/\/+$/, ""))]);
+			const keepAt = lines.map((l) => !isHidden(l));
+			let chain = -1;
+			for (const [i, l] of lines.entries()) {
+				if (!keepAt[i]) {
+					if (chain < 0) chain = i;
+					continue;
+				}
+				if (chain >= 0) {
+					const spans = lines.slice(chain, i).map((_, k) => lines.slice(chain + k, i + 1).join("\n"));
+					if (spans.some((t) => joined(t, t.length - l.length).some(onDisk)) || !own(l).some(onDisk)) {
+						keepAt[i] = false;
+						continue;
+					}
+				}
+				chain = -1;
+			}
+			const kept = lines.filter((_, i) => keepAt[i]);
 			const r = filterReaderOutput(tool, text, root, lists, henv);
 			const n = lines.length - kept.length;
 			if (r.dropped !== n) throw new Error(`${tool} ${root} ${JSON.stringify(text)}: dropped ${r.dropped}, oracle ${n}`);

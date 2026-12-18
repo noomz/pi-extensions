@@ -39,11 +39,14 @@ function stampOf(real: string): string | undefined {
 	return st ? `${st.ino}:${st.mtimeMs}:${st.size}` : undefined;
 }
 
+/** Gemini review G12: names fold on macOS, whose file system opens .ENV as .env, as the reader filter's do. */
+const foldCase = process.platform === "darwin";
+
 function secretTarget(p: string | null, env: Env): string | null {
 	if (!p || !p.startsWith("/")) return null;
-	if (isSecretPath(p, env)) return p;
+	if (isSecretPath(p, env, foldCase)) return p;
 	const real = physical(p);
-	return real && isSecretPath(real, env) ? real : null;
+	return real && isSecretPath(real, env, foldCase) ? real : null;
 }
 
 function egresses(c: SimpleCommand, env: Env): boolean {

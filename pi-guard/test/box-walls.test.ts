@@ -802,3 +802,24 @@ describe("sandboxDenials: a target path cannot forge a header (review F8)", () =
 		expect(denialEvidence(ok, ["/repo/Makefile"], at - 1000, at + 1000)).toEqual(["/repo/Makefile"]);
 	});
 });
+
+describe("sandboxDenials: a newline at the end of a target cannot pass the run's mark (Gemini review G5)", () => {
+	const kernel = { processID: 0, processImagePath: "/kernel", senderImagePath: "/System/Library/Extensions/Sandbox.kext/Contents/MacOS/Sandbox", timestamp: "2026-12-17 10:00:00.500000+0700" };
+	const at = Date.parse("2026-12-17T10:00:00.500+07:00");
+	const line = (eventMessage: string) => JSON.stringify({ ...kernel, eventMessage });
+	test("...tasks.json\\n\\nPG-run1 has no mark PG-run1, is not attributed and is no evidence", () => {
+		const ds = sandboxDenials(line("Sandbox: touch(5) deny(1) file-write-create /repo/.vscode/tasks.json\n\nPG-run1"));
+		expect(ds.length).toBe(1);
+		expect(ds[0].mark).not.toBe("PG-run1");
+		expect(recordedOf(ds, at - 1000, at + 1000, "PG-run1").filter((r) => r.attributed)).toEqual([]);
+		expect(denialEvidence(ds, ["/repo/.vscode/tasks.json"], at - 1000, at + 1000)).toEqual([]);
+	});
+	test("control: one newline before the mark, and one trailing newline after it, keep the record attributed evidence", () => {
+		for (const msg of ["Sandbox: touch(5) deny(1) file-write-create /repo/.vscode/tasks.json\nPG-run1", "Sandbox: touch(5) deny(1) file-write-create /repo/.vscode/tasks.json\nPG-run1\n", "Sandbox: touch(5) deny(1) file-write-create /repo/.vscode/tasks.json\nPG-run1\r\n"]) {
+			const ds = sandboxDenials(line(msg));
+			expect(ds[0].mark).toBe("PG-run1");
+			expect(recordedOf(ds, at - 1000, at + 1000, "PG-run1")).toEqual([{ op: "file-write-create", target: "/repo/.vscode/tasks.json", process: "touch", attributed: true }]);
+			expect(denialEvidence(ds, ["/repo/.vscode/tasks.json"], at - 1000, at + 1000)).toEqual(["/repo/.vscode/tasks.json"]);
+		}
+	});
+});

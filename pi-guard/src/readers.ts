@@ -107,6 +107,11 @@ function shown(p: string, s: Scope): string {
 	return p;
 }
 
+/** Gemini review G1: a reader whose path pi-guard cannot resolve (a file:// URL with a host) is refused, never read against cwd. */
+export function unresolvedRefusal(tool: ReaderTool, raw: string): string {
+	return `■ refused by pi-guard: ${tool} ${raw.slice(0, 200)} could not be checked against the paths pi-guard keeps hidden.`;
+}
+
 /** The refusal text for a reader of root, or undefined when it may run. A root that cannot be checked is refused. */
 export function readerRefusal(tool: ReaderTool, root: string, lists: HiddenLists, env: Env): string | undefined {
 	try {
@@ -143,6 +148,7 @@ function grepBases(root: string): string[] {
 }
 
 const GREP_SEP = /:\d+: |-\d+- /g;
+const HAS_GREP_SEP = /:\d+: |-\d+- /;
 
 /** Every path text one grep line may start with: <rel>:<n>: <text> or <rel>-<n>- <text>, at each place a separator can stand. */
 function lineRels(line: string): { rels: string[]; shaped: boolean } {
@@ -174,6 +180,8 @@ export const NO_MATCH = { grep: "No matches found", find: "No files found matchi
  */
 interface GrepView {
 	bases: string[];
+	/** The bases as spelled and as resolved (Gemini review G4: a root under /var, an entry under /private/var). */
+	spelled: string[];
 	/** The root holds an entry whose name starts with "..": a line with no slash may name a file anywhere below it. */
 	bareAmbiguous: boolean;
 	/** Hidden entries under the root whose names hold a backslash, as pi would print them. */
@@ -191,15 +199,18 @@ function grepView(root: string, s: Scope): GrepView {
 			bareAmbiguous = true;
 		}
 	}
+	const spelled = uniq(bases.flatMap(spellings));
 	const slashed: string[] = [];
 	for (const e of [...s.lists.fixed, ...s.lists.configured]) {
 		if (!e.includes("\\")) continue;
-		for (const b of uniq(bases.flatMap(spellings))) {
-			const rel = path.relative(b, e);
-			if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) slashed.push(path.join(b, rel.replace(/\\/g, "/")));
+		for (const b of spelled) {
+			for (const x of spellings(e)) {
+				const rel = path.relative(b, x);
+				if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) slashed.push(path.join(b, rel.replace(/\\/g, "/")));
+			}
 		}
 	}
-	return { bases, bareAmbiguous, slashed };
+	return { bases, spelled, bareAmbiguous, slashed: uniq(slashed) };
 }
 
 /** A path text from a grep line names a hidden file in some reading. */
@@ -211,12 +222,46 @@ function relHidden(rel: string, v: GrepView, s: Scope): boolean {
 		const name = parts.slice(k).join("\\");
 		if (SECRET_BASENAME.some((re) => re.test(foldCase ? name.toLowerCase() : name))) return true;
 	}
-	for (const b of v.bases) {
+	for (const b of v.spelled) {
 		const p = path.resolve(b, rel);
 		if (v.slashed.some((e) => within(p, e)) || hiddenIn(p, s)) return true;
 	}
 	return false;
 }
+
+/** pi's byte cap and grep line cap as its notices print them (truncate.js: formatSize(DEFAULT_MAX_BYTES), GREP_MAX_LINE_LENGTH). */
+const PI_BYTES = "50.0KB";
+const PI_LINE_CHARS = 500;
+
+/**
+ * Gemini review G3: text is exactly the notice pi puts after its results (grep.js, find.js in pi 1.5.2 and 1.10.0): its
+ * limit, byte cap and long-line parts, in that order, joined by ". ". Anything else, or text with a grep separator in
+ * it, is part of a file name.
+ */
+export function isPiNotice(tool: "grep" | "find", text: string): boolean {
+	if (HAS_GREP_SEP.test(text)) return false;
+	const m = /^([1-9]\d*) (?:matches|results) limit reached/.exec(text);
+	const n = m ? Number(m[1]) : 0;
+	const more = `Use limit=${n * 2} for more, or refine pattern`;
+	const limit = !m || String(n) !== m[1] ? [] : tool === "grep" ? [`${n} matches limit reached. ${more}`] : [`${n} results limit reached`, `${n} results limit reached. ${more}`];
+	const long = tool === "grep" ? [`Some lines truncated to ${PI_LINE_CHARS} chars. Use read tool to see full lines`] : [];
+	for (const a of ["", ...limit]) for (const b of ["", `${PI_BYTES} limit reached`]) for (const c of ["", ...long]) {
+		const parts = [a, b, c].filter((x) => x !== "");
+		if (parts.length > 0 && parts.join(". ") === text) return true;
+	}
+	return false;
+}
+
+/** How many lines back a line is joined to the dropped lines before it (a name with more newlines than this is cut). */
+const JOIN_LINES = 64;
+
+const exists = (p: string) => {
+	try {
+		return fs.lstatSync(p, { throwIfNoEntry: false }) !== undefined;
+	} catch {
+		return false;
+	}
+};
 
 /**
  * The result without its lines from hidden files. When no result line is left, pi's own no-match text, so a search that
@@ -229,15 +274,22 @@ function relHidden(rel: string, v: GrepView, s: Scope): boolean {
 export function filterReaderOutput(tool: "grep" | "find", text: string, root: string, lists: HiddenLists, env: Env): { text: string; dropped: number } {
 	if (text === NO_MATCH[tool]) return { text, dropped: 0 };
 	const s = scopeOf(lists, env);
-	const notice = /\n\n\[[^\n]*\]\n?$/.exec(text);
+	const candidate = /\n\n\[([^\n]*)\]\n?$/.exec(text);
+	const notice = candidate && isPiNotice(tool, candidate[1]) ? candidate : null;
 	const body = notice ? text.slice(0, notice.index) : text;
 	const lines = body.split("\n");
 	const trailing = !notice && lines.length > 1 && lines.at(-1) === "";
 	if (trailing) lines.pop();
 	const keep: boolean[] = [];
+	let bases = [root];
+	let ownRels = (i: number): string[] => [lines[i].replace(/\/+$/, "")];
+	let joinRels = (text: string, _from: number): string[] => [text.replace(/\/+$/, "")];
 	if (tool === "grep") {
 		const v = grepView(root, s);
+		bases = v.bases;
 		const read = lines.map(lineRels);
+		ownRels = (i) => read[i].rels;
+		joinRels = (text, from) => lineRels(text).rels.filter((r) => r.length >= from);
 		const anyShaped = read.some((r) => r.shaped);
 		const verdict = new Map<string, boolean>();
 		let tail = false;
@@ -261,6 +313,30 @@ export function filterReaderOutput(tool: "grep" | "find", text: string, root: st
 			const rel = line.replace(/\/+$/, "");
 			keep.push(rel.trim() === "" || !hiddenIn(path.resolve(root, rel), s));
 		}
+	}
+	// A name with a newline in it spans lines, and a separator before its newline hides that from the shape test: a line
+	// after dropped lines may be the rest of a hidden name. It stays only when its own path exists and no path that
+	// joins it to those lines does (so a visible file named like the rest of a hidden name does not let it through).
+	const found = (rel: string) => bases.some((b) => exists(path.resolve(b, rel)));
+	let chain = -1;
+	for (let i = 0; i < lines.length; i++) {
+		if (tool === "find" && lines[i].trim() === "") continue;
+		if (!keep[i]) {
+			if (chain < 0) chain = i;
+			continue;
+		}
+		if (chain >= 0) {
+			let joined = false;
+			for (let j = Math.max(chain, i - JOIN_LINES); j < i && !joined; j++) {
+				const t = lines.slice(j, i + 1).join("\n");
+				joined = joinRels(t, t.length - lines[i].length).some(found);
+			}
+			if (joined || !ownRels(i).some(found)) {
+				keep[i] = false;
+				continue;
+			}
+		}
+		chain = -1;
 	}
 	const kept = lines.filter((_, i) => keep[i]);
 	const dropped = lines.length - kept.length;

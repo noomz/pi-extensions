@@ -36,7 +36,7 @@ import {
 import { inlineBlockHint, inlineResultTip, isInlineCodeCall, SCRIPT_GUIDELINE, SuggestionTracker } from "../src/suggest.ts";
 import { originOwnerOf, untrustedSource } from "../src/provenance.ts";
 import { buildPolicy, configuredHidden, fixedHidden, forgetSecretScan, resetSecretScans } from "../src/box/policy.ts";
-import { filterReaderOutput, grepHits, type HiddenLists, NO_MATCH, READER_TOOLS, type ReaderTool, readerRefusal, readerRoot } from "../src/readers.ts";
+import { filterReaderOutput, grepHits, type HiddenLists, NO_MATCH, READER_TOOLS, type ReaderTool, readerRefusal, readerRoot, unresolvedRefusal } from "../src/readers.ts";
 import { gitPreflight } from "../src/box/git-preflight.ts";
 import { runRoots } from "../src/box/roots.ts";
 import { type BoxDeps, describeWalls, finishBox, planBox, reboxable, startBox } from "../src/box/run.ts";
@@ -931,16 +931,19 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				rescanned = true;
 			}
 		}
-		// SPEC-boundary V35, B29: grep and find results lose their lines from hidden files before the model sees them.
-		if ((event.toolName === "grep" || event.toolName === "find") && !run) {
+		// SPEC-boundary V35, B29: grep and find results lose their lines from hidden files before the model sees them. An
+		// error result (pi-guard's refusal, or pi's own error) names no file's lines and is left as it is (Gemini review G12).
+		if ((event.toolName === "grep" || event.toolName === "find") && !run && event.isError !== true) {
 			const tool = event.toolName;
 			const { monitor: mon, env: e } = setup(ctx);
-			let root = ctx.cwd;
+			let root: string | undefined;
 			let shown: string;
 			let content: unknown[] | undefined;
 			let details: unknown;
 			try {
-				root = readerRoot(input, ctx.cwd, e.home) ?? ctx.cwd;
+				// Gemini review G1: a root pi-guard cannot resolve is never read against cwd: the result reads as no match.
+				root = readerRoot(input, ctx.cwd, e.home);
+				if (root === undefined) throw new Error("unresolved reader root");
 				const lists = readerLists(e);
 				const filtered = filterReaderOutput(tool, textOf(event.content), root, lists, e);
 				shown = filtered.text;
@@ -964,7 +967,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			resultText = shown;
 			if (content) baseContent = content;
 			if (content || details !== undefined) out = { ...(content ? { content: content as never } : {}), ...(details !== undefined ? { details: details as never } : {}) };
-			if (tool === "grep") {
+			if (tool === "grep" && root !== undefined) {
 				const before = mon.taint;
 				try {
 					for (const p of grepHits(shown, root)) mon.observe({ tool: "grep", path: p }, false);
@@ -1050,7 +1053,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		// SPEC-boundary V35, B29: grep, find and ls follow the hidden list, with the guard on or off, as read's mark does.
 		if (READER_TOOLS.has(event.toolName)) {
 			const root = readerRoot(input, ctx.cwd, e.home);
-			const reason = root === undefined ? undefined : readerRefusal(event.toolName as ReaderTool, root, readerLists(e), e);
+			const reason = root === undefined ? unresolvedRefusal(event.toolName as ReaderTool, String(input.path)) : readerRefusal(event.toolName as ReaderTool, root, readerLists(e), e);
 			if (reason) {
 				counters.blocked++;
 				refreshStatus(ctx);
