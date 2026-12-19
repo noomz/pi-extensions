@@ -546,7 +546,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		}
 	}
 
-	async function selectFallback(ctx: ExtensionContext, label: string, d: Decision, plan: OfferPlan, e: Env, folder?: TrustedDir): Promise<AskResult> {
+	async function selectFallback(ctx: ExtensionContext, label: string, d: Decision, plan: OfferPlan, e: Env, folder?: TrustedDir, note?: string): Promise<AskResult> {
 		const displayEnv = canonicalDisplayEnv(e);
 		const options = ["Allow once"];
 		const byLabel = new Map<string, AskResult>();
@@ -574,7 +574,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			byLabel.set(text, { kind: "folder", dir: folder });
 		}
 		options.push("Deny");
-		const choice = await ctx.ui.select(`pi-guard: ${label}\n\n${d.reason}`, options);
+		// Gemini review of P1.2, finding 14: the card without a TUI says what a yes does too (V34, G21).
+		const choice = await ctx.ui.select(`pi-guard: ${label}\n\n${d.reason}${note ? `\n${note}` : ""}`, options);
 		if (choice === "Allow once") return { kind: "once" };
 		if (choice === undefined) return { kind: "deny", cancelled: true };
 		return byLabel.get(choice) || { kind: "deny" };
@@ -695,7 +696,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			if (ctx.mode === "tui") {
 				const state = new AskState(model, defaults);
 				r = await show<AskResult>(ctx, (w, t) => askScreen(model, state, w, t), (k) => state.handle(k), state, { ...keyClock, reads: (k) => state.reads(k) });
-			} else r = await selectFallback(ctx, label, d, plan, offerEnv, folder);
+			} else r = await selectFallback(ctx, label, d, plan, offerEnv, folder, model.boxNote);
 		} finally {
 			counters.asking--;
 		}

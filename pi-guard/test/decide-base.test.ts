@@ -5,7 +5,10 @@ import * as effects from "../src/effects.ts";
 import * as monitor from "../src/monitor.ts";
 import * as gate from "../src/gate.ts";
 import * as trustedDirs from "../src/trusted-dirs.ts";
-import { type Authority, authority, FIXTURE, type Fixture, fileCorpus, fileRows, type FileRow } from "./decide-base.gen.ts";
+import path from "node:path";
+import { sessionFolders } from "../src/boundary.ts";
+import { hardDenyFile } from "../src/harddeny.ts";
+import { type Authority, authority, FILE_PATHS, FIXTURE, type Fixture, fileCorpus, fileRows, type FileRow } from "./decide-base.gen.ts";
 
 /**
  * SPEC-decidable V17, never less protected: no command gets more authority without a person than it had at the
@@ -62,6 +65,41 @@ describe(`no command has more authority than at ${fixture.base}`, () => {
 				if (was && !fileWithin(row, was)) looser[row.slice(0, 3).join(" ")] = [was, row];
 			}
 			expect(looser).toEqual({});
+		} finally {
+			corpus.cleanup();
+		}
+	});
+	test("V17 under a Boundary (T22; Gemini review of P1.2, findings 2, 3, 13): with the session's folders as Seatbelt sets them, no edit or write is looser than without (the a65ce6c reading), and every hard deny stays", () => {
+		const corpus = fileCorpus();
+		try {
+			const { home, root: top } = corpus.env;
+			fs.mkdirSync(path.join(top, "other"), { recursive: true });
+			fs.mkdirSync(path.join(home, ".ssh"), { recursive: true });
+			fs.writeFileSync(path.join(home, ".ssh", "authorized_keys"), "x\n");
+			const notes = path.join(home, "notes");
+			fs.symlinkSync(path.join(home, ".ssh", "authorized_keys"), path.join(notes, "keys-link"));
+			// Started at the repo's top, in a subdirectory of it, and in a folder in no repo.
+			for (const root of [top, path.join(top, "src"), notes]) {
+				const legacy = { ...corpus.env, root };
+				// As session_start sets them on Seatbelt: env.boundaryFolders and env.roots from the Boundary's folders.
+				const folders = sessionFolders(legacy);
+				const held = { ...legacy, boundaryFolders: folders, roots: folders };
+				const paths = [path.join(root, "a.ts"), path.join(top, "other", "b.ts"), path.join(top, ".env"), path.join(notes, "a.txt"), path.join(notes, "keys-link"), ...FILE_PATHS.map(corpus.resolve)];
+				for (const p of paths) {
+					for (const tool of ["edit", "write"] as const) {
+						for (const rules of [[], [{ effect: "allow" as const, tool, pathGlob: "/**" }]]) {
+							const row = (env: typeof legacy): FileRow => {
+								const g = gate.gateOf({ tool, path: p }, rules, { ...env });
+								return [tool, p, rules.length ? "allow" : "none", trustedDirs.projectFileReview(p, { ...env })?.by ?? "none", g.covered.ok, g.jevMayAllow.ok];
+							};
+							const was = row(legacy);
+							const now = row(held);
+							if (!fileWithin(now, was)) throw new Error(`looser under a Boundary (root ${root}): ${JSON.stringify(was)} -> ${JSON.stringify(now)}`);
+						}
+					}
+					if (hardDenyFile(p, legacy) && !hardDenyFile(p, held)) throw new Error(`hard deny lost under a Boundary (root ${root}): ${p}`);
+				}
+			}
 		} finally {
 			corpus.cleanup();
 		}

@@ -17,7 +17,7 @@
 import os from "node:os";
 import fs from "node:fs";
 import { sessionFolders } from "../src/boundary.ts";
-import { cardedAfterBox, outsideReason } from "../src/box/boxable.ts";
+import { cardedAfterBox, followsBox, hostOnly, outsideReason } from "../src/box/boxable.ts";
 import { gitPreflight } from "../src/box/git-preflight.ts";
 import type { Decision } from "../src/decide.ts";
 import { prepare } from "../src/decide.ts";
@@ -61,7 +61,8 @@ async function session(file: string, home: string) {
 			const prep = prepare({ tool: "bash", input: { command } }, { env, cwd });
 			const d = { decision: "allow", stage: log.stage ?? "rule", reason: "", parsed: prep.parsed, subjects: prep.subjects, envelope: true } as Decision;
 			if (outsideReason(d, prep, env, cwd) !== undefined) {
-				if (tainted && cardedAfterBox(d, prep, env)) n.taint++;
+				// planBox's legacy body: a changed-project-code card, or a host-only program that would follow the box (Gemini review of P1.2, finding 14).
+				if (tainted && (cardedAfterBox(d, prep, env) || (hostOnly(prep) !== undefined && followsBox(d, prep, env)))) n.taint++;
 				continue;
 			}
 			n.boxed++;
