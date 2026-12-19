@@ -1,0 +1,6 @@
+window 2026-04-29T04:30:54.979Z 2026-12-19T16:45:58.412Z
+sessions 504
+candidates 20
+history network allows 1 denies 0
+rows ok 20 unstable 0 bug 0
+bugs 0
