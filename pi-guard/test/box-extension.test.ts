@@ -917,6 +917,30 @@ describe("boxing", () => {
 		expect(await view(unset)).toContain("outside the box: every call (sandbox not set up)");
 	});
 
+	test("G-P1.1-3: a listed worktree that is now a file stops neither session_start nor the box set-up (T22)", async () => {
+		const repo = path.join(home, "g3-repo");
+		const wt = path.join(home, "g3-wt");
+		const git = (...a: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], { cwd: repo, stdio: "ignore" });
+		fs.mkdirSync(repo, { recursive: true });
+		git("init", "-q", ".");
+		git("commit", "-q", "--allow-empty", "-m", "x");
+		git("worktree", "add", "-q", "--detach", wt);
+		// git still lists it; lstat of <wt>/.git now fails with ENOTDIR.
+		fs.rmSync(wt, { recursive: true });
+		fs.writeFileSync(wt, "a file now\n");
+		try {
+			const ctx = await start(undefined, mkCtx({ cwd: repo }));
+			const view = ctx.notes.find((n) => n.m.startsWith("pi-guard boundary"))?.m ?? "";
+			expect(view).toContain(`  ${repo} (undo)`);
+			expect(view).not.toContain("sandbox not set up");
+			expect(ctx.notes.some((n) => n.level === "warning" && n.m.includes("worktrees"))).toBe(true);
+			expect(entries.some((x) => (x.data as { type?: string }).type === "boundary")).toBe(true);
+		} finally {
+			fs.rmSync(wt, { force: true });
+			fs.rmSync(repo, { recursive: true, force: true });
+		}
+	});
+
 	test("box.from records the stage the box replaced", async () => {
 		await start();
 		await toolCall(call(PY, "fr1"));
