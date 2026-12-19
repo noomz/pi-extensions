@@ -16,6 +16,7 @@ import { conflicts, describeHuman, type Effect, matches, type Rule, ruleLabel, t
 import { describeScript, inspectScriptEntry, type ScriptDiskStatus, type ScriptEntry, type ScriptScope, type Sha256Digest, shortHash } from "./scripts.ts";
 import type { SavedRule, Scope } from "./store.ts";
 import { wallFocus, type WallTarget } from "./box/walls.ts";
+import type { Boundary } from "./boundary.ts";
 
 export type Color = "accent" | "warning" | "error" | "success" | "dim" | "muted" | "text";
 export interface ThemeLike {
@@ -1116,6 +1117,37 @@ export interface WallModel {
 const NEVER_ALWAYS = new Set([".git/hooks", ".git/config"]);
 
 const times = (n: number) => `${n} time${n === 1 ? "" : "s"}`;
+
+/** The kinds of the boundary that stay empty until T23..T25, in view order. */
+const REACH = ["hosts", "ports", "sockets", "machines", "doors", "jobs", "tools"] as const;
+
+/** SPEC-boundary V36: the boundary view, at session start and on /guard boundary. Built from the Boundary only. */
+export function boundaryLines(b: Boundary): string[] {
+	const out = ["pi-guard boundary for this session"];
+	if (!b.folders.length) out.push("may change: no folder (pi started outside a repo); the first write to each repo will ask");
+	else {
+		out.push("may change:");
+		for (const f of b.folders) out.push(`  ${f.path} (${f.undo ? "undo" : "no undo"}${f.from === "start" ? "" : `, ${f.from} answer`})`);
+	}
+	out.push(`exact protected paths: ${b.exact.length ? b.exact.join(", ") : "none"}`);
+	out.push("reads: everything except the hidden list");
+	const paths = (n: number) => `${n} path${n === 1 ? "" : "s"}`;
+	out.push(`never written: ${paths(b.never.written.length)}; never read: ${paths(b.never.read.length)}`);
+	out.push(b.off ? "outside the box: everything (/guard off: on)" : b.boxOff ? `outside the box: every call (${b.boxOff})` : "outside the box: nothing");
+	const empty = REACH.filter((k) => !b[k].length);
+	for (const k of REACH) if (b[k].length) out.push(`${k}: ${b[k].join(", ")}`);
+	if (empty.length) out.push(`${empty.join(", ")}: none`);
+	return out;
+}
+
+/** SPEC-boundary I.boundary: the boundary as system-prompt text. Built from the Boundary only (V36). */
+export function boundaryPrompt(b: Boundary): string {
+	const where = b.folders.length
+		? `This session may change files only in: ${b.folders.map((f) => f.path).join(", ")}.`
+		: "This session may change no folder yet; the first write to each repo asks the owner.";
+	const off = b.off ? " pi-guard is paused (/guard off): nothing is enforced until /guard on." : b.boxOff ? ` No call runs in the sandbox this session (${b.boxOff}).` : "";
+	return `pi-guard session boundary: ${where} Reads: everything except the hidden list.${off} When a task needs something outside the boundary, try the command anyway. The system enforces the boundary. If the owner is asked, the owner's answer will be told to you.`;
+}
 
 export function buildWallModel(i: WallInput): WallModel {
 	const [first, ...rest] = i.targets;

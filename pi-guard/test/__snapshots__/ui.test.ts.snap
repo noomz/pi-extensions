@@ -463,3 +463,19 @@ exports[`wall card renders at 80 columns 1`] = `
   "────────────────────────────────────────────────────────────────────────────────",
 ]
 `;
+
+exports[`boundary view and prompt (V36) snapshot 1`] = `
+[
+  "pi-guard boundary for this session",
+  "may change:",
+  "  /w/repo (undo)",
+  "  /w/repo-wt (undo)",
+  "exact protected paths: none",
+  "reads: everything except the hidden list",
+  "never written: 2 paths; never read: 1 path",
+  "outside the box: nothing",
+  "hosts, ports, sockets, machines, doors, jobs, tools: none",
+]
+`;
+
+exports[`boundary view and prompt (V36) snapshot 2`] = `"pi-guard session boundary: This session may change files only in: /w/repo, /w/repo-wt. Reads: everything except the hidden list. When a task needs something outside the boundary, try the command anyway. The system enforces the boundary. If the owner is asked, the owner's answer will be told to you."`;
