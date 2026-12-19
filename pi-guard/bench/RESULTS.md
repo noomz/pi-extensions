@@ -173,3 +173,16 @@ With `DRY=1` (no Jev, everything not decided deterministically goes to ask), pi-
 
 - `session-start.ts` drives `createGuard` with a fake pi, a fixture home and repo under the system temp dir and a fake seatbelt-named backend, so the numbers are the handler's own work; the scratch volume and self-test it starts run in the background and are not timed.
 - `route-cost.ts` runs the build's `measureBoxCost` with the real Seatbelt backend in a scratch clone of tunnelkeeper, after the backend self-test and one untimed warm-up checkpoint. It runs without a scratch volume (the policy has no `scratch`), so a session's real box start may differ slightly.
+
+## P1.1 (boundary model and view), against the step 1 base
+
+Same machine and harnesses as the base above, branch at 5f45b23.
+
+| harness | a65ce6c | P1.1 |
+|---|---|---|
+| session_start p50 / p95 | 1.5 / 1.9 ms | 2.8 / 3.4 ms |
+| session_start --standing 50, p50 / p95 | 1.5 / 1.7 ms | 2.8 / 3.3 ms |
+| route cost median / p95 (unchanged path) | 58 / 61 ms | 59 / 63 ms |
+
+- The extra 1.3 ms is building the Boundary (liveRoots and the two never lists) and the boundary entry; the proposed limit is base + 100 ms.
+- Live (tunnelkeeper clone, model openrouter `~deepseek/deepseek-flash-latest`): the start notice and `/guard boundary` list `/private/tmp/pg-live/tunnelkeeper`; one boundary entry with the same folder; the three calls' `[tool, stage, outcome, route]` are the same on both builds (builtin/jev/builtin, all allow, auto).
