@@ -120,8 +120,8 @@ describe("T22 wallAsk: grant target only from a tagged write record, folder offe
 		expect(wallAsk(rec(p), b, env)).toEqual({ kind: "folder", offers: [h(".tart/vms/mac_jr"), h(".tart/vms")], undo: false, refused: p });
 	});
 	test("5: a write under ~/.ssh or of ~/.zshrc is told with the never list entry", () => {
-		expect(wallAsk(rec(h(".ssh/pg-live-probe")), b, env)).toEqual({ told: "never list: ~/.ssh", refused: h(".ssh/pg-live-probe") });
-		expect(wallAsk(rec(h(".zshrc")), b, env)).toEqual({ told: "never list: ~/.zshrc", refused: h(".zshrc") });
+		expect(wallAsk(rec(h(".ssh/pg-live-probe")), b, env)).toEqual({ told: "never list: ~/.ssh", refused: h(".ssh/pg-live-probe"), final: true });
+		expect(wallAsk(rec(h(".zshrc")), b, env)).toEqual({ told: "never list: ~/.zshrc", refused: h(".zshrc"), final: true });
 	});
 	test("6: no offer is home, /, a session folder's ancestor or a folder holding a never entry", () => {
 		// ~/.config holds ~/.config/git: only ~/.config/foo is offered.

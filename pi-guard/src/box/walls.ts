@@ -145,8 +145,8 @@ export type WallAsk =
 	| { kind: "folder"; offers: string[]; undo: boolean; refused: string }
 	/** onceOnly: a git hook or config path; the card offers No and Once only, as at a65ce6c (NEVER_ALWAYS, G5). */
 	| { kind: "protected"; path: string; undo: boolean; refused: string; onceOnly?: true };
-/** A wall the agent is told about, never a card or a grant. */
-export type WallTold = { told: string; refused: string };
+/** A wall the agent is told about, never a card or a grant. final: no answer opens it (never lists, secrets, guard, exec, system, home). */
+export type WallTold = { told: string; refused: string; final?: true };
 
 /** One card per key: the folder first offered, or the exact path. */
 export const wallKey = (a: WallAsk) => (a.kind === "folder" ? `folder:${a.offers[0]}` : `protected:${a.path}`);
@@ -188,7 +188,7 @@ export function wallAsk(rec: DenialRecord, b: Boundary, env: Env): WallAsk | Wal
 	if (!rec.op.startsWith("file-write")) return { told: `refused ${rec.op}`, refused };
 	if (!path.isAbsolute(refused)) return { told: "no path to grant", refused };
 	const why = ungrantable(refused, env);
-	if (why) return { told: why, refused };
+	if (why) return { told: why, refused, final: true };
 	const p = physical(refused) ?? refused;
 	const folder = b.folders.find((f) => p !== f.path && within(p, f.path));
 	if (folder) {

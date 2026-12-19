@@ -20,8 +20,8 @@ import { protectedPresent, restoreMissing } from "./missing.ts";
 import { applyOverlay } from "./overlay.ts";
 import { buildPolicy, forgetSecretScan, forgetSecretScansUnder } from "./policy.ts";
 import { workDirs } from "./roots.ts";
-import { type BoxedRun, type BoxState, goFile, STOPPED_EXIT, WAIT_S, waitedMarker, waitPrelude, writeGo } from "./state.ts";
-import type { BoxBackend, BoxPolicy, Wall } from "./types.ts";
+import { type BoxedRun, type BoxState, type WallRecord, goFile, STOPPED_EXIT, WAIT_S, waitedMarker, waitPrelude, writeGo } from "./state.ts";
+import type { BoxBackend, BoxPolicy, DenialRecord, Wall } from "./types.ts";
 import { denialEvidence, logWalls, networkDenied, recordedOf, verifiedTargets, wallTarget } from "./walls.ts";
 import { markOf, RECORD_SETTLE_MS, wallDenial } from "./seatbelt.ts";
 import { relatedKeys } from "./related.ts";
@@ -112,7 +112,11 @@ type Snap = { ok: true; checkpoints: Checkpoint[]; baseline: Map<string, string>
  * Spec §7: a checkpoint of every root, and each root's newest checkpoint as the run's baseline, with the protected
  * files it holds and every protected path on disk (for settle() after the run). Fails closed.
  */
-async function checkpoint(deps: BoxDeps, roots: string[], label: string, signal?: AbortSignal, walk: string[] = roots): Promise<Snap> {
+/** T22: a folder a wall card answered may not exist yet (mkdir -p refused there): it is walked once it does. */
+const answeredOrPresent = (r: string, undo: readonly string[]) => undo.includes(r) || fs.lstatSync(r, { throwIfNoEntry: false }) !== undefined;
+
+async function checkpoint(deps: BoxDeps, roots: string[], label: string, signal?: AbortSignal, all: string[] = roots): Promise<Snap> {
+	const walk = all.filter((r) => answeredOrPresent(r, roots));
 	// A read-only box (no roots) has nothing to undo. T22 (G7): a writable folder with no undo is still walked.
 	if (!roots.length) {
 		const disk = walkRoots(walk, [], { unlock: false });
@@ -215,7 +219,7 @@ const walkFile = (boxDir: string, runId: string) => path.join(boxDir, `${runId}.
 function walkOf(run: BoxedRun): Walk {
 	const restore = [...run.baseline].map(([root, id]) => ({ root, id, rels: run.present.get(root) ?? [] }));
 	const before = [...run.onDisk].map(([root, rels]) => ({ root, rels }));
-	return { roots: run.policy.roots, places: walkPlaces(run.policy), restore, before, allowExact: run.policy.allowExact };
+	return { roots: run.policy.roots.filter((r) => answeredOrPresent(r, run.policy.checkpointRoots)), places: walkPlaces(run.policy), restore, before, allowExact: run.policy.allowExact };
 }
 
 /** Records (or updates) the run's settle record on disk, for the next session start if pi dies before the run ends. */
@@ -466,6 +470,28 @@ function fallbackBoundary(deps: BoxDeps, run: BoxedRun, failed: boolean, current
 	}
 }
 
+/** A boxed run's walls, for recordWall: the next identical call, or a related one, gets the aeb7e07 route and card. */
+export interface PendingWall {
+	command: string;
+	rec: WallRecord;
+	units: string[];
+	programs: string[];
+	env: Env;
+	partial?: { protectedHit?: boolean; checkpointId?: string };
+}
+
+/**
+ * Records a boxed run's walls in the session (spec §6, feedback F2, F4), with walls the caller handled itself left out.
+ * A wall the old wall card can grant in the box keeps that card: a plain card would offer to run it unboxed instead.
+ */
+export function recordWall(state: BoxState, w: PendingWall, walls: Wall[] = w.rec.walls): void {
+	if (!walls.length) return;
+	const rec = { ...w.rec, walls };
+	state.needsOutside.set(w.command, rec);
+	if (!verifiedTargets(rec, w.env)) for (const k of w.units) state.wallUnits.add(k);
+	for (const p of w.programs) state.wallPrograms.add(p);
+}
+
 const policyMsOf = (run: BoxedRun) => (run.policyMs === undefined ? {} : { policyMs: run.policyMs });
 
 export async function finishBox(
@@ -474,7 +500,7 @@ export async function finishBox(
 	run: BoxedRun,
 	event: { input: Record<string, unknown>; content: unknown; structuredContent?: unknown },
 	warn: (m: string) => void,
-): Promise<{ content?: unknown[]; entry: BoxResultEntry; notRun?: string; stale?: true }> {
+): Promise<{ content?: unknown[]; entry: BoxResultEntry; notRun?: string; stale?: true; wall?: PendingWall; recorded?: DenialRecord[]; failed?: boolean; output?: string }> {
 	const { state, backend } = deps;
 	// Codex review 2, C9: after a session reset (or shutdown) during one of the awaits below, the run's walls change no
 	// state of the new session, and its entry is not appended (stale).
@@ -566,6 +592,7 @@ export async function finishBox(
 		const notLanded = [...held, ...conflictWalls].filter((w) => w.kind === "other");
 		if (notLanded.length) warn(`pi-guard: some sandboxed changes were not applied: ${describeWalls(notLanded)}`);
 		let content: unknown[] | undefined;
+		let pending: PendingWall | undefined;
 		if (walls.length) {
 			// pi joins text blocks with nothing between them.
 			const sep = output && !output.endsWith("\n") ? "\n" : "";
@@ -576,18 +603,16 @@ export async function finishBox(
 			// that exited 0 is reported, never a wall the next call must answer (a boxed git status reading hidden *.pem).
 			const reported = deps.backend?.name === "seatbelt" && !failed && walls.every((w) => w.kind === "path" && w.op === "read");
 			if (current() && !reported) {
-				// The checkpoint before the run: a new one, or the root's newest when nothing changed since.
+				// The checkpoint before the run: a new one, or the root's newest when nothing changed since. T22 (G10): the
+				// caller records it (recordWall) after any card at the result, so a grantable write wall it answered is left out.
 				const rec = { walls, checkpointId: run.checkpoints[0]?.id ?? run.baseline.get(run.root), root: run.root, policy: run.policy };
-				state.needsOutside.set(run.original, rec);
 				const keys = relatedKeys(walls, run.commands, denials, run.startedAt, end, run.policy.roots);
-				// A wall the wall card can grant in the box keeps that card: a plain card would offer to run it unboxed instead.
-				if (!verifiedTargets(rec, run.env)) for (const k of keys.units) state.wallUnits.add(k);
-				for (const p of keys.programs) state.wallPrograms.add(p);
+				pending = { command: run.original, rec, units: keys.units, programs: keys.programs, env: run.env, partial: partial || undefined };
 			}
 		}
 		// Codex review 2, C16: a failed watch observed nothing; its shadow is predicted instead, and says so.
 		const boundary = watchFailed ? fallbackBoundary(deps, run, failed, current()) : recorded && observedBoundary(deps, run, String(event.input.command), recorded, failed, current());
-		return { content, entry: { type: "box-result", toolCallId, walls, held, conflicts, tampered, ...policyMsOf(run), ...(recorded ? { recorded } : {}), ...(run.watch?.truncated ? { recordsTruncated: true as const } : {}), ...(boundary ? { boundary } : {}) }, ...(notRun ? { notRun } : {}), ...(current() ? {} : { stale: true as const }) };
+		return { content, entry: { type: "box-result", toolCallId, walls, held, conflicts, tampered, ...policyMsOf(run), ...(recorded ? { recorded } : {}), ...(run.watch?.truncated ? { recordsTruncated: true as const } : {}), ...(boundary ? { boundary } : {}) }, ...(notRun ? { notRun } : {}), ...(current() ? {} : { stale: true as const }), ...(pending ? { wall: pending } : {}), ...(recorded ? { recorded } : {}), failed, output };
 	} finally {
 		run.wrappedRun.cleanup();
 		// A reset cleared the map; a newer run may hold this id now.

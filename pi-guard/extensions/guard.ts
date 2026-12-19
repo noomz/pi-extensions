@@ -18,7 +18,7 @@ import { describe, matches, parseRule, type Rule, tildePath } from "../src/rules
 import { admitTool, type ToolIdentity, toolSource } from "../src/admit.ts";
 import { commitKeeps, type Keep } from "../src/keep.ts";
 import { type Boundary, type BoundaryShadow, buildBoundary, cardsFor, fileCrossings, predictedCrossings, sessionFolders } from "../src/boundary.ts";
-import { type BoundaryEntry, type BoxCostEntry, LOG_TYPE, type LogEntry, logEntries, logEntry, retryId, type Route, runEndEntry, statsText, type UserChoice, userChoice } from "../src/log.ts";
+import { type BoundaryEntry, type BoxCostEntry, type WallCardEntry, type WallCardRecord, LOG_TYPE, type LogEntry, logEntries, logEntry, retryId, type Route, runEndEntry, statsText, type UserChoice, userChoice } from "../src/log.ts";
 import { boxable } from "../src/box/boxable.ts";
 import { type ParseResult, parseCommand, resolveIn, resolveToolPath, type SimpleCommand } from "../src/parse.ts";
 import {
@@ -40,15 +40,15 @@ import { buildPolicy, configuredHidden, configuredHiddenDirs, fixedHidden, forge
 import { filterReaderOutput, grepHits, type HiddenLists, NO_MATCH, READER_TOOLS, type ReaderTool, readerRefusal, readerRoot, readRefusal, unresolvedRefusal } from "../src/readers.ts";
 import { gitPreflight } from "../src/box/git-preflight.ts";
 import { runRoots } from "../src/box/roots.ts";
-import { type BoxDeps, describeWalls, finishBox, planBox, reboxable, type RouteCtx, routeOf, startBox } from "../src/box/run.ts";
+import { blockedLine, type BoxDeps, describeWalls, finishBox, type PendingWall, planBox, reboxable, recordWall, type RouteCtx, routeOf, startBox } from "../src/box/run.ts";
 import { measureBoxCost, PROBE_EVERY } from "../src/box/cost.ts";
 import { pickBackend } from "../src/box/select.ts";
 import { BoxState, sweepBox, type WallRecord } from "../src/box/state.ts";
-import { answerKinds, verifiedTargets, type WallTarget } from "../src/box/walls.ts";
+import { answerKinds, verifiedTargets, type WallAsk, wallAsks, wallKey, type WallTarget } from "../src/box/walls.ts";
 import { finishPendingWalks } from "../src/box/links.ts";
 import { restoreMissing } from "../src/box/missing.ts";
 import { ensureScratch, type Scratch } from "../src/box/scratch.ts";
-import { type BoxBackend, type BoxShell, DEFAULT_SHELL } from "../src/box/types.ts";
+import { type DenialRecord, type Wall, type BoxBackend, type BoxShell, DEFAULT_SHELL } from "../src/box/types.ts";
 import { CheckpointStore } from "../src/checkpoint/store.ts";
 
 /** Session entries that change the monitor's state (clears, vouches); replayed on session_start. */
@@ -92,6 +92,7 @@ import {
 	wallScreen,
 	withTag,
 } from "../src/ui.ts";
+import { buildFolderCard, type FolderCardModel, FolderCardState, type FolderChoice, folderCardScreen } from "../src/ui.ts";
 
 const DEFAULT_MODEL = process.env.PI_GUARD_MODEL ?? "openrouter/~typesafe/jev-latest";
 
@@ -170,9 +171,14 @@ interface Pointer<T> {
  * waits KEY_SETTLE_MS and is dropped with its neighbours when it is part of a burst or a paste. A key
  * that guarded.reads turns down never reaches onKey and starts the wait again.
  */
-function show<T>(ctx: ExtensionContext, render: (width: number, theme: ThemeLike) => Screen, onKey: (k: string) => T | undefined, pointer: Pointer<T>, guarded?: Guarded): Promise<T> {
+function show<T>(ctx: ExtensionContext, render: (width: number, theme: ThemeLike) => Screen, onKey: (k: string) => T | undefined, pointer: Pointer<T>, guarded?: Guarded, close?: { timeoutMs?: number; signal?: AbortSignal; onTimeout: T; onAbort: T }): Promise<T> {
 	return ctx.ui.custom<T>((tui, theme, _kb, done) => {
 		const guard = guarded ? new KeyGuard(guarded.now, guarded.defer) : undefined;
+		// T22 (P2-card-timing): ctx.ui.custom takes no timeout or signal, so the card closes itself on either.
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const aborted = () => finish(close?.onAbort);
+		if (close?.timeoutMs !== undefined) timer = setTimeout(() => finish(close.onTimeout), close.timeoutMs);
+		close?.signal?.addEventListener("abort", aborted, { once: true });
 		let focused = false;
 		let cache: { width: number; screen: Screen } | undefined;
 		const screen = (width: number) => {
@@ -183,6 +189,8 @@ function show<T>(ctx: ExtensionContext, render: (width: number, theme: ThemeLike
 			cache = undefined;
 			if (r === undefined) return tui.requestRender();
 			guard?.drop();
+			clearTimeout(timer);
+			close?.signal?.removeEventListener("abort", aborted);
 			done(r);
 		};
 		return {
@@ -243,6 +251,8 @@ export interface GuardOptions {
 	checkpoints?: CheckpointStore;
 	/** The Seatbelt box's scratch volume. Default: ensureScratch with the image under ~/.pi/agent/pi-guard, mounted at ~/.pi-guard-scratch. */
 	scratch?: () => Promise<Scratch>;
+	/** SPEC-boundary I.wall (T22): how long a wall card waits for an answer before it closes as waiting. Default 120 s. */
+	cardTimeoutMs?: number;
 	/** SPEC-boundary T21: runs the box-cost probe's wrapped `true`. Default: bash. Tests pass a fake one. */
 	boxCostRun?: (cmd: string, signal: AbortSignal) => Promise<{ code: number | null; timedOut?: boolean }>;
 }
@@ -1010,15 +1020,32 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		/** SPEC-boundary T21: this result reset the secret scans; its commands, for the box-cost probe. */
 		let rescanned = false;
 		let hostCommands: SimpleCommand[] | undefined;
+		// G10: whether the run was stopped is read before any card is awaited (Esc on an open card is not the run's).
+		const runAborted = ctx.signal?.aborted === true;
 		if (run) {
 			// Restores input.command to the original before the monitor reads it below.
 			const res = await finishBox(boxDeps, event.toolCallId, run, { input, content: event.content, structuredContent: (event as { structuredContent?: unknown }).structuredContent }, (m) => ctx.hasUI && ctx.ui.notify(m, "warning"));
 			// Codex review 2, C9: a run that finished after a session reset logs nothing into the new session.
 			if (!res.stale) pi.appendEntry(LOG_TYPE, res.entry);
 			notRun = res.notRun;
-			if (res.content) {
-				baseContent = res.content;
-				out = { content: res.content as never };
+			let content = res.content;
+			if (!res.stale && !res.notRun) {
+				// SPEC-boundary I.wall (T22): on Seatbelt the card shows now, from the walled run's result; elsewhere the walls
+				// are recorded as at aeb7e07 and the retry gets today's card.
+				if (boxDeps.backend?.name === "seatbelt") {
+					const { env: e } = setup(ctx);
+					const c = await wallCardsAt(event.toolCallId, ctx, e, run, res, stale);
+					if (c.cards.length && !stale()) pi.appendEntry(LOG_TYPE, { type: "wall-card", toolCallId: event.toolCallId, cards: c.cards } satisfies WallCardEntry);
+					if (c.text !== undefined) {
+						const output = res.output ?? "";
+						const sep = output && !output.endsWith("\n") ? "\n" : "";
+						content = [...(Array.isArray(event.content) ? event.content : []), { type: "text", text: sep + c.text }];
+					}
+				} else if (res.wall) recordWall(box, res.wall);
+			}
+			if (content) {
+				baseContent = content;
+				out = { content: content as never };
 			}
 		} else if ((event.toolName === "edit" || event.toolName === "write") && typeof input.path === "string") {
 			const p = resolveToolPath(input.path, ctx.cwd, home);
@@ -1094,7 +1121,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		const keeps = held && live && held.store === live.store && held.monitor === live.monitor ? held.keeps : [];
 		if (held && keeps.length === 0 && ctx.hasUI) ctx.ui.notify("pi-guard: the session's rules were set up again while the call ran, so nothing from its approval was kept", "warning");
 		if (allowedGated && !stale()) {
-			const status = notRun ? "not-run" : ctx.signal?.aborted ? "aborted" : "ran";
+			const status = notRun ? "not-run" : runAborted ? "aborted" : "ran";
 			const kept = commitKeeps(status, keeps);
 			if (ctx.hasUI && kept.failed) ctx.ui.notify(`pi-guard: not saved (${kept.failed.what}: ${kept.failed.reason}); nothing from that answer was kept`, "warning");
 			else if (ctx.hasUI && keeps.length && status !== "ran") ctx.ui.notify("pi-guard: the call did not run to its end, so nothing from its approval was kept", "info");
@@ -1398,6 +1425,150 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		return "boxed";
 	}
 
+	/** SPEC-boundary I.wall (T22): cards queue on one chain, never two open at once; a card key a sibling already shows is awaited. */
+	let cardChain: Promise<unknown> = Promise.resolve();
+	const pendingCards = new Map<string, Promise<CardOutcome>>();
+	const cardTimeoutMs = opts.cardTimeoutMs ?? 120_000;
+	type CardOutcome = { choice: FolderChoice | "waiting" | "aborted" | "no-ui"; askMs?: number; wallCardMs?: number };
+
+	/** One folder card: TUI through show() with a timeout and ctx.signal, else ctx.ui.select with both. */
+	async function askCard(m: FolderCardModel, ctx: ExtensionContext, endedAt: number): Promise<CardOutcome> {
+		if (!ctx.hasUI) return { choice: "no-ui" };
+		if (ctx.signal?.aborted) return { choice: "aborted" };
+		counters.asking++;
+		refreshStatus(ctx);
+		const drawn = performance.now();
+		try {
+			let choice: CardOutcome["choice"];
+			const signal = ctx.signal ?? undefined;
+			if (ctx.mode === "tui") {
+				const state = new FolderCardState(m);
+				choice = await show<FolderChoice | "waiting" | "aborted">(ctx, (w, t) => folderCardScreen(m, state, w, t), (k) => state.handle(k), state, { ...keyClock, reads: (k) => state.reads(k) }, { timeoutMs: cardTimeoutMs, signal, onTimeout: "waiting", onAbort: "aborted" });
+			} else {
+				const labels: [string, FolderChoice][] = [
+					["Once", { answer: "once", offer: 0 }],
+					...(m.onceOnly ? [] : [["This session", { answer: "session", offer: 0 }] as [string, FolderChoice]]),
+					...(m.onceOnly || m.offers.length < 2 ? [] : [[`This session: ${m.offers[1]}`, { answer: "session", offer: 1 }] as [string, FolderChoice]]),
+					["No", { answer: "no", offer: 0 }],
+				];
+				const pick = await ctx.ui.select(`pi-guard: ${[m.title, ...m.lines].join("\n")}`, labels.map(([l]) => l), { timeout: cardTimeoutMs, signal });
+				choice = labels.find(([l]) => l === pick)?.[1] ?? (signal?.aborted ? "aborted" : "waiting");
+			}
+			return { choice, askMs: performance.now() - drawn, wallCardMs: drawn - endedAt };
+		} finally {
+			counters.asking--;
+			refreshStatus(ctx);
+		}
+	}
+
+	/** What the agent reads about one card (V38): what was refused, the answer and its scope, and what to do next. */
+	function cardLine(a: WallAsk, o: WallCardRecord["answer"], picked?: string): string {
+		const what = a.kind === "folder" ? `the folder ${picked ?? a.offers[0]}` : `the protected path ${a.path}`;
+		const head = `pi-guard: the box refused a write to ${a.refused}.`;
+		switch (o) {
+			case "once":
+				return `${head} The person allowed ${what} once: run the command again; its next boxed run may write there.`;
+			case "session":
+				return `${head} The person allowed ${what} for this session: run the command again; it runs in the box with that allowed.`;
+			case "no":
+				return `${head} The person refused ${what}; it stays refused for this session.`;
+			case "refused-before":
+				return `${head} The person refused ${what} earlier in this session; it stays refused.`;
+			case "waiting":
+				return `${head} A card asked the person about ${what} and got no answer yet: waiting for the person, not a refusal. Run the command again to ask again.`;
+			case "aborted":
+				return `${head} The card about ${what} was closed (stopped); nothing was allowed. Run the command again to ask again.`;
+			case "no-ui":
+				return `${head} Allowing ${what} needs a person and none is present; nothing was allowed.`;
+			default:
+				return `${head} More than 3 refused things in one run: run the command again to be asked about ${what}.`;
+		}
+	}
+
+	/**
+	 * SPEC-boundary I.wall, V19, V20, V33, V38 (T22): the cards of one boxed run, at its tool_result, one per refused thing
+	 * (at most 3), queued. A grant target only from a record with this run's mark (wallAsks). Answers go into BoxState and
+	 * a new Boundary. Walls answered here, refused, waiting or past the cap stay out of needsOutside (G10): the retry is
+	 * boxed again; every other wall is recorded as before (recordWall). Returns the text for the agent, or none.
+	 */
+	async function wallCardsAt(toolCallId: string, ctx: ExtensionContext, e: Env, run: { original: string }, res: { wall?: PendingWall; recorded?: DenialRecord[]; failed?: boolean }, stale: () => boolean): Promise<{ text?: string; cards: WallCardRecord[] }> {
+		const endedAt = performance.now();
+		const b = heldBoundary();
+		const cards: WallCardRecord[] = [];
+		if (!b || !res.recorded) {
+			if (res.wall) recordWall(box, res.wall);
+			return { cards };
+		}
+		const real = (p: string) => physical(p) ?? p;
+		const wallPath = (w: Wall) => (w.kind === "path" && w.op !== "read" ? real(w.path) : w.kind === "other" ? /^write (.*) \(sandbox log\)$/.exec(w.text)?.[1] : undefined);
+		const walled = new Set((res.wall?.rec.walls ?? []).map(wallPath).filter((p): p is string => p !== undefined).map(real));
+		const asks = wallAsks(res.recorded, b, e);
+		// A refused write the run did not fail on and no wall names is reported only: a tool probing a cache dir is no card.
+		const shown = asks.filter((a): a is WallAsk => !("told" in a) && (res.failed === true || walled.has(real(a.refused))));
+		const final = asks.filter((a) => "told" in a && a.final === true && walled.has(real(a.refused))) as { told: string; refused: string }[];
+		if (!shown.length && !final.length) {
+			if (res.wall) recordWall(box, res.wall);
+			return { cards };
+		}
+		// G10: batch siblings waiting on their go-file are released before any card is awaited.
+		await box.finished(toolCallId);
+		const lines: string[] = [];
+		let granted = false;
+		let asked = 0;
+		for (const a of shown) {
+			const key = wallKey(a);
+			const m = buildFolderCard(a, run.original);
+			const record = (answer: WallCardRecord["answer"], o: Partial<CardOutcome> = {}, picked?: string) => {
+				cards.push({ key, text: m.title, answer, ...(o.askMs !== undefined ? { askMs: Math.round(o.askMs) } : {}), ...(o.wallCardMs !== undefined ? { wallCardMs: Math.round(o.wallCardMs) } : {}) });
+				lines.push(cardLine(a, answer, picked));
+			};
+			if (box.refused(key)) {
+				record("refused-before");
+				continue;
+			}
+			if (box.answers.has(key)) continue;
+			if (asked >= 3) {
+				record("over-cap");
+				continue;
+			}
+			asked++;
+			let job = pendingCards.get(key);
+			if (!job) {
+				const mine = cardChain.then(() => askCard(m, ctx, endedAt));
+				cardChain = mine.catch(() => undefined);
+				pendingCards.set(key, mine);
+				mine.finally(() => pendingCards.get(key) === mine && pendingCards.delete(key)).catch(() => undefined);
+				job = mine;
+			}
+			const o = await job;
+			// A session reset during the card drops the answer.
+			if (stale()) return { cards };
+			if (typeof o.choice !== "object") {
+				record(o.choice, o);
+				continue;
+			}
+			const picked = a.kind === "folder" ? (a.offers[o.choice.offer] ?? a.offers[0]) : a.path;
+			if (o.choice.answer === "no") box.refuse(key);
+			else if (!box.answers.has(key)) {
+				// A git hook or config path is once only, whatever the answer said (G5).
+				const scope = a.kind === "protected" && a.onceOnly ? "once" : o.choice.answer;
+				box.answer({ key, scope, kind: a.kind, path: picked, undo: a.undo });
+				granted = true;
+			}
+			record(o.choice.answer === "session" && a.kind === "protected" && a.onceOnly ? "once" : o.choice.answer, o, picked);
+		}
+		for (const t of final) lines.push(`pi-guard: the box refused a write to ${t.refused}: ${t.told}. No answer opens it.`);
+		if (granted) rebuildBoundary(e);
+		const handled = new Set([...shown.map((a) => real(a.refused)), ...final.map((t) => real(t.refused))]);
+		const rest = (res.wall?.rec.walls ?? []).filter((w) => {
+			const p = wallPath(w);
+			return p === undefined || !handled.has(real(p));
+		});
+		if (res.wall) recordWall(box, res.wall, rest);
+		if (rest.length) lines.unshift(blockedLine(rest, res.wall?.partial));
+		return { text: lines.join("\n"), cards };
+	}
+
 	/**
 	 * Spec §13: every wall of the command's last boxed run verified, with kernel evidence. Ask about those paths: once
 	 * re-boxes with them writable, always saves them as grants first, deny blocks. Every answer is recorded.
@@ -1405,7 +1576,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	async function wallGate(toolCallId: string, input: Record<string, unknown>, d: Decision, rec: WallRecord, targets: WallTarget[], log: GateLog, ctx: ExtensionContext, st: RuleStore, e: Env): Promise<"boxed" | string> {
 		const command = String(input.command);
 		const kinds = [...new Set(targets.map((t) => t.kind))];
-		const model = buildWallModel({ command, targets, checkpointId: rec.checkpointId, history: kinds.map((kind) => ({ kind, ...st.wallHistory(rec.root, kind) })), env: e });
+		const built = buildWallModel({ command, targets, checkpointId: rec.checkpointId, history: kinds.map((kind) => ({ kind, ...st.wallHistory(rec.root, kind) })), env: e });
+		// SPEC-boundary V21 (T22): on Seatbelt a card never writes a standing answer; Always is gone (standing only by /guard keep).
+		const model = boxDeps.backend?.name === "seatbelt" ? { ...built, always: false, focus: "once" as const, noAlways: "A card never saves an answer for good: each run asks." } : built;
 		counters.asking++;
 		refreshStatus(ctx);
 		let choice: WallChoice | undefined;

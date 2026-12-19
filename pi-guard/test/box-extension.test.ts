@@ -2153,3 +2153,270 @@ describe("T22 P1.2: on Seatbelt every boxable bash call is boxed first (V34, V18
 		await toolResult(result(c));
 	});
 });
+
+describe("T22: the wall card at the walled run's tool_result (I.wall, V19, V20, V33, V38, B26, B27)", () => {
+	const vol = path.join(home, "vol-t22");
+	const scratch: Scratch = { mount: vol, dev: fs.statSync(home).dev, writable: path.join(vol, "w"), tmp: path.join(vol, "w/tmp"), cache: path.join(vol, "w/cache"), bin: path.join(vol, "bin") };
+	/** Records the watch returns per run, by the run's mark: what the kernel refused. */
+	let records: (mark: string) => Denial[] = () => [];
+	let lastRunId = "";
+	const box22: BoxBackend = {
+		...fake,
+		name: "seatbelt",
+		wrap(command, cwd, policy, o) {
+			lastRunId = o.runId;
+			return fake.wrap(command, cwd, policy, o);
+		},
+		watch: async () => {
+			const mark = markOf(lastRunId);
+			return { stop() {}, collect: async () => records(mark) };
+		},
+	};
+	beforeAll(async () => {
+		for (const d of [scratch.tmp, scratch.cache, scratch.bin]) fs.mkdirSync(d, { recursive: true });
+		const mod = await import("../extensions/guard.ts");
+		mod.createGuard(pi as never, { home, now: () => clock, defer, box: box22, checkpoints: store, scratch: async () => scratch, cardTimeoutMs: 40 });
+	});
+	const gh = path.join(root, ".scratch/t69/control/.github");
+	const GH = "mkdir -p .scratch/t69/control/.github";
+	const vm = path.join(home, ".tart/vms/mac_jr");
+	const write = (target: string, mark: string, process = "mkdir"): Denial => ({ process, pid: 1, op: "file-write-create", path: target, time: Date.now(), mark, kernel: true });
+	const refusedOut = (...ps: string[]) => ps.map((p) => `mkdir: ${p}: Operation not permitted`).join("\n");
+	/** One walled boxed run of command, answered with keys at its result; its result text and the context. */
+	async function walled(command: string, id: string, targets: string[], keys: string[], o: { hasUI?: boolean; exit?: number } = {}) {
+		records = (mark) => targets.map((t) => write(t, mark));
+		const c = call(command, id);
+		expect(await toolCall(c)).toBeUndefined();
+		expect(c.input.command).toStartWith("FAKEBOX ");
+		const ctx = { ...mkCtx({ keys }), hasUI: o.hasUI ?? true };
+		const res = await toolResult(result(c, refusedOut(...targets), c.input, o.exit ?? 1), ctx);
+		records = () => [];
+		return { text: res?.content?.map((b) => b.text).join("") ?? "", ctx };
+	}
+	const cardsOf = (id: string) => (logOf(id).find((d) => d.type === "wall-card") as { cards: { key: string; answer: string; wallCardMs?: number }[] } | undefined)?.cards;
+
+	test("1, 2: one card naming the exact path, No / Once / This session; session: the retry and another command are boxed with it writable, no card", async () => {
+		await start();
+		const { text, ctx } = await walled(GH, "w1", [gh], ["s"]);
+		expect(ctx.rendered.length).toBe(1);
+		const card = cardText(ctx);
+		expect(card).toContain(".scratch/t69/control/.github");
+		for (const b of ["Once", "This session", "No"]) expect(card).toContain(b);
+		expect(card).not.toContain("Always");
+		expect(text).toContain(`refused a write to ${gh}`);
+		expect(text).toContain("for this session");
+		expect(text).toContain("run the command again");
+		expect(cardsOf("w1")).toEqual([expect.objectContaining({ key: `protected:${gh}`, answer: "session" })]);
+		for (const [cmd, id] of [[GH, "w1b"], ["mkdir -p .scratch/t69/control/.github/workflows && touch .scratch/t69/control/.github/x", "w1c"]]) {
+			const ctx2 = mkCtx();
+			const c = call(cmd, id);
+			expect(await toolCall(c, ctx2)).toBeUndefined();
+			expect(ctx2.rendered.length).toBe(0);
+			expect(c.input.command).toStartWith("FAKEBOX ");
+			expect(policies.at(-1)?.allowExact).toContain(gh);
+			await toolResult(result(c));
+		}
+	});
+
+	test("B27: a folder outside the session offers the folder holding it and one step wider; session adds it, never checkpointed", async () => {
+		await start();
+		const { text, ctx } = await walled("tart get mac_jr", "w2", [path.join(vm, "config.json")], ["s"]);
+		expect(ctx.rendered.length).toBe(1);
+		// The card wraps long paths: compare without the breaks.
+		expect(cardText(ctx).replace(/\s/g, "")).toContain(`(orthewider${path.join(home, ".tart/vms")})`);
+		expect(text).toContain(`the folder ${vm} for this session`);
+		const c = call(PY, "w2b");
+		expect(await toolCall(c)).toBeUndefined();
+		expect(policies.at(-1)?.roots).toContain(vm);
+		expect(policies.at(-1)?.checkpointRoots).not.toContain(vm);
+		await toolResult(result(c));
+	});
+
+	test("Once: the next boxed run gets it, whatever its text; the one after does not", async () => {
+		await start();
+		await walled(GH, "w3", [gh], ["y"]);
+		// A trimmed retry (B26): another text, still the next boxed run.
+		const c1 = call("touch .scratch/t69/control/.github/x", "w3b");
+		await toolCall(c1);
+		expect(policies.at(-1)?.allowExact).toContain(gh);
+		await toolResult(result(c1));
+		const c2 = call("touch .scratch/t69/control/.github/y", "w3c");
+		await toolCall(c2);
+		expect(policies.at(-1)?.allowExact).not.toContain(gh);
+		await toolResult(result(c2));
+	});
+
+	test("3: No: the agent is told the person refused; a later wall on it shows no card and stays refused", async () => {
+		await start();
+		const first = await walled(GH, "w4", [gh], ["n"]);
+		expect(first.text).toContain("The person refused");
+		const again = await walled(GH, "w4b", [gh], ["s"]);
+		expect(again.ctx.rendered.length).toBe(0);
+		expect(again.text).toContain("refused");
+		expect(cardsOf("w4b")).toEqual([expect.objectContaining({ answer: "refused-before" })]);
+	});
+
+	test("4: no answer in time: the card closes as waiting (not a refusal); the next wall shows it again", async () => {
+		await start();
+		const first = await walled(GH, "w5", [gh], []);
+		expect(first.ctx.rendered.length).toBe(1);
+		expect(first.text).toContain("waiting for the person, not a refusal");
+		const again = await walled(GH, "w5b", [gh], []);
+		expect(again.ctx.rendered.length).toBe(1);
+	});
+
+	test("5, 15: Esc while the card is open after the run ended: the card closes, nothing is granted, the run is logged ran", async () => {
+		await start();
+		records = (mark) => [write(gh, mark)];
+		const c = call(GH, "w6");
+		await toolCall(c);
+		const ac = new AbortController();
+		const ctx = { ...mkCtx({ keys: [] }), signal: ac.signal } as unknown as ReturnType<typeof mkCtx>;
+		setTimeout(() => ac.abort(), 5);
+		const res = await toolResult(result(c, refusedOut(gh), c.input, 1), ctx);
+		records = () => [];
+		expect(res?.content?.map((b) => b.text).join("")).toContain("nothing was allowed");
+		expect(logOf("w6").find((d) => d.type === "run-end")).toMatchObject({ status: "ran" });
+		const next = call("echo x", "w6b");
+		await toolCall(next);
+		expect(policies.at(-1)?.allowExact).not.toContain(gh);
+		await toolResult(result(next));
+	});
+
+	test("6: several refused things in one run: one card each, in turn, at most 3; the rest are told", async () => {
+		await start();
+		const ps = ["a", "b", "c", "d"].map((n) => path.join(home, `ext-${n}`, "x"));
+		const { text, ctx } = await walled("make all", "w7", ps, ["n", "n", "n"]);
+		expect(ctx.rendered.length).toBe(3);
+		expect(text).toContain("More than 3 refused things");
+		expect(cardsOf("w7")?.map((c) => c.answer)).toEqual(["no", "no", "no", "over-cap"]);
+	});
+
+	test("7: two walled calls in one batch: their cards queue, never two open at once", async () => {
+		await start();
+		let open = 0;
+		let most = 0;
+		const slow = (keys: string[]) => {
+			const ctx = mkCtx({ keys: [] });
+			ctx.ui.custom = ((factory: (tui: unknown, theme: unknown, kb: unknown, done: (r: unknown) => void) => Comp) =>
+				new Promise((resolve) => {
+					open++;
+					most = Math.max(most, open);
+					const comp = factory({ requestRender: () => {} }, theme, {}, (r) => {
+						open--;
+						resolve(r);
+					});
+					setTimeout(() => {
+						clock += 1000;
+						for (const k of keys) {
+							comp.handleInput(k);
+							clock += KEY_SETTLE_MS;
+							for (const run of [...held]) run();
+						}
+					}, 10);
+				})) as never;
+			return ctx;
+		};
+		const a = path.join(home, "batch-a", "x");
+		const b = path.join(home, "batch-b", "x");
+		records = (mark) => [write(lastRunId && mark.endsWith(lastRunId) ? b : a, mark)];
+		const c1 = call("touch ~/batch-a/x", "w8a");
+		await toolCall(c1);
+		const m1 = markOf(lastRunId);
+		const c2 = call("touch ~/batch-b/x", "w8b");
+		await toolCall(c2);
+		records = (mark) => [write(mark === m1 ? a : b, mark)];
+		// c2 waits on c1 (one batch): c1's result releases it before c1's card is answered, then c2's card queues behind.
+		const first = toolResult(result(c1, refusedOut(a), c1.input, 1), slow(["n"]));
+		const go = /'([^']+\.go)'/.exec(c2.input.command)?.[1] as string;
+		for (let i = 0; i < 200 && !fs.existsSync(go); i++) await sleep(10);
+		await Promise.all([first, toolResult(result(c2, refusedOut(b), c2.input, 1), slow(["n"]))]);
+		records = () => [];
+		expect(most).toBe(1);
+		expect(cardsOf("w8a")?.length).toBe(1);
+		expect(cardsOf("w8b")?.length).toBe(1);
+	});
+
+	test("8: a never-list write is told, no card; the retry is boxed again, never the host route", async () => {
+		await start();
+		const probe = path.join(home, ".ssh/pg-live-probe");
+		// A command that names no path a hard rule reads: the box refuses it by the kernel's record.
+		const { text, ctx } = await walled("python3 probe.py", "w9", [probe], ["y"]);
+		expect(ctx.rendered.length).toBe(0);
+		expect(text).toContain("never list: ~/.ssh");
+		const c = call("python3 probe.py", "w9b");
+		const ctx2 = mkCtx();
+		expect(await toolCall(c, ctx2)).toBeUndefined();
+		expect(ctx2.rendered.length).toBe(0);
+		expect(c.input.command).toStartWith("FAKEBOX ");
+		await toolResult(result(c));
+	});
+
+	test("9a: a write wall another run's record names (unattributed): today's route, the same command gets today's card", async () => {
+		await start();
+		const p = path.join(home, "other-run", "x");
+		records = () => [{ ...write(p, "PG-someone-else") }];
+		const c = call("touch ~/other-run/x", "w10");
+		await toolCall(c);
+		const ctx = mkCtx();
+		await toolResult(result(c, refusedOut(p), c.input, 1), ctx);
+		records = () => [];
+		expect(ctx.rendered.length).toBe(0);
+		const again = call("touch ~/other-run/x", "w10b");
+		const ctx2 = mkCtx();
+		await toolCall(again, ctx2);
+		expect(ctx2.rendered.length).toBe(1);
+		expect(again.input.command).toBe("touch ~/other-run/x");
+	});
+
+	test("10: a network wall keeps today's retry card", async () => {
+		await start();
+		const c = call("python3 fetch.py", "w11");
+		await toolCall(c);
+		const ctx = mkCtx();
+		await toolResult(result(c, "curl: (6) Could not resolve host: x.io", c.input, 6), ctx);
+		expect(ctx.rendered.length).toBe(0);
+		const again = call("python3 fetch.py", "w11b");
+		const ctx2 = mkCtx();
+		await toolCall(again, ctx2);
+		expect(ctx2.rendered.length).toBe(1);
+	});
+
+	test("11: with no UI the agent is told the call needs a person and none is present; nothing is granted", async () => {
+		await start();
+		const { text } = await walled(GH, "w12", [gh], [], { hasUI: false });
+		expect(text).toContain("needs a person and none is present");
+		const c = call("echo x", "w12b");
+		await toolCall(c);
+		expect(policies.at(-1)?.allowExact).not.toContain(gh);
+		await toolResult(result(c));
+	});
+
+	test("13: a wall-card entry under the call's id, merged into its LogEntry with wallCardMs", async () => {
+		await start();
+		await walled(GH, "w13", [gh], ["y"]);
+		const merged = logEntries(entries).find((x) => x.toolCallId === "w13");
+		expect(merged?.cards).toEqual([expect.objectContaining({ key: `protected:${gh}`, answer: "once", wallCardMs: expect.any(Number), askMs: expect.any(Number) })]);
+	});
+
+	test("14: a batch sibling waiting on its go-file is released before the first call's card is answered", async () => {
+		await start();
+		records = (mark) => [write(gh, mark)];
+		const c1 = call(GH, "w14a");
+		await toolCall(c1);
+		records = () => [];
+		const c2 = call("echo sibling", "w14b");
+		await toolCall(c2);
+		const go = /'([^']+\.go)'/.exec(c2.input.command)?.[1];
+		expect(go).toBeDefined();
+		records = (mark) => [write(gh, mark)];
+		const pending = toolResult(result(c1, refusedOut(gh), c1.input, 1), mkCtx({ keys: [] }));
+		for (let i = 0; i < 200 && !fs.existsSync(go as string); i++) await sleep(5);
+		expect(fs.existsSync(go as string)).toBe(true);
+		// The card is still open (it closes after cardTimeoutMs, 40 ms): the release came first.
+		expect(logOf("w14a").find((d) => d.type === "wall-card")).toBeUndefined();
+		await pending;
+		records = () => [];
+		await toolResult(result(c2));
+	});
+});

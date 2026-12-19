@@ -11,7 +11,7 @@ import { TraceMonitor } from "../src/monitor.ts";
 import { defaultWhat, planOffers } from "../src/offers.ts";
 import { hashScript, type ScriptEntry, shortHash } from "../src/scripts.ts";
 import type { Boundary } from "../src/boundary.ts";
-import { AskState, allowTag, askScreen, boundaryLines, boundaryPrompt, buildAskModel, buildWallModel, KEY_GUARD_MS, KEY_SETTLE_MS, KeyGuard, OffState, offScreen, PASTE_GUARD_MS, keyName, renderAsk, renderRules, renderTranscript, scriptPickerRows, statusText, WallState, wallScreen, withTag } from "../src/ui.ts";
+import { AskState, allowTag, askScreen, boundaryLines, boundaryPrompt, buildAskModel, buildFolderCard, buildWallModel, FolderCardState, folderCardScreen, KEY_GUARD_MS, KEY_SETTLE_MS, KeyGuard, OffState, offScreen, PASTE_GUARD_MS, keyName, renderAsk, renderRules, renderTranscript, scriptPickerRows, statusText, WallState, wallScreen, withTag } from "../src/ui.ts";
 
 const strip = (lines: string[]) => lines.map((l) => l.replace(/\x1b\[[0-9;]*m/g, ""));
 
@@ -1089,5 +1089,30 @@ describe("boundary view and prompt (V36)", () => {
 	test("G-P1.1-13: exact protected paths in the boundary are in the prompt too", () => {
 		expect(boundaryPrompt({ ...b, exact: ["/w/repo/.github/workflows/ci.yml"] })).toContain("/w/repo/.github/workflows/ci.yml");
 		expect(boundaryPrompt(b)).not.toContain("exact");
+	});
+});
+
+describe("T22 folder card (I.wall)", () => {
+	const folderAsk = { kind: "folder" as const, offers: ["/h/.tart/vms/mac_jr", "/h/.tart/vms"], undo: false, refused: "/h/.tart/vms/mac_jr/x" };
+	const hookAsk = { kind: "protected" as const, path: "/h/p/.git/hooks/pre-commit", undo: true, refused: "/h/p/.git/hooks/pre-commit", onceOnly: true as const };
+	test("No, Once, This session and the wider folder; no Always; renders within 80 columns", () => {
+		const m = buildFolderCard(folderAsk, "tart get mac_jr");
+		const st = new FolderCardState(m);
+		const lines = folderCardScreen(m, st, 80, t).lines;
+		for (const l of lines) expect(visibleWidth(l)).toBeLessThanOrEqual(80);
+		const text = strip(lines).join(" ");
+		for (const s of ["Once", "This session", "No", "No undo"]) expect(text).toContain(s);
+		expect(text).not.toContain("Always");
+		expect(st.handle("y")).toEqual({ answer: "once", offer: 0 });
+		expect(st.handle("s")).toEqual({ answer: "session", offer: 0 });
+		expect(st.handle("w")).toEqual({ answer: "session", offer: 1 });
+		expect(st.handle("n")).toEqual({ answer: "no", offer: 0 });
+		expect(st.handle("escape")).toEqual({ answer: "no", offer: 0 });
+		expect(st.handle("a")).toBeUndefined();
+	});
+	test("a git hook or config path offers No and Once only", () => {
+		const st = new FolderCardState(buildFolderCard(hookAsk, "npx husky install"));
+		expect(st.buttons.map((b) => b.id)).toEqual(["y", "n"]);
+		expect(st.handle("s")).toBeUndefined();
 	});
 });

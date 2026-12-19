@@ -88,6 +88,8 @@ export interface LogEntry {
 	boxNot?: string;
 	/** Merged from the call's run-end entry by logEntries. */
 	status?: RunStatus;
+	/** SPEC-boundary I.wall (T22): merged from the call's wall-card entry by logEntries. */
+	cards?: WallCardRecord[];
 	/** A box checkpoint that failed after the call was allowed (deferred, same batch): the command did not run. */
 	checkpointFailed?: string;
 	/** SPEC-decidable I.shadow (T13): what the proposed pipeline would have done; absent when it could not be computed. */
@@ -107,6 +109,25 @@ export interface RunEndEntry {
 	checkpointFailed?: string;
 	/** SPEC-decidable V21: kept answers written when the call ended having run; none otherwise. */
 	saved?: string[];
+}
+
+/** SPEC-boundary I.wall (T22): one wall card shown at a boxed run's tool_result. */
+export interface WallCardRecord {
+	key: string;
+	/** The card's title. */
+	text: string;
+	answer: "no" | "once" | "session" | "waiting" | "aborted" | "no-ui" | "refused-before" | "over-cap";
+	/** From the card drawn to the answer (ms); absent when no card was drawn. */
+	askMs?: number;
+	/** From the end of the run to the card drawn (ms). */
+	wallCardMs?: number;
+}
+
+/** Logged after a boxed run's wall cards, under the same toolCallId; logEntries merges cards into the LogEntry. Has no `v`. */
+export interface WallCardEntry {
+	type: "wall-card";
+	toolCallId: string;
+	cards: WallCardRecord[];
 }
 
 /** SPEC-boundary I.boundary (T22): the session's folders, logged at each session_start. Has no `v`; logEntries and stats skip it. */
@@ -296,16 +317,19 @@ export function logEntries(branch: readonly unknown[]): LogEntry[] {
 	const out: LogEntry[] = [];
 	const ends = new Map<string, RunEndEntry>();
 	const observed = new Map<string, BoundaryShadow>();
+	const cards = new Map<string, WallCardRecord[]>();
 	for (const e of branch) {
-		const c = e as { type?: string; customType?: string; data?: LogEntry | RunEndEntry | BoxResultEntry };
+		const c = e as { type?: string; customType?: string; data?: LogEntry | RunEndEntry | BoxResultEntry | WallCardEntry };
 		if (c.type !== "custom" || c.customType !== LOG_TYPE || !c.data) continue;
 		if ("v" in c.data && c.data.v === 1) out.push(c.data);
 		else if ("type" in c.data && c.data.type === "run-end") ends.set(c.data.toolCallId, c.data);
 		else if ("type" in c.data && c.data.type === "box-result" && c.data.boundary) observed.set(c.data.toolCallId, c.data.boundary);
+		else if ("type" in c.data && c.data.type === "wall-card" && Array.isArray(c.data.cards)) cards.set(c.data.toolCallId, c.data.cards);
 	}
 	return out.map((x) => {
 		const boundary = x.toolCallId ? observed.get(x.toolCallId) : undefined;
-		const e = boundary ? { ...x, boundary } : x;
+		const carded = x.toolCallId ? cards.get(x.toolCallId) : undefined;
+		const e = { ...x, ...(boundary ? { boundary } : {}), ...(carded ? { cards: carded } : {}) };
 		const end = e.toolCallId ? ends.get(e.toolCallId) : undefined;
 		if (!end) return e;
 		return {

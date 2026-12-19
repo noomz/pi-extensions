@@ -114,11 +114,14 @@ export const hiddenEntries = (env: Env) => inventory("hidden", [...HIDDEN_DIRS, 
  */
 export function neverListEntry(p: string, env: Env): { list: "never written" | "never read"; entry: string } | undefined {
 	const keys = folded(p);
+	// The cached inventories answer the common miss; only a hit walks the lists for the entry's name.
+	const configured = configuredHidden(env);
+	if (!under(keys, neverWrittenEntries(env)) && !under(keys, hiddenEntries(env)) && !configured.some((c) => under(keys, spellings(c).map(foldName)))) return undefined;
 	const home = (rel: string) => `~/${rel}`;
 	for (const rel of NEVER_WRITTEN) if (under(keys, spellings(path.join(env.home, rel)).map(foldName))) return { list: "never written", entry: home(rel) };
 	for (const p of piCodePaths(env).paths) if (under(keys, [foldName(p)])) return { list: "never written", entry: within(p, env.home) ? home(path.relative(env.home, p)) : p };
 	for (const rel of [...HIDDEN_DIRS, ...HIDDEN_FILES, ...CREDENTIAL_PATHS]) if (under(keys, spellings(path.join(env.home, rel)).map(foldName))) return { list: "never read", entry: home(rel) };
-	for (const c of configuredHidden(env)) if (under(keys, spellings(c).map(foldName))) return { list: "never read", entry: c };
+	for (const c of configured) if (under(keys, spellings(c).map(foldName))) return { list: "never read", entry: c };
 	return undefined;
 }
 
