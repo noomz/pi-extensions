@@ -856,7 +856,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		const { store: st, monitor: mon, env: e } = setup(ctx);
 		replayBranch(ctx, st, mon, e);
 		boundarySeen = new Set();
-		sessionBoundary = buildBoundary(e, { paused });
+		// Built below, after the box set-up; until then no value of the last session shows.
+		sessionBoundary = undefined;
 		try {
 			const logged = logEntries(ctx.sessionManager.getBranch());
 			// Box what follows lasts for the session: a resumed or forked branch that holds a boxed run stays tainted.
@@ -887,9 +888,20 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					: selfTest(ctx, backend, e);
 			}
 		}
-		// After the box set-up, so the view says when no call runs in the box.
+		// After the box set-up, so the view says when no call runs in the box, and so a repo pi-guard cannot read never
+		// stops the box from being set up (Gemini review of P1.1, G-P1.1-3).
+		try {
+			sessionBoundary = buildBoundary(e, { paused });
+		} catch (err) {
+			sessionBoundary = buildBoundary(e, { paused, live: [] });
+			if (ctx.hasUI) ctx.ui.notify(`pi-guard: the repo's worktrees could not be read (${err instanceof Error ? err.message : String(err)}); the boundary lists only the folder pi started in.`, "warning");
+		}
 		const held = heldBoundary() as Boundary;
-		pi.appendEntry(LOG_TYPE, { type: "boundary", folders: held.folders, off: held.off, at: new Date().toISOString() } satisfies BoundaryEntry);
+		try {
+			pi.appendEntry(LOG_TYPE, { type: "boundary", folders: held.folders, off: held.off, at: new Date().toISOString() } satisfies BoundaryEntry);
+		} catch {
+			// The entry is a record only: the view and the status still show.
+		}
 		if (ctx.hasUI) ctx.ui.notify(boundaryLines(held).join("\n"), "info");
 		refreshStatus(ctx);
 	});
