@@ -2617,6 +2617,10 @@ describe("boundary at session start (I.boundary, V36, T22)", () => {
 		expect(b[0]).toMatchObject({ type: "boundary", folders: expected().folders, off: false });
 		expect(Number.isNaN(Date.parse(b[0].at))).toBe(false);
 		expect(mods.log.logEntries(entries)).toEqual([]);
+		// G-P1.1-12: /guard stats counts no call for them.
+		const ctx = ctxIn();
+		await guard().handler("stats", ctx);
+		expect(ctx.notes.at(-1)?.m).toBe(mods.log.statsText([]));
 	});
 
 	test("a worktree made after session_start is not in /guard boundary", async () => {
