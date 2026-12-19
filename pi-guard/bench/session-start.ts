@@ -1,0 +1,85 @@
+/**
+ * Time pi-guard's session_start handler (T22 perf base). Drives the given build's createGuard with a fake pi, a fixture
+ * home and git repo under the system temp dir, sandbox on with a fake seatbelt-named backend, and prints p50 and p95 ms
+ * of 30 session_start calls.
+ *   bun bench/session-start.ts <pi-guard dir> [--standing N]
+ * --standing N first writes N standing folder answers for the fixture repo into the fixture home's
+ * .pi/agent/pi-guard/standing.json (a build that does not read the file ignores it).
+ */
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const dir = process.argv[2];
+if (!dir) throw new Error("usage: bun bench/session-start.ts <pi-guard dir> [--standing N]");
+const at = process.argv.indexOf("--standing");
+const standing = at > 0 ? Number(process.argv[at + 1]) : 0;
+const RUNS = 30;
+
+const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-start-bench-")));
+const root = path.join(home, "proj");
+fs.mkdirSync(root, { recursive: true });
+fs.writeFileSync(path.join(root, "a.txt"), "a\n");
+execFileSync("git", ["init", "-q", "."], { cwd: root });
+// os.homedir() ignores HOME on macOS: the build's own lookups must land in the fixture home too.
+(os as { homedir: () => string }).homedir = () => home;
+const agent = path.join(home, ".pi", "agent");
+fs.mkdirSync(path.join(agent, "pi-guard"), { recursive: true });
+fs.writeFileSync(path.join(agent, "pi-guard.json"), JSON.stringify({ sandbox: "on" }));
+if (standing > 0) {
+	const items = Array.from({ length: standing }, (_, i) => ({ kind: "folder", path: path.join(root, `kept-${i}`), at: 0 }));
+	fs.writeFileSync(path.join(agent, "pi-guard", "standing.json"), JSON.stringify({ v: 1, project: { [root]: items } }));
+}
+const vol = path.join(home, "vol");
+const scratch = { mount: vol, dev: fs.statSync(home).dev, writable: path.join(vol, "w"), tmp: path.join(vol, "w/tmp"), cache: path.join(vol, "w/cache"), bin: path.join(vol, "bin") };
+for (const d of [scratch.tmp, scratch.cache, scratch.bin]) fs.mkdirSync(d, { recursive: true });
+
+type Handler = (event: unknown, ctx: unknown) => Promise<unknown>;
+const handlers = new Map<string, Handler>();
+const entries: unknown[] = [];
+const BUILTIN = ["read", "grep", "find", "ls", "bash", "edit", "write"].map((name) => ({ name, sourceInfo: { path: `builtin:${name}`, source: "builtin", scope: "user", origin: "top-level" } }));
+const pi = {
+	on: (name: string, h: Handler) => void handlers.set(name, h),
+	registerCommand: () => {},
+	registerToolRenderer: () => {},
+	getAllTools: () => BUILTIN,
+	exec: async () => ({ code: 1, stdout: "", stderr: "" }),
+	appendEntry: (customType: string, data: unknown) => void entries.push({ type: "custom", customType, data }),
+};
+const theme = { fg: (_c: string, s: string) => s, bold: (s: string) => s, bg: (_c: string, s: string) => s, inverse: (s: string) => s };
+const ctx = {
+	cwd: root,
+	hasUI: true,
+	mode: "tui",
+	isProjectTrusted: () => true,
+	sessionManager: { getBranch: () => entries },
+	modelRegistry: { findOfType: () => undefined },
+	signal: undefined,
+	ui: { theme, notify: () => {}, setStatus: () => {}, input: async () => undefined, select: async () => undefined, confirm: async () => false, custom: async () => undefined },
+};
+const fake = {
+	name: "seatbelt",
+	available: () => true,
+	wrap: (command: string) => ({ command, cleanup: () => {}, mode: "in-place" }),
+	walls: () => [],
+	selfTest: async () => ({ ok: true, detail: "fake" }),
+};
+
+const mod = await import(path.resolve(dir, "extensions/guard.ts"));
+mod.createGuard(pi, { home, box: fake, scratch: async () => scratch });
+const start = handlers.get("session_start");
+if (!start) throw new Error("no session_start handler");
+const ms: number[] = [];
+for (let i = 0; i < RUNS; i++) {
+	entries.length = 0;
+	const t = performance.now();
+	await start({}, ctx);
+	ms.push(performance.now() - t);
+	// Let the background set-up (scratch, self-test) settle before the next start.
+	await new Promise((r) => setTimeout(r, 30));
+}
+ms.sort((a, b) => a - b);
+const q = (p: number) => ms[Math.min(ms.length - 1, Math.ceil(p * ms.length) - 1)].toFixed(1);
+console.log(`session_start ${path.resolve(dir)}${standing ? ` --standing ${standing}` : ""}: n=${RUNS} p50 ${q(0.5)} ms p95 ${q(0.95)} ms`);
+fs.rmSync(home, { recursive: true, force: true });
