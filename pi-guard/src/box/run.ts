@@ -112,9 +112,13 @@ type Snap = { ok: true; checkpoints: Checkpoint[]; baseline: Map<string, string>
  * Spec §7: a checkpoint of every root, and each root's newest checkpoint as the run's baseline, with the protected
  * files it holds and every protected path on disk (for settle() after the run). Fails closed.
  */
-async function checkpoint(deps: BoxDeps, roots: string[], label: string, signal?: AbortSignal): Promise<Snap> {
-	// A read-only box (no roots) has nothing to undo.
-	if (!roots.length) return { ok: true, checkpoints: [], baseline: new Map(), present: new Map(), onDisk: new Map() };
+async function checkpoint(deps: BoxDeps, roots: string[], label: string, signal?: AbortSignal, walk: string[] = roots): Promise<Snap> {
+	// A read-only box (no roots) has nothing to undo. T22 (G7): a writable folder with no undo is still walked.
+	if (!roots.length) {
+		const disk = walkRoots(walk, [], { unlock: false });
+		if (disk.unreadable.length) return fail(`folders pi-guard cannot read: ${disk.unreadable.join(", ")}`);
+		return { ok: true, checkpoints: [], baseline: new Map(), present: new Map(), onDisk: disk.protectedPaths };
+	}
 	// The store lock is one for all roots: any checkpoint would wait for the warm-up. T22 (Open question 11): every
 	// allowed writing call is boxed now, so it waits for the warm-up up to the cap, then fails closed to a card.
 	const busy = deps.state.warming;
@@ -157,7 +161,7 @@ async function checkpoint(deps: BoxDeps, roots: string[], label: string, signal?
 		const snap = await deps.store.snapshot(roots, labelNow, { budgetMs: Number.POSITIVE_INFINITY, signal: ac.signal });
 		clearTimeout(budget);
 		if (abandoned) return;
-		decide(await baselineOf(deps, roots, snap));
+		decide(await baselineOf(deps, roots, snap, walk));
 	})
 		.catch((e: unknown) => decide(fail(message(e))))
 		.finally(() => decide(fail("the checkpoint ended without a result")));
@@ -180,7 +184,7 @@ async function checkpoint(deps: BoxDeps, roots: string[], label: string, signal?
 }
 
 /** The run's baseline from a finished snapshot, under the store lock. */
-async function baselineOf(deps: BoxDeps, roots: string[], snap: SnapResult): Promise<Snap> {
+async function baselineOf(deps: BoxDeps, roots: string[], snap: SnapResult, walk: string[]): Promise<Snap> {
 	if (!snap.ok) return fail(`checkpoint ${snap.why}${snap.detail ? ` (${snap.detail})` : ""}`);
 	if (snap.nested.length) return fail(`nested git repos a rollback cannot restore: ${snap.nested.join(", ")}`);
 	// Their files are not in the checkpoint, so the check after the run could not tell the run's changes from them.
@@ -194,7 +198,7 @@ async function baselineOf(deps: BoxDeps, roots: string[], snap: SnapResult): Pro
 		present.set(r, await protectedPresent(deps.store, r, id));
 	}
 	// Every protected path on disk now, ignored ones too: one that is there after the run and not now is moved aside.
-	const disk = walkRoots(roots, [], { unlock: false });
+	const disk = walkRoots(walk, [], { unlock: false });
 	if (disk.unreadable.length) return fail(`folders pi-guard cannot read: ${disk.unreadable.join(", ")}`);
 	return { ok: true, checkpoints: snap.checkpoints, baseline, present, onDisk: disk.protectedPaths };
 }
@@ -251,7 +255,7 @@ const runIdOf = (toolCallId: string) => `${toolCallId.replace(/[^\w.-]/g, "_").s
  */
 export async function startBox(
 	deps: BoxDeps,
-	a: { d: Decision; command: string; cwd: string; env: Env; toolCallId: string; follows: boolean; allowExact?: string[]; roots: string[]; signal?: AbortSignal },
+	a: { d: Decision; command: string; cwd: string; env: Env; toolCallId: string; follows: boolean; allowExact?: string[]; roots: string[]; checkpointRoots?: string[]; signal?: AbortSignal },
 ): Promise<{ ok: true; run: BoxedRun } | Fail> {
 	const { backend, state } = deps;
 	const generation = state.generation;
@@ -265,7 +269,7 @@ export async function startBox(
 	if (backend.name === "seatbelt" && !s) return fail("the sandbox's scratch volume is not attached");
 	if (s && fs.statSync(s.writable, { throwIfNoEntry: false })?.dev !== s.dev) return fail(`the sandbox's scratch volume is gone (${s.mount})`);
 	const p0 = performance.now();
-	const policy = buildPolicy(a.env, { caches: BOX_CACHES, allowExact: [...new Set(a.allowExact ?? [])], processEnv: process.env, roots: a.roots, scratch: s });
+	const policy = buildPolicy(a.env, { caches: BOX_CACHES, allowExact: [...new Set(a.allowExact ?? [])], processEnv: process.env, roots: a.roots, ...(a.checkpointRoots ? { checkpointRoots: a.checkpointRoots } : {}), scratch: s });
 	// SPEC-boundary T21: the policy's cost is measured here, where a boxed call pays it anyway; never by the probe.
 	const policyMs = Math.round(performance.now() - p0);
 	// Without a shell that uses TMPDIR, a heredoc's temp file goes in the cwd (macOS bash 3.2): a card where that is not writable.
@@ -278,10 +282,10 @@ export async function startBox(
 	const runId = runIdOf(a.toolCallId);
 	let snap: Snap | undefined;
 	if (before.size === 0) {
-		snap = await checkpoint(deps, policy.roots, a.command, a.signal);
+		snap = await checkpoint(deps, policy.checkpointRoots, a.command, a.signal, policy.roots);
 		if (!snap.ok) return snap;
 	}
-	for (const r of policy.roots) state.boxedRoots.add(r);
+	for (const r of policy.checkpointRoots) state.boxedRoots.add(r);
 	let w: BoxedRun["wrappedRun"];
 	try {
 		w = backend.wrap(a.command, a.cwd, policy, { shell: state.shell.path, runId });
@@ -321,7 +325,7 @@ export async function startBox(
 	};
 	if (before.size) {
 		state.waitFor(a.toolCallId, before, async () => {
-			const s = await checkpoint(deps, policy.roots, a.command);
+			const s = await checkpoint(deps, policy.checkpointRoots, a.command, undefined, policy.roots);
 			try {
 				if (s.ok) {
 					run.checkpoints = s.checkpoints;

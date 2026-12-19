@@ -10,6 +10,10 @@ import path from "node:path";
 import { buildBoundary, cardsFor, type Crossing, crossingKey, fileCrossings, KEEP, observedCrossings, predictedCrossings, sessionFolders, unattributedSetuid } from "../src/boundary.ts";
 import { buildPolicy, configuredHidden, fixedHidden, neverWrittenPaths } from "../src/box/policy.ts";
 import type { DenialRecord } from "../src/box/types.ts";
+import { seatbeltProfile } from "../src/box/seatbelt.ts";
+import { BoxState, type SessionAnswer } from "../src/box/state.ts";
+import { analyse } from "../src/decide.ts";
+import { TraceMonitor } from "../src/monitor.ts";
 import { type Env, liveRoots, physical, worktreesOf } from "../src/effects.ts";
 import { parseCommand } from "../src/parse.ts";
 
@@ -457,5 +461,65 @@ describe("P1.1 review finding 5: the session's folders (T22)", () => {
 		fs.mkdirSync(path.join(dot, "x"), { recursive: true });
 		execFileSync("git", ["init", "-q", "."], { cwd: dot });
 		expect(buildBoundary(envOf(path.join(dot, "x")), {}).folders).toEqual([]);
+	});
+});
+
+describe("T22: session and once answers widen the boundary from the moment given (V21, V33, G6, G7, G12)", () => {
+	const h = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-answers-")));
+	const repo = path.join(h, "proj");
+	fs.mkdirSync(repo, { recursive: true });
+	execFileSync("git", ["init", "-q", "."], { cwd: repo });
+	const vm = path.join(h, ".tart/vms/mac_jr");
+	fs.mkdirSync(vm, { recursive: true });
+	const e: Env = { root: repo, home: h, cdpath: false };
+	afterAll(() => fs.rmSync(h, { recursive: true, force: true }));
+	const folderAnswer = (scope: "once" | "session"): SessionAnswer => ({ key: `folder:${vm}`, scope, kind: "folder", path: vm, undo: false });
+
+	test("1: a session folder answer is in the boundary from session; the policy makes it writable with the name rules, never checkpointed", () => {
+		const s = new BoxState();
+		s.answer(folderAnswer("session"));
+		const b = buildBoundary(e, { answers: s.folders() });
+		expect(b.folders).toEqual([{ path: repo, undo: true, from: "start" }, { path: vm, undo: false, from: "session" }]);
+		const p = buildPolicy({ ...e, boundaryFolders: b.folders.map((f) => f.path) }, { caches: false, processEnv: {}, checkpointRoots: b.folders.filter((f) => f.undo).map((f) => f.path) });
+		expect(p.roots).toEqual([repo, vm]);
+		expect(p.writable).toContain(vm);
+		expect(p.checkpointRoots).toEqual([repo]);
+		// The protected-name rules apply to every root, the answered folder too.
+		expect(seatbeltProfile(p)).toContain(".tart/vms/mac_jr(/.*)?/");
+	});
+	test("2: a protected exact answer is in allowExact, still filtered by personOnly", () => {
+		const s = new BoxState();
+		const gh = path.join(repo, ".github");
+		s.answer({ key: `protected:${gh}`, scope: "session", kind: "protected", path: gh, undo: true });
+		const b = buildBoundary(e, { answers: s.folders(), exact: s.exact() });
+		expect(b.exact).toEqual([gh]);
+		const p = buildPolicy(e, { caches: false, processEnv: {}, allowExact: [...b.exact, path.join(repo, ".env")] });
+		expect(p.allowExact).toEqual([gh]);
+	});
+	test("3: a once answer is handed to the next run that starts, once; one no run used is dropped at the next agent turn", () => {
+		const s = new BoxState();
+		s.answer(folderAnswer("once"));
+		expect(s.folders()).toEqual([]);
+		expect(s.takeOnce().map((a) => a.path)).toEqual([vm]);
+		expect(s.takeOnce()).toEqual([]);
+		s.answer(folderAnswer("once"));
+		s.dropOnce();
+		expect(s.takeOnce()).toEqual([]);
+		expect(s.used.length).toBe(2);
+	});
+	test("3a: edit and write of a file inside a session-added folder are decided as inside the project (V35)", () => {
+		const file = path.join(vm, "config.json");
+		const call = (folders: string[]) => analyse({ tool: "write", input: { path: file, content: "x" } }, { env: { ...e, boundaryFolders: folders, roots: folders }, cwd: repo, rules: [], monitor: new TraceMonitor(e) });
+		expect(call([repo]).final).toBeUndefined();
+		expect(call([repo, vm]).final).toMatchObject({ decision: "allow" });
+	});
+	test("4, 5: a refusal holds for the session; reset clears answers, refusals, once-grants and what was used", () => {
+		const s = new BoxState();
+		s.answer(folderAnswer("session"));
+		s.answer(folderAnswer("once"));
+		s.refuse("folder:/x");
+		expect(s.refused("folder:/x")).toBe(true);
+		s.reset();
+		expect([s.answers.size, s.refusals.size, s.takeOnce().length, s.used.length, s.refused("folder:/x")]).toEqual([0, 0, 0, 0, false]);
 	});
 });

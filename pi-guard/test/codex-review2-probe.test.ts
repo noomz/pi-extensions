@@ -39,7 +39,7 @@ const unblockLater = (fifo: string, ms: number) => {
 	kids.push(k);
 	return k;
 };
-const POLICY: BoxPolicy = { home, roots: [], project: [], writable: [], shared: [], readOnly: [], never: [], allowExact: [], hidden: [], hiddenPatterns: [], ipcHidden: [], stripEnv: [], network: "none" };
+const POLICY: BoxPolicy = { home, roots: [], project: [], writable: [], shared: [], readOnly: [], never: [], checkpointRoots: [], allowExact: [], hidden: [], hiddenPatterns: [], ipcHidden: [], stripEnv: [], network: "none" };
 
 describe("Codex review 2, C7: a probe read never blocks on a FIFO", () => {
 	test("readIfSmall returns empty for a FIFO at once, and reads a small regular file", () => {

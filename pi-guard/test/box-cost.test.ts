@@ -29,7 +29,7 @@ const umb = path.join(home, "umb");
 fs.mkdirSync(umb, { recursive: true });
 
 /** The self-test's policy stands in: the probe is given one and must not build its own. */
-const POLICY: BoxPolicy = { home, roots: [], project: [], writable: [], shared: [], readOnly: [], never: [], allowExact: [], hidden: [], hiddenPatterns: [], ipcHidden: [], stripEnv: [], network: "none" };
+const POLICY: BoxPolicy = { home, roots: [], project: [], writable: [], shared: [], readOnly: [], never: [], checkpointRoots: [], allowExact: [], hidden: [], hiddenPatterns: [], ipcHidden: [], stripEnv: [], network: "none" };
 const envOf = (root: string): Env => ({ root, home, cdpath: false });
 const cmds = (command: string, env: Env) => parseCommand(command, env.root, env).commands;
 

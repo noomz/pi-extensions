@@ -65,6 +65,19 @@ export interface WallRecord {
 	policy: BoxPolicy;
 }
 
+/**
+ * SPEC-boundary I.wall, V21, V33 (T22): one wall card answer. folder: a folder outside the session's repos (undo: false);
+ * protected: one exact protected path in a session folder. once: in the policy of the next boxed run that starts, then
+ * used up (dropped at the next agent turn if none starts); session: until the session ends or resets.
+ */
+export interface SessionAnswer {
+	key: string;
+	scope: "once" | "session";
+	kind: "folder" | "protected";
+	path: string;
+	undo: boolean;
+}
+
 const DAY_MS = 86_400_000;
 /** How long a waiting wrapper polls for its go-file. */
 export const WAIT_S = 60;
@@ -115,9 +128,56 @@ export class BoxState {
 	/** Gemini review G10: bumped by reset() and at session shutdown; a probe logs only into the session it started in. */
 	generation = 0;
 	private waiting = new Map<string, { before: Set<string>; release: () => Promise<void> }>();
+	/** T22: session answers by key, refused keys, pending once-grants, and every granted item (for /guard keep, G23). */
+	readonly answers = new Map<string, SessionAnswer>();
+	readonly refusals = new Set<string>();
+	private once: SessionAnswer[] = [];
+	readonly used: SessionAnswer[] = [];
+
+	/** A card's yes: a session answer holds from now on; a once answer waits for the next boxed run (takeOnce). */
+	answer(a: SessionAnswer): void {
+		if (a.scope === "session") this.answers.set(a.key, a);
+		else this.once.push(a);
+		this.used.push(a);
+	}
+
+	/** A card's no: holds for the session. */
+	refuse(key: string): void {
+		this.refusals.add(key);
+	}
+
+	refused(key: string): boolean {
+		return this.refusals.has(key);
+	}
+
+	/** The pending once-grants, handed to the run that starts now (never matched on command text, V20, G6). */
+	takeOnce(): SessionAnswer[] {
+		const out = this.once;
+		this.once = [];
+		return out;
+	}
+
+	/** A new agent turn: once-grants no run used are dropped (Open question 15). */
+	dropOnce(): void {
+		this.once = [];
+	}
+
+	/** The session-answered folders, for buildBoundary. */
+	folders(): { path: string; undo: boolean; from: "session" }[] {
+		return [...this.answers.values()].filter((a) => a.kind === "folder").map((a) => ({ path: a.path, undo: a.undo, from: "session" as const }));
+	}
+
+	/** The session-answered exact protected paths. */
+	exact(): string[] {
+		return [...this.answers.values()].filter((a) => a.kind === "protected").map((a) => a.path);
+	}
 
 	reset(): void {
 		this.generation++;
+		this.answers.clear();
+		this.refusals.clear();
+		this.once = [];
+		this.used.length = 0;
 		this.warming?.abort();
 		this.warming = undefined;
 		this.probe?.abort();
