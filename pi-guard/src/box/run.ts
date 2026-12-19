@@ -13,8 +13,8 @@ import { type BoundaryShadow, cardsFor, observedCrossings, predictedCrossings, s
 import { parseCommand } from "../parse.ts";
 import { withStoreLock } from "../checkpoint/lock.ts";
 import { type Checkpoint, type CheckpointStore, hashRoot, type SnapResult } from "../checkpoint/store.ts";
-import { boxable, cardedAfterBox, followsBox, hostOnly } from "./boxable.ts";
-import { BOX_CACHES } from "../route.ts";
+import { boxable, cardedAfterBox, followsBox, hostOnly, outsideReason } from "./boxable.ts";
+import { BOX_CACHES, type BashRoute, bashRoute } from "../route.ts";
 import { closeWalk, pendingWalk, settleOrStuck, type Stamp, type Walk, walkRoots } from "./links.ts";
 import { protectedPresent, restoreMissing } from "./missing.ts";
 import { applyOverlay } from "./overlay.ts";
@@ -52,8 +52,25 @@ const warmingWhy = (roots: string[]) => `checkpoint still being made in the back
 /** What the box does with a decided bash call: run it boxed, show a card although a rule allowed it, or nothing. */
 export type BoxPlan = { kind: "box"; follows: boolean } | { kind: "card"; why: string } | undefined;
 
-export function planBox(d: Decision, prep: Prepared, state: BoxState, env: Env, cwd: string): BoxPlan {
+/** What bashRoute needs beyond the box state: the backend, the UI, and /guard off. */
+export interface RouteCtx {
+	backend: string | undefined;
+	hasUI: boolean;
+	paused: boolean;
+}
+
+/** SPEC-boundary V34 (T22): the call's route (src/route.ts bashRoute); approved: its card was answered yes. */
+export function routeOf(d: Decision, prep: Prepared, state: BoxState, env: Env, cwd: string, rc: RouteCtx, approved = false): BashRoute {
+	if (prep.command === undefined) return "legacy";
+	const walled = state.needsOutside.has(prep.command) || state.related(prep.parsed?.commands) !== undefined;
+	return bashRoute({ decision: d.decision, stage: d.stage, forcedAsk: !!d.forcedAsk, hasUI: rc.hasUI, approved, outside: outsideReason(d, prep, env, cwd), walled, backend: rc.backend, paused: rc.paused, configured: state.configured, enabled: state.enabled });
+}
+
+/** rc: without it (callers that predate T22) only the aeb7e07 route is planned. */
+export function planBox(d: Decision, prep: Prepared, state: BoxState, env: Env, cwd: string, rc?: RouteCtx): BoxPlan {
 	if (prep.command === undefined) return undefined;
+	// follows stays what the aeb7e07 route would have said, so the log tells a call boxed for what an earlier run changed.
+	if (rc && routeOf(d, prep, state, env, cwd, rc) === "box") return { kind: "box", follows: d.decision === "allow" && state.tainted && followsBox(d, prep, env) };
 	if (d.decision === "ask") {
 		const v = boxable(d, prep, { env, cwd, enabled: state.enabled, needsOutside: (c) => state.needsOutside.has(c) || state.related(prep.parsed?.commands) !== undefined });
 		return v.ok ? { kind: "box", follows: false } : undefined;
@@ -68,8 +85,10 @@ export function planBox(d: Decision, prep: Prepared, state: BoxState, env: Env, 
 }
 
 /** Spec §13: a call that hit a wall may run in the box again (wall card) when it would be boxed but for the wall. */
-export function reboxable(d: Decision, prep: Prepared, state: BoxState, env: Env, cwd: string): boolean {
+export function reboxable(d: Decision, prep: Prepared, state: BoxState, env: Env, cwd: string, rc?: RouteCtx): boolean {
 	if (prep.command === undefined) return false;
+	// The wall card re-boxes a call the box route takes, but for the wall (walled is what the card itself answers).
+	if (rc && bashRoute({ decision: d.decision, stage: d.stage, forcedAsk: !!d.forcedAsk, hasUI: rc.hasUI, approved: false, outside: outsideReason(d, prep, env, cwd), walled: false, backend: rc.backend, paused: rc.paused, configured: state.configured, enabled: state.enabled }) === "box") return true;
 	if (d.decision === "ask") return boxable(d, prep, { env, cwd, enabled: state.enabled, needsOutside: () => false }).ok;
 	return d.decision === "allow" && state.enabled && state.tainted && !cardedAfterBox(d, prep, env) && followsBox(d, prep, env);
 }

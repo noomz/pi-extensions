@@ -2,10 +2,11 @@ import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { analyse, type Call, type Decision } from "../src/decide.ts";
+import { OUTSIDE_ROOT_KEEPS_CARD, outsideReason } from "../src/box/boxable.ts";
+import { analyse, type Call, type Decision, prepare, type Stage } from "../src/decide.ts";
 import type { Env } from "../src/effects.ts";
 import { TraceMonitor } from "../src/monitor.ts";
-import { lifecycleOf } from "../src/route.ts";
+import { bashRoute, lifecycleOf, type Outside, type RouteInput } from "../src/route.ts";
 import { parseRule, type Rule } from "../src/rules.ts";
 import type { ScriptEntry, ScriptMatch } from "../src/scripts.ts";
 
@@ -54,5 +55,73 @@ describe("lifecycleOf in the env analyse() used", () => {
 	test("a write in a trusted folder is card-free only while folder trust applies (monitor.fileTrustEnv)", () => {
 		expect(lifecycleOf(d, trusting).cardFree).toBe(true);
 		expect(lifecycleOf(d, { ...trusting, fileTrustDisabled: true, trustedDirs: undefined }).cardFree).toBe(false);
+	});
+});
+
+describe("bashRoute (T22, V34)", () => {
+	const base: RouteInput = { decision: "allow", stage: "rule", forcedAsk: false, hasUI: true, approved: false, outside: undefined, walled: false, backend: "seatbelt", paused: false, configured: true, enabled: true };
+	const at = (o: Partial<RouteInput>) => bashRoute({ ...base, ...o });
+	const ALLOWING: Stage[] = ["rule", "builtin", "jev", "fallback", "script-allow", "folder-trust", "host-trust"];
+	const OUTSIDE: Outside[] = ["net", "remote", "host-only", "publish"];
+	test("an allow from any stage, with no outside reason, is boxed", () => {
+		for (const stage of ALLOWING) expect(at({ stage })).toBe("box");
+	});
+	test("an allow that needs the network, another host, a host program or a publish keeps the aeb7e07 route (G2)", () => {
+		for (const stage of ALLOWING) for (const outside of OUTSIDE) expect(at({ stage, outside })).toBe("legacy");
+	});
+	test("a call that hit a wall before, or is related to one, keeps the aeb7e07 route: no box, wall, box loop (G17)", () => {
+		for (const decision of ["allow", "ask"] as const) for (const stage of ["rule", "fallback", "jev"] as Stage[]) expect(at({ decision, stage, walled: true })).toBe("legacy");
+	});
+	test("a classifier ask is boxed", () => {
+		for (const stage of ["fallback", "jev"] as Stage[]) expect(at({ decision: "ask", stage })).toBe("box");
+	});
+	test("a carded ask (saved ask rule, service verb, provenance, script-changed) is a card, and its yes runs boxed (G2, Open question 2)", () => {
+		const carded: Partial<RouteInput>[] = [{ stage: "fallback", forcedAsk: true }, { stage: "jev", forcedAsk: true }, { stage: "provenance" }, { stage: "script-changed", forcedAsk: true }];
+		for (const c of carded) {
+			expect(at({ decision: "ask", ...c })).toBe("card");
+			expect(at({ decision: "ask", ...c, approved: true })).toBe("box");
+			for (const outside of OUTSIDE) expect(at({ decision: "ask", ...c, approved: true, outside })).toBe("legacy");
+		}
+	});
+	test("a monitor verdict is a card with a UI and a block without one (G2)", () => {
+		expect(at({ decision: "deny", stage: "monitor" })).toBe("card");
+		expect(at({ decision: "deny", stage: "monitor", hasUI: false })).toBe("block");
+	});
+	test("hard rules, unsupervised jobs, deny rules and any other deny are blocked (G2)", () => {
+		for (const stage of ["hard-deny", "unsupervised", "deny-rule", "jev", "fallback"] as Stage[]) {
+			expect(at({ decision: "deny", stage })).toBe("block");
+			expect(at({ decision: "deny", stage, outside: "net" })).toBe("block");
+		}
+	});
+	test("Linux, no backend, /guard off, sandbox unset or a box that does not work keep the aeb7e07 route for every verdict (G21)", () => {
+		const off: Partial<RouteInput>[] = [{ backend: "bwrap" }, { backend: undefined }, { backend: "fake" }, { paused: true }, { configured: false }, { enabled: false }];
+		for (const o of off)
+			for (const v of [{ decision: "allow" }, { decision: "ask", stage: "fallback" }, { decision: "ask", stage: "fallback", forcedAsk: true }, { decision: "deny", stage: "monitor" }, { decision: "deny", stage: "hard-deny" }] as Partial<RouteInput>[])
+				expect(at({ ...v, ...o })).toBe("legacy");
+	});
+});
+
+describe("outsideReason (T22, V34)", () => {
+	const cases: [string, Outside][] = [
+		["ls", undefined],
+		["mkdir -p x", undefined],
+		["curl -sI https://example.com", "net"],
+		["ssh h ls", "remote"],
+		["ps aux", "host-only"],
+		["git push", "net"],
+		["npm run publish", "publish"],
+	];
+	test.each(cases)("%s", (c, want) => {
+		const call = bash(c);
+		const deps = { env, cwd: root, rules: [], monitor: new TraceMonitor(env) };
+		const a = analyse(call, deps);
+		expect(outsideReason((a.final ?? a.pending) as Decision, prepare(call, deps), env, root)).toBe(want);
+	});
+	test("Open question 16 follows give-up 1: a classifier ask outside the project has no outside reason", () => {
+		expect(OUTSIDE_ROOT_KEEPS_CARD).toBe(false);
+		const call = bash("python3 x.py");
+		const deps = { env, cwd: "/", rules: [], monitor: new TraceMonitor(env) };
+		const a = analyse(call, deps);
+		expect(outsideReason((a.final ?? a.pending) as Decision, prepare(call, deps), env, "/")).toBeUndefined();
 	});
 });

@@ -1,6 +1,7 @@
 import type { Decision, Prepared } from "../decide.ts";
 import { type Env, tagsOf, within } from "../effects.ts";
 import type { SimpleCommand } from "../parse.ts";
+import type { Outside } from "../route.ts";
 import { expandRemote, remoteReadonly, remoteSetsDir, transportEndpoints } from "../remote.ts";
 import type { BoxCtx, BoxVerdict } from "./types.ts";
 
@@ -35,6 +36,26 @@ export function hostOnly(prep: Prepared): string | undefined {
 
 const inRoot = (cwd: string, env: Env) => [env.root, ...(env.roots ?? []), ...(env.worktrees ?? [])].some((r) => within(cwd, r));
 
+/**
+ * Open question 16 of the T22 plan: false follows give-up 1, so a classifier ask whose cwd is outside the project runs
+ * boxed (writes outside the boundary wall); true keeps its card (owner overrule).
+ */
+export const OUTSIDE_ROOT_KEEPS_CARD = false;
+
+/**
+ * SPEC-boundary V34 (T22): why the call needs what the box cannot give, classified as at aeb7e07: another host, the
+ * network, a host program, or a push or publish (the tags followsBox reads; npm run publish sets publish without net).
+ */
+export function outsideReason(d: Decision, prep: Prepared, env: Env, cwd: string): Outside {
+	if (remoteCall(d, prep, env)) return "remote";
+	const tags = commandsOf(prep).map((c) => tagsOf(c, env));
+	if (tags.some((t) => t.has("net"))) return "net";
+	if (hostOnly(prep)) return "host-only";
+	if (tags.some((t) => t.has("push") || t.has("publish"))) return "publish";
+	if (OUTSIDE_ROOT_KEEPS_CARD && d.decision === "ask" && !inRoot(cwd, env)) return "outside-root";
+	return undefined;
+}
+
 /** Spec §5: may this decision's ask run in the box instead of showing a card? */
 export function boxable(d: Decision, prep: Prepared, ctx: BoxCtx): BoxVerdict {
 	const no = (why: Exclude<BoxVerdict, { ok: true }>["why"]): BoxVerdict => ({ ok: false, why });
@@ -43,10 +64,9 @@ export function boxable(d: Decision, prep: Prepared, ctx: BoxCtx): BoxVerdict {
 	if (NEVER_BOXED.has(d.stage) || d.forcedAsk) return no("stage");
 	if (d.decision !== "ask") return no("not-ask");
 	if (!BOXABLE_STAGES.has(d.stage)) return no("stage");
-	if (remoteCall(d, prep, ctx.env)) return no("remote");
 	// A call that did not parse is boxable on purpose: it has no tags to read, and the box is what contains it.
-	if (commandsOf(prep).some((c) => tagsOf(c, ctx.env).has("net"))) return no("net");
-	if (hostOnly(prep)) return no("host-only");
+	const out = outsideReason(d, prep, ctx.env, ctx.cwd);
+	if (out === "remote" || out === "net" || out === "host-only") return no(out);
 	if (!inRoot(ctx.cwd, ctx.env)) return no("outside-root");
 	if (ctx.needsOutside(prep.command)) return no("needs-outside");
 	return { ok: true };
