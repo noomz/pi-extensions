@@ -9,10 +9,13 @@ import fc from "fast-check";
 import { init, killThreads } from "z3-solver";
 import { boxable, outsideReason } from "../src/box/boxable.ts";
 import { bashRoute } from "../src/route.ts";
-import { NEVER_WRITTEN } from "../src/box/policy.ts";
+import { EXEC_DIRS, HIDDEN_DIRS, HIDDEN_FILES, NEVER_WRITTEN } from "../src/box/policy.ts";
+import { BoxState } from "../src/box/state.ts";
+import { askFromFacts, stillAsked, wallAsk, wallKey } from "../src/box/walls.ts";
+import { buildBoundary } from "../src/boundary.ts";
 import { gateOf } from "../src/gate.ts";
 import { analyse, type Call, type Decision, owedOf, prepare } from "../src/decide.ts";
-import { type Env, flagsOf } from "../src/effects.ts";
+import { CREDENTIAL_PATHS, type Env, flagsOf } from "../src/effects.ts";
 import { allowCovers, legacyUnseen } from "../src/grants.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 import { commitKeeps, type Keep } from "../src/keep.ts";
@@ -21,7 +24,7 @@ import { DYN, parseCommand } from "../src/parse.ts";
 import { bashSubjects } from "../src/remote.ts";
 import { contains, matches, overlaps, type Rule, type Subject } from "../src/rules.ts";
 import { command, env, pair, ROOT_GLOBS, rooted, rootedSubjects, rule, rulesFor, runs, subjects } from "./gen.ts";
-import { Encoding, features, flagUniverse, lit, ROUTE_SMT, ROUTES } from "./z3/encode.ts";
+import { Encoding, features, flagUniverse, lit, ROUTE_SMT, ROUTES, STILL_SMT, WALL_SMT, WALL_VARS, wallOfferSmt } from "./z3/encode.ts";
 
 const TIMEOUT = 600_000;
 type Z3 = Awaited<ReturnType<typeof init>>["Z3"];
@@ -465,4 +468,81 @@ test("V34 (SPEC-boundary): a call Z3 finds inside an allow rule is never routed 
 	console.log(`route: ${witnessed} Z3 witnesses, ${allowed} allowed`);
 	expect(allowed).toBeGreaterThan(0);
 	expect(failures.slice(0, 8)).toEqual([]);
+}, TIMEOUT);
+
+test("V32 (SPEC-boundary, T22): a wall card Z3 finds grants only from an attributed write record; each model replays through askFromFacts", async () => {
+	expect(await run(`(reset)${WALL_SMT}(assert (not (= ask 0)))(assert (not (and attributed write absolute (not ungrantable))))(check-sat)`)).toBe("unsat");
+	const failures: string[] = [];
+	let models = 0;
+	const blocked: string[] = [];
+	for (;;) {
+		const res = await run(`(reset)${WALL_SMT}(assert (not (= ask 0)))${blocked.join("")}(check-sat)`);
+		if (res === "unsat") break;
+		if (res !== "sat") throw new Error(`z3 said ${res}`);
+		const out = await run(`(get-value (ask ${WALL_VARS.join(" ")}))`);
+		const m: Record<string, string> = {};
+		for (const [, k, v] of out.matchAll(/\((\w+) (true|false|\d+)\)/g)) m[k] = v;
+		models++;
+		const f = Object.fromEntries(WALL_VARS.map((v) => [v, m[v] === "true"])) as Record<(typeof WALL_VARS)[number], boolean>;
+		const a = askFromFacts({ ...f, ungrantable: f.ungrantable ? "never list" : undefined, folder: f.inFolder ? { path: "/r", undo: true } : undefined, refused: "/r/x", op: "file-write-create", path: "/r/x", holder: "/r", wider: "/" });
+		const code = "told" in a ? 0 : a.kind === "protected" ? (a.onceOnly ? 1 : 2) : a.offers.length + 2;
+		if (code !== Number(m.ask)) failures.push(`${JSON.stringify(m)} -> ts ${code}`);
+		blocked.push(`(assert (not (and ${WALL_VARS.map((v) => (f[v] ? v : `(not ${v})`)).join(" ")})))`);
+	}
+	console.log(`wall asks: ${models} Z3 models replayed`);
+	// Grant targets: inFolder with git control (protectedName free) or a protected name, 3 x (holderOk, widerOk) 4 = 12;
+	// outside: holderOk, widerOk free, already, gitControl, protectedName free = 16.
+	expect(models).toBe(28);
+	expect(failures).toEqual([]);
+}, TIMEOUT);
+
+test("V37 (SPEC-boundary, T22): no folder offer Z3 finds contains a never entry, an exec dir or the home folder", async () => {
+	const home = "/Users/pg-z3";
+	const henv: Env = { root: "/Users/pg-z3/proj", home, cdpath: false, credentialEnv: {} };
+	const entries = [...NEVER_WRITTEN, ...HIDDEN_DIRS, ...HIDDEN_FILES, ...CREDENTIAL_PATHS, ...EXEC_DIRS].map((e) => `${home}/${e}`);
+	const b = buildBoundary(henv, {});
+	const failures: string[] = [];
+	const blocked: string[] = [];
+	let witnesses = 0;
+	// Home itself is checked on every offer below; as an entry it would put every target under it.
+	const enc = wallOfferSmt(entries);
+	for (;;) {
+		const res = await run(`(reset)${enc.smt}${blocked.join("")}(check-sat)`);
+		if (res === "unsat") break;
+		if (res !== "sat") throw new Error(`z3 said ${res}`);
+		const [oi, ni] = [...(await run("(get-value (oi ni))")).matchAll(/\((\w+) (\d+)\)/g)].map((x) => Number(x[2]));
+		const t = enc.target(oi, ni);
+		witnesses++;
+		const a = wallAsk({ op: "file-write-create", target: t, process: "p", attributed: true }, b, henv);
+		if (!("told" in a) && a.kind === "folder") for (const o of a.offers) for (const e of [...entries, home]) if (e === o || e.startsWith(`${o}/`)) failures.push(`${t}: offers ${o}, which holds ${e}`);
+		blocked.push(`(assert (not (and (= oi ${oi}) (= ni ${ni}))))`);
+	}
+	console.log(`wall offers: ${witnesses} Z3 targets beside never entries replayed`);
+	expect(witnesses).toBeGreaterThan(10);
+	expect(failures).toEqual([]);
+}, TIMEOUT);
+
+test("V33 (SPEC-boundary, T22): an answered or refused key Z3 enumerates is never asked again in its scope", async () => {
+	expect(await run(`(reset)${STILL_SMT}(assert (or answered refused))(assert asked)(check-sat)`)).toBe("unsat");
+	const failures: string[] = [];
+	let models = 0;
+	const blocked: string[] = [];
+	const ask = { kind: "folder" as const, offers: ["/v/m"], undo: false, refused: "/v/m/x" };
+	for (;;) {
+		const res = await run(`(reset)${STILL_SMT}${blocked.join("")}(check-sat)`);
+		if (res === "unsat") break;
+		const out = await run("(get-value (answered refused once asked))");
+		const m: Record<string, boolean> = {};
+		for (const [, k, v] of out.matchAll(/\((\w+) (true|false)\)/g)) m[k] = v === "true";
+		models++;
+		const s = new BoxState();
+		const key = wallKey(ask);
+		if (m.answered) s.answer({ key, scope: "session", kind: "folder", path: "/v/m", undo: false });
+		if (m.once) s.answer({ key, scope: "once", kind: "folder", path: "/v/m", undo: false });
+		if (m.refused) s.refuse(key);
+		if (stillAsked(ask, s) !== m.asked) failures.push(JSON.stringify(m));
+		blocked.push(`(assert (not (and ${["answered", "refused", "once"].map((v) => (m[v] ? v : `(not ${v})`)).join(" ")})))`);
+	}
+	expect(models).toBe(8);
+	expect(failures).toEqual([]);
 }, TIMEOUT);

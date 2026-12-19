@@ -351,3 +351,37 @@ export const ROUTE_SMT =
 	"(define-fun route () Int (ite (or (not seatbelt) paused (not configured) (not enabled)) 3" +
 	" (ite (= verdict 2) (ite (and monitorStage hasUI) (ite (and approved (not outside) (not walled)) 0 1) 2)" +
 	" (ite (or outside walled) 3 (ite (= verdict 0) 0 (ite (or forcedAsk (not classifierAsk)) (ite approved 0 1) 0))))))";
+
+/**
+ * SPEC-boundary I.wall, V32 (T22): box/walls.ts askFromFacts as SMT, standalone (not in Encoding.parts(), which encodes
+ * rule matching only; G11). ask: 0 told, 1 protected once only, 2 protected, 3 one folder offered, 4 two.
+ */
+export const WALL_VARS = ["attributed", "write", "absolute", "ungrantable", "inFolder", "already", "gitControl", "protectedName", "holderOk", "widerOk"] as const;
+export const WALL_SMT =
+	WALL_VARS.map((v) => `(declare-const ${v} Bool)`).join("") +
+	"(define-fun ask () Int (ite (or (not attributed) (not write) (not absolute) ungrantable) 0 (ite inFolder (ite already 0 (ite gitControl 1 (ite protectedName 2 0))) (ite (not holderOk) 0 (ite widerOk 4 3)))))";
+
+/**
+ * SPEC-boundary V37 (T22): a target t whose holder o (t = o/n, n one name) is at or above a never entry, while t itself is
+ * under none: the folders a card could wrongly offer. entries: absolute paths.
+ */
+export function wallOfferSmt(entries: readonly string[]): { smt: string; target: (oi: number, ni: number) => string } {
+	// o ranges over every entry and every folder above one, n over a few names, both as indexes (the string theory's
+	// prefix search did not finish); the prefix relation of folders and entries is the data the solver searches.
+	const dirs = [...new Set(entries.flatMap((e) => e.split("/").slice(1).map((_, i, parts) => `/${parts.slice(0, i + 1).join("/")}`)))];
+	const names = ["x", "Makefile", ".git", "config.json", "settings.json"];
+	const target = (oi: number, ni: number) => `${dirs[oi]}/${names[ni]}`;
+	const atOrUnder = (p: string, d: string) => p === d || p.startsWith(`${d}/`);
+	const holds = dirs.map((d, i) => (entries.some((e) => atOrUnder(e, d)) ? i : -1)).filter((i) => i >= 0);
+	const under: string[] = [];
+	for (const [oi] of dirs.entries()) for (const [ni] of names.entries()) if (entries.some((e) => atOrUnder(target(oi, ni), e))) under.push(`(and (= oi ${oi}) (= ni ${ni}))`);
+	return {
+		smt:
+			`(declare-const oi Int)(declare-const ni Int)(assert (and (>= oi 0) (< oi ${dirs.length}) (>= ni 0) (< ni ${names.length})))` +
+			`(assert (or ${holds.map((i) => `(= oi ${i})`).join(" ")}))(assert (not (or false ${under.join(" ")})))`,
+		target,
+	};
+}
+
+/** SPEC-boundary V33 (T22): walls.ts stillAsked over one key's session state. */
+export const STILL_SMT = "(declare-const answered Bool)(declare-const refused Bool)(declare-const once Bool)(define-fun asked () Bool (and (not answered) (not refused)))";

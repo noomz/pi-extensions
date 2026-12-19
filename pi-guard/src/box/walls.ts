@@ -183,28 +183,82 @@ function offerable(dir: string, b: Boundary, env: Env): boolean {
  * subpath works on missing paths) and its parent, each only when offerable; none offerable: told.
  */
 export function wallAsk(rec: DenialRecord, b: Boundary, env: Env): WallAsk | WallTold {
+	return askFromFacts(wallFacts(rec, b, env));
+}
+
+/**
+ * What wallAsk reads of one record, each fact computed once (Decide.dfy WallRec models these as free booleans, and
+ * test/dafny.test.ts replays askFromFacts against Decide.WallAsk).
+ */
+export interface WallFacts {
+	refused: string;
+	op: string;
+	attributed: boolean;
+	write: boolean;
+	absolute: boolean;
+	/** Why no answer opens the path (never lists, secrets, guard, exec, system, home), else undefined. */
+	ungrantable?: string;
+	/** The session folder holding the path, if any; then already, gitControl, protectedName. */
+	folder?: { path: string; undo: boolean };
+	already: boolean;
+	gitControl: boolean;
+	protectedName: boolean;
+	/** The real path, its holder and one step wider, and whether each may be offered. */
+	path: string;
+	holder: string;
+	wider: string;
+	holderOk: boolean;
+	widerOk: boolean;
+}
+
+export function wallFacts(rec: DenialRecord, b: Boundary, env: Env): WallFacts {
 	const refused = rec.target;
-	if (!rec.attributed) return { told: "not attributed to this run", refused };
-	if (!rec.op.startsWith("file-write")) return { told: `refused ${rec.op}`, refused };
-	if (!path.isAbsolute(refused)) return { told: "no path to grant", refused };
-	const why = ungrantable(refused, env);
-	if (why) return { told: why, refused, final: true };
+	const attributed = rec.attributed;
+	const write = typeof rec.op === "string" && rec.op.startsWith("file-write");
+	// A record from a hostile or newer log may name no string target: no path, so no grant.
+	const absolute = typeof refused === "string" && path.isAbsolute(refused);
+	const facts: WallFacts = { refused, op: rec.op, attributed, write, absolute, already: false, gitControl: false, protectedName: false, path: refused, holder: refused, wider: refused, holderOk: false, widerOk: false };
+	if (!attributed || !write || !absolute) return facts;
+	facts.ungrantable = ungrantable(refused, env);
+	if (facts.ungrantable) return facts;
 	const p = physical(refused) ?? refused;
-	const folder = b.folders.find((f) => p !== f.path && within(p, f.path));
-	if (folder) {
-		if (b.exact.includes(p)) return { told: "already granted", refused };
-		if (gitControlPaths(folder.path, env).some((g) => atOrUnder(p, g) || atOrUnder(p, physical(g) ?? g))) return { kind: "protected", path: p, undo: folder.undo, refused, onceOnly: true };
+	facts.path = p;
+	facts.folder = b.folders.find((f) => p !== f.path && within(p, f.path));
+	if (facts.folder) {
+		const folder = facts.folder;
+		facts.already = b.exact.includes(p);
+		facts.gitControl = gitControlPaths(folder.path, env).some((g) => atOrUnder(p, g) || atOrUnder(p, physical(g) ?? g));
 		const rel = path.relative(folder.path, p);
 		// .github itself: the box denies the folder (copilot-instructions.md spans two parts), protectedRel names only the file.
-		const github = path.basename(rel).normalize("NFKC").toUpperCase().toLowerCase() === ".github";
-		if (protectedRel(rel) || github) return { kind: "protected", path: p, undo: folder.undo, refused };
+		facts.protectedName = protectedRel(rel) || path.basename(rel).normalize("NFKC").toUpperCase().toLowerCase() === ".github";
+		return facts;
+	}
+	facts.holder = path.dirname(p);
+	facts.wider = path.dirname(facts.holder);
+	facts.holderOk = offerable(facts.holder, b, env);
+	facts.widerOk = facts.wider !== facts.holder && offerable(facts.wider, b, env);
+	return facts;
+}
+
+/** SPEC-boundary I.wall, V32, V37: the card or the told text from a record's facts (Decide.dfy WallAsk). */
+export function askFromFacts(f: WallFacts): WallAsk | WallTold {
+	const refused = f.refused;
+	if (!f.attributed) return { told: "not attributed to this run", refused };
+	if (!f.write) return { told: `refused ${f.op}`, refused };
+	if (!f.absolute) return { told: "no path to grant", refused };
+	if (f.ungrantable) return { told: f.ungrantable, refused, final: true };
+	if (f.folder) {
+		if (f.already) return { told: "already granted", refused };
+		if (f.gitControl) return { kind: "protected", path: f.path, undo: f.folder.undo, refused, onceOnly: true };
+		if (f.protectedName) return { kind: "protected", path: f.path, undo: f.folder.undo, refused };
 		return { told: "not a protected path in a session folder", refused };
 	}
-	const holder = path.dirname(p);
-	const offers = [holder, path.dirname(holder)].filter((d, i, all) => all.indexOf(d) === i && offerable(d, b, env));
-	if (offers[0] !== holder) return { told: "no folder outside the session can be offered for it", refused };
-	return { kind: "folder", offers, undo: false, refused };
+	if (!f.holderOk) return { told: "no folder outside the session can be offered for it", refused };
+	return { kind: "folder", offers: f.widerOk ? [f.holder, f.wider] : [f.holder], undo: false, refused };
 }
+
+/** SPEC-boundary V33: a card is shown for a key the session has neither answered (session scope) nor refused. */
+export const stillAsked = (a: WallAsk, s: { refused(key: string): boolean; answers: ReadonlyMap<string, unknown> }) => !s.refused(wallKey(a)) && !s.answers.has(wallKey(a));
 
 /** wallAsk for each record of a run, one per refused thing: deduplicated by wallKey, a told wall by its text and path. */
 export function wallAsks(recs: readonly DenialRecord[], b: Boundary, env: Env): (WallAsk | WallTold)[] {
