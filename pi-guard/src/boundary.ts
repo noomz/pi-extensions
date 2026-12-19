@@ -7,7 +7,7 @@
 import path from "node:path";
 import { lifetimeWhy } from "./admit.ts";
 import { HOST_ONLY } from "./box/boxable.ts";
-import { fixedHidden, personOnly } from "./box/policy.ts";
+import { configuredHidden, fixedHidden, neverWrittenPaths, personOnly } from "./box/policy.ts";
 import { inRepo } from "./box/roots.ts";
 import type { DenialRecord } from "./box/types.ts";
 import { redact } from "./context.ts";
@@ -92,6 +92,76 @@ export function crossingKey(c: Crossing): string {
  */
 export function sessionFolders(env: Env, live?: readonly string[]): string[] {
 	return inRepo(env.root) ? [...new Set([env.root, ...(live ?? liveRoots(env))])] : [];
+}
+
+export interface BoundaryFolder {
+	path: string;
+	/** A checkpoint can undo the session's writes there. */
+	undo: boolean;
+	from: "start" | "session" | "standing";
+}
+/**
+ * SPEC-boundary I.boundary (T22): the session's boundary, built once at session_start and never re-read from git. The
+ * view and the system-prompt text are built from this value only (V36). hosts..tools stay empty until T23..T25; the view
+ * prints "none" for each.
+ */
+export interface Boundary {
+	/** Folders the session may change, by real path. */
+	folders: BoundaryFolder[];
+	/** Exact protected paths answered (P1.3). */
+	exact: string[];
+	/** Reads stay wide minus the hidden list until T25. */
+	reads: "wide-minus-hidden";
+	never: { written: string[]; read: string[] };
+	hosts: string[];
+	ports: string[];
+	sockets: string[];
+	machines: string[];
+	doors: string[];
+	jobs: string[];
+	tools: string[];
+	/** /guard off. */
+	off: boolean;
+	/** Why no call runs in the box this session (sandbox not set up, /guard box off, self-test failed); none: the box is on. */
+	boxOff?: string;
+}
+export interface BoundaryInput {
+	/** The live worktrees, when the caller already has them (liveRoots(env)). */
+	live?: readonly string[];
+	paused?: boolean;
+	answers?: readonly BoundaryFolder[];
+	exact?: readonly string[];
+	boxOff?: string;
+}
+
+/** I.boundary: the session folders from the start (one entry per real path), then the answered ones; a fresh value. */
+export function buildBoundary(env: Env, i: BoundaryInput): Boundary {
+	const seen = new Set<string>();
+	const folders: BoundaryFolder[] = [];
+	const add = (f: BoundaryFolder) => {
+		const real = physical(f.path) ?? f.path;
+		if (seen.has(real)) return;
+		seen.add(real);
+		folders.push({ ...f, path: real });
+	};
+	for (const p of sessionFolders(env, i.live)) add({ path: p, undo: true, from: "start" });
+	for (const f of i.answers ?? []) add(f);
+	return {
+		folders,
+		exact: [...new Set(i.exact ?? [])],
+		reads: "wide-minus-hidden",
+		// The box's own hidden list: the fixed entries and the configured credential locations (V35).
+		never: { written: neverWrittenPaths(env), read: [...new Set([...fixedHidden(env), ...configuredHidden(env)])] },
+		hosts: [],
+		ports: [],
+		sockets: [],
+		machines: [],
+		doors: [],
+		jobs: [],
+		tools: [],
+		off: i.paused === true,
+		...(i.boxOff ? { boxOff: i.boxOff } : {}),
+	};
 }
 
 const HELPERS = new Set(["ps", "pgrep"]);
