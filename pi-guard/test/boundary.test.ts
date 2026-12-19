@@ -3,12 +3,14 @@
  * how many cards that would cost. Log only: nothing here decides a call.
  */
 import { afterAll, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { cardsFor, type Crossing, crossingKey, fileCrossings, KEEP, observedCrossings, predictedCrossings, sessionFolders, unattributedSetuid } from "../src/boundary.ts";
+import { buildBoundary, cardsFor, type Crossing, crossingKey, fileCrossings, KEEP, observedCrossings, predictedCrossings, sessionFolders, unattributedSetuid } from "../src/boundary.ts";
+import { buildPolicy, configuredHidden, fixedHidden, neverWrittenPaths } from "../src/box/policy.ts";
 import type { DenialRecord } from "../src/box/types.ts";
-import type { Env } from "../src/effects.ts";
+import { type Env, liveRoots, worktreesOf } from "../src/effects.ts";
 import { parseCommand } from "../src/parse.ts";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-boundary-"));
@@ -293,5 +295,106 @@ describe("Codex review 2, C16: every independent crossing; file tools", () => {
 		expect(fileCrossings(path.join(home, ".ssh/config"), folders, env)).toEqual([{ kind: "never", path: path.join(home, ".ssh/config") }]);
 		expect(fileCrossings(path.join(proj, ".env"), folders, env)).toEqual([{ kind: "never", path: path.join(proj, ".env") }]);
 		expect(fileCrossings(undefined, folders, env)).toEqual([]);
+	});
+});
+
+describe("I.boundary (T22)", () => {
+	const real = fs.realpathSync(home);
+	const repo = path.join(real, "b-repo");
+	const wt = path.join(real, "b-wt");
+	const git = (...a: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], { cwd: repo, stdio: "ignore" });
+	fs.mkdirSync(repo);
+	git("init", "-q", ".");
+	git("commit", "-q", "--allow-empty", "-m", "x");
+	git("worktree", "add", "-q", "--detach", wt);
+	const envOf = (root: string): Env => ({ root, home: real, cdpath: false, scratch: [scratch], worktrees: worktreesOf(root) });
+
+	test("a repo with one linked worktree: both listed, undo, from the start", () => {
+		const b = buildBoundary(envOf(repo), {});
+		expect(b.folders).toEqual([
+			{ path: repo, undo: true, from: "start" },
+			{ path: wt, undo: true, from: "start" },
+		]);
+		expect(b.reads).toBe("wide-minus-hidden");
+		for (const k of ["exact", "hosts", "ports", "sockets", "machines", "doors", "jobs", "tools"] as const) expect(b[k]).toEqual([]);
+	});
+
+	test("one entry per real path, whatever spelling the live roots use", () => {
+		const e = envOf(repo);
+		const b = buildBoundary(e, { live: liveRoots(e) });
+		expect(b.folders.map((f) => f.path)).toEqual([repo, wt]);
+	});
+
+	test("outside any repo: no folder", () => {
+		const top = path.join(real, "b-top");
+		fs.mkdirSync(top, { recursive: true });
+		expect(buildBoundary(envOf(top), {}).folders).toEqual([]);
+	});
+
+	test("a snapshot: a worktree added after it was built is not in it", () => {
+		const e = envOf(repo);
+		const b = buildBoundary(e, {});
+		const before = structuredClone(b.folders);
+		const late = path.join(real, "b-wt-late");
+		git("worktree", "add", "-q", "--detach", late);
+		try {
+			expect(b.folders).toEqual(before);
+			expect(b.folders.map((f) => f.path)).not.toContain(late);
+		} finally {
+			git("worktree", "remove", "--force", late);
+		}
+	});
+
+	test("a forged worktree entry naming ~/.ssh or home itself never enters the folders", () => {
+		const common = path.join(repo, ".git", "worktrees");
+		const ssh = path.join(real, ".ssh");
+		fs.mkdirSync(ssh, { recursive: true });
+		fs.writeFileSync(path.join(ssh, ".git"), `gitdir: ${path.join(common, "evil-ssh")}\n`);
+		for (const [name, dir] of [["evil-ssh", ssh], ["evil-home", real]] as const) {
+			fs.mkdirSync(path.join(common, name), { recursive: true });
+			fs.writeFileSync(path.join(common, name, "gitdir"), `${path.join(dir, ".git")}\n`);
+			fs.writeFileSync(path.join(common, name, "commondir"), "../..\n");
+		}
+		try {
+			const e = envOf(repo);
+			expect(e.worktrees).toEqual(expect.arrayContaining([ssh, real]));
+			const paths = buildBoundary(e, {}).folders.map((f) => f.path);
+			expect(paths).toEqual([repo, wt]);
+		} finally {
+			for (const name of ["evil-ssh", "evil-home"]) fs.rmSync(path.join(common, name), { recursive: true, force: true });
+			fs.rmSync(ssh, { recursive: true, force: true });
+		}
+	});
+
+	test("boxOff is carried when given, absent otherwise", () => {
+		expect(buildBoundary(envOf(repo), { boxOff: "box off: self-test failed" }).boxOff).toBe("box off: self-test failed");
+		expect("boxOff" in buildBoundary(envOf(repo), {})).toBe(false);
+	});
+
+	test("paused gives off; the default is not off", () => {
+		expect(buildBoundary(envOf(repo), { paused: true }).off).toBe(true);
+		expect(buildBoundary(envOf(repo), {}).off).toBe(false);
+	});
+
+	test("the never lists are the box's own lists", () => {
+		const e = envOf(repo);
+		const b = buildBoundary(e, {});
+		expect(b.never.written).toEqual(neverWrittenPaths(e));
+		expect(b.never.read).toEqual([...new Set([...fixedHidden(e), ...configuredHidden(e)])]);
+		const kube = path.join(real, "kube-conf");
+		expect(buildBoundary({ ...e, credentialEnv: { KUBECONFIG: kube } }, {}).never.read).toContain(kube);
+	});
+
+	test("answered folders follow the start ones, deduplicated by real path", () => {
+		const extra = path.join(real, "b-extra");
+		const b = buildBoundary(envOf(repo), { answers: [{ path: repo, undo: false, from: "session" }, { path: extra, undo: false, from: "session" }, { path: extra, undo: false, from: "standing" }] });
+		expect(b.folders.slice(2)).toEqual([{ path: extra, undo: false, from: "session" }]);
+		expect(b.folders[0]).toEqual({ path: repo, undo: true, from: "start" });
+	});
+
+	test("open question 1 (P1.1): the boundary's folders are among the roots the box policy gets", () => {
+		const e = envOf(repo);
+		const roots = buildPolicy(e, { caches: false, processEnv: {} }).roots;
+		for (const f of buildBoundary(e, {}).folders) expect(roots).toContain(f.path);
 	});
 });
