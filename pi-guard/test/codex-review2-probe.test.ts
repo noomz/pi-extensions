@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { configuredHidden, fixedHidden } from "../src/box/policy.ts";
 import { measureBoxCost } from "../src/box/cost.ts";
-import { type BoxDeps, finishBox, startBox } from "../src/box/run.ts";
+import { type BoxDeps, finishBox, recordWall, startBox } from "../src/box/run.ts";
 import { createSeatbeltBackend, KeptLog, sandboxDenials, watchSandboxLog } from "../src/box/seatbelt.ts";
 import { BoxState } from "../src/box/state.ts";
 import type { BoxBackend, BoxPolicy } from "../src/box/types.ts";
@@ -208,6 +208,8 @@ describe("Codex review 2, C9: a run finished after a session reset leaves the ne
 			deps.state.boxed.set("c9", newer);
 		};
 		const res = await finishBox(deps, "c9", run, event(run.wrapped), () => {});
+		// T22 (G10): finishBox hands the walls to its caller; a stale run hands none.
+		expect(res.wall).toBeUndefined();
 		expect(deps.state.needsOutside.size).toBe(0);
 		expect(deps.state.wallUnits.size).toBe(0);
 		expect(deps.state.wallPrograms.size).toBe(0);
@@ -218,6 +220,10 @@ describe("Codex review 2, C9: a run finished after a session reset leaves the ne
 	test("control: with no reset the walled run sets its retry state", async () => {
 		const { deps, run } = await started(walled(async () => []), "c9b");
 		const res = await finishBox(deps, "c9b", run, event(run.wrapped), () => {});
+		// T22 (G10): the caller records the walls (recordWall), after any card at the result.
+		expect(deps.state.needsOutside.size).toBe(0);
+		expect(res.wall).toBeDefined();
+		if (res.wall) recordWall(deps.state, res.wall);
 		expect(deps.state.needsOutside.size).toBe(1);
 		expect(deps.state.boxed.has("c9b")).toBe(false);
 		expect(res.stale).toBeUndefined();
