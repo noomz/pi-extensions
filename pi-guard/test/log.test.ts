@@ -170,3 +170,14 @@ describe("boundary shadow (I.shadow, T21)", () => {
 		expect(logEntries([custom(old), custom(boxResult("old")), custom(runEndEntry("old", "ran"))])).toEqual([{ ...old, status: "ran" }]);
 	});
 });
+
+describe("boundary entry (I.boundary, T22)", () => {
+	const allowed = (id: string) => logEntry({ tool: "bash", toolCallId: id, label: "pnpm test", d: decision("pnpm test", { decision: "allow" }), outcome: "allow", ms: 1 });
+	test("logEntries and stats ignore it: it has no v, like run-end (builds before T22 read it the same way)", () => {
+		const e = allowed("bd");
+		const boundary = { type: "boundary", folders: [{ path: "/w/repo", undo: true, from: "start" }], off: false, at: "2026-12-20T00:00:00.000Z" };
+		const branch = [custom(boundary), custom(e), custom(boundary)];
+		expect(logEntries(branch)).toEqual([e]);
+		expect(statsText(logEntries(branch))).toStartWith("pi-guard: 1 gated calls");
+	});
+});
