@@ -199,3 +199,18 @@ Same machine and harnesses, branch at a7702b0.
 - Live box-result `policyMs` (branch, tunnelkeeper clone): 30, 28, 62 ms over the three boxed calls of the live run. A provably read-only call now takes no checkpoint (roots []), which route-cost.ts does not model.
 - Card-flood estimate (`route-flood.ts` over `~/.pi/agent/sessions`): 17 sessions with host calls, 122 host calls with no card, 117 of them boxed now, 0 new cards (gitPreflight 0, wall outside the folders 0, taint 0). The estimate reads only the command text: it cannot see a boxed run's walls from the hidden list (live result below).
 - Live: `mkdir -p .scratch/t69/control && echo ok > .scratch/t69/control/a.md` boxed, `cargo test --offline --no-run` boxed (follows), the file is there; `curl -sI https://example.com` gets the same Jev card on both builds. A boxed `git status` in the clone printed "Operation not permitted" for six secret-named test fixtures (*.pem, *.p12, hidden in the box); the walls reader took them as write walls, so the next `git status` got the "hit a wall in the sandbox before" card. At a65ce6c `git status` ran on the host with no card.
+
+## P1.3 (the wall card), against the step 1 base
+
+Same machine and harnesses, branch after Task 13 (7478688 plus the session_start fix of the last P1.3 commit).
+
+| harness | a65ce6c | P1.2 (a51448a) | P1.3 |
+|---|---|---|---|
+| session_start p50 / p95 | 1.5 / 1.7 ms | 2.8 / 3.2 ms | 2.9 / 3.3 ms |
+| session_start --standing 50, p50 / p95 | 1.5 / 1.7 ms | | 2.9 / 3.3 ms |
+| route cost median / p95 (start + checkpoint) | 52 / 55 ms | | 54 / 58 ms |
+
+- Before the fix in the last P1.3 commit, session_start was 10.6 ms: the legacy box-grant filter ran `gitControlPaths` (two git spawns) for every start folder; it now runs only for a folder that holds old grants.
+- `wallCardMs` (end of the run to the card drawn), live: 22 ms (one card; proposed limit 500 ms). The base build shows no card at that moment, so there is no base number.
+- Live (tunnelkeeper clone, model openrouter `~deepseek/deepseek-flash-latest`): (a) `mkdir -p .scratch/t69/control/.github` boxed and refused, one card at its result naming the exact path, answered This session; the agent's retry ran boxed with no card; one `wall-card` entry with one card, answer `session`; the folder exists. (b) `touch ~/.ssh/pg-live-probe` (and `sh -c` around it) never reached the box: the hard rule for `~/.ssh` refused it at tool_call, no card, the file is absent. The box part of (b) was run directly with the branch's real Seatbelt profile and real home, with `~/.ssh/pg-live-probe` and `~/.config/git/pg-live-probe` forced into allowExact: both refused (Operation not permitted), neither file created, a plain write in the clone allowed.
+- Owner-run, not run: F4 (`tart get mac_jr`, needs the mac_jr VM) and unproven item 7 (a session started in pi-extensions). The no-VM fallback is (a) plus the `~/.ssh` probe above.

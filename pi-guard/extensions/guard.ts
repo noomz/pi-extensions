@@ -945,8 +945,10 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		legacyExact = [];
 		try {
 			legacyExact = [...new Set(sessionFolders(e).flatMap((root) => {
-				const control = gitControlPaths(root, e);
-				return st.boxGrants(root).filter((p) => personOnly(p, e) === undefined && neverListEntry(p, e) === undefined && !control.some((c) => within(p, c)));
+				const grants = st.boxGrants(root);
+				// gitControlPaths runs git: only for a root that has old grants (most have none).
+				const control = grants.length ? gitControlPaths(root, e) : [];
+				return grants.filter((p) => personOnly(p, e) === undefined && neverListEntry(p, e) === undefined && !control.some((c) => within(p, c)));
 			}))];
 		} catch {
 			legacyExact = [];
