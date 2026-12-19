@@ -425,3 +425,55 @@ describe("Gemini review G8, G11 (T21): configured credential spellings and folde
 		expect(trustedDir(path.join(f.home, "plain"), configured)).toBeDefined();
 	});
 });
+
+describe("T22: the box reads the session's Boundary (V35, I.boundary)", () => {
+	test("the policy's project is exactly the boundary's folders, the ones the view lists (Open question 1)", async () => {
+		const { buildBoundary } = await import("../src/boundary.ts");
+		const { boundaryLines } = await import("../src/ui.ts");
+		const { worktreesOf } = await import("../src/effects.ts");
+		const f = fixture();
+		const env: Env = { ...f.env, worktrees: worktreesOf(f.root) };
+		const b = buildBoundary(env, {});
+		const folders = b.folders.map((x) => x.path);
+		expect(folders).toEqual([fs.realpathSync(f.root), fs.realpathSync(f.wt)]);
+		const p = buildPolicy({ ...env, boundaryFolders: folders }, { caches: false, processEnv: {} });
+		expect(p.project).toEqual(folders);
+		expect(p.roots).toEqual(folders);
+		const view = boundaryLines(b).join("\n");
+		for (const x of folders) expect(view).toContain(x);
+	});
+	test("outside a repo (no folder): no writable root, only scratch and caches; a write in the start folder walls", () => {
+		const f = fixture();
+		const p = buildPolicy({ ...f.env, boundaryFolders: [] }, { caches: false, processEnv: {} });
+		expect(p.roots).toEqual([]);
+		expect(p.project).toEqual([]);
+		expect(p.writable.some((w) => f.root.startsWith(w) || w.startsWith(f.root))).toBe(false);
+	});
+	test("a worktree made after session start is not in the box (the folders are a snapshot)", () => {
+		const f = fixture();
+		const later = path.join(top, `late-${path.basename(f.home)}`);
+		git(f.root, "worktree", "add", "-q", "--detach", later);
+		const p = buildPolicy({ ...f.env, worktrees: [f.wt, later], boundaryFolders: [fs.realpathSync(f.root)] }, { caches: false, processEnv: {} });
+		expect(p.roots).toEqual([fs.realpathSync(f.root)]);
+		expect(p.writable).not.toContain(fs.realpathSync(later));
+	});
+	test("without a Boundary (Linux, bwrap) the policy still reads the live worktrees", () => {
+		const f = fixture();
+		expect(buildPolicy(f.env, { caches: false, processEnv: {} }).roots).toEqual([fs.realpathSync(f.root), fs.realpathSync(f.wt)]);
+	});
+	test("the file tools: an edit in a session folder is the project's; one in a worktree made since, or the start folder outside a repo, is not (G12)", async () => {
+		const { inProject } = await import("../src/effects.ts");
+		const f = fixture();
+		const later = path.join(top, `late2-${path.basename(f.home)}`);
+		git(f.root, "worktree", "add", "-q", "--detach", later);
+		const held: Env = { ...f.env, worktrees: [f.wt, later], boundaryFolders: [fs.realpathSync(f.root)], roots: [fs.realpathSync(f.root)] };
+		expect(inProject(path.join(fs.realpathSync(f.root), "src/a.ts"), held)).toBe(true);
+		expect(inProject(path.join(fs.realpathSync(later), "a.ts"), held)).toBe(false);
+		// analyse() does not refresh env.roots from git under a Boundary, so the later worktree stays out.
+		analyse({ tool: "edit", input: { path: path.join(later, "a.ts") } }, { env: held, cwd: f.root, rules: [], monitor: new TraceMonitor(held) });
+		expect(held.roots).toEqual([fs.realpathSync(f.root)]);
+		expect(inProject(path.join(f.root, "a.txt"), { ...f.env, boundaryFolders: [] })).toBe(false);
+		// Without a Boundary both are as before.
+		expect(inProject(path.join(f.root, "a.txt"), f.env)).toBe(true);
+	});
+});

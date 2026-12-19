@@ -8,10 +8,10 @@ import path from "node:path";
 import { lifetimeWhy } from "./admit.ts";
 import { HOST_ONLY } from "./box/boxable.ts";
 import { configuredHidden, fixedHidden, neverWrittenPaths, personOnly } from "./box/policy.ts";
-import { inRepo } from "./box/roots.ts";
+import { repoTopOf } from "./box/roots.ts";
 import type { DenialRecord } from "./box/types.ts";
 import { redact } from "./context.ts";
-import { type Env, egressHost, isSecretPath, liveRoots, pathArgs, physical, positional, readTargets, redirectTargets, scratchRoots, tagsOf, within, writeTargets } from "./effects.ts";
+import { type Env, egressHost, isSecretPath, liveRoots, offLimitsRoot, worktreesOf, pathArgs, physical, positional, readTargets, redirectTargets, scratchRoots, tagsOf, within, writeTargets } from "./effects.ts";
 import type { ParseResult, SimpleCommand } from "./parse.ts";
 import { hostname, transportEndpoints } from "./remote.ts";
 
@@ -86,12 +86,17 @@ export function crossingKey(c: Crossing): string {
 }
 
 /**
- * I.boundary: the folder pi started in and its live worktrees when that folder is in a git repo; none otherwise. live:
- * the worktrees the call's own check already found (decide.ts analyse sets env.roots = liveRoots(env)), so the shadow
- * does not read every worktree again on the tool_call path.
+ * I.boundary: the repo pi started in, by its top folder even when pi started in a folder below it, and that repo's live
+ * worktrees; none outside a repo. A folder that may never count as the project's (offLimitsRoot: home and above, a dot
+ * dir in home, a system or $PATH dir) is left out (P1.1 review finding 5). live: the worktrees the call's own check
+ * already found (decide.ts analyse sets env.roots = liveRoots(env)), so the shadow does not read every worktree again on
+ * the tool_call path.
  */
 export function sessionFolders(env: Env, live?: readonly string[]): string[] {
-	return inRepo(env.root) ? [...new Set([env.root, ...(live ?? liveRoots(env))])] : [];
+	const top = repoTopOf(env.root);
+	if (top === undefined) return [];
+	const folders = [top, ...(live ?? liveRoots(top === env.root ? env : { ...env, root: top, worktrees: worktreesOf(top) }))];
+	return [...new Set(folders)].filter((p) => !offLimitsRoot(physical(p) ?? p, env));
 }
 
 export interface BoundaryFolder {

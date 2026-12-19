@@ -37,6 +37,11 @@ export interface Env {
 	worktrees?: string[];
 	/** The worktrees that are still the project's, checked again for the call being judged (see liveRoots), in each spelling. */
 	roots?: string[];
+	/**
+	 * SPEC-boundary I.boundary (T22, Seatbelt only): the session's folders from its Boundary, in each spelling. When set,
+	 * the project is exactly these (inProject, the box's roots), and env.roots is set from them once and never refreshed.
+	 */
+	boundaryFolders?: string[];
 	/** The dirs on $PATH: a root may never be or hold one, or a committed file would run as a tool. */
 	pathDirs?: string[];
 	/** The shell inherits a non-empty CDPATH, so a relative cd may land in another tree. */
@@ -63,6 +68,7 @@ export function within(p: string, root: string): boolean {
 
 /** p is in the project or in one of its own worktrees that passed the last check (Env.roots). */
 export function inProject(p: string, env: Env): boolean {
+	if (env.boundaryFolders) return env.boundaryFolders.some((r) => within(p, r));
 	return within(p, env.root) || (env.roots ?? []).some((r) => within(p, r));
 }
 

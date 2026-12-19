@@ -294,6 +294,15 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	let boundarySeen = new Set<string>();
 	/** SPEC-boundary I.boundary (T22): the session's boundary, built at session_start; /guard off and on replace it with a new value. */
 	let sessionBoundary: Boundary | undefined;
+	/** T22: the boundary's folders in each spelling a path may come in: real, without /private, and as the start folder spells it. */
+	function folderSpellings(b: Boundary, e: Env): string[] {
+		const start = physical(e.root) ?? e.root;
+		return [...new Set(b.folders.flatMap((f) => {
+			const tail = within(start, f.path) ? start.slice(f.path.length) : undefined;
+			const spelled = tail !== undefined && e.root.endsWith(tail) ? e.root.slice(0, e.root.length - tail.length) : undefined;
+			return [f.path, f.path.replace(/^\/private(?=\/)/, ""), ...(spelled ? [spelled] : [])];
+		}))];
+	}
 	/** Why no call runs in the box (V36: the view says so), or none when the box is on. */
 	const boxOffWhy = (): string | undefined => (!box.configured ? "sandbox not set up" : box.enabled ? undefined : (box.note ?? "box off"));
 	/** The held boundary, replaced by a new value when the box went on or off since it was built. */
@@ -911,6 +920,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			if (ctx.hasUI) ctx.ui.notify(`pi-guard: the repo's worktrees could not be read (${err instanceof Error ? err.message : String(err)}); the boundary lists only the folder pi started in.`, "warning");
 		}
 		const held = heldBoundary() as Boundary;
+		// T22 (V35, I.boundary): on Seatbelt the box and the file tools take the session's folders from this value only.
+		if (boxDeps.backend?.name === "seatbelt") e.boundaryFolders = e.roots = folderSpellings(held, e);
 		try {
 			pi.appendEntry(LOG_TYPE, { type: "boundary", folders: held.folders, off: held.off, at: new Date().toISOString() } satisfies BoundaryEntry);
 		} catch {
