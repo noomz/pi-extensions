@@ -1626,7 +1626,20 @@ describe("T21: box cost after host calls", () => {
 		return costs();
 	}
 	const LONG = 30_000;
-	const RULES = { sandbox: "on", rules: ["cat a.txt", "touch b.txt"] };
+	const HOST = "cat a.txt";
+	const RULES = { sandbox: "on", rules: [HOST, "curl -so b.txt https://example.com"] };
+	let walled = 0;
+	/**
+	 * T22: on Seatbelt an allowed read-only call runs on the host only when it shares a part with a call that hit a wall
+	 * (BoxState.related, G17), so each session starts with one boxed call that walls and holds cat a.txt.
+	 */
+	async function startWalled() {
+		await start(RULES);
+		const c = call(`${HOST}; echo x`, `walled${++walled}`);
+		expect(await toolCall(c)).toBeUndefined();
+		expect(c.input.command).toStartWith("FAKEBOX ");
+		await toolResult(result(c, "echo: /etc/pg-wall: Operation not permitted"));
+	}
 	/** A rule-allowed call on the host, run to its result; the result must come back unchanged. */
 	async function host(command: string, id: string) {
 		const c = call(command, id);
@@ -1637,11 +1650,11 @@ describe("T21: box cost after host calls", () => {
 
 	test("one host call in ten gets a box-cost entry after its result, and every result is returned unchanged", async () => {
 		costRun = async () => ({ code: 0 });
-		await start(RULES);
-		for (let i = 1; i <= 10; i++) await host("cat a.txt", `bc${i}`);
+		await startWalled();
+		for (let i = 1; i <= 10; i++) await host(HOST, `bc${i}`);
 		// The first probe ends before the next sampled call; one still running would make that one skip as busy.
 		expect((await settled(1)).map((d) => d.toolCallId)).toEqual(["bc10"]);
-		for (let i = 11; i <= 20; i++) await host("cat a.txt", `bc${i}`);
+		for (let i = 11; i <= 20; i++) await host(HOST, `bc${i}`);
 		const got = await settled(2);
 		expect(got.map((d) => d.toolCallId)).toEqual(["bc10", "bc20"]);
 		for (const d of got) expect(d).toMatchObject({ policy: "self-test" });
@@ -1654,30 +1667,30 @@ describe("T21: box cost after host calls", () => {
 			await start(RULES);
 			// /guard off asks first: this ctx says yes (as in "paused: no boxing and no follow card").
 			await commands.get("guard")?.handler(off, { ...mkCtx(), ui: { ...mkCtx().ui, confirm: async () => true }, mode: "rpc" });
-			for (let i = 1; i <= 10; i++) await host("cat a.txt", `g26${off.length}-${i}`);
+			for (let i = 1; i <= 10; i++) await host(HOST, `g26${off.length}-${i}`);
 			expect(await settled(0)).toEqual([]);
 		}, LONG);
 	}
 
 	test("a host call that resets the secret scans never gets the probe; the next eligible call does", async () => {
 		costRun = async () => ({ code: 0 });
-		await start(RULES);
-		for (let i = 1; i <= 9; i++) await host("cat a.txt", `rs${i}`);
-		await host("touch b.txt", "rs10");
+		await startWalled();
+		for (let i = 1; i <= 9; i++) await host(HOST, `rs${i}`);
+		await host("curl -so b.txt https://example.com", "rs10");
 		expect(await settled(1)).toEqual([]);
-		await host("cat a.txt", "rs11");
+		await host(HOST, "rs11");
 		expect((await settled(1)).map((d) => d.toolCallId)).toEqual(["rs11"]);
 		fs.rmSync(path.join(root, "b.txt"), { force: true });
 	}, LONG);
 
 	test("while a boxed run is in flight, the probe skips as busy and the boxed run is not delayed", async () => {
 		costRun = async () => ({ code: 0 });
-		await start(RULES);
-		for (let i = 1; i <= 9; i++) await host("cat a.txt", `bz${i}`);
+		await startWalled();
+		for (let i = 1; i <= 9; i++) await host(HOST, `bz${i}`);
 		const boxed = call(PY, "bzbox");
 		expect(await toolCall(boxed)).toBeUndefined();
 		expect(boxed.input.command).toStartWith("FAKEBOX ");
-		await host("cat a.txt", "bz10");
+		await host(HOST, "bz10");
 		expect(await settled(1)).toEqual([{ type: "box-cost", toolCallId: "bz10", skipped: "busy" }]);
 		await toolResult(result(boxed));
 		expect(logOf("bzbox").some((d) => d.type === "box-result")).toBe(true);
@@ -1688,8 +1701,8 @@ describe("T21: box cost after host calls", () => {
 		const started = new Promise<void>((r) => (inStart = r));
 		// The probe's box start never ends on its own: only the abort ends the probe.
 		costRun = () => (inStart(), new Promise(() => {}));
-		await start(RULES);
-		for (let i = 1; i <= 10; i++) await host("cat a.txt", `ab${i}`);
+		await startWalled();
+		for (let i = 1; i <= 10; i++) await host(HOST, `ab${i}`);
 		await started;
 		const boxed = call(PY, "abbox");
 		expect(await toolCall(boxed)).toBeUndefined();
@@ -1703,8 +1716,8 @@ describe("T21: box cost after host calls", () => {
 		let inStart!: () => void;
 		const started = new Promise<void>((r) => (inStart = r));
 		costRun = () => (inStart(), new Promise(() => {}));
-		await start(RULES);
-		for (let i = 1; i <= 10; i++) await host("cat a.txt", `og${i}`);
+		await startWalled();
+		for (let i = 1; i <= 10; i++) await host(HOST, `og${i}`);
 		await started;
 		// A new session aborts the probe; its "aborted" result belongs to the old session.
 		await start(RULES);
@@ -1717,8 +1730,8 @@ describe("T21: box cost after host calls", () => {
 		const started = new Promise<void>((r) => (inStart = r));
 		let probeSignal: AbortSignal | undefined;
 		costRun = (_cmd, signal) => ((probeSignal = signal), inStart(), new Promise(() => {}));
-		await start(RULES);
-		for (let i = 1; i <= 10; i++) await host("cat a.txt", `sd${i}`);
+		await startWalled();
+		for (let i = 1; i <= 10; i++) await host(HOST, `sd${i}`);
 		await started;
 		await handlers.get("session_shutdown")?.({}, mkCtx());
 		expect(probeSignal?.aborted).toBe(true);
@@ -1738,8 +1751,8 @@ describe("T21: box cost after host calls", () => {
 			original(customType, data);
 		};
 		try {
-			await start(RULES);
-			for (let i = 1; i <= 10; i++) await host("cat a.txt", `ae${i}`);
+			await startWalled();
+			for (let i = 1; i <= 10; i++) await host(HOST, `ae${i}`);
 			for (let i = 0; i < 200 && thrown === 0; i++) await sleep(25);
 			await sleep(100);
 			expect(thrown).toBeGreaterThanOrEqual(1);

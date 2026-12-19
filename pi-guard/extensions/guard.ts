@@ -39,7 +39,7 @@ import { buildPolicy, configuredHidden, configuredHiddenDirs, fixedHidden, forge
 import { filterReaderOutput, grepHits, type HiddenLists, NO_MATCH, READER_TOOLS, type ReaderTool, readerRefusal, readerRoot, unresolvedRefusal } from "../src/readers.ts";
 import { gitPreflight } from "../src/box/git-preflight.ts";
 import { runRoots } from "../src/box/roots.ts";
-import { type BoxDeps, describeWalls, finishBox, planBox, reboxable, startBox } from "../src/box/run.ts";
+import { type BoxDeps, describeWalls, finishBox, planBox, reboxable, type RouteCtx, startBox } from "../src/box/run.ts";
 import { measureBoxCost, PROBE_EVERY } from "../src/box/cost.ts";
 import { pickBackend } from "../src/box/select.ts";
 import { BoxState, sweepBox, type WallRecord } from "../src/box/state.ts";
@@ -305,6 +305,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		}
 		return sessionBoundary;
 	}
+	/** SPEC-boundary V34 (T22): what bashRoute reads beyond the box state. */
+	const routeCtx = (ctx: ExtensionContext): RouteCtx => ({ backend: boxDeps.backend?.name, hasUI: ctx.hasUI, paused });
 	const boxDeps: BoxDeps = {
 		backend: undefined,
 		store: checkpoints,
@@ -1242,7 +1244,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			return undefined;
 		}
 		const prep = prepare({ tool, input }, { env: e, cwd: ctx.cwd });
-		const plan = planBox(d, prep, box, e, ctx.cwd);
+		const plan = planBox(d, prep, box, e, ctx.cwd, routeCtx(ctx));
 		if (!plan) {
 			if (d.decision === "ask") {
 				const v = boxable(d, prep, { env: e, cwd: ctx.cwd, enabled: box.enabled, needsOutside: (c) => box.needsOutside.has(c) || box.related(prep.parsed?.commands) !== undefined });
@@ -1420,7 +1422,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		log.d = d;
 		// SPEC-decidable I.owed: the debt of the whole request, from the verdict and the box history, before any route.
 		const request = buildRequest({ tool, input }, originalPrep, ctx.cwd);
-		const boxPlan = tool === "bash" && !paused && box.configured && typeof input.command === "string" ? planBox(d, originalPrep, box, e, ctx.cwd) : undefined;
+		const boxPlan = tool === "bash" && !paused && box.configured && typeof input.command === "string" ? planBox(d, originalPrep, box, e, ctx.cwd, routeCtx(ctx)) : undefined;
 		log.request = request;
 		log.owed = owedOf(d, request, { mustBox: boxPlan?.kind === "box" && boxPlan.follows, boxable: boxPlan?.kind === "box", cardAfterBox: boxPlan?.kind === "card", wall: wallRec !== undefined, taint: mon.taint });
 		if (d.matched?.length) st.recordHits(d.matched);
@@ -1436,7 +1438,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		if (d.stage === "hard-deny") return block(`■ blocked by pi-guard (hard rule): ${d.reason}. Hard rules never prompt; do this another way.`, false);
 		// SPEC-decidable V23: before the wall and the box, which would otherwise take it. No card: no answer makes it supervised.
 		if (d.stage === "unsupervised") return block(`■ refused by pi-guard (unsupervised job): ${d.reason}. pi-guard cannot supervise a job that outlives the call, and no answer changes that. Run it in the foreground, or ask the person to start a long-lived job`, false);
-		const targets = wallRec && reboxable(d, originalPrep, box, e, ctx.cwd) ? verifiedTargets(wallRec, e) : undefined;
+		const targets = wallRec && reboxable(d, originalPrep, box, e, ctx.cwd, routeCtx(ctx)) ? verifiedTargets(wallRec, e) : undefined;
 		if (wallRec && targets) {
 			log.route = "wall";
 			if (!ctx.hasUI) return block("pi-guard: needs approval and no UI is available (the sandboxed run hit a wall)");
