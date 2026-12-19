@@ -71,15 +71,18 @@ mod.createGuard(pi, { home, box: fake, scratch: async () => scratch });
 const start = handlers.get("session_start");
 if (!start) throw new Error("no session_start handler");
 const ms: number[] = [];
-for (let i = 0; i < RUNS; i++) {
-	entries.length = 0;
-	const t = performance.now();
-	await start({}, ctx);
-	ms.push(performance.now() - t);
-	// Let the background set-up (scratch, self-test) settle before the next start.
-	await new Promise((r) => setTimeout(r, 30));
+try {
+	for (let i = 0; i < RUNS; i++) {
+		entries.length = 0;
+		const t = performance.now();
+		await start({}, ctx);
+		ms.push(performance.now() - t);
+		// Let the background set-up (scratch, self-test) settle before the next start.
+		await new Promise((r) => setTimeout(r, 30));
+	}
+} finally {
+	fs.rmSync(home, { recursive: true, force: true });
 }
 ms.sort((a, b) => a - b);
 const q = (p: number) => ms[Math.min(ms.length - 1, Math.ceil(p * ms.length) - 1)].toFixed(1);
 console.log(`session_start ${path.resolve(dir)}${standing ? ` --standing ${standing}` : ""}: n=${RUNS} p50 ${q(0.5)} ms p95 ${q(0.95)} ms`);
-fs.rmSync(home, { recursive: true, force: true });
