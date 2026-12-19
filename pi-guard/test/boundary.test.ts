@@ -10,7 +10,7 @@ import path from "node:path";
 import { buildBoundary, cardsFor, type Crossing, crossingKey, fileCrossings, KEEP, observedCrossings, predictedCrossings, sessionFolders, unattributedSetuid } from "../src/boundary.ts";
 import { buildPolicy, configuredHidden, fixedHidden, neverWrittenPaths } from "../src/box/policy.ts";
 import type { DenialRecord } from "../src/box/types.ts";
-import { type Env, liveRoots, worktreesOf } from "../src/effects.ts";
+import { type Env, liveRoots, physical, worktreesOf } from "../src/effects.ts";
 import { parseCommand } from "../src/parse.ts";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-boundary-"));
@@ -350,6 +350,8 @@ describe("I.boundary (T22)", () => {
 		const ssh = path.join(real, ".ssh");
 		fs.mkdirSync(ssh, { recursive: true });
 		fs.writeFileSync(path.join(ssh, ".git"), `gitdir: ${path.join(common, "evil-ssh")}\n`);
+		// G-P1.1-12: home gets its own .git file too, so it is kept out by the rules on roots, not by a missing .git.
+		fs.writeFileSync(path.join(real, ".git"), `gitdir: ${path.join(common, "evil-home")}\n`);
 		for (const [name, dir] of [["evil-ssh", ssh], ["evil-home", real]] as const) {
 			fs.mkdirSync(path.join(common, name), { recursive: true });
 			fs.writeFileSync(path.join(common, name, "gitdir"), `${path.join(dir, ".git")}\n`);
@@ -363,6 +365,7 @@ describe("I.boundary (T22)", () => {
 		} finally {
 			for (const name of ["evil-ssh", "evil-home"]) fs.rmSync(path.join(common, name), { recursive: true, force: true });
 			fs.rmSync(ssh, { recursive: true, force: true });
+			fs.rmSync(path.join(real, ".git"), { force: true });
 		}
 	});
 
@@ -395,6 +398,41 @@ describe("I.boundary (T22)", () => {
 	test("open question 1 (P1.1): the boundary's folders are among the roots the box policy gets", () => {
 		const e = envOf(repo);
 		const roots = buildPolicy(e, { caches: false, processEnv: {} }).roots;
-		for (const f of buildBoundary(e, {}).folders) expect(roots).toContain(f.path);
+		const folders = buildBoundary(e, {}).folders;
+		// G-P1.1-12: not vacuous.
+		expect(folders).toHaveLength(2);
+		for (const f of folders) expect(roots).toContain(f.path);
+	});
+
+	test("G-P1.1-7: under a home spelled through a link, the never lists are the ones the box gets (from the real home)", () => {
+		const links = fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-boundary-link-"));
+		const link = path.join(links, "h");
+		fs.symlinkSync(real, link);
+		try {
+			const e: Env = { ...envOf(repo), home: link, credentialEnv: { KUBECONFIG: path.join(link, "kube-conf") } };
+			const b = buildBoundary(e, {});
+			const boxEnv = { ...e, home: real };
+			expect(b.never.written).toEqual(neverWrittenPaths(boxEnv));
+			expect(b.never.read).toEqual([...new Set([...fixedHidden(boxEnv), ...configuredHidden(e).map((p) => physical(p) ?? p)])]);
+		} finally {
+			fs.rmSync(links, { recursive: true, force: true });
+		}
+	});
+
+	test("G-P1.1-5: a start folder at or above home has no undo (the checkpoint store refuses it)", () => {
+		const h = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-boundary-home-")));
+		try {
+			execFileSync("git", ["init", "-q", "."], { cwd: h });
+			const me = path.join(h, "me");
+			const sub = path.join(h, "sub");
+			fs.mkdirSync(me);
+			fs.mkdirSync(sub);
+			const at = (root: string, home: string) => buildBoundary({ root, home, cdpath: false, worktrees: [] }, {}).folders;
+			expect(at(h, h)).toEqual([{ path: h, undo: false, from: "start" }]);
+			expect(at(h, me)).toEqual([{ path: h, undo: false, from: "start" }]);
+			expect(at(sub, me)).toEqual([{ path: sub, undo: true, from: "start" }]);
+		} finally {
+			fs.rmSync(h, { recursive: true, force: true });
+		}
 	});
 });

@@ -1127,9 +1127,9 @@ export function boundaryLines(b: Boundary): string[] {
 	if (!b.folders.length) out.push("may change: no folder (pi started outside a repo); the first write to each repo will ask");
 	else {
 		out.push("may change:");
-		for (const f of b.folders) out.push(`  ${f.path} (${f.undo ? "undo" : "no undo"}${f.from === "start" ? "" : `, ${f.from} answer`})`);
+		for (const f of b.folders) out.push(`  ${printable(f.path)} (${f.undo ? "undo" : "no undo"}${f.from === "start" ? "" : `, ${f.from} answer`})`);
 	}
-	out.push(`exact protected paths: ${b.exact.length ? b.exact.join(", ") : "none"}`);
+	out.push(`exact protected paths: ${b.exact.length ? b.exact.map(printable).join(", ") : "none"}`);
 	out.push("reads: everything except the hidden list");
 	const paths = (n: number) => `${n} path${n === 1 ? "" : "s"}`;
 	out.push(`never written: ${paths(b.never.written.length)}; never read: ${paths(b.never.read.length)}`);
@@ -1140,13 +1140,22 @@ export function boundaryLines(b: Boundary): string[] {
 	return out;
 }
 
-/** SPEC-boundary I.boundary: the boundary as system-prompt text. Built from the Boundary only (V36). */
+/**
+ * SPEC-boundary I.boundary: the boundary as system-prompt text. Built from the Boundary only (V36). Paths go through
+ * printable, so a newline or control in a folder name cannot add lines to the prompt.
+ */
 export function boundaryPrompt(b: Boundary): string {
 	const where = b.folders.length
-		? `This session may change files only in: ${b.folders.map((f) => f.path).join(", ")}.`
+		? `This session may change files only in: ${b.folders.map((f) => printable(f.path)).join(", ")}.`
 		: "This session may change no folder yet; the first write to each repo asks the owner.";
-	const off = b.off ? " pi-guard is paused (/guard off): nothing is enforced until /guard on." : b.boxOff ? ` No call runs in the sandbox this session (${b.boxOff}).` : "";
-	return `pi-guard session boundary: ${where} Reads: everything except the hidden list.${off} When a task needs something outside the boundary, try the command anyway. The system enforces the boundary. If the owner is asked, the owner's answer will be told to you.`;
+	const exact = b.exact.length ? ` It may also change these exact protected paths: ${b.exact.map(printable).join(", ")}.` : "";
+	// As the /guard off notice says: paused, some calls still go through the guard.
+	const off = b.off
+		? " pi-guard is paused (/guard off): calls run without asking, except ones that may fetch code, ssh or copies to a host the owner has not trusted, secret reads and writes to startup files; hard rules and the owner's deny rules still block."
+		: b.boxOff
+			? ` No call runs in the sandbox this session (${b.boxOff}).`
+			: "";
+	return `pi-guard session boundary: ${where}${exact} Reads: everything except the hidden list.${off} When a task needs something outside the boundary, try the command anyway.${b.off ? "" : " The system enforces the boundary."} If the owner is asked, the owner's answer will be told to you.`;
 }
 
 export function buildWallModel(i: WallInput): WallModel {
