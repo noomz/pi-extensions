@@ -42,6 +42,7 @@ import { traceableArgs } from "../src/provenance.ts";
 import { bashSubjects, REMOTE_ENV, remoteSetsDir } from "../src/remote.ts";
 import { contains, globMatch, matches, parseRule, type Rule, type Subject } from "../src/rules.ts";
 import { bashRoute, type RouteInput } from "../src/route.ts";
+import { askFromFacts, type WallFacts } from "../src/box/walls.ts";
 import { prepareSave, type Scope } from "../src/store.ts";
 import { projectFileReview } from "../src/trusted-dirs.ts";
 import { candidate } from "../src/offers.ts";
@@ -481,6 +482,31 @@ test("SPEC-boundary V34 (T22): route.ts bashRoute routes every input as Decide.B
 			const ts = bashRoute(i);
 			tally("route", i.decision + " " + ts, ts === M.bashRoute(i));
 			if (ts !== M.bashRoute(i)) throw new Error("ts " + ts + ", model " + M.bashRoute(i) + "\n  input " + JSON.stringify(i));
+		}),
+		{ numRuns: runs },
+	);
+}, TIMEOUT);
+
+test("SPEC-boundary I.wall, V32 (T22): walls.ts askFromFacts gives the card Decide.WallAsk gives for every combination of facts", () => {
+	const facts = fc.record({
+		attributed: fc.boolean(),
+		write: fc.boolean(),
+		absolute: fc.boolean(),
+		ungrantable: fc.constantFrom(undefined, "never list: ~/.ssh"),
+		folder: fc.constantFrom(undefined, { path: "/r", undo: true }, { path: "/r", undo: false }),
+		already: fc.boolean(),
+		gitControl: fc.boolean(),
+		protectedName: fc.boolean(),
+		holderOk: fc.boolean(),
+		widerOk: fc.boolean(),
+	});
+	const kind = (a: ReturnType<typeof askFromFacts>) => ("told" in a ? "told" : a.kind === "protected" ? (a.onceOnly ? "protected-once" : "protected") : `folder-${a.offers.length}`);
+	fc.assert(
+		fc.property(facts, (f) => {
+			const full: WallFacts = { ...f, refused: "/r/x", op: f.write ? "file-write-create" : "file-read-data", path: "/r/x", holder: "/r", wider: "/" };
+			const ts = kind(askFromFacts(full));
+			tally("wallAsk", ts, ts === M.wallAsk(full));
+			if (ts !== M.wallAsk(full)) throw new Error("ts " + ts + ", model " + M.wallAsk(full) + "\n  facts " + JSON.stringify(f));
 		}),
 		{ numRuns: runs },
 	);

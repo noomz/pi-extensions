@@ -6,6 +6,7 @@
  */
 import { createRequire } from "node:module";
 import type { BashRoute, RouteInput } from "../../src/route.ts";
+import type { WallFacts } from "../../src/box/walls.ts";
 import type { Rule } from "../../src/rules.ts";
 import type { Features } from "../z3/encode.ts";
 import { buildModel } from "./build.ts";
@@ -155,6 +156,11 @@ export function loadModel() {
 			const v = i.decision === "allow" ? Decide.Decision.create_Allowed() : i.decision === "deny" ? Decide.Decision.create_Denied() : Decide.Decision.create_Asked();
 			const r = D.BashRoute(v, i.stage === "monitor", i.stage === "fallback" || i.stage === "jev", i.forcedAsk, i.hasUI, i.approved, i.outside !== undefined, i.walled, i.backend === "seatbelt", i.paused, i.configured, i.enabled);
 			return r.is_Box ? "box" : r.is_Card ? "card" : r.is_Block ? "block" : "legacy";
+		},
+		/** SPEC-boundary I.wall, V32 (T22): Decide.WallAsk for walls.ts askFromFacts's facts, as "told", "protected", "protected-once" or "folder-<n>". */
+		wallAsk: (f: WallFacts): string => {
+			const r = D.WallAsk(Decide.WallRec.create_WallRec(f.attributed, f.write, f.absolute, f.ungrantable !== undefined, f.folder !== undefined, f.already, f.gitControl, f.protectedName, f.holderOk, f.widerOk));
+			return r.is_Told ? "told" : r.is_Protected ? (r.dtor_onceOnly ? "protected-once" : "protected") : `folder-${String(r.dtor_offers)}`;
 		},
 		decide: (rules: Rule[], q: ModelReq): Verdict => {
 			const d = D.DecideN(_dafny.Map.Empty, _dafny.Seq.of(...rules.map(toRule)), toReq(q));

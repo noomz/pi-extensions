@@ -44,7 +44,7 @@ import { blockedLine, type BoxDeps, describeWalls, finishBox, type PendingWall, 
 import { measureBoxCost, PROBE_EVERY } from "../src/box/cost.ts";
 import { pickBackend } from "../src/box/select.ts";
 import { BoxState, sweepBox, type WallRecord } from "../src/box/state.ts";
-import { answerKinds, verifiedTargets, type WallAsk, wallAsks, wallKey, type WallTarget } from "../src/box/walls.ts";
+import { answerKinds, stillAsked, verifiedTargets, type WallAsk, wallAsks, wallKey, type WallTarget } from "../src/box/walls.ts";
 import { finishPendingWalks } from "../src/box/links.ts";
 import { restoreMissing } from "../src/box/missing.ts";
 import { ensureScratch, type Scratch } from "../src/box/scratch.ts";
@@ -1034,7 +1034,11 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				// are recorded as at aeb7e07 and the retry gets today's card.
 				if (boxDeps.backend?.name === "seatbelt") {
 					const { env: e } = setup(ctx);
-					const c = await wallCardsAt(event.toolCallId, ctx, e, run, res, stale);
+					// A card that cannot be built leaves the walls recorded as at aeb7e07 (fail closed to today's retry card).
+					const c = await wallCardsAt(event.toolCallId, ctx, e, run, res, stale).catch(() => {
+						if (res.wall) recordWall(box, res.wall);
+						return { text: undefined, cards: [] as WallCardRecord[] };
+					});
 					if (c.cards.length && !stale()) pi.appendEntry(LOG_TYPE, { type: "wall-card", toolCallId: event.toolCallId, cards: c.cards } satisfies WallCardEntry);
 					if (c.text !== undefined) {
 						const output = res.output ?? "";
@@ -1526,7 +1530,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				record("refused-before");
 				continue;
 			}
-			if (box.answers.has(key)) continue;
+			if (!stillAsked(a, box)) continue;
 			if (asked >= 3) {
 				record("over-cap");
 				continue;

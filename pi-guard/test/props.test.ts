@@ -17,7 +17,9 @@ import { allowCovers, bindGrant, grantFor, keptExactly } from "../src/grants.ts"
 import { candidate } from "../src/offers.ts";
 import { callEnv, gateOf } from "../src/gate.ts";
 import { CREDENTIAL_PATHS, flagsOf, isSecretPath, physical, SECRET_BASENAME, within } from "../src/effects.ts";
-import { buildPolicy, configuredHidden, fixedHidden, HIDDEN_DIRS, HIDDEN_FILES, NEVER_WRITTEN } from "../src/box/policy.ts";
+import { buildPolicy, configuredHidden, containsNever, EXEC_DIRS, fixedHidden, HIDDEN_DIRS, HIDDEN_FILES, NEVER_WRITTEN } from "../src/box/policy.ts";
+import { stillAsked, wallAsk, wallAsks, wallKey } from "../src/box/walls.ts";
+import { buildBoundary } from "../src/boundary.ts";
 import { filterReaderOutput, type HiddenLists, NO_MATCH, type ReaderTool, readerRefusal } from "../src/readers.ts";
 import { analyse, type Call, type Decision, decidePaused, owedOf, prepare, stateFor } from "../src/decide.ts";
 import { buildRequest } from "../src/request.ts";
@@ -1119,4 +1121,68 @@ test("V37 (T21): every credential path is secret, hidden in the box and refused 
 		}),
 		opts,
 	);
+});
+
+describe("T22 walls (SPEC-boundary I.wall, V32, V37, V33)", () => {
+	const top = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-wallprops-")));
+	const home = path.join(top, "home");
+	const repo = path.join(home, "proj");
+	fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
+	afterAll(() => fs.rmSync(top, { recursive: true, force: true }));
+	const henv = { root: repo, home, cdpath: false, credentialEnv: {} };
+	const b = buildBoundary(henv, {});
+	const ENTRIES = [...NEVER_WRITTEN, ...HIDDEN_DIRS, ...HIDDEN_FILES, ...CREDENTIAL_PATHS, ...EXEC_DIRS];
+	/** Paths at, under, beside and above every never entry, in the repo, and in plain folders in and outside home. */
+	const target = fc.oneof(
+		fc.tuple(fc.constantFrom(...ENTRIES), fc.constantFrom("", "/x", "/a/b.conf", "-sibling/x", "/../y/z")).map(([e, s]) => path.normalize(path.join(home, e + s))),
+		fc.tuple(fc.constantFrom("proj/.github", "proj/.git/hooks/pre-commit", "proj/src/Makefile", "work/a.txt", ".tart/vms/mac_jr/x", "notes.txt", ".config/foo/a", ".cache/x/y"), fc.constant("")).map(([r]) => path.join(home, r)),
+		fc.constantFrom("/etc/hosts", "/elsewhere/a/b", "/x", path.join(top, "beside/a")),
+	);
+	const OPS = ["file-write-create", "file-write-data", "file-write-unlink", "file-read-data", "process-exec*", "mach-lookup", "network-outbound", "forbidden-exec-sugid"];
+	const record = fc.record({ op: fc.constantFrom(...OPS), target, process: fc.constant("p"), attributed: fc.boolean() });
+	const holds = (d: string, e: string) => within(e, d) || within(physical(e) ?? e, physical(d) ?? d);
+
+	test("V32: wallAsk gives a grant target only for an attributed write record", { timeout: 120_000 }, () => {
+		fc.assert(
+			fc.property(record, (r) => {
+				const a = wallAsk(r, b, henv);
+				if (!("told" in a)) expect([r.attributed, r.op.startsWith("file-write")]).toEqual([true, true]);
+			}),
+			{ numRuns: runs },
+		);
+	});
+	test("V37: no offer contains a never entry, home or /, and no target is under a never entry", () => {
+		let offers = 0;
+		fc.assert(
+			fc.property(target, (t) => {
+				const a = wallAsk({ op: "file-write-create", target: t, process: "p", attributed: true }, b, henv);
+				if ("told" in a) return;
+				const p = a.kind === "folder" ? a.refused : a.path;
+				for (const e of ENTRIES) expect([p, e, holds(path.join(home, e), p)]).toEqual([p, e, false]);
+				if (a.kind !== "folder") return;
+				for (const o of a.offers) {
+					offers++;
+					expect([o, containsNever(o, henv), o === "/", holds(o, home)]).toEqual([o, false, false, false]);
+					for (const e of ENTRIES) expect([o, e, holds(o, path.join(home, e))]).toEqual([o, e, false]);
+				}
+			}),
+			{ numRuns: Math.ceil(runs / 4) },
+		);
+		expect(offers).toBeGreaterThan(0);
+	}, 120_000);
+	test("V33: after a session answer or a refusal of a key, no later record with that key is asked again", { timeout: 120_000 }, () => {
+		fc.assert(
+			fc.property(record, fc.constantFrom("session", "refuse"), record, (r, how, later) => {
+				const first = wallAsk({ ...r, attributed: true, op: "file-write-create" }, b, henv);
+				if ("told" in first) return;
+				const s = new BoxState();
+				if (how === "session") s.answer({ key: wallKey(first), scope: "session", kind: first.kind, path: first.kind === "folder" ? first.offers[0] : first.path, undo: first.undo });
+				else s.refuse(wallKey(first));
+				for (const a of wallAsks([{ ...later, attributed: true, op: "file-write-create", target: r.target }, later], b, henv)) {
+					if (!("told" in a) && wallKey(a) === wallKey(first)) expect(stillAsked(a, s)).toBe(false);
+				}
+			}),
+			{ numRuns: runs },
+		);
+	});
 });

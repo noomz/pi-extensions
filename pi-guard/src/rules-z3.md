@@ -65,6 +65,14 @@ The surveys and a review found six holes. Holes 1–3 are in `contains` and were
 5. `overlaps`: it treated `trust <host>` as "no args", so a deny rule for a read-only command on that host was not reported as a conflict. The fix first went the other way and reported every deny/ask rule as a conflict with `trust <host>`; since 2026-11-25 `overlaps` asks `readonlyPossible()` whether the rule's command can be read-only, so `deny rm` or `deny git push` no longer clash with a trusted host.
 6. `overlaps`: it rejected edit rules with different hosts, but `matches()` ignores the host of an edit. Found in review; the generator then gained edit/write rules, which it had produced in about 2% of draws.
 
+## Wall cards (SPEC-boundary T22)
+
+Three standalone checks, outside `Encoding.parts()` (which encodes rule matching only), carry `T20`'s Z3 duty for `V32` and `V33` and the `V37` offer rule (`test/z3/encode.ts` `WALL_SMT`, `wallOfferSmt`, `STILL_SMT`):
+
+- `V32`: `ask` is `askFromFacts()` (`src/box/walls.ts`) over its ten facts. No model has a grant target without an attributed, absolute write that an answer may open (unsat); each of the 28 grant models is replayed through `askFromFacts()` and must give the same card.
+- `V37`: Z3 picks a folder at or above a never entry (`NEVER_WRITTEN`, `HIDDEN_DIRS`, `HIDDEN_FILES`, `CREDENTIAL_PATHS`, `EXEC_DIRS`) and a name, such that the target is under no entry; each target is replayed through `wallAsk()` and no folder it offers may hold an entry or the home folder. The folders and names are indexes: the prefix relation is data, as the string theory's search did not finish.
+- `V33`: `asked` is `stillAsked()`: answered for the session or refused is never asked again (unsat); all 8 models of (answered, refused, once) are replayed through `BoxState`.
+
 ## Run
 
 `bun test test/z3.test.ts` (2000 cases per property, about 2 minutes on an Arch Linux benchmark host). `bun run test:z3` runs 10000.

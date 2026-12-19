@@ -482,9 +482,83 @@ module Decide {
     ensures BashRoute(Allowed, monitorStage, classifierAsk, forcedAsk, hasUI, approved, false, false, true, false, true, true) == Box
   {}
 
-  // Linux (no Seatbelt) and a session whose box does not work keep the aeb7e07 route for every verdict.
+  // Linux (no Seatbelt), /guard off, sandbox not set up, and a session whose box does not work keep the aeb7e07 route
+  // for every verdict (finding 13 of the Gemini review of P1.2: paused and not configured too).
   lemma LinuxLegacy(v: Decision, monitorStage: bool, classifierAsk: bool, forcedAsk: bool, hasUI: bool, approved: bool,
                     outside: bool, walled: bool, seatbelt: bool, paused: bool, configured: bool, enabled: bool)
-    ensures !seatbelt || !enabled ==> BashRoute(v, monitorStage, classifierAsk, forcedAsk, hasUI, approved, outside, walled, seatbelt, paused, configured, enabled) == Legacy
+    ensures !seatbelt || paused || !configured || !enabled ==> BashRoute(v, monitorStage, classifierAsk, forcedAsk, hasUI, approved, outside, walled, seatbelt, paused, configured, enabled) == Legacy
   {}
+
+  // SPEC-boundary I.wall, V32, V37 (T22): box/walls.ts askFromFacts over the facts wallFacts computes, each a free
+  // boolean. Told: no card; Protected(onceOnly): one exact path in a session folder; Folder(n): n folders offered.
+  datatype WallRec = WallRec(attributed: bool, write: bool, absolute: bool, ungrantable: bool, inFolder: bool, already: bool,
+                             gitControl: bool, protectedName: bool, holderOk: bool, widerOk: bool)
+  datatype WallAnswer = Told | Protected(onceOnly: bool) | Folder(offers: nat)
+
+  function WallAsk(r: WallRec): WallAnswer {
+    if !r.attributed || !r.write || !r.absolute || r.ungrantable then Told
+    else if r.inFolder then (if r.already then Told else if r.gitControl then Protected(true) else if r.protectedName then Protected(false) else Told)
+    else if !r.holderOk then Told
+    else Folder(if r.widerOk then 2 else 1)
+  }
+
+  // V32: a grant target only from a write record the kernel tagged with this run's mark, on a path an answer may open.
+  lemma GrantOnlyAttributed(r: WallRec)
+    ensures WallAsk(r) != Told ==> r.attributed && r.write && r.absolute && !r.ungrantable
+    ensures WallAsk(r).Folder? ==> !r.inFolder && r.holderOk
+    ensures WallAsk(r).Protected? ==> r.inFolder && !r.already && (r.gitControl || r.protectedName)
+  {}
+
+  // V37: paths as their components. A folder is offered only when it is not /, not home or above, no session folder's
+  // ancestor, and holds no never entry (box/policy.ts containsNever: an entry at or under it).
+  predicate PathPrefix(a: seq<string>, b: seq<string>) { |a| <= |b| && a == b[..|a|] }
+
+  predicate Offerable(d: seq<string>, never: set<seq<string>>, home: seq<string>, folders: set<seq<string>>) {
+    |d| > 0 && !PathPrefix(d, home) && (forall e :: e in never ==> !PathPrefix(d, e)) && (forall f :: f in folders ==> !PathPrefix(d, f))
+  }
+
+  // walls.ts wallFacts and askFromFacts for a target outside every session folder: its holder, then one step wider.
+  function Offers(target: seq<string>, never: set<seq<string>>, home: seq<string>, folders: set<seq<string>>): seq<seq<string>>
+    requires |target| > 0
+  {
+    var holder := target[..|target| - 1];
+    var wider := if |holder| > 0 then holder[..|holder| - 1] else holder;
+    if !Offerable(holder, never, home, folders) then []
+    else if wider != holder && Offerable(wider, never, home, folders) then [holder, wider]
+    else [holder]
+  }
+
+  lemma OfferNeverContainsNever(target: seq<string>, never: set<seq<string>>, home: seq<string>, folders: set<seq<string>>)
+    requires |target| > 0
+    ensures forall o :: o in Offers(target, never, home, folders) ==>
+      |o| > 0 && !PathPrefix(o, home) && (forall e :: e in never ==> !PathPrefix(o, e)) && (forall f :: f in folders ==> !PathPrefix(o, f))
+    ensures forall o :: o in Offers(target, never, home, folders) ==> PathPrefix(o, target) && |target| - |o| <= 2
+  {}
+
+  // V33: the session's answers. A card shows for a key neither answered for the session nor refused (walls.ts stillAsked).
+  datatype WallState = WallState(answers: set<string>, refusals: set<string>)
+
+  predicate StillAsked(s: WallState, k: string) { k !in s.answers && k !in s.refusals }
+
+  lemma AnsweredNotAskedAgain(s: WallState, k: string)
+    ensures !StillAsked(s.(answers := s.answers + {k}), k)
+    ensures !StillAsked(s.(refusals := s.refusals + {k}), k)
+    ensures forall j :: StillAsked(s.(answers := s.answers + {k}), j) ==> StillAsked(s, j)
+    ensures forall j :: StillAsked(s.(refusals := s.refusals + {k}), j) ==> StillAsked(s, j)
+  {}
+
+  // Gemini review of P1.2, finding 13 (V34): on Seatbelt with the box working and the guard on, an approved card never
+  // sends a boxable call to the host: it runs boxed, or a denial blocks it.
+  lemma ApprovedNeverHost(v: Decision, monitorStage: bool, classifierAsk: bool, forcedAsk: bool, hasUI: bool)
+    ensures BashRoute(v, monitorStage, classifierAsk, forcedAsk, hasUI, true, false, false, true, false, true, true) in {Box, Block}
+    ensures v != Denied ==> BashRoute(v, monitorStage, classifierAsk, forcedAsk, hasUI, true, false, false, true, false, true, true) == Box
+  {}
+
+  // Finding 13: a denial that is not the monitor's (a person cannot answer it) is blocked, never boxed or sent to the
+  // host; no denial takes the aeb7e07 route while the box works.
+  lemma DeniedNeverHost(monitorStage: bool, classifierAsk: bool, forcedAsk: bool, hasUI: bool, approved: bool, outside: bool, walled: bool)
+    ensures !monitorStage ==> BashRoute(Denied, monitorStage, classifierAsk, forcedAsk, hasUI, approved, outside, walled, true, false, true, true) == Block
+    ensures BashRoute(Denied, monitorStage, classifierAsk, forcedAsk, hasUI, approved, outside, walled, true, false, true, true) != Legacy
+  {}
+
 }
