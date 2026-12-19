@@ -11,7 +11,7 @@ import { describe, matches, type Rule, type Subject } from "./rules.ts";
 import type { Request } from "./request.ts";
 import { extractScript } from "./scripts.ts";
 import { type ShadowInput, type ShadowRecord, shadowOf } from "./shadow.ts";
-import type { BoundaryShadow } from "./boundary.ts";
+import type { BoundaryFolder, BoundaryShadow } from "./boundary.ts";
 import type { BoxCost } from "./box/cost.ts";
 import type { DenialRecord, Wall } from "./box/types.ts";
 import type { AskResult } from "./ui.ts";
@@ -107,6 +107,14 @@ export interface RunEndEntry {
 	checkpointFailed?: string;
 	/** SPEC-decidable V21: kept answers written when the call ended having run; none otherwise. */
 	saved?: string[];
+}
+
+/** SPEC-boundary I.boundary (T22): the session's folders, logged at each session_start. Has no `v`; logEntries and stats skip it. */
+export interface BoundaryEntry {
+	type: "boundary";
+	folders: BoundaryFolder[];
+	off: boolean;
+	at: string;
 }
 
 /** Logged at tool_result for a boxed call, under the same toolCallId as its LogEntry. Has no `v`, so stats skip it. */

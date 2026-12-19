@@ -902,6 +902,21 @@ describe("boxing", () => {
 		}
 	});
 
+	test("V36: the boundary view says when no call runs in the box (T22)", async () => {
+		const view = async (ctx: ReturnType<typeof mkCtx>) => {
+			await commands.get("guard")?.handler("boundary", ctx);
+			return ctx.notes.at(-1)?.m ?? "";
+		};
+		const on = await start();
+		expect(on.notes.find((n) => n.m.startsWith("pi-guard boundary"))?.m).toContain("outside the box: nothing");
+		await commands.get("guard")?.handler("box off", on);
+		expect(await view(on)).toContain("outside the box: every call (box off)");
+		await commands.get("guard")?.handler("box on", on);
+		expect(await view(on)).toContain("outside the box: nothing");
+		const unset = await start({ rules: [] });
+		expect(await view(unset)).toContain("outside the box: every call (sandbox not set up)");
+	});
+
 	test("box.from records the stage the box replaced", async () => {
 		await start();
 		await toolCall(call(PY, "fr1"));

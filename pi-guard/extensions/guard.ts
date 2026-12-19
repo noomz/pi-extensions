@@ -17,8 +17,8 @@ import { defaultWhat, type OfferPlan, planOffers, type Where } from "../src/offe
 import { describe, matches, parseRule, type Rule, tildePath } from "../src/rules.ts";
 import { admitTool, type ToolIdentity, toolSource } from "../src/admit.ts";
 import { commitKeeps, type Keep } from "../src/keep.ts";
-import { type BoundaryShadow, cardsFor, fileCrossings, predictedCrossings, sessionFolders } from "../src/boundary.ts";
-import { type BoxCostEntry, LOG_TYPE, type LogEntry, logEntries, logEntry, retryId, type Route, runEndEntry, statsText, type UserChoice, userChoice } from "../src/log.ts";
+import { type Boundary, type BoundaryShadow, buildBoundary, cardsFor, fileCrossings, predictedCrossings, sessionFolders } from "../src/boundary.ts";
+import { type BoundaryEntry, type BoxCostEntry, LOG_TYPE, type LogEntry, logEntries, logEntry, retryId, type Route, runEndEntry, statsText, type UserChoice, userChoice } from "../src/log.ts";
 import { boxable } from "../src/box/boxable.ts";
 import { type ParseResult, parseCommand, resolveIn, resolveToolPath, type SimpleCommand } from "../src/parse.ts";
 import {
@@ -67,6 +67,8 @@ import {
 	AskState,
 	allowTag,
 	askScreen,
+	boundaryLines,
+	boundaryPrompt,
 	buildAskModel,
 	type Counters,
 	type Defer,
@@ -290,6 +292,19 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	const checkpoints = opts.checkpoints ?? new CheckpointStore(checkpointBase, { home });
 	/** SPEC-decidable I.shadow (T21): crossing keys the session's boundary shadow has carded; rebuilt from the branch at session_start. Log only. */
 	let boundarySeen = new Set<string>();
+	/** SPEC-boundary I.boundary (T22): the session's boundary, built at session_start; /guard off and on replace it with a new value. */
+	let sessionBoundary: Boundary | undefined;
+	/** Why no call runs in the box (V36: the view says so), or none when the box is on. */
+	const boxOffWhy = (): string | undefined => (!box.configured ? "sandbox not set up" : box.enabled ? undefined : (box.note ?? "box off"));
+	/** The held boundary, replaced by a new value when the box went on or off since it was built. */
+	function heldBoundary(): Boundary | undefined {
+		const boxOff = boxOffWhy();
+		if (sessionBoundary && sessionBoundary.boxOff !== boxOff) {
+			const { boxOff: _old, ...rest } = sessionBoundary;
+			sessionBoundary = boxOff ? { ...rest, boxOff } : rest;
+		}
+		return sessionBoundary;
+	}
 	const boxDeps: BoxDeps = {
 		backend: undefined,
 		store: checkpoints,
@@ -810,13 +825,16 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	});
 
 	pi.on("before_agent_start", async (event, ctx) => {
+		const guidelines = event.systemPromptOptions?.promptGuidelines;
+		if (!Array.isArray(guidelines)) return;
+		// I.boundary: the boundary goes into the prompt also when paused, so the prompt never hides that the guard is off.
+		const held = heldBoundary();
+		const boundaryText = held && boundaryPrompt(held);
+		if (boundaryText && !guidelines.includes(boundaryText)) guidelines.push(boundaryText);
 		if (paused) return;
 		const { store: st } = setup(ctx);
 		if (st.settings.suggestScripts === false) return;
-		const guidelines = event.systemPromptOptions?.promptGuidelines;
-		if (Array.isArray(guidelines) && !guidelines.includes(SCRIPT_GUIDELINE)) {
-			guidelines.push(SCRIPT_GUIDELINE);
-		}
+		if (!guidelines.includes(SCRIPT_GUIDELINE)) guidelines.push(SCRIPT_GUIDELINE);
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
@@ -838,6 +856,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		const { store: st, monitor: mon, env: e } = setup(ctx);
 		replayBranch(ctx, st, mon, e);
 		boundarySeen = new Set();
+		sessionBoundary = buildBoundary(e, { paused });
 		try {
 			const logged = logEntries(ctx.sessionManager.getBranch());
 			// Box what follows lasts for the session: a resumed or forked branch that holds a boxed run stays tainted.
@@ -868,6 +887,10 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					: selfTest(ctx, backend, e);
 			}
 		}
+		// After the box set-up, so the view says when no call runs in the box.
+		const held = heldBoundary() as Boundary;
+		pi.appendEntry(LOG_TYPE, { type: "boundary", folders: held.folders, off: held.off, at: new Date().toISOString() } satisfies BoundaryEntry);
+		if (ctx.hasUI) ctx.ui.notify(boundaryLines(held).join("\n"), "info");
 		refreshStatus(ctx);
 	});
 
@@ -1603,7 +1626,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	}
 
 	const command = {
-		description: "pi-guard rules: open the manager, or `scripts` / `untrust-script <path>` / `trust <path>` / `untrust <path>` / `reload` / `list` / `stats` / `rollback [diff] [n] [file]` / `box [on|off]`, or `off` / `on` to pause it for this session",
+		description: "pi-guard rules: open the manager, or `scripts` / `untrust-script <path>` / `trust <path>` / `untrust <path>` / `reload` / `list` / `stats` / `rollback [diff] [n] [file]` / `box [on|off]` / `boundary`, or `off` / `on` to pause it for this session",
 		handler: async (args: string, ctx: ExtensionContext) => {
 			const { store: st, monitor: mon, env: e } = setup(ctx);
 			if (args.trim() === "scripts") {
@@ -1672,6 +1695,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			}
 			if (args.trim() === "on") {
 				paused = false;
+				if (sessionBoundary) sessionBoundary = { ...sessionBoundary, off: false };
 				refreshStatus(ctx);
 				ctx.ui.notify("pi-guard: on. Rules, Jev and ask cards are back.", "info");
 				return;
@@ -1691,8 +1715,13 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					return;
 				}
 				paused = true;
+				if (sessionBoundary) sessionBoundary = { ...sessionBoundary, off: true };
 				refreshStatus(ctx);
 				ctx.ui.notify("pi-guard: off for this session. Calls run without asking, except ones that may fetch code (curl, git pull, npm install), ssh or copies to a host you have not trusted, secret reads and writes to startup files. Hard rules and your deny rules still block. /guard on turns it back on.", "warning");
+				return;
+			}
+			if (args.trim() === "boundary") {
+				ctx.ui.notify(boundaryLines(heldBoundary() ?? buildBoundary(e, { paused, boxOff: boxOffWhy() })).join("\n"), "info");
 				return;
 			}
 			if (args.trim() === "reload") {
