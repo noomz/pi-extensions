@@ -12,13 +12,16 @@ function repoTop(p: string, top: string): string | undefined {
 	return undefined;
 }
 
-/** Some dir at or above p holds a .git entry. */
-export function inRepo(p: string): boolean {
+/** The nearest dir at or above p that holds a .git entry (a repo or a linked worktree), or undefined. */
+export function repoTopOf(p: string): string | undefined {
 	for (let d = p; ; d = path.dirname(d)) {
-		if (fs.existsSync(path.join(d, ".git"))) return true;
-		if (d === path.dirname(d)) return false;
+		if (fs.existsSync(path.join(d, ".git"))) return d;
+		if (d === path.dirname(d)) return undefined;
 	}
 }
+
+/** Some dir at or above p holds a .git entry. */
+export const inRepo = (p: string): boolean => repoTopOf(p) !== undefined;
 
 export type RunRoots = { ok: true; roots: string[] } | { ok: false; why: string };
 
@@ -29,6 +32,7 @@ export type RunRoots = { ok: true; roots: string[] } | { ok: false; why: string 
  * in no repo adds nothing, and a write target in no repo or an unknown cwd is refused: no checkpoint could hold it.
  */
 export function runRoots(env: Env, commands: SimpleCommand[] | undefined): RunRoots {
+	if (env.boundaryFolders) return boundaryRoots([...new Set(env.boundaryFolders.map(real))], env, commands);
 	const start = real(env.root);
 	const live = [...new Set(liveRoots(env).map(real))];
 	const whole = () => ({ ok: true as const, roots: [...new Set([start, ...live])] });
@@ -54,6 +58,29 @@ export function runRoots(env: Env, commands: SimpleCommand[] | undefined): RunRo
 		}
 	}
 	return out.size || umbrella ? { ok: true, roots: [...out] } : whole();
+}
+
+/**
+ * T22 (G7): under a Boundary the roots are the session's folders (or the repo inside one) that hold a command's cwd or a
+ * write target; all of them when a cwd is unknown or the call did not parse. Never a refusal: a write outside every
+ * folder adds nothing, so it runs in a box that cannot write there and walls.
+ */
+function boundaryRoots(folders: string[], env: Env, commands: SimpleCommand[] | undefined): RunRoots {
+	const all = { ok: true as const, roots: folders };
+	if (!commands?.length) return all;
+	const out = new Set<string>();
+	for (const c of commands) {
+		if (DIR_CHANGERS.has(c.program)) continue;
+		const here = c.program === "git" ? gitDirs(c, env) : [c.cwd];
+		if (here.includes(null)) return all;
+		for (const p of [...here, ...writeTargets(c, env)]) {
+			if (p === null) continue;
+			const at = real(p);
+			const base = folders.find((f) => within(at, f));
+			if (base) out.add(repoTop(at, base) ?? base);
+		}
+	}
+	return { ok: true, roots: [...out] };
 }
 
 /**

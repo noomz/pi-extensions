@@ -1131,32 +1131,31 @@ describe("a folder of repos", () => {
 		expect(bt.input.command).toStartWith("FAKEBOX ");
 	});
 
-	test("a run into a repo below is boxed to it, and what follows is boxed", async () => {
+	test("T22, Open question 7: no folder outside a repo, so a run into a repo below runs in a read-only box, and what follows is boxed", async () => {
 		await start(undefined, at());
 		const c = call(`cd r && ${PY}`, "z5");
 		expect(await toolCall(c, at())).toBeUndefined();
-		expect(policies.at(-1)?.roots).toEqual([r]);
-		expect(logOf("z5")[0].box).toMatchObject({ roots: [r] });
+		expect(policies.at(-1)?.roots).toEqual([]);
+		expect(logOf("z5")[0].box).toMatchObject({ roots: [] });
 		await toolResult(result(c), at());
 		const bt = call("bun test", "z6");
 		expect(await toolCall(bt, at())).toBeUndefined();
 		expect(bt.input.command).toStartWith("FAKEBOX ");
 	});
 
-	test("a write to a path in no repo gets a card, with no checkpoint tried", async () => {
+	test("T22 (G7): a write to a path in no repo runs in a read-only box with no checkpoint, so it walls there", async () => {
 		await start(undefined, at());
 		const cmd = PY.replace("python3 - <<'PY'", "python3 - <<'PY' > out.txt");
 		const ctx = at();
 		const c = call(cmd, "z7");
 		const snap = spyOn(store, "snapshot");
 		try {
-			expect((await toolCall(c, ctx))?.block).toBe(true);
-			expect(ctx.rendered.length).toBe(1);
-			expect(cardText(ctx)).toContain("Not sandboxed: it writes");
-			expect(cardText(ctx)).toContain("which is in no git repo");
-			expect(c.input.command).toBe(cmd);
-			// Refused before any checkpoint, so the card comes at once.
+			expect(await toolCall(c, ctx)).toBeUndefined();
+			expect(ctx.rendered.length).toBe(0);
+			expect(c.input.command).toStartWith("FAKEBOX ");
+			expect(policies.at(-1)?.roots).toEqual([]);
 			expect(snap).not.toHaveBeenCalled();
+			await toolResult(result(c), ctx);
 		} finally {
 			snap.mockRestore();
 		}
@@ -1986,6 +1985,41 @@ describe("T22 P1.2: on Seatbelt every boxable bash call is boxed first (V34, V18
 		const c = call("mkdir -p x", "p12-11c");
 		expect(await toolCall(c)).toBeUndefined();
 		expect(c.input.command).toBe("mkdir -p x");
+	});
+
+
+	test("Task 7: the file tools read the Boundary: an edit in the session folder needs no card; in a worktree made since, or outside a repo, it gets one (G12)", async () => {
+		await fresh();
+		const edit = (p: string, id: string, ctx = mkCtx({ keys: ["n"] })) => handlers.get("tool_call")?.({ toolName: "edit", toolCallId: id, input: { path: p, edits: [{ oldText: "a", newText: "b" }] } }, ctx) as Promise<Blocked>;
+		const inside = mkCtx({ keys: ["n"] });
+		expect(await edit(path.join(root, "a.txt"), "p12-e1", inside)).toBeUndefined();
+		expect(inside.rendered.length).toBe(0);
+		const later = path.join(home, "p12-late-wt");
+		execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"], { cwd: root });
+		execFileSync("git", ["worktree", "add", "-q", "--detach", later], { cwd: root });
+		try {
+			// The monitor sees the git worktree call; under a Boundary it does not widen the folders.
+			const wc = call(`git worktree add --detach ${later}`, "p12-e2");
+			await toolCall(wc);
+			await toolResult(result(wc));
+			fs.writeFileSync(path.join(later, "n.txt"), "a\n");
+			const outside = mkCtx({ keys: ["n"] });
+			expect((await edit(path.join(later, "n.txt"), "p12-e3", outside))?.block).toBe(true);
+			expect(outside.rendered.length).toBe(1);
+			// A boxed write there walls: the run's policy has no root in it.
+			const bw = call(`touch ${path.join(later, "m.txt")}`, "p12-e4");
+			await toolCall(bw, mkCtx({ classify: allowAll }));
+			// It waits for the allowed edit above, still in flight: the wrapper is there all the same.
+			expect(bw.input.command).toContain("FAKEBOX ");
+			expect(policies.at(-1)?.roots).not.toContain(fs.realpathSync(later));
+		} finally {
+			execFileSync("git", ["worktree", "remove", "--force", later], { cwd: root });
+		}
+		await start(RULES, mkCtx({ cwd: umb }));
+		const noRepo = mkCtx({ keys: ["n"], cwd: umb });
+		fs.writeFileSync(path.join(umb, "u.txt"), "a\n");
+		expect((await edit(path.join(umb, "u.txt"), "p12-e5", noRepo))?.block).toBe(true);
+		expect(noRepo.rendered.length).toBe(1);
 	});
 
 	test("P1.1 review finding 2: a scratch attach of an old session changes nothing of the new one", async () => {

@@ -197,7 +197,8 @@ export class TraceMonitor {
 	 */
 	noteWrote(id: string, o: Observation): void {
 		this.noteTaint(o);
-		if (o.parsed?.commands.some((c) => c.program === "git" && positional(c)[0] === "worktree")) this.env.worktrees = worktreesOf(this.env.root);
+		// T22: a held Boundary (Seatbelt) is never widened by a worktree made since session start.
+		if (!this.env.boundaryFolders && o.parsed?.commands.some((c) => c.program === "git" && positional(c)[0] === "worktree")) this.env.worktrees = worktreesOf(this.env.root);
 		const p = this.pending.get(id);
 		this.pending.delete(id);
 		for (const t of p ? p.before.keys() : this.scratchTargets(o)) {

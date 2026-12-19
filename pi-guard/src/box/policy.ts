@@ -205,8 +205,9 @@ function rootGitEntry(root: string): string[] {
 export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: string[]; processEnv?: NodeJS.ProcessEnv; roots?: string[]; scratch?: Scratch }): BoxPolicy {
 	const penv = opts.processEnv ?? process.env;
 	const home = real(env.home);
-	// A run's own roots (runRoots), or the folder pi started in with its live worktrees.
-	const project = uniq([real(env.root), ...liveRoots(env).map(real)]);
+	// A run's own roots (runRoots), or the session's folders: its Boundary's on Seatbelt (T22, none outside a repo), else
+	// the folder pi started in with its live worktrees.
+	const project = uniq(env.boundaryFolders ? env.boundaryFolders.map(real) : [real(env.root), ...liveRoots(env).map(real)]);
 	const roots = uniq(opts.roots?.map(real) ?? project);
 	const underHome = (rels: string[]) => rels.map((r) => real(path.join(home, r)));
 	const scratch = scratchRoots(env);

@@ -419,7 +419,7 @@ describe("I.boundary (T22)", () => {
 		}
 	});
 
-	test("G-P1.1-5: a start folder at or above home has no undo (the checkpoint store refuses it)", () => {
+	test("P1.1 review finding 5: a repo at or above home is no session folder, wherever below it pi started", () => {
 		const h = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-boundary-home-")));
 		try {
 			execFileSync("git", ["init", "-q", "."], { cwd: h });
@@ -428,11 +428,34 @@ describe("I.boundary (T22)", () => {
 			fs.mkdirSync(me);
 			fs.mkdirSync(sub);
 			const at = (root: string, home: string) => buildBoundary({ root, home, cdpath: false, worktrees: [] }, {}).folders;
-			expect(at(h, h)).toEqual([{ path: h, undo: false, from: "start" }]);
-			expect(at(h, me)).toEqual([{ path: h, undo: false, from: "start" }]);
-			expect(at(sub, me)).toEqual([{ path: sub, undo: true, from: "start" }]);
+			expect(at(h, h)).toEqual([]);
+			expect(at(h, me)).toEqual([]);
+			expect(at(sub, me)).toEqual([]);
+			// Home elsewhere: started in sub, the folder is the repo's top.
+			expect(at(sub, path.join(os.tmpdir(), "no-such-home"))).toEqual([{ path: h, undo: true, from: "start" }]);
 		} finally {
 			fs.rmSync(h, { recursive: true, force: true });
 		}
+	});
+});
+
+describe("P1.1 review finding 5: the session's folders (T22)", () => {
+	const real = fs.realpathSync(home);
+	const repo = path.join(real, "f5-repo");
+	const wt = path.join(real, "f5-wt");
+	const git = (...a: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], { cwd: repo, stdio: "ignore" });
+	fs.mkdirSync(path.join(repo, "sub", "deeper"), { recursive: true });
+	git("init", "-q", ".");
+	git("commit", "-q", "--allow-empty", "-m", "x");
+	git("worktree", "add", "-q", "--detach", wt);
+	const envOf = (root: string): Env => ({ root, home: real, cdpath: false, worktrees: worktreesOf(root) });
+	test("started in a subdirectory: the repo's top and its worktrees, not the subdirectory", () => {
+		expect(buildBoundary(envOf(path.join(repo, "sub", "deeper")), {}).folders.map((f) => f.path)).toEqual([repo, wt]);
+	});
+	test("a repo that may never count as the project's (a dot dir in home) is no folder", () => {
+		const dot = path.join(real, ".f5-dot");
+		fs.mkdirSync(path.join(dot, "x"), { recursive: true });
+		execFileSync("git", ["init", "-q", "."], { cwd: dot });
+		expect(buildBoundary(envOf(path.join(dot, "x")), {}).folders).toEqual([]);
 	});
 });

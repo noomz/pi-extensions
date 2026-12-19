@@ -155,3 +155,27 @@ describe("startBox roots", () => {
 		expect(inA.ok).toBe(true);
 	});
 });
+
+describe("runRoots under a Boundary (T22, G7)", () => {
+	const ra = fs.realpathSync(path.join(u, "a"));
+	const rb = fs.realpathSync(path.join(u, "b"));
+	const held = (root: string, folders: string[]): Env => ({ ...envOf(root), boundaryFolders: folders });
+	const under = (command: string, root: string, folders: string[]) => {
+		const e = held(root, folders);
+		return runRoots(e, cmds(command, e));
+	};
+	test("the folders that hold the call's cwd and write targets", () => {
+		expect(under("touch x", path.join(u, "a"), [ra, rb])).toEqual({ ok: true, roots: [ra] });
+		expect(under("cp x ../b/y", path.join(u, "a"), [ra, rb])).toEqual({ ok: true, roots: [ra, rb] });
+	});
+	test("never refuses: a write outside every folder adds nothing, so the box cannot write there", () => {
+		expect(under("touch y", path.join(u, "plain"), [ra])).toEqual({ ok: true, roots: [] });
+		expect(under("touch y", u, [])).toEqual({ ok: true, roots: [] });
+		// The same calls without a Boundary are refused (the aeb7e07 rule).
+		expect(refusal("touch y", u)).toContain("in no git repo");
+	});
+	test("an unknown cwd or an unparsed call gets every folder", () => {
+		const e = held(path.join(u, "a"), [ra, rb]);
+		expect(runRoots(e, undefined)).toEqual({ ok: true, roots: [ra, rb] });
+	});
+});

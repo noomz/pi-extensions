@@ -361,7 +361,8 @@ export function decidePaused(
 
 export function analyse(call: Call, deps: DecideDeps): Analysis {
 	const { env } = deps;
-	if (env.worktrees?.length || env.roots?.length) env.roots = liveRoots(env);
+	// T22: on Seatbelt the session's folders are its Boundary's, fixed at session start; a worktree made since is not one.
+	if (!env.boundaryFolders && (env.worktrees?.length || env.roots?.length)) env.roots = liveRoots(env);
 	if (!GATED_TOOLS.has(call.tool)) return { final: { decision: "allow", stage: "not-gated", reason: `${call.tool} is not gated`, subjects: [], envelope: true } };
 	const prep = prepare(call, deps);
 	const { parsed, subjects } = prep;
