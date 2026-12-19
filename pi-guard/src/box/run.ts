@@ -59,10 +59,13 @@ export interface RouteCtx {
 	paused: boolean;
 }
 
-/** SPEC-boundary V34 (T22): the call's route (src/route.ts bashRoute); approved: its card was answered yes. */
-export function routeOf(d: Decision, prep: Prepared, state: BoxState, env: Env, cwd: string, rc: RouteCtx, approved = false): BashRoute {
+/**
+ * SPEC-boundary V34 (T22): the call's route (src/route.ts bashRoute); approved: its card was answered yes; unwalled: the
+ * route it would take but for an earlier wall.
+ */
+export function routeOf(d: Decision, prep: Prepared, state: BoxState, env: Env, cwd: string, rc: RouteCtx, approved = false, unwalled = false): BashRoute {
 	if (prep.command === undefined) return "legacy";
-	const walled = state.needsOutside.has(prep.command) || state.related(prep.parsed?.commands) !== undefined;
+	const walled = !unwalled && (state.needsOutside.has(prep.command) || state.related(prep.parsed?.commands) !== undefined);
 	return bashRoute({ decision: d.decision, stage: d.stage, forcedAsk: !!d.forcedAsk, hasUI: rc.hasUI, approved, outside: outsideReason(d, prep, env, cwd), walled, backend: rc.backend, paused: rc.paused, configured: state.configured, enabled: state.enabled });
 }
 
@@ -71,6 +74,12 @@ export function planBox(d: Decision, prep: Prepared, state: BoxState, env: Env, 
 	if (prep.command === undefined) return undefined;
 	// follows stays what the aeb7e07 route would have said, so the log tells a call boxed for what an earlier run changed.
 	if (rc && routeOf(d, prep, state, env, cwd, rc) === "box") return { kind: "box", follows: d.decision === "allow" && state.tainted && followsBox(d, prep, env) };
+	// Gemini review of P1.2, finding 1 (V34): an allowed call the box route takes but for an earlier wall, its own or a
+	// related one's, gets the card; the legacy body below would run a read-only one on the host with none.
+	if (rc && d.decision === "allow" && routeOf(d, prep, state, env, cwd, rc, false, true) === "box") {
+		const why = state.needsOutside.has(prep.command) ? "it hit a wall in the sandbox before" : state.related(prep.parsed?.commands);
+		if (why) return { kind: "card", why };
+	}
 	if (d.decision === "ask") {
 		const v = boxable(d, prep, { env, cwd, enabled: state.enabled, needsOutside: (c) => state.needsOutside.has(c) || state.related(prep.parsed?.commands) !== undefined });
 		return v.ok ? { kind: "box", follows: false } : undefined;
@@ -88,7 +97,7 @@ export function planBox(d: Decision, prep: Prepared, state: BoxState, env: Env, 
 export function reboxable(d: Decision, prep: Prepared, state: BoxState, env: Env, cwd: string, rc?: RouteCtx): boolean {
 	if (prep.command === undefined) return false;
 	// The wall card re-boxes a call the box route takes, but for the wall (walled is what the card itself answers).
-	if (rc && bashRoute({ decision: d.decision, stage: d.stage, forcedAsk: !!d.forcedAsk, hasUI: rc.hasUI, approved: false, outside: outsideReason(d, prep, env, cwd), walled: false, backend: rc.backend, paused: rc.paused, configured: state.configured, enabled: state.enabled }) === "box") return true;
+	if (rc && routeOf(d, prep, state, env, cwd, rc, false, true) === "box") return true;
 	if (d.decision === "ask") return boxable(d, prep, { env, cwd, enabled: state.enabled, needsOutside: () => false }).ok;
 	return d.decision === "allow" && state.enabled && state.tainted && !cardedAfterBox(d, prep, env) && followsBox(d, prep, env);
 }
@@ -103,17 +112,29 @@ type Snap = { ok: true; checkpoints: Checkpoint[]; baseline: Map<string, string>
  * Spec §7: a checkpoint of every root, and each root's newest checkpoint as the run's baseline, with the protected
  * files it holds and every protected path on disk (for settle() after the run). Fails closed.
  */
-async function checkpoint(deps: BoxDeps, roots: string[], label: string): Promise<Snap> {
+async function checkpoint(deps: BoxDeps, roots: string[], label: string, signal?: AbortSignal): Promise<Snap> {
 	// A read-only box (no roots) has nothing to undo.
 	if (!roots.length) return { ok: true, checkpoints: [], baseline: new Map(), present: new Map(), onDisk: new Map() };
 	// The store lock is one for all roots: any checkpoint would wait for the warm-up. T22 (Open question 11): every
 	// allowed writing call is boxed now, so it waits for the warm-up up to the cap, then fails closed to a card.
 	const busy = deps.state.warming;
 	if (busy) {
+		// Linux keeps the aeb7e07 route: a call during the warm-up fails at once (Gemini review of P1.2, finding 11).
+		if (deps.backend?.name !== "seatbelt") return fail(warmingWhy(busy.roots));
+		// Gemini review of P1.2, finding 8: the wait ends on Esc, and a session that started meanwhile gets no checkpoint.
+		const generation = deps.state.generation;
 		let timer: ReturnType<typeof setTimeout> | undefined;
-		const capped = new Promise<void>((r) => (timer = setTimeout(r, deps.warmCapMs ?? WARM_CAP_MS)));
+		let stop = () => {};
+		const capped = new Promise<void>((r) => {
+			timer = setTimeout(r, deps.warmCapMs ?? WARM_CAP_MS);
+			stop = () => r();
+			signal?.addEventListener("abort", stop, { once: true });
+		});
 		await Promise.race([busy.done, capped]);
 		clearTimeout(timer);
+		signal?.removeEventListener("abort", stop);
+		if (signal?.aborted) return fail("stopped while a checkpoint was being made in the background");
+		if (deps.state.generation !== generation) return fail("a new session started while a checkpoint was being made in the background");
 		if (deps.state.warming) return fail(warmingWhy(deps.state.warming.roots));
 	}
 	const ac = new AbortController();
@@ -230,7 +251,7 @@ const runIdOf = (toolCallId: string) => `${toolCallId.replace(/[^\w.-]/g, "_").s
  */
 export async function startBox(
 	deps: BoxDeps,
-	a: { d: Decision; command: string; cwd: string; env: Env; toolCallId: string; follows: boolean; allowExact?: string[]; roots: string[] },
+	a: { d: Decision; command: string; cwd: string; env: Env; toolCallId: string; follows: boolean; allowExact?: string[]; roots: string[]; signal?: AbortSignal },
 ): Promise<{ ok: true; run: BoxedRun } | Fail> {
 	const { backend, state } = deps;
 	const generation = state.generation;
@@ -257,7 +278,7 @@ export async function startBox(
 	const runId = runIdOf(a.toolCallId);
 	let snap: Snap | undefined;
 	if (before.size === 0) {
-		snap = await checkpoint(deps, policy.roots, a.command);
+		snap = await checkpoint(deps, policy.roots, a.command, a.signal);
 		if (!snap.ok) return snap;
 	}
 	for (const r of policy.roots) state.boxedRoots.add(r);
@@ -547,7 +568,10 @@ export async function finishBox(
 			const hitRoot = protectedRoot(run, walls);
 			const partial = hitRoot && { protectedHit: true, checkpointId: run.checkpoints.find((c) => c.root === hitRoot)?.id ?? run.baseline.get(hitRoot) };
 			content = [...(Array.isArray(event.content) ? event.content : []), { type: "text", text: sep + blockedLine(walls, partial || undefined) }];
-			if (current()) {
+			// SPEC-boundary I.wall (main-thread decision 2 on the Gemini review of P1.2): on Seatbelt a refused read in a run
+			// that exited 0 is reported, never a wall the next call must answer (a boxed git status reading hidden *.pem).
+			const reported = deps.backend?.name === "seatbelt" && !failed && walls.every((w) => w.kind === "path" && w.op === "read");
+			if (current() && !reported) {
 				// The checkpoint before the run: a new one, or the root's newest when nothing changed since.
 				const rec = { walls, checkpointId: run.checkpoints[0]?.id ?? run.baseline.get(run.root), root: run.root, policy: run.policy };
 				state.needsOutside.set(run.original, rec);

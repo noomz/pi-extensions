@@ -39,6 +39,14 @@ function deps(o: { budgetMs?: number; warmCapMs?: number } = {}) {
 	const store = new CheckpointStore(base, { home, budgetMs: o.budgetMs ?? 150 });
 	return { backend: fake, store, lockBase: base, boxDir: path.join(base, "box"), state, ...(o.warmCapMs ? { warmCapMs: o.warmCapMs } : {}) };
 }
+/** T22: only Seatbelt waits for a warm-up (Gemini review of P1.2, finding 11), and a Seatbelt box needs its scratch volume. */
+function seatDeps(o: { budgetMs?: number; warmCapMs?: number } = {}) {
+	const dp = deps(o);
+	const w = path.join(top, `scratch-${n++}`);
+	fs.mkdirSync(w, { recursive: true });
+	dp.state.scratch = { mount: w, dev: fs.statSync(w).dev, writable: w, tmp: w, cache: w, bin: w };
+	return { ...dp, backend: { ...fake, name: "seatbelt" as const } };
+}
 const d = { decision: "allow", stage: "rules" } as unknown as Decision;
 const envOf = (root: string): Env => ({ root, home, cdpath: false });
 const args = (root: string, id: string, command = "make") => ({ d, command, cwd: root, env: envOf(root), toolCallId: id, follows: false, roots: [root] });
@@ -80,7 +88,7 @@ describe("a too-slow first checkpoint", () => {
 	});
 
 	test("T22, Open question 11: a call during the warm-up waits for it, then takes its own checkpoint and is boxed", async () => {
-		const dp = deps();
+		const dp = seatDeps();
 		const spy = slow(dp.store, 600);
 		await startBox(dp, args(repo(), "w3"));
 		// Only the warm-up is slow: it already holds the slowed snapshot.
@@ -92,8 +100,54 @@ describe("a too-slow first checkpoint", () => {
 		expect(dp.state.warming).toBeUndefined();
 	});
 
+	test("Gemini review of P1.2, finding 11: with bwrap a call during the warm-up fails at once, as at aeb7e07 (Linux unchanged)", async () => {
+		const dp = { ...deps(), backend: { ...fake, name: "bwrap" as const } };
+		const spy = slow(dp.store, 600);
+		try {
+			await startBox(dp, args(repo(), "wb1"));
+			const t0 = performance.now();
+			const r = await startBox(dp, args(repo(), "wb2"));
+			expect(performance.now() - t0).toBeLessThan(150);
+			expect(r.ok).toBe(false);
+			if (!r.ok) expect(r.why).toContain("still being made");
+			await dp.state.warming?.done;
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	test("Gemini review of P1.2, finding 8: Esc ends the wait for the warm-up, and a session that started meanwhile gets no checkpoint", async () => {
+		const dp = seatDeps();
+		const spy = slow(dp.store, 800);
+		try {
+			await startBox(dp, args(repo(), "wa1"));
+			const ac = new AbortController();
+			setTimeout(() => ac.abort(), 50);
+			const t0 = performance.now();
+			const r = await startBox(dp, { ...args(repo(), "wa2"), signal: ac.signal });
+			expect(performance.now() - t0).toBeLessThan(400);
+			expect(r.ok).toBe(false);
+			if (!r.ok) expect(r.why).toContain("stopped");
+			await dp.state.warming?.done;
+		} finally {
+			spy.mockRestore();
+		}
+		const dr = seatDeps();
+		const spy2 = slow(dr.store, 800);
+		try {
+			await startBox(dr, args(repo(), "wr1"));
+			setTimeout(() => dr.state.reset(), 50);
+			const r = await startBox(dr, args(repo(), "wr2"));
+			expect(r.ok).toBe(false);
+			if (!r.ok) expect(r.why).toContain("new session");
+			expect(dr.state.boxedRoots.size).toBe(0);
+		} finally {
+			spy2.mockRestore();
+		}
+	});
+
 	test("T22, Open question 11: a call during the warm-up waits at most the cap, then fails closed", async () => {
-		const dp = deps({ warmCapMs: 200 });
+		const dp = seatDeps({ warmCapMs: 200 });
 		const spy = slow(dp.store, 600);
 		try {
 			await startBox(dp, args(repo(), "w5"));

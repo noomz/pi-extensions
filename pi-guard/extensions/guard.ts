@@ -1321,14 +1321,15 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		const parsed = prepare({ tool: "bash", input }, { env: e, cwd: ctx.cwd }).parsed;
 		const cmds = parsed?.commands;
 		// T22: a provably read-only call needs no checkpoint, so it runs in a box with no writable root.
-		const readOnly = !!parsed?.ok && !!cmds?.length && cmds.every((c) => !c.dynamic && (onlySetsDir(c) || tagsOf(c, e).has("readonly")));
+		// On Seatbelt only: bwrap keeps the aeb7e07 roots (Gemini review of P1.2, finding 11).
+		const readOnly = boxDeps.backend?.name === "seatbelt" && !!parsed?.ok && !!cmds?.length && cmds.every((c) => !c.dynamic && (onlySetsDir(c) || tagsOf(c, e).has("readonly")));
 		const rr = readOnly ? { ok: true as const, roots: [] } : runRoots(e, cmds);
 		if (!rr.ok) return rr.why;
 		// The box would stop git halfway at a protected file and leave the tree half-changed (trial 01a2637e).
 		const pf = await gitPreflight(cmds, e, { inflight: [...box.inflight].filter((id) => id !== toolCallId).length });
 		if (!pf.ok) return pf.why;
 		const { roots } = rr;
-		const r = await startBox(boxDeps, { d, command, cwd: ctx.cwd, env: e, toolCallId, follows: o.follows, allowExact: [...roots.flatMap((root) => st.boxGrants(root)), ...(o.extra ?? [])], roots });
+		const r = await startBox(boxDeps, { d, command, cwd: ctx.cwd, env: e, toolCallId, follows: o.follows, allowExact: [...roots.flatMap((root) => st.boxGrants(root)), ...(o.extra ?? [])], roots, signal: ctx.signal ?? undefined });
 		if (!r.ok) return r.why;
 		input.command = r.run.wrapped;
 		box.boxed.set(toolCallId, r.run);

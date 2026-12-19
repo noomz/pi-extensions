@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import type { Scratch } from "../src/box/scratch.ts";
 import type { BoxBackend, BoxPolicy, Denial, Wall } from "../src/box/types.ts";
-import { markOf, RECORD_SETTLE_MS } from "../src/box/seatbelt.ts";
+import { markOf, RECORD_SETTLE_MS, seatbeltWalls } from "../src/box/seatbelt.ts";
 import { CheckpointStore } from "../src/checkpoint/store.ts";
 import { KEY_SETTLE_MS } from "../src/ui.ts";
 import { logEntries } from "../src/log.ts";
@@ -1629,8 +1629,9 @@ describe("T21: box cost after host calls", () => {
 	const RULES = { sandbox: "on", rules: [HOST, "curl -so b.txt https://example.com"] };
 	let walled = 0;
 	/**
-	 * T22: on Seatbelt an allowed read-only call runs on the host only when it shares a part with a call that hit a wall
-	 * (BoxState.related, G17), so each session starts with one boxed call that walls and holds cat a.txt.
+	 * T22: on Seatbelt an allowed read-only call runs on the host only after a card says yes: when it shares a part with
+	 * a call that hit a wall (BoxState.related, G17; Gemini review of P1.2, finding 1). So each session starts with one
+	 * boxed call that walls and holds cat a.txt, and host() answers its card yes.
 	 */
 	async function startWalled() {
 		await start(RULES);
@@ -1639,10 +1640,10 @@ describe("T21: box cost after host calls", () => {
 		expect(c.input.command).toStartWith("FAKEBOX ");
 		await toolResult(result(c, "echo: /etc/pg-wall: Operation not permitted"));
 	}
-	/** A rule-allowed call on the host, run to its result; the result must come back unchanged. */
+	/** A rule-allowed call on the host (its card answered yes when it has one), run to its result; the result must come back unchanged. */
 	async function host(command: string, id: string) {
 		const c = call(command, id);
-		expect(await toolCall(c)).toBeUndefined();
+		expect(await toolCall(c, mkCtx({ keys: ["y"] }))).toBeUndefined();
 		expect(c.input.command).toBe(command);
 		expect(await toolResult(result(c, "a"))).toBeUndefined();
 	}
@@ -2020,6 +2021,60 @@ describe("T22 P1.2: on Seatbelt every boxable bash call is boxed first (V34, V18
 		fs.writeFileSync(path.join(umb, "u.txt"), "a\n");
 		expect((await edit(path.join(umb, "u.txt"), "p12-e5", noRepo))?.block).toBe(true);
 		expect(noRepo.rendered.length).toBe(1);
+	});
+
+	test("Gemini review of P1.2, finding 1 (V34): an allowed read-only call related to one that walled gets a card, never a host run with none", async () => {
+		await fresh();
+		const c = call("cat a.txt; echo x", "p12-g1a");
+		expect(await toolCall(c)).toBeUndefined();
+		expect(c.input.command).toStartWith("FAKEBOX ");
+		await toolResult(result(c, "echo: /etc/pg-g1: Operation not permitted"));
+		const no = mkCtx({ keys: ["n"] });
+		const c2 = call("cat a.txt", "p12-g1b");
+		expect((await toolCall(c2, no))?.block).toBe(true);
+		expect(no.rendered.length).toBe(1);
+		expect(c2.input.command).toBe("cat a.txt");
+		// bwrap keeps the aeb7e07 route: the related read-only call runs on the host with no card (Linux unchanged).
+		await fresh();
+		backendName = "bwrap";
+		const b = call("python3 - <<'PY'\nprint(1)\nPY", "p12-g1c");
+		expect(await toolCall(b)).toBeUndefined();
+		expect(b.input.command).toStartWith("FAKEBOX ");
+		await toolResult(result(b, "python3: /etc/pg-g1: Operation not permitted"));
+		const c3 = call("cat a.txt", "p12-g1d");
+		const quiet = mkCtx();
+		expect(await toolCall(c3, quiet)).toBeUndefined();
+		expect(quiet.rendered.length).toBe(0);
+		expect(c3.input.command).toBe("cat a.txt");
+	});
+
+	test("main-thread decision 2 (Gemini review of P1.2, finding 5): a boxed git status that cannot read hidden *.pem fixtures records reads, and the next one is boxed again with no card", async () => {
+		await fresh();
+		const saved = named.walls;
+		named.walls = seatbeltWalls;
+		try {
+			// The lines git printed in a Seatbelt box that refused *.pem and *.p12 reads (git 2.x, macOS 27).
+			const out = "tests/fixtures/bar.p12: Operation not permitted\ntests/fixtures/foo.pem: Operation not permitted\nOn branch main\nnothing to commit, working tree clean";
+			const c = call("git status", "p12-g5a");
+			expect(await toolCall(c)).toBeUndefined();
+			expect(c.input.command).toStartWith("FAKEBOX ");
+			await toolResult(result(c, out));
+			const walls = (logOf("p12-g5a").find((x) => x.type === "box-result") as { walls?: Wall[] } | undefined)?.walls ?? [];
+			expect(walls.length).toBe(2);
+			for (const w of walls) expect(w).toMatchObject({ kind: "path", op: "read" });
+			const quiet = mkCtx();
+			const c2 = call("git status", "p12-g5b");
+			expect(await toolCall(c2, quiet)).toBeUndefined();
+			expect(quiet.rendered.length).toBe(0);
+			expect(c2.input.command).toStartWith("FAKEBOX ");
+			// A run that failed on a refused read keeps the aeb7e07 rule (I.wall: a card only when the run failed).
+			await toolResult(result(c2, out, c2.input, 1));
+			const no = mkCtx({ keys: ["n"] });
+			expect((await toolCall(call("git status", "p12-g5c"), no))?.block).toBe(true);
+			expect(cardText(no)).toContain("hit a wall in the sandbox before");
+		} finally {
+			named.walls = saved;
+		}
 	});
 
 	test("Gemini review of P1.2, finding 6: a new env mid-session (ctx.cwd changed) keeps the session's folders", async () => {

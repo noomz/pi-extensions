@@ -10,6 +10,7 @@ import path from "node:path";
 import fc from "fast-check";
 import { boxable, cardedAfterBox, outsideReason } from "../src/box/boxable.ts";
 import { planBox } from "../src/box/run.ts";
+import { unitKeys } from "../src/box/related.ts";
 import { BoxState } from "../src/box/state.ts";
 import { bashRoute, lifecycleOf, type RouteInput } from "../src/route.ts";
 import { allowCovers, bindGrant, grantFor, keptExactly } from "../src/grants.ts";
@@ -405,6 +406,32 @@ describe("sandbox (box) invariants", () => {
 			expect(seen.outside).toBeGreaterThan(0);
 			expect(seen.card).toBeGreaterThan(0);
 			expect(seen.block).toBeGreaterThan(0);
+		}, TIMEOUT);
+
+		test("Gemini review of P1.2, finding 1 (V34): on Seatbelt an allowed call with no outside reason never runs on the host unasked, after a wall on it or on a related call", () => {
+			const rc = { backend: "seatbelt", hasUI: true, paused: false };
+			const seen = { exact: 0, related: 0 };
+			fc.assert(
+				fc.property(command, ruled, fc.constantFrom<"exact" | "unit" | "program">("exact", "unit", "program"), fc.boolean(), (cmd, kind, how, tainted) => {
+					const { d, prep } = run(cmd, rulesOf(cmd, kind));
+					const cmds = prep.parsed?.commands ?? [];
+					if (d.decision !== "allow" || prep.command === undefined || outsideReason(d, prep, env, env.root) !== undefined) return true;
+					const st = new BoxState();
+					st.configured = st.enabled = true;
+					st.tainted = tainted;
+					if (how === "exact") st.needsOutside.set(prep.command, { walls: [{ kind: "path", path: "/etc/x", op: "write" }], root: env.root } as never);
+					else if (how === "unit") for (const k of unitKeys(cmds)) st.wallUnits.add(k);
+					else for (const c of cmds) st.wallPrograms.add(c.program);
+					if (how !== "exact" && st.related(cmds) === undefined) return true;
+					const plan = planBox(d, prep, st, env, env.root, rc);
+					if (plan === undefined) throw new Error(explain(cmd, d, `walled (${how}) and run on the host with no card`));
+					if (plan.kind === "card") seen[how === "exact" ? "exact" : "related"]++;
+					return true;
+				}),
+				opts,
+			);
+			expect(seen.exact).toBeGreaterThan(0);
+			expect(seen.related).toBeGreaterThan(0);
 		}, TIMEOUT);
 
 		test("V17 route differential: nothing moves to the host, every block stays, every card owed to a person stays a card or a block", () => {

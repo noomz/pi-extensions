@@ -457,6 +457,19 @@ describe("T22: the box reads the session's Boundary (V35, I.boundary)", () => {
 		// Secret names (*.pem, a .env made later) are hidden there too: the profile's secret rules read policy.project.
 		expect(p.project).toContain(fs.realpathSync(f.root));
 	});
+	test("main-thread decision 2 (Gemini review of P1.2, finding 5): git's refused read of a hidden fixture in a read-only box is a read wall", async () => {
+		const { seatbeltWalls } = await import("../src/box/seatbelt.ts");
+		const f = fixture();
+		const repo = fs.realpathSync(f.root);
+		// A read-only box: no root, the session's folder in project. The line is what git printed in a Seatbelt box.
+		const p = buildPolicy({ ...f.env, boundaryFolders: [repo] }, { caches: false, processEnv: {}, roots: [] });
+		expect(seatbeltWalls("tests/fixtures/foo.pem: Operation not permitted\ntests/fixtures/bar.p12: Operation not permitted\n", p)).toEqual([
+			{ kind: "path", path: "tests/fixtures/foo.pem", op: "read" },
+			{ kind: "path", path: "tests/fixtures/bar.p12", op: "read" },
+		]);
+		// An ordinary file refused there is still a write wall.
+		expect(seatbeltWalls("src/out.txt: Operation not permitted\n", p)).toEqual([{ kind: "path", path: "src/out.txt", op: "write" }]);
+	});
 	test("Gemini review of P1.2, finding 2: outside a repo (no folder), a link in the start folder to a protected file stays a hard deny, guard on or off", async () => {
 		const { decidePaused } = await import("../src/decide.ts");
 		const f = fixture();
