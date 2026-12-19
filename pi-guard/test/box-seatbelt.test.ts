@@ -22,7 +22,7 @@ const write = (file: string, text = "x") => {
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" });
 
 const empty: BoxPolicy = {
-	home: "/h", roots: [], project: [], writable: [], readOnly: [], never: [], shared: [], allowExact: [], hidden: [], hiddenPatterns: [], ipcHidden: [], stripEnv: [], network: "none",
+	home: "/h", roots: [], project: [], writable: [], readOnly: [], never: [], checkpointRoots: [], shared: [], allowExact: [], hidden: [], hiddenPatterns: [], ipcHidden: [], stripEnv: [], network: "none",
 };
 
 /** A temp home holding a git project with one commit, never the real ~. */

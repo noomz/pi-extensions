@@ -277,7 +277,7 @@ function rootGitEntry(root: string): string[] {
 }
 
 /** Spec §8, §12, §14: what a boxed command may touch, from the guard's view of the session. */
-export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: string[]; processEnv?: NodeJS.ProcessEnv; roots?: string[]; scratch?: Scratch }): BoxPolicy {
+export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: string[]; processEnv?: NodeJS.ProcessEnv; roots?: string[]; checkpointRoots?: string[]; scratch?: Scratch }): BoxPolicy {
 	const penv = opts.processEnv ?? process.env;
 	const home = real(env.home);
 	// A run's own roots (runRoots), or the session's folders: its Boundary's on Seatbelt (T22, none outside a repo), else
@@ -318,9 +318,11 @@ export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: stri
 			.filter((d): d is string => !!d).flatMap((d) => [d, real(d)]),
 	);
 
+	const undo = opts.checkpointRoots?.map(real);
 	return {
 		home,
 		roots,
+		checkpointRoots: undo ? roots.filter((r) => undo.includes(r)) : roots,
 		project,
 		// With a scratch volume, /tmp is not writable: a folder moved there would stay on the roots' volume (review 9). The
 		// system temp dir stays, with the name rules: Apple's toolchain writes there whatever TMPDIR says (probed: swift

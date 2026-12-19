@@ -38,6 +38,7 @@ const env = { root, home, cdpath: false };
 const basePolicy = (o: Partial<BoxPolicy> = {}): BoxPolicy => ({
 	home,
 	roots: [root],
+	checkpointRoots: [root],
 	project: [root],
 	writable: [root],
 	shared: [],

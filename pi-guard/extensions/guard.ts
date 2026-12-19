@@ -35,7 +35,8 @@ import {
 } from "../src/scripts.ts";
 import { inlineBlockHint, inlineResultTip, isInlineCodeCall, SCRIPT_GUIDELINE, SuggestionTracker } from "../src/suggest.ts";
 import { originOwnerOf, untrustedSource } from "../src/provenance.ts";
-import { buildPolicy, configuredHidden, configuredHiddenDirs, fixedHidden, forgetSecretScan, piCodePaths, resetSecretScans } from "../src/box/policy.ts";
+import { gitControlPaths } from "../src/code-bearing.ts";
+import { buildPolicy, configuredHidden, configuredHiddenDirs, fixedHidden, forgetSecretScan, neverListEntry, personOnly, piCodePaths, resetSecretScans } from "../src/box/policy.ts";
 import { filterReaderOutput, grepHits, type HiddenLists, NO_MATCH, READER_TOOLS, type ReaderTool, readerRefusal, readerRoot, readRefusal, unresolvedRefusal } from "../src/readers.ts";
 import { gitPreflight } from "../src/box/git-preflight.ts";
 import { runRoots } from "../src/box/roots.ts";
@@ -302,6 +303,18 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			const spelled = tail !== undefined && e.root.endsWith(tail) ? e.root.slice(0, e.root.length - tail.length) : undefined;
 			return [f.path, f.path.replace(/^\/private(?=\/)/, ""), ...(spelled ? [spelled] : [])];
 		}))];
+	}
+	/** T22 (Open question 5, G18): exact paths saved by the old "Always in this project" answer, filtered at session_start; none is written any more. */
+	let legacyExact: string[] = [];
+	/**
+	 * SPEC-boundary I.boundary, V36 (T22): after a card answer, a new boundary value with the session's answers; the start
+	 * folders are kept as built (never re-read from git). On Seatbelt the box and the file tools read its folders.
+	 */
+	function rebuildBoundary(e: Env): void {
+		if (!sessionBoundary) return;
+		const live = sessionBoundary.folders.filter((f) => f.from === "start").map((f) => f.path);
+		sessionBoundary = buildBoundary(e, { paused, live, answers: box.folders(), exact: [...legacyExact, ...box.exact()], boxOff: boxOffWhy() });
+		if (boxDeps.backend?.name === "seatbelt") e.boundaryFolders = e.roots = folderSpellings(sessionBoundary, e);
 	}
 	/** Why no call runs in the box (V36: the view says so), or none when the box is on. */
 	const boxOffWhy = (): string | undefined => (!box.configured ? "sandbox not set up" : box.enabled ? undefined : (box.note ?? "box off"));
@@ -855,6 +868,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		const held = heldBoundary();
 		const boundaryText = held && boundaryPrompt(held);
 		if (boundaryText && !guidelines.includes(boundaryText)) guidelines.push(boundaryText);
+		// T22 (Open question 15): a once answer no boxed run used is dropped when the next agent turn begins.
+		box.dropOnce();
 		if (paused) return;
 		const { store: st } = setup(ctx);
 		if (st.settings.suggestScripts === false) return;
@@ -916,10 +931,20 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		}
 		// After the box set-up, so the view says when no call runs in the box, and so a repo pi-guard cannot read never
 		// stops the box from being set up (Gemini review of P1.1, G-P1.1-3).
+		// Open question 5 (G18): the old saved box grants, filtered by the never lists, personOnly and the git-control rule.
+		legacyExact = [];
 		try {
-			sessionBoundary = buildBoundary(e, { paused });
+			legacyExact = [...new Set(sessionFolders(e).flatMap((root) => {
+				const control = gitControlPaths(root, e);
+				return st.boxGrants(root).filter((p) => personOnly(p, e) === undefined && neverListEntry(p, e) === undefined && !control.some((c) => within(p, c)));
+			}))];
+		} catch {
+			legacyExact = [];
+		}
+		try {
+			sessionBoundary = buildBoundary(e, { paused, exact: legacyExact });
 		} catch (err) {
-			sessionBoundary = buildBoundary(e, { paused, live: [] });
+			sessionBoundary = buildBoundary(e, { paused, live: [], exact: legacyExact });
 			if (ctx.hasUI) ctx.ui.notify(`pi-guard: the repo's worktrees could not be read (${err instanceof Error ? err.message : String(err)}); the boundary lists only the folder pi started in.`, "warning");
 		}
 		const held = heldBoundary() as Boundary;
@@ -1353,8 +1378,15 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		// The box would stop git halfway at a protected file and leave the tree half-changed (trial 01a2637e).
 		const pf = await gitPreflight(cmds, e, { inflight: [...box.inflight].filter((id) => id !== toolCallId).length });
 		if (!pf.ok) return pf.why;
-		const { roots } = rr;
-		const r = await startBox(boxDeps, { d, command, cwd: ctx.cwd, env: e, toolCallId, follows: o.follows, allowExact: [...roots.flatMap((root) => st.boxGrants(root)), ...(o.extra ?? [])], roots, signal: ctx.signal ?? undefined });
+		// T22 (V21, G6, G13): on Seatbelt the session's answers and the pending once-grants are the only grants: the boundary's
+		// folders not started in (no undo unless answered so) and its exact paths, legacy box grants among them.
+		const held = boxDeps.backend?.name === "seatbelt" ? heldBoundary() : undefined;
+		const once = held && !readOnly ? box.takeOnce() : [];
+		const answered = held && !readOnly ? [...held.folders.filter((f) => f.from !== "start"), ...once.filter((a) => a.kind === "folder").map((a) => ({ path: a.path, undo: a.undo }))] : [];
+		const roots = [...new Set([...rr.roots, ...answered.map((f) => f.path)])];
+		const checkpointRoots = held ? roots.filter((r) => !answered.some((f) => f.path === r && !f.undo)) : undefined;
+		const allowExact = held ? [...held.exact, ...once.filter((a) => a.kind === "protected").map((a) => a.path), ...(o.extra ?? [])] : [...roots.flatMap((root) => st.boxGrants(root)), ...(o.extra ?? [])];
+		const r = await startBox(boxDeps, { d, command, cwd: ctx.cwd, env: e, toolCallId, follows: o.follows, allowExact, roots, ...(checkpointRoots ? { checkpointRoots } : {}), signal: ctx.signal ?? undefined });
 		if (!r.ok) return r.why;
 		input.command = r.run.wrapped;
 		box.boxed.set(toolCallId, r.run);

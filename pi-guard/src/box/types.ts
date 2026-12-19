@@ -17,8 +17,14 @@ export interface BoxCtx {
 export interface BoxPolicy {
 	/** The user's home, physical. Secret basename patterns apply under it and under the roots. */
 	home: string;
-	/** Writable project roots (env.root and its live worktrees), physical. Code-bearing names under them (protectedRel) are read-only by rule. */
+	/**
+	 * Writable folders of the run (env.root and its live worktrees; on Seatbelt every writable Boundary folder, session
+	 * answers included), physical. Code-bearing names under them (protectedRel) are read-only by rule; the link and stamp
+	 * walks after a run cover them.
+	 */
 	roots: string[];
+	/** The roots a checkpoint can undo (T22, G7): a session folder outside the repos (undo: false) is never checkpointed. */
+	checkpointRoots: string[];
 	/** The folder pi started in and its live worktrees, physical: secret patterns apply there even when a run's roots are repos inside it. */
 	project: string[];
 	/** Roots, scratch (/tmp, $TMPDIR) and either the scratch volume's tmp and cache dirs or, when allowed, build caches. */
