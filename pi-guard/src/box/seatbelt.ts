@@ -308,7 +308,9 @@ function isSugid(p: string): boolean {
 function classify(p: string, policy: BoxPolicy): Wall {
 	if (EXEC_DENIED.includes(p)) return { kind: "other", text: `exec ${p}` };
 	if (path.isAbsolute(p) && isSugid(p)) return { kind: "other", text: `exec ${p}: setuid programs cannot run in the sandbox`, by: path.basename(p) };
-	const cands = path.isAbsolute(p) ? [path.normalize(p)] : policy.roots.map((r) => path.resolve(r, p));
+	// A relative path against the roots and the session's folders: a read-only box has no root, and git names a refused
+	// file relative to the repo's top ("tests/x.pem: Operation not permitted"; Gemini review of P1.2, finding 5).
+	const cands = path.isAbsolute(p) ? [path.normalize(p)] : [...new Set([...policy.roots, ...policy.project])].map((r) => path.resolve(r, p));
 	const inRoot = (c: string) => secretDirs(policy).some((r) => under(c, r));
 	const base = path.basename(p);
 	if (cands.some((c) => policy.hidden.some((h) => atOrUnder(c, h)) || (inRoot(c) && policy.hiddenPatterns.some((re) => re.test(base)))))
