@@ -207,8 +207,11 @@ export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: stri
 	const home = real(env.home);
 	// A run's own roots (runRoots), or the session's folders: its Boundary's on Seatbelt (T22, none outside a repo), else
 	// the folder pi started in with its live worktrees.
-	const project = uniq(env.boundaryFolders ? env.boundaryFolders.map(real) : [real(env.root), ...liveRoots(env).map(real)]);
-	const roots = uniq(opts.roots?.map(real) ?? project);
+	const folders = uniq(env.boundaryFolders ? env.boundaryFolders.map(real) : [real(env.root), ...liveRoots(env).map(real)]);
+	// Where secrets are scanned and secret names hidden: the folders and the folder pi started in, also outside a repo,
+	// where the Boundary has no folder but a65ce6c hid its secrets all the same (Gemini review of P1.2, finding 4).
+	const project = uniq([real(env.root), ...folders]);
+	const roots = uniq(opts.roots?.map(real) ?? folders);
 	const underHome = (rels: string[]) => rels.map((r) => real(path.join(home, r)));
 	const scratch = scratchRoots(env);
 	// With a scratch volume, caches live on it (SCRATCH_ENV): a home cache would be a place on the roots' volume without name rules.

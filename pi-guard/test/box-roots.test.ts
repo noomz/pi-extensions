@@ -164,12 +164,18 @@ describe("runRoots under a Boundary (T22, G7)", () => {
 		const e = held(root, folders);
 		return runRoots(e, cmds(command, e));
 	};
-	test("the folders that hold the call's cwd and write targets", () => {
-		expect(under("touch x", path.join(u, "a"), [ra, rb])).toEqual({ ok: true, roots: [ra] });
+	test("a call in the start folder gets every folder, as at a65ce6c; one only in another folder gets that folder", () => {
+		expect(under("touch x", path.join(u, "a"), [ra, rb])).toEqual({ ok: true, roots: [ra, rb] });
 		expect(under("cp x ../b/y", path.join(u, "a"), [ra, rb])).toEqual({ ok: true, roots: [ra, rb] });
+		expect(under("cd ../b && touch z", path.join(u, "a"), [ra, rb])).toEqual({ ok: true, roots: [rb] });
+	});
+	test("Gemini review of P1.2, finding 7: a program with unknown write targets, or a dynamic target, gets every folder", () => {
+		// python3 writes what its script says: from the start folder the box writes every folder the Boundary lists.
+		expect(under("python3 build.py", path.join(u, "a"), [ra, rb])).toEqual({ ok: true, roots: [ra, rb] });
+		expect(under('cd /tmp && echo ok > "$REPO/a.txt"', path.join(u, "a"), [ra, rb])).toEqual({ ok: true, roots: [ra, rb] });
 	});
 	test("never refuses: a write outside every folder adds nothing, so the box cannot write there", () => {
-		expect(under("touch y", path.join(u, "plain"), [ra])).toEqual({ ok: true, roots: [] });
+		expect(under("touch y", path.join(u, "plain"), [ra])).toEqual({ ok: true, roots: [ra] });
 		expect(under("touch y", u, [])).toEqual({ ok: true, roots: [] });
 		// The same calls without a Boundary are refused (the aeb7e07 rule).
 		expect(refusal("touch y", u)).toContain("in no git repo");

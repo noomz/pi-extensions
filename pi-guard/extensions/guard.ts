@@ -447,6 +447,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		if (!store || !monitor || !env || env.root !== ctx.cwd) {
 			env = { root: ctx.cwd, home, cdpath: !!process.env.CDPATH, written: new Set(), worktrees: worktreesOf(ctx.cwd), pathDirs: pathDirsOf(process.env.PATH, home), trustedDirs: (e) => folders.list(e) };
 			lastPath = process.env.PATH;
+			// Gemini review of P1.2, finding 6: a new env mid-session (ctx.cwd changed) keeps the session's folders.
+			if (sessionBoundary && boxDeps.backend?.name === "seatbelt") env.boundaryFolders = env.roots = folderSpellings(sessionBoundary, env);
 			store = new RuleStore({
 				env,
 				globalDir: path.join(home, ".pi", "agent", "pi-guard"),
@@ -920,8 +922,10 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			if (ctx.hasUI) ctx.ui.notify(`pi-guard: the repo's worktrees could not be read (${err instanceof Error ? err.message : String(err)}); the boundary lists only the folder pi started in.`, "warning");
 		}
 		const held = heldBoundary() as Boundary;
-		// T22 (V35, I.boundary): on Seatbelt the box and the file tools take the session's folders from this value only.
-		if (boxDeps.backend?.name === "seatbelt") e.boundaryFolders = e.roots = folderSpellings(held, e);
+		// T22 (V35, I.boundary): on Seatbelt the box and the file tools take the session's folders from this value only. Set
+		// every session: the env lives on across sessions in the same folder, and a session without Seatbelt holds none.
+		e.boundaryFolders = boxDeps.backend?.name === "seatbelt" ? folderSpellings(held, e) : undefined;
+		if (e.boundaryFolders) e.roots = e.boundaryFolders;
 		try {
 			pi.appendEntry(LOG_TYPE, { type: "boundary", folders: held.folders, off: held.off, at: new Date().toISOString() } satisfies BoundaryEntry);
 		} catch {

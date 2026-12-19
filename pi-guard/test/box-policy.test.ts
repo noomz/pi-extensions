@@ -446,8 +446,28 @@ describe("T22: the box reads the session's Boundary (V35, I.boundary)", () => {
 		const f = fixture();
 		const p = buildPolicy({ ...f.env, boundaryFolders: [] }, { caches: false, processEnv: {} });
 		expect(p.roots).toEqual([]);
-		expect(p.project).toEqual([]);
 		expect(p.writable.some((w) => f.root.startsWith(w) || w.startsWith(f.root))).toBe(false);
+	});
+	test("Gemini review of P1.2, finding 4: outside a repo the start folder's secrets stay hidden, as at a65ce6c, and it is no root", () => {
+		const f = fixture();
+		const p = buildPolicy({ ...f.env, boundaryFolders: [] }, { caches: false, processEnv: {} });
+		expect(p.hidden).toContain(path.join(fs.realpathSync(f.root), ".env"));
+		expect(p.roots).toEqual([]);
+		expect(p.writable).not.toContain(fs.realpathSync(f.root));
+		// Secret names (*.pem, a .env made later) are hidden there too: the profile's secret rules read policy.project.
+		expect(p.project).toContain(fs.realpathSync(f.root));
+	});
+	test("Gemini review of P1.2, finding 2: outside a repo (no folder), a link in the start folder to a protected file stays a hard deny, guard on or off", async () => {
+		const { decidePaused } = await import("../src/decide.ts");
+		const f = fixture();
+		const link = path.join(f.root, "link-keys");
+		write(path.join(f.home, ".ssh/authorized_keys"), "x");
+		fs.symlinkSync(path.join(f.home, ".ssh/authorized_keys"), link);
+		const env: Env = { ...f.env, boundaryFolders: [] };
+		const call = { tool: "write", input: { path: link, content: "y" } };
+		const on = analyse(call, { env, cwd: f.root, rules: [], monitor: new TraceMonitor(env) });
+		expect(on.final ?? on.pending).toMatchObject({ decision: "deny", stage: "hard-deny" });
+		expect(decidePaused(call, { env, cwd: f.root, rules: [], monitor: new TraceMonitor(env) })).toMatchObject({ decision: "deny", stage: "hard-deny" });
 	});
 	test("a worktree made after session start is not in the box (the folders are a snapshot)", () => {
 		const f = fixture();

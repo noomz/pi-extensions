@@ -61,26 +61,32 @@ export function runRoots(env: Env, commands: SimpleCommand[] | undefined): RunRo
 }
 
 /**
- * T22 (G7): under a Boundary the roots are the session's folders (or the repo inside one) that hold a command's cwd or a
- * write target; all of them when a cwd is unknown or the call did not parse. Never a refusal: a write outside every
- * folder adds nothing, so it runs in a box that cannot write there and walls.
+ * T22 (G7): under a Boundary the roots are picked among the session's folders as at a65ce6c: a repo below the folder pi
+ * started in, or a worktree, when every cwd and write target is in one; every folder when a cwd, a write target or the
+ * call is unknown, or the call works in the start folder itself (Gemini review of P1.2, finding 7: the box then writes
+ * what the Boundary lists). Never a refusal: a write outside every folder adds nothing, so the box cannot write there
+ * and walls; outside a repo there is no folder, so the box is read-only.
  */
 function boundaryRoots(folders: string[], env: Env, commands: SimpleCommand[] | undefined): RunRoots {
 	const all = { ok: true as const, roots: folders };
 	if (!commands?.length) return all;
+	const start = real(env.root);
 	const out = new Set<string>();
 	for (const c of commands) {
 		if (DIR_CHANGERS.has(c.program)) continue;
 		const here = c.program === "git" ? gitDirs(c, env) : [c.cwd];
 		if (here.includes(null)) return all;
 		for (const p of [...here, ...writeTargets(c, env)]) {
-			if (p === null) continue;
+			if (p === null) return all;
 			const at = real(p);
 			const base = folders.find((f) => within(at, f));
-			if (base) out.add(repoTop(at, base) ?? base);
+			if (!base) continue;
+			const repo = repoTop(at, base);
+			if (repo && repo !== start) out.add(repo);
+			else return all;
 		}
 	}
-	return { ok: true, roots: [...out] };
+	return { ok: true, roots: out.size ? [...out] : folders };
 }
 
 /**

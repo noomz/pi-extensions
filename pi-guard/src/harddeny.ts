@@ -3,7 +3,7 @@
  * rule-level check (S3) that keeps saved rules disjoint from this set.
  */
 import path from "node:path";
-import { type Env, flagHits, flagsOf, inProject, isGuardPath, isSystemPath, pathArgs, physical, positional, tagsOf, within, writeTargets } from "./effects.ts";
+import { type Env, flagHits, flagsOf, isGuardPath, isSystemPath, pathArgs, physical, positional, tagsOf, within, writeTargets } from "./effects.ts";
 import { type ParseResult, SHELLS, type SimpleCommand } from "./parse.ts";
 import type { Rule } from "./rules.ts";
 
@@ -77,7 +77,8 @@ export function hardDenyBash(raw: string, parsed: ParseResult, env: Env): string
 export function hardDenyFile(p: string, env: Env): string | undefined {
 	const why = protectedWrite(p, env);
 	if (why) return `write to ${why}: ${p}`;
-	if (!inProject(p, env)) return undefined;
+	// Every path, in the project or not: outside a repo the Boundary has no folder, and a link there to a protected file
+	// must stay a hard deny (Gemini review of P1.2, finding 2).
 	const real = physical(p);
 	if (real === null || real === p) return undefined;
 	// macOS exposes the writable data volume at both / and /System/Volumes/Data.

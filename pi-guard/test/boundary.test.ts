@@ -430,9 +430,9 @@ describe("I.boundary (T22)", () => {
 			const at = (root: string, home: string) => buildBoundary({ root, home, cdpath: false, worktrees: [] }, {}).folders;
 			expect(at(h, h)).toEqual([]);
 			expect(at(h, me)).toEqual([]);
-			expect(at(sub, me)).toEqual([]);
-			// Home elsewhere: started in sub, the folder is the repo's top.
-			expect(at(sub, path.join(os.tmpdir(), "no-such-home"))).toEqual([{ path: h, undo: true, from: "start" }]);
+			// Started in sub, a sibling of home: sub itself (Gemini review of P1.2, finding 3), never the repo's top.
+			expect(at(sub, me)).toEqual([{ path: sub, undo: true, from: "start" }]);
+			expect(at(sub, path.join(os.tmpdir(), "no-such-home"))).toEqual([{ path: sub, undo: true, from: "start" }]);
 		} finally {
 			fs.rmSync(h, { recursive: true, force: true });
 		}
@@ -449,8 +449,8 @@ describe("P1.1 review finding 5: the session's folders (T22)", () => {
 	git("commit", "-q", "--allow-empty", "-m", "x");
 	git("worktree", "add", "-q", "--detach", wt);
 	const envOf = (root: string): Env => ({ root, home: real, cdpath: false, worktrees: worktreesOf(root) });
-	test("started in a subdirectory: the repo's top and its worktrees, not the subdirectory", () => {
-		expect(buildBoundary(envOf(path.join(repo, "sub", "deeper")), {}).folders.map((f) => f.path)).toEqual([repo, wt]);
+	test("Gemini review of P1.2, finding 3: started in a subdirectory, the subdirectory only, not the repo's top (as at a65ce6c)", () => {
+		expect(buildBoundary(envOf(path.join(repo, "sub", "deeper")), {}).folders.map((f) => f.path)).toEqual([path.join(repo, "sub", "deeper")]);
 	});
 	test("a repo that may never count as the project's (a dot dir in home) is no folder", () => {
 		const dot = path.join(real, ".f5-dot");
