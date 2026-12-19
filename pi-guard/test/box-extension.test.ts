@@ -2077,6 +2077,16 @@ describe("T22 P1.2: on Seatbelt every boxable bash call is boxed first (V34, V18
 		}
 	});
 
+	test("Gemini review of P1.2, finding 14: without a TUI the ask rule's card also says a yes runs it in the sandbox", async () => {
+		await fresh();
+		const prompts: string[] = [];
+		const base = mkCtx();
+		const rpc = { ...base, mode: "rpc", ui: { ...base.ui, select: async (p: string) => (prompts.push(p), "Deny") } };
+		expect((await toolCall(call("touch y", "p12-g14"), rpc as never))?.block).toBe(true);
+		expect(prompts.length).toBe(1);
+		expect(prompts[0]).toContain("Approving runs it in the sandbox.");
+	});
+
 	test("Gemini review of P1.2, finding 6: a new env mid-session (ctx.cwd changed) keeps the session's folders", async () => {
 		await fresh();
 		fs.writeFileSync(path.join(umb, "g6.txt"), "a\n");
