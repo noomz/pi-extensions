@@ -15,7 +15,7 @@ import { allowCovers } from "./grants.ts";
 import { conflicts, describeHuman, type Effect, matches, type Rule, ruleLabel, type Subject, tildePath, whereLabel } from "./rules.ts";
 import { describeScript, inspectScriptEntry, type ScriptDiskStatus, type ScriptEntry, type ScriptScope, type Sha256Digest, shortHash } from "./scripts.ts";
 import type { SavedRule, Scope } from "./store.ts";
-import { wallFocus, type WallTarget } from "./box/walls.ts";
+import { type WallAsk, wallFocus, type WallTarget } from "./box/walls.ts";
 import type { Boundary } from "./boundary.ts";
 
 export type Color = "accent" | "warning" | "error" | "success" | "dim" | "muted" | "text";
@@ -1116,6 +1116,8 @@ export interface WallModel {
 	focus: "once" | "always";
 	/** False when a target is a git hook or git config: code git runs is never granted for good, each run asks. */
 	always: boolean;
+	/** T22: why there is no Always when it is not the git rule (Seatbelt: a card never writes a standing answer). */
+	noAlways?: string;
 }
 
 /** Wall kinds that never get Always: git runs what they hold on later, unboxed calls. */
@@ -1231,10 +1233,101 @@ export function wallScreen(m: WallModel, st: WallState, width: number, t: ThemeL
 	for (const o of m.others) out.push(...wrap(t.fg("text", o), width, "  "));
 	out.push("");
 	const which = m.paths === 1 ? "this path" : `these ${m.paths} paths`;
-	const always = m.always ? ` Always saves ${m.paths === 1 ? "it" : "them"} for this project.` : " Git hooks and git config are never saved: each run asks.";
+	const always = m.always ? ` Always saves ${m.paths === 1 ? "it" : "them"} for this project.` : ` ${m.noAlways ?? "Git hooks and git config are never saved: each run asks."}`;
 	out.push(...wrap(t.fg("text", `Allow in the box reruns the same command in the sandbox and also lets it write ${which}.${always}`), width));
 	if (m.checkpointLine) out.push(...wrap(t.fg("muted", m.checkpointLine), width));
 	for (const h of m.historyLines) out.push(...wrap(t.fg("dim", h), width));
+	out.push("");
+	packHints(out, regions, focusHints(t, [...st.buttons], st.focus, st.hover), width, " ");
+	out.push(rule(width, t, "warning"));
+	return { lines: out.map((l) => truncateToWidth(l, width)), regions };
+}
+
+// ---------------------------------------------------------------------------
+// Folder card (SPEC-boundary I.wall, T22): shown at a boxed run's tool_result, one per refused thing
+// ---------------------------------------------------------------------------
+
+/** offer: which of the card's folders the answer picks (0: the folder holding the path, 1: one step wider). */
+export type FolderChoice = { answer: "no" | "once" | "session"; offer: number };
+
+export interface FolderCardModel {
+	title: string;
+	command: string[];
+	lines: string[];
+	/** The folders offered, or the one exact path. */
+	offers: string[];
+	/** Git hooks and config: No and Once only. */
+	onceOnly: boolean;
+}
+
+/** SPEC-boundary I.wall (T22): the card for one refused thing. What was refused, what an answer adds, undo or no undo. */
+export function buildFolderCard(ask: WallAsk, command: string): FolderCardModel {
+	const folder = ask.kind === "folder";
+	const offers = folder ? ask.offers : [ask.path];
+	const lines = [
+		printable(`The box refused a write to ${ask.refused}.`),
+		folder
+			? printable(`An answer lets this session's boxed runs write the folder ${offers[0]}${offers.length > 1 ? ` (or the wider ${offers[1]})` : ""}.`)
+			: printable(`An answer lets this session's boxed runs write the exact path ${ask.path}.`),
+		ask.undo
+			? "A checkpoint was taken before the run: /guard rollback undoes changes there."
+			: "No undo: a folder outside the session's repos; pi-guard cannot undo changes there, and the never lists have gaps.",
+		"The rest of the command stays in the box. Once: the next boxed run only. This session: until the session ends.",
+	];
+	if (ask.kind === "protected" && ask.onceOnly) lines.push("Git hooks and git config: each run asks, never for the session.");
+	return {
+		title: printable(folder ? `The sandboxed run needs a folder outside the session: ${offers[0]}` : `The sandboxed run needs a protected path: ${ask.path}`),
+		command: command.split("\n").map((l) => printable(l.replace(/\t/g, "  "))),
+		lines,
+		offers,
+		onceOnly: ask.kind === "protected" && ask.onceOnly === true,
+	};
+}
+
+/** The folder card's buttons: Once, This session (each offer), No. Enter presses the focused one; Esc is No. */
+export class FolderCardState {
+	hover?: string;
+	focus = 0;
+	readonly buttons: { id: string; cap?: string; label: string; color: "accent" }[];
+	constructor(m: FolderCardModel) {
+		this.buttons = [
+			{ id: "y", label: "Once", color: "accent" },
+			...(m.onceOnly ? [] : [{ id: "s", label: "This session", color: "accent" as const }]),
+			...(m.onceOnly || m.offers.length < 2 ? [] : [{ id: "w", label: `This session: ${printable(m.offers[1])}`, color: "accent" as const }]),
+			{ id: "n", cap: "n/esc", label: "No", color: "accent" },
+		];
+	}
+	reads(k: string): boolean {
+		return this.buttons.some((b) => b.id === k) || k === "escape" || k === "enter" || FOCUS_KEYS.has(k);
+	}
+	handle(k: string): FolderChoice | undefined {
+		if (FOCUS_KEYS.has(k)) {
+			this.focus = moveFocus(this.focus, k, this.buttons.length);
+			return undefined;
+		}
+		if (k === "enter") return this.handle(this.buttons[this.focus].id);
+		if (!this.buttons.some((b) => b.id === k) && k !== "escape") return undefined;
+		if (k === "y") return { answer: "once", offer: 0 };
+		if (k === "s") return { answer: "session", offer: 0 };
+		if (k === "w") return { answer: "session", offer: 1 };
+		return { answer: "no", offer: 0 };
+	}
+	click(id: string): FolderChoice | undefined {
+		return this.handle(id);
+	}
+}
+
+export function folderCardScreen(m: FolderCardModel, st: FolderCardState, width: number, t: ThemeLike): Screen {
+	const regions: Region[] = [];
+	const out = [rule(width, t, "warning")];
+	out.push(...wrap(`${t.bold(t.fg("warning", "◆ pi-guard"))}  ${t.fg("text", m.title)}`, width));
+	out.push("");
+	const [head, ...more] = m.command;
+	out.push(...wrap(`${t.fg("accent", "$")} ${t.bold(t.fg("text", head ?? ""))}`, width));
+	for (const l of more.slice(0, WALL_COMMAND_LINES)) out.push(...wrap(t.bold(t.fg("text", l)), width, "  "));
+	if (more.length > WALL_COMMAND_LINES) out.push(...wrap(t.fg("dim", `… ${more.length - WALL_COMMAND_LINES} more lines`), width, "  "));
+	out.push("");
+	for (const l of m.lines) out.push(...wrap(t.fg("text", l), width));
 	out.push("");
 	packHints(out, regions, focusHints(t, [...st.buttons], st.focus, st.hover), width, " ");
 	out.push(rule(width, t, "warning"));
