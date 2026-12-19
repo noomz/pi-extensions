@@ -106,8 +106,16 @@ type Snap = { ok: true; checkpoints: Checkpoint[]; baseline: Map<string, string>
 async function checkpoint(deps: BoxDeps, roots: string[], label: string): Promise<Snap> {
 	// A read-only box (no roots) has nothing to undo.
 	if (!roots.length) return { ok: true, checkpoints: [], baseline: new Map(), present: new Map(), onDisk: new Map() };
-	// The store lock is one for all roots: any checkpoint would wait for the warm-up.
-	if (deps.state.warming) return fail(warmingWhy(deps.state.warming.roots));
+	// The store lock is one for all roots: any checkpoint would wait for the warm-up. T22 (Open question 11): every
+	// allowed writing call is boxed now, so it waits for the warm-up up to the cap, then fails closed to a card.
+	const busy = deps.state.warming;
+	if (busy) {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const capped = new Promise<void>((r) => (timer = setTimeout(r, deps.warmCapMs ?? WARM_CAP_MS)));
+		await Promise.race([busy.done, capped]);
+		clearTimeout(timer);
+		if (deps.state.warming) return fail(warmingWhy(deps.state.warming.roots));
+	}
 	const ac = new AbortController();
 	let abandoned = false;
 	let decide!: (s: Snap | "too-slow") => void;

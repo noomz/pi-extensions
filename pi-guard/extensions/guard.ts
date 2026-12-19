@@ -39,7 +39,7 @@ import { buildPolicy, configuredHidden, configuredHiddenDirs, fixedHidden, forge
 import { filterReaderOutput, grepHits, type HiddenLists, NO_MATCH, READER_TOOLS, type ReaderTool, readerRefusal, readerRoot, unresolvedRefusal } from "../src/readers.ts";
 import { gitPreflight } from "../src/box/git-preflight.ts";
 import { runRoots } from "../src/box/roots.ts";
-import { type BoxDeps, describeWalls, finishBox, planBox, reboxable, type RouteCtx, startBox } from "../src/box/run.ts";
+import { type BoxDeps, describeWalls, finishBox, planBox, reboxable, type RouteCtx, routeOf, startBox } from "../src/box/run.ts";
 import { measureBoxCost, PROBE_EVERY } from "../src/box/cost.ts";
 import { pickBackend } from "../src/box/select.ts";
 import { BoxState, sweepBox, type WallRecord } from "../src/box/state.ts";
@@ -317,8 +317,10 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	};
 
 	/** Spec 2026-12-10 §7: walks a session that died left behind (links.ts). A root one cannot finish stays out of the box. */
-	async function finishWalks(ctx: ExtensionContext): Promise<void> {
+	async function finishWalks(ctx: ExtensionContext, generation: number): Promise<void> {
 		const r = await finishPendingWalks(boxDir, (root, id, rels) => restoreMissing(checkpoints, root, id, rels));
+		// P1.1 review finding 2: a session that started since changes nothing of the new one.
+		if (box.generation !== generation) return;
 		for (const root of r.stuckRoots) box.unchecked.add(root);
 		if (!ctx.hasUI) return;
 		if (r.walls.length) ctx.ui.notify(`pi-guard: an earlier sandboxed run did not finish; settled what it left: ${r.walls.join("; ")}`, "warning");
@@ -326,11 +328,14 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	}
 
 	/** Spec 2026-12-10 §5: the Seatbelt box needs its scratch volume; without it boxing is off this session. */
-	async function attachScratch(ctx: ExtensionContext): Promise<boolean> {
+	async function attachScratch(ctx: ExtensionContext, generation: number): Promise<boolean> {
 		try {
-			box.scratch = await (opts.scratch ?? (() => ensureScratch({ image: path.join(home, ".pi", "agent", "pi-guard", "scratch.sparseimage"), mount: path.join(home, ".pi-guard-scratch"), sizeGb: 20 })))();
+			const scratch = await (opts.scratch ?? (() => ensureScratch({ image: path.join(home, ".pi", "agent", "pi-guard", "scratch.sparseimage"), mount: path.join(home, ".pi-guard-scratch"), sizeGb: 20 })))();
+			if (box.generation !== generation) return false;
+			box.scratch = scratch;
 			return true;
 		} catch (err) {
+			if (box.generation !== generation) return false;
 			box.enabled = false;
 			box.note = "box off: no scratch volume";
 			if (ctx.hasUI) ctx.ui.notify(`pi-guard: the sandbox's scratch volume could not be attached (${err instanceof Error ? err.message : String(err)}). Calls that would run in the sandbox get a card this session.`, "warning");
@@ -340,13 +345,14 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	}
 
 	/** Spec §8: prove the walls hold before the first boxed run. Runs in a temp probe dir; on failure boxing stays off this session. */
-	async function selfTest(ctx: ExtensionContext, backend: BoxBackend, e: Env): Promise<boolean> {
+	async function selfTest(ctx: ExtensionContext, backend: BoxBackend, e: Env, generation: number): Promise<boolean> {
 		let probe: string | undefined;
 		let res: { ok: boolean; detail: string; shell?: BoxShell };
 		try {
 			probe = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-probe-")));
 			const policy = buildPolicy(e, { caches: false, processEnv: process.env, scratch: box.scratch });
 			res = await backend.selfTest({ ...policy, writable: [...policy.writable, probe] }, probe);
+			if (box.generation !== generation) return false;
 			if (res.ok) box.shell = res.shell ?? DEFAULT_SHELL;
 			// SPEC-boundary T21: the box-cost probe starts its box under this policy and never builds one of its own.
 			if (res.ok) box.probePolicy = policy;
@@ -355,6 +361,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		} finally {
 			if (probe) fs.rmSync(probe, { recursive: true, force: true });
 		}
+		if (box.generation !== generation) return false;
 		if (!res.ok) {
 			box.enabled = false;
 			box.note = "box off: self-test failed";
@@ -579,6 +586,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		netWall?: boolean,
 		/** Why an asked call could not run in the sandbox. */
 		boxRefusal?: string,
+		/** SPEC-boundary V34 (T22): a yes runs the call in the sandbox. */
+		boxOnYes?: boolean,
 	): Promise<{ allowed: boolean; tag?: string; user: UserChoice; askMs: number; blockReason?: string; verifiedScriptPaths?: string[]; keeps?: Keep[] }> {
 		const rules = st.all().map((r) => r.rule);
 		const tainted = d.stage === "monitor";
@@ -622,6 +631,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			netWall,
 			allowedWhy: noOffers,
 			boxRefusal,
+			boxOnYes,
 		});
 		const defaults = { project: defaultWhat(plan, "project"), global: defaultWhat(plan, "global"), session: defaultWhat(plan, "session") };
 		// Snapshot verifiable scripts displayed on the card so Allow once can reverify them before running (B10, B11).
@@ -851,6 +861,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		suggester.reset();
 		counters.auto = counters.asking = counters.blocked = 0;
 		box.reset();
+		// P1.1 review finding 2: the box set-up below changes box state only while this session is the current one.
+		const generation = box.generation;
 		// Gemini review 2, G2-3: a call of the old session that ends now is not this session's to log or observe.
 		ran.clear();
 		sweepBox(boxDir);
@@ -886,8 +898,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				box.enabled = true;
 				// The walks a dead session left and the volume do not depend on each other.
 				box.ready = backend.name === "seatbelt"
-					? Promise.all([finishWalks(ctx), attachScratch(ctx)]).then(([, ok]) => ok && selfTest(ctx, backend, setup(ctx).env))
-					: selfTest(ctx, backend, e);
+					? Promise.all([finishWalks(ctx, generation), attachScratch(ctx, generation)]).then(([, ok]) => ok && selfTest(ctx, backend, setup(ctx).env, generation))
+					: selfTest(ctx, backend, e, generation);
 			}
 		}
 		// After the box set-up, so the view says when no call runs in the box, and so a repo pi-guard cannot read never
@@ -1291,8 +1303,11 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	/** Starts a boxed run, boxed to the repos the command touches, with their grants (plus extra exact paths) writable. "boxed", or why it could not start. */
 	async function boxRun(toolCallId: string, input: Record<string, unknown>, d: Decision, log: GateLog, ctx: ExtensionContext, st: RuleStore, e: Env, o: { follows: boolean; tag: string; extra?: string[] }): Promise<"boxed" | string> {
 		const command = String(input.command);
-		const cmds = prepare({ tool: "bash", input }, { env: e, cwd: ctx.cwd }).parsed?.commands;
-		const rr = runRoots(e, cmds);
+		const parsed = prepare({ tool: "bash", input }, { env: e, cwd: ctx.cwd }).parsed;
+		const cmds = parsed?.commands;
+		// T22: a provably read-only call needs no checkpoint, so it runs in a box with no writable root.
+		const readOnly = !!parsed?.ok && !!cmds?.length && cmds.every((c) => !c.dynamic && (onlySetsDir(c) || tagsOf(c, e).has("readonly")));
+		const rr = readOnly ? { ok: true as const, roots: [] } : runRoots(e, cmds);
 		if (!rr.ok) return rr.why;
 		// The box would stop git halfway at a protected file and leave the tree half-changed (trial 01a2637e).
 		const pf = await gitPreflight(cmds, e, { inflight: [...box.inflight].filter((id) => id !== toolCallId).length });
@@ -1459,12 +1474,14 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		}
 		// A box that could not run: an ask keeps its card; an allowed call that had to be boxed gets one (fail closed).
 		const shown: Decision = !boxed ? d : d.decision === "allow" ? { ...d, decision: "ask", reason: `${boxed}. ${d.reason}` } : { ...d, reason: `${d.reason} (${boxed})` };
+		// SPEC-boundary V34 (T22, G21): a card whose yes runs the call in the box says so, and its yes never runs it on the host.
+		const boxOnYes = !boxed && tool === "bash" && !paused && box.configured && typeof input.command === "string" && routeOf(d, originalPrep, box, e, ctx.cwd, routeCtx(ctx), true) === "box";
 		if (shown.decision === "ask" || (d.stage === "monitor" && ctx.hasUI)) {
 			if (!ctx.hasUI) return block(`pi-guard: needs approval and no UI is available (${shown.reason})`);
 			log.route = "card";
 			log.cardText = shown.reason;
 			const wallNote = wallRec ? [`Blocked in the sandbox: ${describeWalls(wallRec.walls)}`, ...(wallRec.checkpointId ? [`checkpoint ${wallRec.checkpointId.slice(0, 8)} was taken before the sandboxed attempt; /guard rollback undoes it`] : [])] : undefined;
-			const res = await ask(ctx, tool, label, shown, st, mon, e, boxed && d.decision === "allow" ? boxed : undefined, wallNote, wallRec?.walls.some((w) => w.kind === "network"), boxed && d.decision !== "allow" ? boxed : undefined);
+			const res = await ask(ctx, tool, label, shown, st, mon, e, boxed && d.decision === "allow" ? boxed : undefined, wallNote, wallRec?.walls.some((w) => w.kind === "network"), boxed && d.decision !== "allow" ? boxed : undefined, boxOnYes);
 			log.user = res.user;
 			log.askMs = res.askMs;
 			if (wallRec) for (const k of answerKinds(wallRec, e)) st.recordWallAnswer(wallRec.root, k, res.allowed);
@@ -1473,6 +1490,17 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			if (res.verifiedScriptPaths?.length) log.verifiedScriptPaths = res.verifiedScriptPaths;
 			if (d.inlineCode === true) askedInline.add(toolCallId);
 			tag = res.tag;
+			if (boxOnYes) {
+				const r = await boxRun(toolCallId, input, d, log, ctx, st, e, { follows: false, tag: res.tag ?? "boxed" });
+				// SPEC-boundary V38: the person said yes to a boxed run; a host run was not on the card.
+				if (r !== "boxed") {
+					log.boxNot = r;
+					return block(`■ refused by pi-guard: approved to run in the sandbox, but the sandbox could not start it (${r}); it did not run`, false);
+				}
+				if (d.parsed) mon.observe({ tool: "bash", parsed: d.parsed });
+				refreshStatus(ctx);
+				return undefined;
+			}
 		} else if (d.decision !== "allow") return block(`pi-guard: denied (${d.stage}): ${d.reason}`);
 		else {
 			log.route = "auto";
@@ -1720,10 +1748,13 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					return;
 				}
 				const off = new OffState();
+				// P1.1 review finding 2: a session that started while the card was open is not this answer's to pause.
+				const generation = box.generation;
 				const yes =
 					ctx.mode === "tui"
 						? await show<boolean>(ctx, (w, t) => offScreen(off, w, t), (k) => off.handle(k), off, { ...keyClock, reads: (k) => off.reads(k) })
 						: await ctx.ui.confirm("Turn pi-guard off for this session?", "Calls that may fetch code, ssh or copies to a host you have not trusted, secret reads and writes to startup files still go through the guard. Hard rules and your deny rules still block. /guard on turns it back on.");
+				if (box.generation !== generation) return;
 				if (!yes) {
 					ctx.ui.notify("pi-guard: still on.", "info");
 					return;

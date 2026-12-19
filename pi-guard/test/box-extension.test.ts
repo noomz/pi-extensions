@@ -1803,3 +1803,245 @@ describe("F7 (review 2026-12-17): a hostile history cannot keep session_start fr
 	});
 });
 
+
+// Last in the file: a guard with a seatbelt-named fake (its name can change), so the T22 route applies.
+describe("T22 P1.2: on Seatbelt every boxable bash call is boxed first (V34, V18, V24)", () => {
+	const vol = path.join(home, "vol-p12");
+	const scratch: Scratch = { mount: vol, dev: fs.statSync(home).dev, writable: path.join(vol, "w"), tmp: path.join(vol, "w/tmp"), cache: path.join(vol, "w/cache"), bin: path.join(vol, "bin") };
+	let attach: () => Promise<Scratch> = async () => scratch;
+	let backendName = "seatbelt";
+	const named: BoxBackend = Object.defineProperty({ ...fake }, "name", { get: () => backendName });
+	const RULES = { sandbox: "on", rules: ["mkdir -p x", "curl -sI https://example.com", "ask: touch y"] };
+	const allowAll = (async () => ({ stopReason: "stop", answers: { decision: { type: "choice", choice: "allow", probabilities: { allow: 0.99, ask: 0.005, deny: 0.005 } } } })) as unknown as Classify;
+	const v1 = (id: string) => logOf(id).find((d) => d.v === 1) as { route?: string; box?: { roots?: string[] }; user?: string } | undefined;
+	beforeAll(async () => {
+		for (const d of [scratch.tmp, scratch.cache, scratch.bin]) fs.mkdirSync(d, { recursive: true });
+		expect((await store.snapshot([root], "warm")).ok).toBe(true);
+		const mod = await import("../extensions/guard.ts");
+		mod.createGuard(pi as never, { home, now: () => clock, defer, box: named, checkpoints: store, scratch: () => attach() });
+	});
+	const fresh = async () => {
+		attach = async () => scratch;
+		backendName = "seatbelt";
+		return start(RULES);
+	};
+
+	test("1: a call a saved allow rule covers is boxed, with no card", async () => {
+		await fresh();
+		const ctx = mkCtx();
+		const c = call("mkdir -p x", "p12-1");
+		expect(await toolCall(c, ctx)).toBeUndefined();
+		expect(ctx.rendered.length).toBe(0);
+		expect(c.input.command).toStartWith("FAKEBOX ");
+		expect(v1("p12-1")?.route).toBe("box");
+		await toolResult(result(c));
+	});
+
+	test("2: a read-only call is boxed with no writable root and no checkpoint", async () => {
+		await fresh();
+		const snap = spyOn(store, "snapshot");
+		try {
+			const c = call("cat a.txt", "p12-2");
+			expect(await toolCall(c)).toBeUndefined();
+			expect(c.input.command).toStartWith("FAKEBOX ");
+			expect(v1("p12-2")?.box?.roots).toEqual([]);
+			expect(snap).not.toHaveBeenCalled();
+			await toolResult(result(c));
+		} finally {
+			snap.mockRestore();
+		}
+	});
+
+	test("3: a call the classifier allows is boxed", async () => {
+		await fresh();
+		const c = call("make", "p12-3");
+		expect(await toolCall(c, mkCtx({ classify: allowAll }))).toBeUndefined();
+		expect(c.input.command).toStartWith("FAKEBOX ");
+		expect(v1("p12-3")).toMatchObject({ route: "box", box: { from: "jev" }, jev: { choice: "allow" } });
+		await toolResult(result(c));
+	});
+
+	test("4: a rule-allowed call that needs the network keeps the aeb7e07 host route, with no card", async () => {
+		await fresh();
+		const ctx = mkCtx();
+		const c = call("curl -sI https://example.com", "p12-4");
+		expect(await toolCall(c, ctx)).toBeUndefined();
+		expect(ctx.rendered.length).toBe(0);
+		expect(c.input.command).toBe("curl -sI https://example.com");
+		expect(v1("p12-4")?.route).toBe("auto");
+	});
+
+	test("5, 13: an ask rule's card comes before any run, says a yes runs it in the sandbox, and its yes runs it boxed", async () => {
+		await fresh();
+		const no = mkCtx({ keys: ["n"] });
+		const c0 = call("touch y", "p12-5n");
+		expect((await toolCall(c0, no))?.block).toBe(true);
+		expect(no.rendered.length).toBe(1);
+		expect(cardText(no)).toContain("Approving runs it in the sandbox");
+		expect(c0.input.command).toBe("touch y");
+		const yes = mkCtx({ keys: ["y"] });
+		const c = call("touch y", "p12-5");
+		expect(await toolCall(c, yes)).toBeUndefined();
+		expect(yes.rendered.length).toBe(1);
+		expect(c.input.command).toStartWith("FAKEBOX ");
+		expect(v1("p12-5")).toMatchObject({ route: "card", box: { from: "fallback" } });
+		await toolResult(result(c));
+		fs.rmSync(path.join(root, "y"), { force: true });
+	});
+
+	test("13: an unclassified service verb gets its card before any run", async () => {
+		await fresh();
+		const ctx = mkCtx({ keys: ["n"] });
+		const c = call("busctl list", "p12-13");
+		expect((await toolCall(c, ctx))?.block).toBe(true);
+		expect(ctx.rendered.length).toBe(1);
+		expect(c.input.command).toBe("busctl list");
+	});
+
+	test("6: an allowed call whose box cannot start gets a card with the reason, never a run without one", async () => {
+		await fresh();
+		const snap = spyOn(store, "snapshot").mockResolvedValueOnce({ ok: false, why: "too-slow", ms: 2100 });
+		try {
+			const ctx = mkCtx({ keys: ["n"] });
+			const c = call("mkdir -p x", "p12-6");
+			expect((await toolCall(c, ctx))?.block).toBe(true);
+			expect(ctx.rendered.length).toBe(1);
+			expect(cardText(ctx)).toContain("checkpoint too-slow");
+			expect(c.input.command).toBe("mkdir -p x");
+		} finally {
+			snap.mockRestore();
+		}
+	});
+
+	test("12: an ask rule's yes whose box cannot start is refused with the reason, never run on the host (V38, G21)", async () => {
+		await fresh();
+		const snap = spyOn(store, "snapshot").mockResolvedValueOnce({ ok: false, why: "too-slow", ms: 2100 });
+		try {
+			const c = call("touch y", "p12-12");
+			const r = await toolCall(c, mkCtx({ keys: ["y"] }));
+			expect(r?.block).toBe(true);
+			expect(r?.reason).toContain("approved to run in the sandbox");
+			expect(r?.reason).toContain("checkpoint too-slow");
+			expect(c.input.command).toBe("touch y");
+		} finally {
+			snap.mockRestore();
+		}
+	});
+
+	test("8: with a bwrap backend, tests 1-3 keep the host route (Linux unchanged)", async () => {
+		await fresh();
+		backendName = "bwrap";
+		await start(RULES);
+		const c1 = call("mkdir -p x", "p12-8a");
+		expect(await toolCall(c1)).toBeUndefined();
+		expect(c1.input.command).toBe("mkdir -p x");
+		const c2 = call("cat a.txt", "p12-8b");
+		expect(await toolCall(c2)).toBeUndefined();
+		expect(c2.input.command).toBe("cat a.txt");
+		const c3 = call("make", "p12-8c");
+		expect(await toolCall(c3, mkCtx({ classify: allowAll }))).toBeUndefined();
+		expect(c3.input.command).toBe("make");
+		backendName = "seatbelt";
+	});
+
+	test("9: /guard off keeps the aeb7e07 route", async () => {
+		await fresh();
+		await commands.get("guard")?.handler("off", { ...mkCtx(), ui: { ...mkCtx().ui, confirm: async () => true }, mode: "rpc" });
+		const c = call("mkdir -p x", "p12-9");
+		expect(await toolCall(c)).toBeUndefined();
+		expect(c.input.command).toBe("mkdir -p x");
+	});
+
+	test("10: a boxed allowed call that walls outside every root: the same call next takes today's card, and its yes runs on the host", async () => {
+		await fresh();
+		const c = call("mkdir -p x", "p12-10a");
+		expect(await toolCall(c)).toBeUndefined();
+		expect(c.input.command).toStartWith("FAKEBOX ");
+		await toolResult(result(c, "mkdir: /etc/pg-p12: Operation not permitted", c.input, 1));
+		const ctx = mkCtx({ keys: ["y"] });
+		const c2 = call("mkdir -p x", "p12-10b");
+		expect(await toolCall(c2, ctx)).toBeUndefined();
+		expect(ctx.rendered.length).toBe(1);
+		expect(cardText(ctx)).toContain("hit a wall in the sandbox before");
+		expect(c2.input.command).toBe("mkdir -p x");
+	});
+
+	test("11: a box that does not work this session (self-test failed, /guard box off) keeps the aeb7e07 route; no card says it runs boxed (G21)", async () => {
+		selfOk = false;
+		try {
+			await fresh();
+			const c = call("mkdir -p x", "p12-11a");
+			const ctx = mkCtx();
+			expect(await toolCall(c, ctx)).toBeUndefined();
+			expect(c.input.command).toBe("mkdir -p x");
+			expect(ctx.rendered.length).toBe(0);
+			const no = mkCtx({ keys: ["n"] });
+			expect((await toolCall(call("touch y", "p12-11b"), no))?.block).toBe(true);
+			expect(cardText(no)).not.toContain("Approving runs it in the sandbox");
+		} finally {
+			selfOk = true;
+		}
+		await fresh();
+		await commands.get("guard")?.handler("box off", mkCtx());
+		const c = call("mkdir -p x", "p12-11c");
+		expect(await toolCall(c)).toBeUndefined();
+		expect(c.input.command).toBe("mkdir -p x");
+	});
+
+	test("P1.1 review finding 2: a scratch attach of an old session changes nothing of the new one", async () => {
+		let late!: (e: Error) => void;
+		attach = () => new Promise<Scratch>((_, reject) => (late = reject));
+		backendName = "seatbelt";
+		await start(RULES);
+		attach = async () => scratch;
+		await start(RULES);
+		late(new Error("old session's volume"));
+		await sleep(20);
+		const c = call("mkdir -p x", "p12-gen1");
+		expect(await toolCall(c)).toBeUndefined();
+		expect(c.input.command).toStartWith("FAKEBOX ");
+		await toolResult(result(c));
+	});
+
+	test("P1.1 review finding 2: a self-test of an old session changes nothing of the new one", async () => {
+		let release!: () => void;
+		const held = new Promise<void>((r) => (release = r));
+		const real = fake.selfTest;
+		let first = true;
+		named.selfTest = async (p, d) => {
+			if (first) {
+				first = false;
+				await held;
+				return { ok: false, detail: "old session's self-test" };
+			}
+			return real(p, d);
+		};
+		try {
+			await fresh();
+			await fresh();
+			release();
+			await sleep(20);
+			const c = call("mkdir -p x", "p12-gen2");
+			expect(await toolCall(c)).toBeUndefined();
+			expect(c.input.command).toStartWith("FAKEBOX ");
+			await toolResult(result(c));
+		} finally {
+			named.selfTest = real;
+		}
+	});
+
+	test("P1.1 review finding 2: a /guard off answered after a new session started does not pause it", async () => {
+		await fresh();
+		let answer!: (v: boolean) => void;
+		const ctx = { ...mkCtx(), ui: { ...mkCtx().ui, confirm: () => new Promise<boolean>((r) => (answer = r)) }, mode: "rpc" };
+		const off = commands.get("guard")?.handler("off", ctx);
+		await sleep(5);
+		await fresh();
+		answer(true);
+		await off;
+		const c = call("mkdir -p x", "p12-gen3");
+		expect(await toolCall(c)).toBeUndefined();
+		expect(c.input.command).toStartWith("FAKEBOX ");
+		await toolResult(result(c));
+	});
+});

@@ -79,15 +79,29 @@ describe("a too-slow first checkpoint", () => {
 		expect(next.ok).toBe(true);
 	});
 
-	test("a call during the warm-up fails at once, without waiting for the lock", async () => {
+	test("T22, Open question 11: a call during the warm-up waits for it, then takes its own checkpoint and is boxed", async () => {
 		const dp = deps();
-		const root = repo();
+		const spy = slow(dp.store, 600);
+		await startBox(dp, args(repo(), "w3"));
+		// Only the warm-up is slow: it already holds the slowed snapshot.
+		spy.mockRestore();
+		const t0 = performance.now();
+		const r = await startBox(dp, args(repo(), "w4"));
+		expect(performance.now() - t0).toBeGreaterThan(250);
+		expect(r.ok).toBe(true);
+		expect(dp.state.warming).toBeUndefined();
+	});
+
+	test("T22, Open question 11: a call during the warm-up waits at most the cap, then fails closed", async () => {
+		const dp = deps({ warmCapMs: 200 });
 		const spy = slow(dp.store, 600);
 		try {
-			await startBox(dp, args(root, "w3"));
+			await startBox(dp, args(repo(), "w5"));
 			const t0 = performance.now();
-			const r = await startBox(dp, args(repo(), "w4"));
-			expect(performance.now() - t0).toBeLessThan(100);
+			const r = await startBox(dp, args(repo(), "w6"));
+			const waited = performance.now() - t0;
+			expect(waited).toBeGreaterThan(150);
+			expect(waited).toBeLessThan(500);
 			expect(r.ok).toBe(false);
 			if (!r.ok) expect(r.why).toContain("still being made");
 			expect(spy).toHaveBeenCalledTimes(1);
