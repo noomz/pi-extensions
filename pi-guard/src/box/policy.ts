@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { gitControlPaths, gitPaths } from "../code-bearing.ts";
 import { configuredCredentials, credentialDirs, credentialFiles, CREDENTIAL_PATHS, credentialPath, type Env, foldName, inventory, isSecretPath, liveRoots, physical, scratchRoots, SECRET_BASENAME, SECRET_DIRS, spellings, statOf, within } from "../effects.ts";
 import type { Scratch } from "./scratch.ts";
@@ -31,14 +32,59 @@ export const NEVER_WRITTEN: readonly string[] = [
 	".pyenv/versions", ".volta/tools", ".nvm",
 ];
 
-/** Each NEVER_WRITTEN entry under env.home, as spelled and as the file system resolves it (a symlinked entry gives both; a dangling one, the file it would create). */
-export function neverWrittenPaths(env: Env): string[] {
-	return uniq(NEVER_WRITTEN.flatMap((e) => spellings(path.join(env.home, e))));
+/** pi's package sources that are not local paths (its isLocalPath, src/utils/paths.ts of pi-coding-agent). */
+const REMOTE_SOURCE = /^(npm|git|github|http|https|ssh|builtin):/;
+const piCode = new Map<string, { mtimeMs: number; paths: string[]; folded: string[]; warning?: string }>();
+
+/**
+ * SPEC-boundary I.never (T22, G15): every local path pi loads code from, read from ~/.pi/agent/settings.json as pi reads
+ * it: packages (a string, or an object with a source) and extensions (strings). A local entry is one pi's isLocalPath
+ * accepts: not npm:, git:, github:, http(s):, ssh: or builtin:. "~" and "~/" expand to home, file:// URLs become paths,
+ * a relative entry resolves against ~/.pi/agent (pi's base dir for the user scope). Each as spelled and resolved. Read
+ * again when the file's mtime changes; a missing file gives none, a broken one none and a warning.
+ */
+export function piCodePaths(env: Env): { paths: string[]; folded: string[]; warning?: string } {
+	const agent = path.join(env.home, ".pi", "agent");
+	const file = path.join(agent, "settings.json");
+	const mtimeMs = statOf(file)?.mtimeMs ?? -1;
+	const cached = piCode.get(env.home);
+	if (cached && cached.mtimeMs === mtimeMs) return cached;
+	let out: { mtimeMs: number; paths: string[]; folded: string[]; warning?: string } = { mtimeMs, paths: [], folded: [] };
+	if (mtimeMs !== -1) {
+		try {
+			const s = JSON.parse(fs.readFileSync(file, "utf8")) as { packages?: unknown; extensions?: unknown };
+			const list = (v: unknown) => (Array.isArray(v) ? v : []);
+			const sources = [
+				...list(s.packages).map((p) => (typeof p === "string" ? p : p && typeof p === "object" && typeof (p as { source?: unknown }).source === "string" ? (p as { source: string }).source : undefined)),
+				...list(s.extensions).map((p) => (typeof p === "string" ? p : undefined)),
+			];
+			const local = sources.filter((x): x is string => x !== undefined && x.trim() !== "" && !REMOTE_SOURCE.test(x.trim())).map((x) => {
+				const t = x.trim();
+				if (t === "~") return env.home;
+				if (t.startsWith("~/")) return path.join(env.home, t.slice(2));
+				if (/^file:\/\//.test(t)) return fileURLToPath(t);
+				return path.resolve(agent, t);
+			});
+			const paths = uniq(local.flatMap(spellings));
+			out = { mtimeMs, paths, folded: uniq(paths.map(foldName)) };
+		} catch (e) {
+			out = { mtimeMs, paths: [], folded: [], warning: `pi-guard: cannot read the paths pi loads code from in ${file} (${String(e).slice(0, 120)}); they are not on the never-written list this session.` };
+		}
+	}
+	piCode.set(env.home, out);
+	return out;
 }
 
-/** neverWrittenPaths(env), folded, from the per-home inventory. */
+/** Each NEVER_WRITTEN entry under env.home and each path pi loads code from, as spelled and as the file system resolves it (a symlinked entry gives both; a dangling one, the file it would create). */
+export function neverWrittenPaths(env: Env): string[] {
+	return uniq([...NEVER_WRITTEN.flatMap((e) => spellings(path.join(env.home, e))), ...piCodePaths(env).paths]);
+}
+
+/** neverWrittenPaths(env), folded: the home entries from the per-home inventory, the paths pi loads code from by their own cache. */
 export function neverWrittenEntries(env: Env): string[] {
-	return inventory("never", NEVER_WRITTEN, env);
+	const pi = piCodePaths(env).folded;
+	const home = inventory("never", NEVER_WRITTEN, env);
+	return pi.length ? [...home, ...pi] : home;
 }
 
 const under = (ps: string[], entries: string[]) => ps.some((x) => entries.some((e) => within(x, e)));
@@ -70,6 +116,7 @@ export function neverListEntry(p: string, env: Env): { list: "never written" | "
 	const keys = folded(p);
 	const home = (rel: string) => `~/${rel}`;
 	for (const rel of NEVER_WRITTEN) if (under(keys, spellings(path.join(env.home, rel)).map(foldName))) return { list: "never written", entry: home(rel) };
+	for (const p of piCodePaths(env).paths) if (under(keys, [foldName(p)])) return { list: "never written", entry: within(p, env.home) ? home(path.relative(env.home, p)) : p };
 	for (const rel of [...HIDDEN_DIRS, ...HIDDEN_FILES, ...CREDENTIAL_PATHS]) if (under(keys, spellings(path.join(env.home, rel)).map(foldName))) return { list: "never read", entry: home(rel) };
 	for (const c of configuredHidden(env)) if (under(keys, spellings(c).map(foldName))) return { list: "never read", entry: c };
 	return undefined;
@@ -250,6 +297,8 @@ export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: stri
 	const relativePath = (env.pathDirs ?? []).filter((d) => !path.isAbsolute(d)).flatMap((d) => roots.map((r) => path.resolve(r, d))).filter((d) => !roots.includes(d));
 	// SPEC-boundary I.never: never-written entries stay readable but read-only, also inside a root such as home.
 	const never = neverWrittenPaths({ ...env, home });
+	// SPEC-boundary I.never, V37 (T22): denied after every allow of the profile (exact grants and session folders too).
+	const neverDenied = uniq([...never, ...exec, ...relativePath]);
 	const readOnly = uniq([...roots.flatMap((r) => [...gitControlPaths(r, env).map(real), ...rootGitEntry(r)]), ...exec, ...relativePath, ...never]);
 
 	const secretParents = SECRET_DIRS.map((d) => path.join(home, d.replace(/^\/|\/$/g, "")));
@@ -281,6 +330,7 @@ export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: stri
 		shared: opts.scratch ? scratch.filter((d) => d !== opts.scratch?.mount && !d.startsWith(`${opts.scratch?.mount}/`)) : [],
 		...(opts.scratch ? { scratch: opts.scratch } : {}),
 		readOnly,
+		never: neverDenied,
 		// Only the never-written dirs that exist: a backend may create a missing readOnlyDirs entry on the host.
 		readOnlyDirs: uniq([...exec, ...relativePath, ...roots.flatMap((r) => {
 			const hooks = gitPaths(r)?.[2];

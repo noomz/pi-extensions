@@ -1230,10 +1230,25 @@ describe("extension wiring", () => {
 	describe("a secret read through pi's read tool taints the trace however the path is written", () => {
 		const guard = () => commands.get("guard") as { handler: (a: string, c: unknown) => Promise<void> };
 		const lastTaint = () => (entries.at(-1)?.data as { taint?: string } | undefined)?.taint;
+		// A file on the never-read list is refused (T22, V37); the read never happens, so it marks nothing.
+		for (const input of ["@~/.aws/credentials", "~/.aws/credentials", `@${home}/.ssh/id_ed25519`, `file://${home}/.ssh/id_ed25519`]) {
+			test(`read ${input} is refused, naming the never-read list, with the guard on or off`, async () => {
+				const ctx = mkCtx({ hasUI: true, drive: (c, _t, n) => c.handleInput(n === 0 ? "y" : "n") });
+				for (const off of [false, true]) {
+					await handlers.get("session_start")?.({}, ctx);
+					if (off) await guard().handler("off", ctx);
+					try {
+						const r = (await handlers.get("tool_call")?.({ toolName: "read", toolCallId: "nr", input: { path: input } }, ctx)) as { block?: boolean; reason?: string } | undefined;
+						expect(r?.block).toBe(true);
+						expect(r?.reason).toContain("never-read list");
+						expect(lastTaint()).toBeUndefined();
+					} finally {
+						if (off) await guard().handler("on", ctx);
+					}
+				}
+			});
+		}
 		const reads: [string, string][] = [
-			["@~/.aws/credentials", path.join(home, ".aws", "credentials")],
-			["~/.aws/credentials", path.join(home, ".aws", "credentials")],
-			[`@${home}/.ssh/id_ed25519`, path.join(home, ".ssh", "id_ed25519")],
 			[`file://${home}/.env`, path.join(home, ".env")],
 			[`file://${home}/%2Eenv`, path.join(home, ".env")],
 		];
@@ -1545,7 +1560,7 @@ describe("extension wiring", () => {
 			}
 		});
 
-		test("I.never: edit of ~/.zshrc goes to a person even with a saved allow rule for it", async () => {
+		test("I.never, V37 (T22): edit of ~/.zshrc is refused with no card, even with a saved allow rule for it", async () => {
 			const { ctx, choices } = rpc("never-zshrc");
 			let asked = 0;
 			const allow = async () => {
@@ -1567,10 +1582,10 @@ describe("extension wiring", () => {
 				expect(await edit(path.join(home, "never-control.txt"), ctx)).toBeUndefined();
 				const cards = choices.length;
 				expect(await edit(zshrc, ctx)).toHaveProperty("block", true);
-				// A person decides; the classifier never sees a never-written file (review F1).
-				expect(choices.length).toBe(cards + 1);
+				// No answer opens a never-written file: no card, and the classifier never sees it (review F1).
+				expect(choices.length).toBe(cards);
 				expect(asked).toBe(0);
-				expect((entries.at(-1)?.data as { stage?: string }).stage).not.toBe("rule");
+				expect((entries.at(-1)?.data as { stage?: string }).stage).toBe("never");
 				expect(fs.readFileSync(zshrc, "utf8")).toBe("# rc\n");
 			} finally {
 				if (before === undefined) fs.rmSync(rules);
@@ -1580,7 +1595,7 @@ describe("extension wiring", () => {
 			}
 		});
 
-		test.if(process.platform === "darwin")("I.never: edit of ~/.ZSHENV goes to a person when .zshenv does not exist", async () => {
+		test.if(process.platform === "darwin")("I.never, V37 (T22): edit of ~/.ZSHENV is refused with no card when .zshenv does not exist", async () => {
 			const { ctx, choices } = rpc("never-zshenv");
 			expect(fs.existsSync(path.join(home, ".zshenv"))).toBe(false);
 			const rules = path.join(home, ".pi", "agent", "pi-guard", "rules.json");
@@ -1598,7 +1613,7 @@ describe("extension wiring", () => {
 					const r = await handlers.get("tool_call")!({ toolName, toolCallId: "never-" + toolName, input: { path: path.join(home, ".ZSHENV") } }, ctx);
 					expect([toolName, r]).toEqual([toolName, expect.objectContaining({ block: true })]);
 				}
-				expect(choices.length).toBe(cards + 2);
+				expect(choices.length).toBe(cards);
 			} finally {
 				if (before === undefined) fs.rmSync(rules);
 				else fs.writeFileSync(rules, before);
@@ -1606,7 +1621,7 @@ describe("extension wiring", () => {
 			}
 		});
 
-		test("review F1: edit or write of a credential file never sends its content to the classifier, and a person decides", async () => {
+		test("review F1, V37 (T22): edit or write of a credential file never sends its content to the classifier, and is refused with no card", async () => {
 			const { ctx, choices } = rpc("never-classify-secret");
 			const seen: string[] = [];
 			const spy = async (_model: unknown, req: { state: unknown }) => {
@@ -1635,7 +1650,7 @@ describe("extension wiring", () => {
 						const cards = choices.length;
 						const asked = seen.length;
 						expect([withRule, toolName, await call(toolName, rclone, `sec-${toolName}-${withRule}`)]).toEqual([withRule, toolName, expect.objectContaining({ block: true })]);
-						expect([withRule, toolName, choices.length - cards, seen.length - asked]).toEqual([withRule, toolName, 1, 0]);
+						expect([withRule, toolName, choices.length - cards, seen.length - asked]).toEqual([withRule, toolName, 0, 0]);
 					}
 				}
 				expect(seen.some((s) => s.includes("placeholder-demo"))).toBe(false);
@@ -1770,7 +1785,8 @@ describe("extension wiring", () => {
 					expect(await edit(path.join(dir, "plain.txt"), ctx)).toBeUndefined();
 					process.env[variable] = link;
 					expect(await edit(path.join(dir, "plain.txt"), ctx)).toHaveProperty("block", true);
-					expect(choices.at(-1)?.join(" ")).not.toContain("Trust folder");
+					// GNUPGHOME is on the never-read list (T22, V37): refused with no card; XDG_CONFIG_HOME's dir gets a card with no trust.
+					expect(choices.at(-1)?.join(" ") ?? "").not.toContain("Trust folder");
 					await guard("list", ctx);
 					expect(messages.at(-1)?.split("\n").find((line) => line.includes(dir))).toMatch(/inactive.*protected/i);
 					await guard("trust " + dir, ctx);
