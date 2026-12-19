@@ -10,7 +10,8 @@ import { userChoice } from "../src/log.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 import { defaultWhat, planOffers } from "../src/offers.ts";
 import { hashScript, type ScriptEntry, shortHash } from "../src/scripts.ts";
-import { AskState, allowTag, askScreen, buildAskModel, buildWallModel, KEY_GUARD_MS, KEY_SETTLE_MS, KeyGuard, OffState, offScreen, PASTE_GUARD_MS, keyName, renderAsk, renderRules, renderTranscript, scriptPickerRows, statusText, WallState, wallScreen, withTag } from "../src/ui.ts";
+import type { Boundary } from "../src/boundary.ts";
+import { AskState, allowTag, askScreen, boundaryLines, boundaryPrompt, buildAskModel, buildWallModel, KEY_GUARD_MS, KEY_SETTLE_MS, KeyGuard, OffState, offScreen, PASTE_GUARD_MS, keyName, renderAsk, renderRules, renderTranscript, scriptPickerRows, statusText, WallState, wallScreen, withTag } from "../src/ui.ts";
 
 const strip = (lines: string[]) => lines.map((l) => l.replace(/\x1b\[[0-9;]*m/g, ""));
 
@@ -1005,5 +1006,68 @@ describe("checksum-pinned script ask card, tags, and Scripts manager (V1, V9, V1
 			expect(rows[2].label).toBe(`[session] python3 ./scripts/missing.sh [${shortHash(okHash.sha256)}] (missing)`);
 			expect(rows[3].label).toBe(`[config] bash ./scripts/ok.sh [${shortHash(okHash.sha256)}] (unverifiable)`);
 		});
+	});
+});
+
+describe("boundary view and prompt (V36)", () => {
+	const b: Boundary = {
+		folders: [
+			{ path: "/w/repo", undo: true, from: "start" },
+			{ path: "/w/repo-wt", undo: true, from: "start" },
+		],
+		exact: [],
+		reads: "wide-minus-hidden",
+		never: { written: ["/h/.zshrc", "/h/.gitconfig"], read: ["/h/.ssh"] },
+		hosts: [],
+		ports: [],
+		sockets: [],
+		machines: [],
+		doors: [],
+		jobs: [],
+		tools: [],
+		off: false,
+	};
+
+	test("a repo and its worktree: both folders with undo, reads, outside the box, never counts, the empty kinds", () => {
+		const text = boundaryLines(b).join("\n");
+		expect(text).toContain("  /w/repo (undo)");
+		expect(text).toContain("  /w/repo-wt (undo)");
+		expect(text).toContain("reads: everything except the hidden list");
+		expect(text).toContain("outside the box: nothing");
+		expect(text).not.toContain("/guard off");
+		expect(text).toContain("never written: 2 paths; never read: 1 path");
+		expect(text).toContain("hosts, ports, sockets, machines, doors, jobs, tools: none");
+		expect(boundaryLines({ ...b, off: true }).join("\n")).toContain("/guard off: on");
+		// V36: a box that is off this session is said, in the view and in the prompt.
+		const off = { ...b, boxOff: "box off: self-test failed" };
+		expect(boundaryLines(off).join("\n")).toContain("outside the box: every call (box off: self-test failed)");
+		expect(boundaryPrompt(off)).toContain("No call runs in the sandbox this session (box off: self-test failed)");
+	});
+
+	test("no folder: the session may change none, and the first write to each repo will ask", () => {
+		const text = boundaryLines({ ...b, folders: [] }).join("\n");
+		expect(text).toContain("may change: no folder");
+		expect(text).toContain("the first write to each repo will ask");
+	});
+
+	test("an answered folder says where it came from and whether it can be undone", () => {
+		const text = boundaryLines({ ...b, folders: [...b.folders, { path: "/x/y", undo: false, from: "session" }] }).join("\n");
+		expect(text).toContain("  /x/y (no undo, session answer)");
+	});
+
+	test("the prompt names every folder and the three sentences of I.boundary", () => {
+		const p = boundaryPrompt(b);
+		for (const f of b.folders) expect(p).toContain(f.path);
+		expect(p).toContain("try the command anyway");
+		expect(p).toContain("The system enforces the boundary");
+		expect(p).toContain("the owner's answer will be told to you");
+		expect(p).not.toContain("/guard off");
+		expect(boundaryPrompt({ ...b, off: true })).toContain("/guard off");
+		expect(boundaryPrompt({ ...b, folders: [] })).toContain("first write to each repo asks");
+	});
+
+	test("snapshot", () => {
+		expect(boundaryLines(b)).toMatchSnapshot();
+		expect(boundaryPrompt(b)).toMatchSnapshot();
 	});
 });
