@@ -986,10 +986,10 @@ describe("SPEC-boundary I.never, V37 (T21): a saved allow rule for /** covers no
 	};
 
 	for (const tool of ["edit", "write"] as const) {
-		test(`${tool} of ~/.netrc, ~/.cargo/credentials.toml and ~/.zshrc goes to a person, not to the rule`, () => {
+		test(`${tool} of ~/.netrc, ~/.cargo/credentials.toml and ~/.zshrc is refused (T22: never lists), not covered by the rule`, () => {
 			for (const rel of [".netrc", ".cargo/credentials.toml", ".zshrc"]) {
 				const { d, owed } = decideOn(tool, rel);
-				expect([rel, d.decision === "allow", d.stage === "rule", owed.review]).toEqual([rel, false, false, "human"]);
+				expect([rel, d.decision, d.stage, owed.denied]).toEqual([rel, "deny", "never", true]);
 			}
 			// Control: the rule matches, so an ordinary file in home is still allowed by it.
 			expect(decideOn(tool, "notes/a.txt").d).toMatchObject({ decision: "allow", stage: "rule" });
@@ -1018,33 +1018,35 @@ describe("review F1, F3, F10 (T21): secret and never-written files outside the p
 		const d = (r.final ?? r.pending) as Decision;
 		return { d, owed: owedOf(d, buildRequest(call, prepare(call, deps), proj)) };
 	};
-	const human = (tool: "edit" | "write", p: string) => {
+	// T22 (V37): a never-list path is refused, owing a denial; before T22 a person decided.
+	const refused = (tool: "edit" | "write", p: string) => {
 		const { d, owed } = decideOn(tool, p);
-		return [p, d.decision === "allow", d.stage === "rule", owed.review];
+		return [p, d.decision, d.stage, owed.denied];
 	};
 
 	for (const tool of ["edit", "write"] as const) {
-		test(`F3: ${tool} of a secret file outside the project goes to a person under a saved ${tool} /** rule`, () => {
+		test(`F3: ${tool} of a secret file outside the project is refused under a saved ${tool} /** rule (T22: never-read list)`, () => {
+			// proj/plain.toml is the real path of the ~/.cargo/credentials.toml link: the box hides it by that path too.
 			for (const rel of [".aws/credentials", ".config/gh/hosts.yml", "creds/aws", ".zsh_history", ".config/github-copilot/hosts.json", "proj/plain.toml"]) {
 				const p = path.join(home, rel);
-				expect(human(tool, p)).toEqual([p, false, false, "human"]);
+				expect(refused(tool, p)).toEqual([p, "deny", "never", true]);
 			}
 			// Control: the rule still covers an ordinary file in home.
 			expect(decideOn(tool, path.join(home, "notes/a.txt")).d).toMatchObject({ decision: "allow", stage: "rule" });
 		});
 
-		test.if(process.platform === "darwin")(`F10: ${tool} of an APFS alias of an absent never-written or credential path goes to a person`, () => {
+		test.if(process.platform === "darwin")(`F10: ${tool} of an APFS alias of an absent never-written or credential path is refused (T22)`, () => {
 			const decomposed = home.normalize("NFD");
 			expect(decomposed).not.toBe(home);
 			for (const p of [
 				path.join(home, ".z\u{17f}hrc"), path.join(home, ".ZSHRC"), path.join(home, ".Zlogin"),
 				path.join(home, ".cargo/credential\u{17f}.toml"), path.join(home, ".NETRC"), path.join(home, ".config/rclone/RCLONE.conf"),
 				path.join(decomposed, ".zshenv"), path.join(decomposed, ".git-credentials"),
-			]) expect(human(tool, p)).toEqual([p, false, false, "human"]);
+			]) expect(refused(tool, p)).toEqual([p, "deny", "never", true]);
 		});
 	}
 
-	test("F1: the classifier state for an edit or write of a credential or never-written file holds none of its content", () => {
+	test("F1: an edit or write of a credential or never-written file never reaches the classifier (T22: refused before it)", () => {
 		const rclone = path.join(home, ".config/rclone/rclone.conf");
 		const zshrc = path.join(home, ".zshrc");
 		fs.writeFileSync(zshrc, "export TOKEN_DEMO=placeholder-zsh\n");
@@ -1056,9 +1058,8 @@ describe("review F1, F3, F10 (T21): secret and never-written files outside the p
 					{ tool: "edit", input: { path: p, edits: [{ oldText: "zzz", newText: "y" }] } },
 				] as Call[]) {
 					const deps = { env: henv, cwd: proj, rules: [], monitor: new TraceMonitor(henv), readFile: read };
-					const pending = analyse(call, deps).pending as Decision & { nearMisses: Rule[] };
-					expect(pending).toBeDefined();
-					expect([p, call.tool, JSON.stringify(stateFor(call, pending, deps).state).includes(secret)]).toEqual([p, call.tool, false]);
+					const a = analyse(call, deps);
+					expect([p, call.tool, a.pending, a.final?.stage, JSON.stringify(a.final).includes(secret)]).toEqual([p, call.tool, undefined, "never", false]);
 				}
 			}
 			// Control: an ordinary file's content does reach the classifier.

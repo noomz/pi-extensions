@@ -35,8 +35,8 @@ import {
 } from "../src/scripts.ts";
 import { inlineBlockHint, inlineResultTip, isInlineCodeCall, SCRIPT_GUIDELINE, SuggestionTracker } from "../src/suggest.ts";
 import { originOwnerOf, untrustedSource } from "../src/provenance.ts";
-import { buildPolicy, configuredHidden, configuredHiddenDirs, fixedHidden, forgetSecretScan, resetSecretScans } from "../src/box/policy.ts";
-import { filterReaderOutput, grepHits, type HiddenLists, NO_MATCH, READER_TOOLS, type ReaderTool, readerRefusal, readerRoot, unresolvedRefusal } from "../src/readers.ts";
+import { buildPolicy, configuredHidden, configuredHiddenDirs, fixedHidden, forgetSecretScan, piCodePaths, resetSecretScans } from "../src/box/policy.ts";
+import { filterReaderOutput, grepHits, type HiddenLists, NO_MATCH, READER_TOOLS, type ReaderTool, readerRefusal, readerRoot, readRefusal, unresolvedRefusal } from "../src/readers.ts";
 import { gitPreflight } from "../src/box/git-preflight.ts";
 import { runRoots } from "../src/box/roots.ts";
 import { type BoxDeps, describeWalls, finishBox, planBox, reboxable, type RouteCtx, routeOf, startBox } from "../src/box/run.ts";
@@ -933,6 +933,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			// The entry is a record only: the view and the status still show.
 		}
 		if (ctx.hasUI) ctx.ui.notify(boundaryLines(held).join("\n"), "info");
+		// SPEC-boundary I.never (T22, G15): a settings file pi-guard cannot read leaves the paths pi loads code from off the list.
+		const piCodeWarning = piCodePaths(e).warning;
+		if (piCodeWarning && ctx.hasUI) ctx.ui.notify(piCodeWarning, "warning");
 		refreshStatus(ctx);
 	});
 
@@ -1128,6 +1131,27 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		}
 		if (event.toolName === "read") {
 			const p = typeof input.path === "string" ? (resolveToolPath(input.path, ctx.cwd, e.home) ?? undefined) : undefined;
+			// SPEC-boundary V35, V37 (T22): a path at or under a never-read entry is refused, with the guard on or off.
+			const reason = p === undefined ? undefined : readRefusal(p, readerLists(e), e);
+			if (reason) {
+				counters.blocked++;
+				refreshStatus(ctx);
+				pi.appendEntry(
+					LOG_TYPE,
+					logEntry({
+						tool: "read",
+						toolCallId: event.toolCallId,
+						label: `read ${String(input.path)}`,
+						d: { decision: "deny", stage: "never", reason, subjects: [], envelope: false },
+						outcome: "block",
+						taint: mon.taint,
+						ms: 0,
+						cwd: ctx.cwd,
+						route: "block",
+					}),
+				);
+				return { block: true, reason };
+			}
 			const before = mon.taint;
 			mon.observe({ tool: "read", path: p });
 			if (mon.taint !== before) refreshStatus(ctx);

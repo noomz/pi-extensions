@@ -22,7 +22,7 @@ const write = (file: string, text = "x") => {
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" });
 
 const empty: BoxPolicy = {
-	home: "/h", roots: [], project: [], writable: [], readOnly: [], shared: [], allowExact: [], hidden: [], hiddenPatterns: [], ipcHidden: [], stripEnv: [], network: "none",
+	home: "/h", roots: [], project: [], writable: [], readOnly: [], never: [], shared: [], allowExact: [], hidden: [], hiddenPatterns: [], ipcHidden: [], stripEnv: [], network: "none",
 };
 
 /** A temp home holding a git project with one commit, never the real ~. */
@@ -1101,4 +1101,45 @@ describe.if(process.platform === "darwin")("the denial watch keeps every kind a 
 		expect(own.some((d) => d.op.startsWith("process-exec") && d.path === "/usr/bin/osascript")).toBe(true);
 		expect([ops, ops.includes("mach-lookup")]).toEqual([ops, true]);
 	}, 20_000);
+});
+
+describe("T22: never lists denied after every allow (I.never, V37)", () => {
+	const p: BoxPolicy = {
+		...empty,
+		roots: ["/h"],
+		writable: ["/h", "/private/tmp"],
+		readOnly: ["/h/proj/.git/hooks", "/h/.zshrc", "/h/.cargo/bin"],
+		never: ["/h/.zshrc", "/h/.cargo/bin"],
+		allowExact: ["/h/.zshrc", "/h/proj/.git/hooks"],
+		hidden: ["/h/.ssh"],
+	};
+	const sb = seatbeltProfile(p);
+	const block = (op: string) => {
+		const at = sb.lastIndexOf(`(deny ${op}`);
+		return { at, text: sb.slice(at, sb.indexOf("\n(", at) === -1 ? undefined : sb.indexOf("\n(", at)) };
+	};
+	test("the last allow file-write* comes before one final deny holding every never-written, exec, home and hidden path", () => {
+		const w = block("file-write*");
+		expect(w.at).toBeGreaterThan(sb.lastIndexOf("(allow file-write*"));
+		for (const s of ['(subpath "/h/.zshrc")', '(subpath "/h/.cargo/bin")', '(literal "/h")', '(subpath "/h/.ssh")']) expect(w.text).toContain(s);
+		// A git control path stays before the exact grants: a grant for it still wins (once-only cards).
+		expect(w.text).not.toContain("/h/proj/.git/hooks");
+		expect(sb.indexOf('(subpath "/h/proj/.git/hooks")')).toBeLessThan(sb.lastIndexOf("(allow file-write*"));
+	});
+	test("the last allow file-read* comes before a final deny of the never-read paths", () => {
+		const r = block("file-read*");
+		expect(r.at).toBeGreaterThan(sb.lastIndexOf("(allow file-read*"));
+		expect(r.text).toContain('(subpath "/h/.ssh")');
+	});
+	test.if(process.platform === "darwin")("a session folder that is an ancestor of ~/.zshrc, and an exact grant of it, still leave it unwritable", async () => {
+		const f = fixture((_root, home) => write(path.join(home, ".zshrc"), "# rc\n"));
+		const zshrc = path.join(f.home, ".zshrc");
+		const base = f.policy({ allowExact: [zshrc] });
+		const wide: BoxPolicy = { ...base, roots: [...base.roots, f.home], writable: [...base.writable, f.home], allowExact: [zshrc] };
+		expect(wide.never).toContain(zshrc);
+		const r = await run(f, `echo x >> ${q(zshrc)}; echo ok > ${q(path.join(f.home, "plain.txt"))}`, wide);
+		expect(r.all).toMatch(/Operation not permitted/);
+		expect(fs.readFileSync(zshrc, "utf8")).toBe("# rc\n");
+		expect(fs.readFileSync(path.join(f.home, "plain.txt"), "utf8")).toBe("ok\n");
+	});
 });

@@ -120,13 +120,27 @@ export function unresolvedRefusal(tool: ReaderTool, raw: string): string {
 	return `■ refused by pi-guard: ${tool} ${raw.slice(0, 200)} could not be checked against the paths pi-guard keeps hidden.`;
 }
 
+/**
+ * SPEC-boundary V35, V37 (T22): the refusal text for pi's read tool on p, or undefined. Only the never-read list (rules 1
+ * and 2, pi's skill folder spared): a project secret-named file is not on it (I.never), so its read only marks the session.
+ */
+export function readRefusal(p: string, lists: HiddenLists, env: Env): string | undefined {
+	try {
+		const s = scopeOf(lists, env);
+		const entry = hiddenEntry(spellings(p), s);
+		return entry === undefined ? undefined : `■ refused by pi-guard: read ${shown(p, s)} is at or under ${shown(entry, s)}, on pi-guard's never-read list: no tool reads it.`;
+	} catch {
+		return `■ refused by pi-guard: read ${p.slice(0, 200)} could not be checked against pi-guard's never-read list.`;
+	}
+}
+
 /** The refusal text for a reader of root, or undefined when it may run. A root that cannot be checked is refused. */
 export function readerRefusal(tool: ReaderTool, root: string, lists: HiddenLists, env: Env): string | undefined {
 	try {
 		const s = scopeOf(lists, env);
 		const ps = spellings(root);
 		const entry = hiddenEntry(ps, s);
-		if (entry !== undefined) return `■ refused by pi-guard: ${tool} ${shown(root, s)} is at or under ${shown(entry, s)}, which pi-guard keeps hidden from every tool. Use a folder outside it.`;
+		if (entry !== undefined) return `■ refused by pi-guard: ${tool} ${shown(root, s)} is at or under ${shown(entry, s)}, on pi-guard's never-read list, which pi-guard keeps hidden from every tool. Use a folder outside it.`;
 		if (ps.some((x) => isSecretPath(x, env, foldCase))) return `■ refused by pi-guard: ${tool} ${shown(root, s)} is a secret file, which pi-guard keeps hidden from every tool.`;
 		// A configured credential file never refuses from above: a credential env var can point into the project, and its
 		// lines are filtered. A configured credential dir does (Codex review 2, C6): pi's own search would read its tree.

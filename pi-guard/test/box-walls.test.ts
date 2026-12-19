@@ -47,6 +47,7 @@ const basePolicy = (o: Partial<BoxPolicy> = {}): BoxPolicy => ({
 	hiddenPatterns: [],
 	ipcHidden: [],
 	stripEnv: [],
+	never: [],
 	network: "none",
 	...o,
 });

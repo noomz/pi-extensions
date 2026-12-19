@@ -23,7 +23,7 @@ import { namesSandbox, sandboxCoverage, type Sandbox, type SshConfig } from "./s
 import { matchScript, type PendingMutation, type ScriptEntry, type ScriptMatch, type ScriptScope, type Sha256Digest, shortHash } from "./scripts.ts";
 import { isInlineCodeCall } from "./suggest.ts";
 import { folderTrustRefusal } from "./trusted-dirs.ts";
-import { personOnly } from "./box/policy.ts";
+import { neverListEntry, personOnly } from "./box/policy.ts";
 import { traceableArgs } from "./provenance.ts";
 import { matches, type Rule, type Subject } from "./rules.ts";
 import type { Request } from "./request.ts";
@@ -96,6 +96,8 @@ export type Stage =
 	| "not-admitted"
 	/** SPEC-boundary V35: grep, find or ls of a hidden or secret root, or grep above a fixed hidden entry (readers.ts). Refused. */
 	| "hidden"
+	/** SPEC-boundary I.never, V37 (T22): an edit or write of a never-written or never-read entry. Refused, no card. */
+	| "never"
 	| "monitor"
 	| "deny-rule"
 	| "provenance"
@@ -268,6 +270,20 @@ function denyRule(prep: Prepared, subjects: Subject[], rules: Rule[], env: Env):
 	return undefined;
 }
 
+/**
+ * SPEC-boundary I.never, V37 (T22): an edit or write of a never-list entry is refused, before the monitor, provenance and
+ * the script race could make it a card no answer may open. A project secret-named file is on neither list (I.never):
+ * decide() still gives it a card.
+ */
+function neverListReason(prep: Prepared, env: Env): Decision | undefined {
+	for (const s of prep.subjects) {
+		if (s.tool === "bash") continue;
+		const hit = neverListEntry(s.path, env);
+		if (hit) return { decision: "deny", stage: "never", reason: `${s.path} is at or under ${hit.entry}, on pi-guard's ${hit.list} list: no answer opens it (use /guard off to change it yourself)`, parsed: prep.parsed, subjects: prep.subjects, envelope: false };
+	}
+	return undefined;
+}
+
 /** True when a mutating call could race an in-flight script-allowed call (V4). */
 function racesActiveScripts(
 	call: Call,
@@ -380,6 +396,8 @@ export function analyse(call: Call, deps: DecideDeps): Analysis {
 	const restrictions = [...prep.subjects, ...(prep.transports ?? [])];
 	const denied = denyRule(prep, restrictions, deps.rules, env);
 	if (denied) return { final: withInline(denied) };
+	const never = neverListReason(prep, env);
+	if (never) return { final: withInline(never) };
 	if (parsed) {
 		const mon = deps.monitor.check({ tool: "bash", parsed });
 		if (mon) return { final: withInline({ decision: "deny", stage: "monitor", reason: mon, parsed, subjects, envelope: false }) };

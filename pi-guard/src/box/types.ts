@@ -32,6 +32,11 @@ export interface BoxPolicy {
 	scratch?: Scratch;
 	/** Paths that must not change; some may not exist yet, so backends must deny creating them: git control paths, a worktree's .git file, exec dirs. */
 	readOnly: string[];
+	/**
+	 * SPEC-boundary I.never, V37 (T22): the never-written entries (paths pi loads code from included), exec dirs and $PATH
+	 * dirs, also in readOnly. A backend that orders rules denies them after every allow (exact grants, session folders).
+	 */
+	never: string[];
 	/** The readOnly entries that are dirs (exec dirs, $PATH dirs, hooks dirs). A backend may create a missing one empty to protect it; never a file-type entry. */
 	readOnlyDirs?: string[];
 	/** Exact paths granted writable, overriding readOnly and protected names for that path only. */

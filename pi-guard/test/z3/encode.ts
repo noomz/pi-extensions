@@ -9,7 +9,7 @@
  * Remote read-only is constrained only by what remoteReadonly() guarantees.
  */
 import { ambiguousSubcommand, flagsOf, pathArgs, positional, READONLY_SHAPE, readTargets, tagsOf, writeTargets, type Env } from "../../src/effects.ts";
-import { neverWritten } from "../../src/box/policy.ts";
+import { neverListEntry } from "../../src/box/policy.ts";
 import { gateOf } from "../../src/gate.ts";
 import { protectedWrite } from "../../src/harddeny.ts";
 import { projectFileReview } from "../../src/trusted-dirs.ts";
@@ -42,7 +42,7 @@ export interface Features {
 	remoteRO: boolean;
 	path: string;
 	pathProt: boolean;
-	/** SPEC-boundary I.never, V37 (T21): an edit or write of a never-written entry (neverWritten in src/box/policy.ts). */
+	/** SPEC-boundary I.never, V37 (T21, T22): an edit or write of a never-list entry, never written or never read (neverListEntry in src/box/policy.ts). */
 	neverW: boolean;
 }
 
@@ -309,7 +309,7 @@ export class Encoding {
 /** What matches() reads from a subject, computed with the guard's own effect table. */
 export function features(s: Subject, env: Env): Features {
 	const none = { host: undefined, program: "", pos: [], flags: [], cwd: null, touched: [], dynamic: false, ambiguous: false, net: false, privileged: false, onceOnly: false, protW: false, remoteRO: false };
-	if (s.tool !== "bash") return { ...none, tool: s.tool, path: s.path, pathProt: !!(protectedWrite(s.path, env) || projectFileReview(s.path, env)), neverW: neverWritten(s.path, env) };
+	if (s.tool !== "bash") return { ...none, tool: s.tool, path: s.path, pathProt: !!(protectedWrite(s.path, env) || projectFileReview(s.path, env)), neverW: neverListEntry(s.path, env) !== undefined };
 	const c = s.cmd;
 	const e = s.host !== undefined ? REMOTE_ENV : env;
 	const tags = tagsOf(c, e);

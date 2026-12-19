@@ -216,7 +216,9 @@ export function seatbeltProfile(policy: BoxPolicy, mark?: string): string {
 	const prot = protectedRegex(policy.roots, policy.shared);
 	// Every read-only path stays a literal line, also one a protected name already covers (Gemini review 2, G2-1): a
 	// never-written link target such as <root>/dotfiles/Makefile needs its folders above kept from rename or replace too.
-	const literals = policy.readOnly;
+	// The never set is denied once, at the end, after every allow (SPEC-boundary I.never, V37, T22).
+	const neverSet = new Set(policy.never);
+	const literals = policy.readOnly.filter((p) => !neverSet.has(p));
 	const inRoots = `(require-any ${sub(named).join(" ")})`;
 	return [
 		"(version 1)",
@@ -239,10 +241,8 @@ export function seatbeltProfile(policy: BoxPolicy, mark?: string): string {
 		"; Secrets and hidden paths are never written either: checkpoints exclude them, so a change could not be undone.",
 		// Each deny is paired with its own dir's allows only, so the rule grows with the dirs, not their square.
 		...denyRule("file-write*", perDir.flatMap((s) => s.deny.map((d) => (s.allow.length ? `(require-all (regex ${str(d)}) ${s.allow.map((a) => `(require-not (regex ${str(a)}))`).join(" ")})` : `(regex ${str(d)})`)))),
-		...denyRule("file-write*", sub(hidden)),
 		...denyRule("file-read*", rx(secrets.deny)),
 		...rule("allow file-read*", rx(secrets.allow)),
-		...denyRule("file-read*", sub(hidden)),
 		...denyRule("process-exec", lit(EXEC_DENIED)),
 		"; No signals outside the run's own sandbox: a run could kill pi before the check after it (review 9).",
 		deny("signal"),
@@ -258,6 +258,10 @@ export function seatbeltProfile(policy: BoxPolicy, mark?: string): string {
 		"; No mounts: a run could unmount the scratch volume, or mount an image over a folder in a root (probed).",
 		deny("file-mount"),
 		deny("file-unmount"),
+		"; Never lists (SPEC-boundary I.never, V37): after every allow, exact grants and session folders included. Never",
+		"; written: the entries, the dirs above them inside a writable dir, exec and $PATH dirs, home itself; never read: hidden.",
+		...denyRule("file-write*", [...sub(policy.never), ...lit(readOnlyAncestors(policy, policy.never)), ...lit([policy.home]), ...sub(hidden)]),
+		...denyRule("file-read*", sub(hidden)),
 		"",
 	].join("\n");
 }

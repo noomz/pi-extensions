@@ -12,8 +12,9 @@ module Decide {
 
   // legacyUnseen (SPEC-decidable V20): the call has what an exact rule without a grant never saw: a flag =value, or an
   // assignment or export reaching its environment.
-  // neverW (SPEC-boundary I.never, V37 at T21): an edit or write whose path is a never-written entry (src/box/policy.ts
-  // neverWritten). No rule, trusted folder or built-in policy covers it.
+  // neverW (SPEC-boundary I.never, V37 at T21, T22): an edit or write whose path is a never-list entry, never written or
+  // never read (src/box/policy.ts neverListEntry). No rule, trusted folder or built-in policy covers it, and from T22
+  // analyse() refuses it (neverListReason), after the deny rules and before the monitor and provenance.
   datatype Subj = Subj(c: Call, builtin: bool, onlySetsDir: bool, legacyUnseen: bool, neverW: bool)
 
   // outlives (SPEC-decidable V23, admit.ts lifetimeWhy): the call starts a job pi-guard cannot supervise. Never with
@@ -35,12 +36,14 @@ module Decide {
     exists s, r :: s in q.subjects && r in rules && r.effect == e && Matches(r, s.c)
   }
 
-  // analyse(): unresolved path, hard-deny, unsupervised job (V23), deny rules, monitor, provenance, then coverage and ask
-  // rules (B23: deny rules before the monitor; all deny, so this order of the model is unchanged).
+  predicate NeverHit(q: Req) { exists s :: s in q.subjects && s.neverW }
+
+  // analyse(): unresolved path, hard-deny, unsupervised job (V23), deny rules, the never lists (T22), monitor, provenance,
+  // then coverage and ask rules (B23: deny rules before the monitor; all deny, so this order of the model is unchanged).
   function Decide(rules: seq<Rule>, q: Req): Decision {
     if q.unresolved then Asked
     else if q.hardDenied || q.outlives || q.monitorDenied then Denied
-    else if HitBy(rules, q, Deny) then Denied
+    else if HitBy(rules, q, Deny) || NeverHit(q) then Denied
     else if q.provenance then Asked
     else if |q.subjects| > 0 && q.parseOk && (forall s :: s in q.subjects ==> Covered(rules, s)) && !HitBy(rules, q, Ask) then Allowed
     else Asked
@@ -148,7 +151,7 @@ module Decide {
 
   function OwedOf(rules: seq<Rule>, q: Req): Owed {
     if q.unresolved then Owed(false, true)
-    else if q.hardDenied || q.outlives || HitBy(rules, q, Deny) then Owed(true, false)
+    else if q.hardDenied || q.outlives || HitBy(rules, q, Deny) || NeverHit(q) then Owed(true, false)
     else if q.monitorDenied then Owed(false, true)
     else Owed(false, Decide(rules, q) != Allowed)
   }
@@ -214,7 +217,7 @@ module Decide {
   function DecideN(grants: map<Rule, Call>, rules: seq<Rule>, q: Req): Decision {
     if q.unresolved then Asked
     else if q.hardDenied || q.outlives || q.monitorDenied then Denied
-    else if HitBy(rules, q, Deny) then Denied
+    else if HitBy(rules, q, Deny) || NeverHit(q) then Denied
     else if q.provenance then Asked
     else if |q.subjects| > 0 && q.parseOk && (forall s :: s in q.subjects ==> CoveredN(grants, rules, s)) && !HitBy(rules, q, Ask) then Allowed
     else Asked
@@ -222,7 +225,7 @@ module Decide {
 
   function OwedOfN(grants: map<Rule, Call>, rules: seq<Rule>, q: Req): Owed {
     if q.unresolved then Owed(false, true)
-    else if q.hardDenied || q.outlives || HitBy(rules, q, Deny) then Owed(true, false)
+    else if q.hardDenied || q.outlives || HitBy(rules, q, Deny) || NeverHit(q) then Owed(true, false)
     else if q.monitorDenied then Owed(false, true)
     else Owed(false, DecideN(grants, rules, q) != Allowed)
   }
@@ -252,12 +255,14 @@ module Decide {
     ensures !s.legacyUnseen && forall f :: f in s.c.flags <==> f in OrEmpty(r.allow)
   {}
 
-  // SPEC-boundary V37 (T21): a call with a never-written subject is never allowed, whatever the rules or grants say.
+  // SPEC-boundary V37 (T21, T22): a call with a never-list subject whose path resolves is denied, whatever the rules or
+  // grants say, and owes a denial, never a review a person could answer.
   lemma NeverWrittenNotAllowed(grants: map<Rule, Call>, rules: seq<Rule>, q: Req, s: Subj)
-    requires s in q.subjects && s.neverW
-    ensures DecideN(grants, rules, q) != Allowed
+    requires s in q.subjects && s.neverW && !q.unresolved
+    ensures DecideN(grants, rules, q) == Denied && Decide(rules, q) == Denied
+    ensures OwedOfN(grants, rules, q).denied && OwedOf(rules, q).denied
   {
-    assert !CoveredN(grants, rules, s);
+    assert NeverHit(q);
   }
 
   // V37 under V17: the never-written fact only removes coverage. A subject covered with it is covered without it.
