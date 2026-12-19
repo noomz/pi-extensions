@@ -186,3 +186,16 @@ Same machine and harnesses as the base above, branch at 5f45b23.
 
 - The extra 1.3 ms is building the Boundary (liveRoots and the two never lists) and the boundary entry; the proposed limit is base + 100 ms.
 - Live (tunnelkeeper clone, model openrouter `~deepseek/deepseek-flash-latest`): the start notice and `/guard boundary` list `/private/tmp/pg-live/tunnelkeeper`; one boundary entry with the same folder; the three calls' `[tool, stage, outcome, route]` are the same on both builds (builtin/jev/builtin, all allow, auto).
+
+## P1.2 (box built from the boundary), against the step 1 base
+
+Same machine and harnesses, branch at a7702b0.
+
+| harness | a65ce6c | P1.2 |
+|---|---|---|
+| session_start p50 / p95 | 1.5 / 1.7 ms | 2.8 / 4.5 ms |
+| route cost median / p95 (start + checkpoint) | 53 / 58 ms | 53 / 56 ms |
+
+- Live box-result `policyMs` (branch, tunnelkeeper clone): 30, 28, 62 ms over the three boxed calls of the live run. A provably read-only call now takes no checkpoint (roots []), which route-cost.ts does not model.
+- Card-flood estimate (`route-flood.ts` over `~/.pi/agent/sessions`): 17 sessions with host calls, 122 host calls with no card, 117 of them boxed now, 0 new cards (gitPreflight 0, wall outside the folders 0, taint 0). The estimate reads only the command text: it cannot see a boxed run's walls from the hidden list (live result below).
+- Live: `mkdir -p .scratch/t69/control && echo ok > .scratch/t69/control/a.md` boxed, `cargo test --offline --no-run` boxed (follows), the file is there; `curl -sI https://example.com` gets the same Jev card on both builds. A boxed `git status` in the clone printed "Operation not permitted" for six secret-named test fixtures (*.pem, *.p12, hidden in the box); the walls reader took them as write walls, so the next `git status` got the "hit a wall in the sandbox before" card. At a65ce6c `git status` ran on the host with no card.
