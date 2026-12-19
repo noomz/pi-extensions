@@ -134,15 +134,20 @@ export interface BoundaryInput {
 	boxOff?: string;
 }
 
-/** I.boundary: the session folders from the start (one entry per real path), then the answered ones; a fresh value. */
+/**
+ * I.boundary: the session folders from the start (one entry per real path), then the answered ones; a fresh value. The
+ * never lists come from the real home, as buildPolicy builds them for the box (V36).
+ */
 export function buildBoundary(env: Env, i: BoundaryInput): Boundary {
+	const home = physical(env.home) ?? env.home;
 	const seen = new Set<string>();
 	const folders: BoundaryFolder[] = [];
 	const add = (f: BoundaryFolder) => {
 		const real = physical(f.path) ?? f.path;
 		if (seen.has(real)) return;
 		seen.add(real);
-		folders.push({ ...f, path: real });
+		// The checkpoint store refuses a root at or above home (store.ts snapshot, "too-broad"): no undo there.
+		folders.push({ ...f, path: real, undo: f.undo && !within(home, real) });
 	};
 	for (const p of sessionFolders(env, i.live)) add({ path: p, undo: true, from: "start" });
 	for (const f of i.answers ?? []) add(f);
@@ -151,7 +156,7 @@ export function buildBoundary(env: Env, i: BoundaryInput): Boundary {
 		exact: [...new Set(i.exact ?? [])],
 		reads: "wide-minus-hidden",
 		// The box's own hidden list: the fixed entries and the configured credential locations (V35).
-		never: { written: neverWrittenPaths(env), read: [...new Set([...fixedHidden(env), ...configuredHidden(env)])] },
+		never: { written: neverWrittenPaths({ ...env, home }), read: [...new Set([...fixedHidden({ ...env, home }), ...configuredHidden(env).map((p) => physical(p) ?? p)])] },
 		hosts: [],
 		ports: [],
 		sockets: [],
