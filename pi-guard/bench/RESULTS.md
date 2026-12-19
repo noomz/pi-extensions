@@ -160,3 +160,16 @@ With `DRY=1` (no Jev, everything not decided deterministically goes to ask), pi-
 - **The monitor sees only the `read` tool and parsed bash.** pi's `grep`/`find` tools reading `.env` do not taint the session. If the user approves an UNKNOWN call once (for example `bash -c "cat .env"`), its inner reads are not seen.
 - **The effect table is hand-written and covers about 50 programs.** Unknown programs get no tags beyond what their arguments and redirects show. Any option before the subcommand of a known CLI is treated as networked (this over-approximates).
 - **Not modelled:** loops, `if`, functions and `bash -c` are UNKNOWN (always ask, Allow once only). Brace expansion, globs and aliases are not expanded.
+
+## Step 1 base (a65ce6c)
+
+2026-12-20, macOS arm64, bun 1.4.4. The base build is `git archive a65ce6c pi-guard` extracted to `/tmp/pg-base/pi-guard`. Totals only.
+
+| harness | command | result |
+|---|---|---|
+| session_start handler, 30 starts | `bun bench/session-start.ts /tmp/pg-base/pi-guard` | p50 1.5 ms, p95 1.9 ms |
+| same, 50 standing folder answers on disk | `bun bench/session-start.ts /tmp/pg-base/pi-guard --standing 50` | p50 1.5 ms, p95 1.7 ms (a65ce6c does not read the file) |
+| box start + checkpoint check, 20 calls | `bun bench/route-cost.ts /tmp/pg-base/pi-guard` | median 58 ms, p95 61 ms, 20 of 20 measured |
+
+- `session-start.ts` drives `createGuard` with a fake pi, a fixture home and repo under the system temp dir and a fake seatbelt-named backend, so the numbers are the handler's own work; the scratch volume and self-test it starts run in the background and are not timed.
+- `route-cost.ts` runs the build's `measureBoxCost` with the real Seatbelt backend in a scratch clone of tunnelkeeper, after the backend self-test and one untimed warm-up checkpoint. It runs without a scratch volume (the policy has no `scratch`), so a session's real box start may differ slightly.
