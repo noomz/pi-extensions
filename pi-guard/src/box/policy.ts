@@ -61,6 +61,34 @@ export function underHiddenEntry(p: string, env: Env): boolean {
 /** HIDDEN_DIRS, HIDDEN_FILES and CREDENTIAL_PATHS under home, spelled and resolved, folded (cached per home). */
 export const hiddenEntries = (env: Env) => inventory("hidden", [...HIDDEN_DIRS, ...HIDDEN_FILES, ...CREDENTIAL_PATHS], env);
 
+/**
+ * SPEC-boundary I.never, V37: the never-list entry p is at or under, named as the person reads it ("~/.ssh"), and which
+ * list: never written (NEVER_WRITTEN) or never read (the box's hidden list: HIDDEN_DIRS, HIDDEN_FILES, CREDENTIAL_PATHS
+ * and the configured credential locations). Project secret-named files are in neither (I.never).
+ */
+export function neverListEntry(p: string, env: Env): { list: "never written" | "never read"; entry: string } | undefined {
+	const keys = folded(p);
+	const home = (rel: string) => `~/${rel}`;
+	for (const rel of NEVER_WRITTEN) if (under(keys, spellings(path.join(env.home, rel)).map(foldName))) return { list: "never written", entry: home(rel) };
+	for (const rel of [...HIDDEN_DIRS, ...HIDDEN_FILES, ...CREDENTIAL_PATHS]) if (under(keys, spellings(path.join(env.home, rel)).map(foldName))) return { list: "never read", entry: home(rel) };
+	for (const c of configuredHidden(env)) if (under(keys, spellings(c).map(foldName))) return { list: "never read", entry: c };
+	return undefined;
+}
+
+/**
+ * SPEC-boundary I.wall, V37 (T22): a folder a wall card may not offer. At or under dir there is a never-written or
+ * never-read entry, an exec dir (EXEC_DIRS, $PATH), pi's own folder (~/.pi/agent) or a configured credential location;
+ * or dir is the home folder or above it. Names compare folded over spellings, as neverWritten does.
+ */
+export function containsNever(dir: string, env: Env): boolean {
+	const ds = folded(dir);
+	const holds = (entries: string[]) => entries.some((e) => ds.some((d) => within(e, d)));
+	if ([env.home, real(env.home)].map(foldName).some((h) => ds.some((d) => within(h, d)))) return true;
+	if (holds(neverWrittenEntries(env)) || holds(hiddenEntries(env))) return true;
+	const extra = [...EXEC_DIRS.map((r) => path.join(env.home, r)), ...(env.pathDirs ?? []).filter((d) => path.isAbsolute(d)), path.join(env.home, ".pi", "agent"), ...configuredHidden(env)];
+	return holds(extra.flatMap((p) => spellings(p).map(foldName)));
+}
+
 export const NEVER_CHANGED = "path pi-guard never lets a tool change on its own";
 export const SECRET_FILE = "secret-like file";
 

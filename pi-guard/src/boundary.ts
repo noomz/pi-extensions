@@ -18,6 +18,8 @@ import { hostname, transportEndpoints } from "./remote.ts";
 export type Crossing =
 	| { kind: "folder"; path: string }
 	| { kind: "protected"; path: string }
+	/** A git hook or config path in a session folder: each run asks, as at a65ce6c (NEVER_ALWAYS, G5). */
+	| { kind: "control"; path: string }
 	| { kind: "secret"; path: string }
 	| { kind: "never"; path: string }
 	| { kind: "host"; target: string }
@@ -47,6 +49,7 @@ export interface KeepRule {
 export const KEEP: Record<Crossing["kind"], KeepRule> = {
 	folder: { card: "session", standing: true },
 	protected: { card: "session", standing: true },
+	control: { card: "once", standing: false },
 	host: { card: "session", standing: true },
 	socket: { card: "session", standing: true },
 	machine: { card: "session", standing: true },
@@ -64,6 +67,7 @@ export function crossingKey(c: Crossing): string {
 	switch (c.kind) {
 		case "folder":
 		case "protected":
+		case "control":
 		case "secret":
 		case "never":
 		case "socket":

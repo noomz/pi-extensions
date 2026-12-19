@@ -5,8 +5,9 @@
  */
 import path from "node:path";
 import { gitControlPaths, gitPaths, protectedRel } from "../code-bearing.ts";
-import { type Env, isGuardPath, isSecretPath, physical, within } from "../effects.ts";
-import { personOnly } from "./policy.ts";
+import type { Boundary } from "../boundary.ts";
+import { type Env, isGuardPath, isSecretPath, isSystemPath, physical, spellings, within } from "../effects.ts";
+import { configuredHidden, containsNever, EXEC_DIRS, neverListEntry, personOnly } from "./policy.ts";
 import type { WallRecord } from "./state.ts";
 import type { BoxPolicy, Denial, DenialRecord, Wall } from "./types.ts";
 
@@ -135,6 +136,86 @@ export function recordedOf(denials: Denial[], start: number, end: number, mark: 
 		const n = d.count ?? 1;
 		if (d.op === "forbidden-exec-sugid") add({ op: d.op, target: "", process: d.process, attributed: false }, n);
 		else if (d.mark?.startsWith("PG-")) add({ op: d.op, target: d.path, process: d.process, attributed: mark !== undefined && d.kernel === true && d.mark === mark }, n);
+	}
+	return out;
+}
+
+/** SPEC-boundary I.wall (T22): what a wall card may grant for one refused write: a folder (the folder holding the path, then one step wider), or one exact protected path inside a session folder. */
+export type WallAsk =
+	| { kind: "folder"; offers: string[]; undo: boolean; refused: string }
+	/** onceOnly: a git hook or config path; the card offers No and Once only, as at a65ce6c (NEVER_ALWAYS, G5). */
+	| { kind: "protected"; path: string; undo: boolean; refused: string; onceOnly?: true };
+/** A wall the agent is told about, never a card or a grant. */
+export type WallTold = { told: string; refused: string };
+
+/** One card per key: the folder first offered, or the exact path. */
+export const wallKey = (a: WallAsk) => (a.kind === "folder" ? `folder:${a.offers[0]}` : `protected:${a.path}`);
+
+/** A system dir outside scratch (os.tmpdir and /tmp stay offerable, as offLimitsRoot keeps them). */
+const systemDir = (p: string) => isSystemPath(p) && !["/private/tmp", "/private/var/folders"].some((r) => within(p, r));
+
+/** Why p may not be granted at all, whatever the folder: the never lists, a secret, a guard path, an exec dir, a system dir, home. */
+function ungrantable(p: string, env: Env): string | undefined {
+	const ps = spellings(p);
+	const never = ps.map((x) => neverListEntry(x, env)).find((x) => x);
+	if (never) return `never list: ${never.entry}`;
+	if (ps.some((x) => isGuardPath(x, env))) return "pi-guard's own settings";
+	if (ps.some((x) => configuredHidden(env).some((c) => within(x, c)))) return "never list: a configured credential location";
+	if (personOnly(p, env) !== undefined || ps.some((x) => isSecretPath(x, env, true))) return "a secret-named file only a person may change";
+	const home = physical(env.home) ?? env.home;
+	const execs = [...EXEC_DIRS.map((r) => path.join(home, r)), ...(env.pathDirs ?? []).filter((d) => path.isAbsolute(d)).map((d) => physical(d) ?? d)];
+	if (ps.some((x) => execs.some((d) => within(x, d)))) return "a folder of programs the machine runs";
+	if (ps.some(systemDir)) return "a system folder";
+	if (ps.some((x) => within(home, x))) return "the home folder";
+	return undefined;
+}
+
+/** A folder a card may offer: not /, not home or above it, not a session folder's ancestor, not a system dir, holding no never entry. */
+function offerable(dir: string, b: Boundary, env: Env): boolean {
+	if (dir === "/" || systemDir(dir) || containsNever(dir, env)) return false;
+	return !b.folders.some((f) => within(f.path, dir));
+}
+
+/**
+ * SPEC-boundary I.wall, V32, V37 (T22): the card one kernel record may give. A grant target only from a write record the
+ * kernel tagged with this run's mark (attributed); everything else is told. Inside a session folder: the exact protected
+ * path (a git hook or config path once only). Outside: the folder holding the path (even when missing: Seatbelt's
+ * subpath works on missing paths) and its parent, each only when offerable; none offerable: told.
+ */
+export function wallAsk(rec: DenialRecord, b: Boundary, env: Env): WallAsk | WallTold {
+	const refused = rec.target;
+	if (!rec.attributed) return { told: "not attributed to this run", refused };
+	if (!rec.op.startsWith("file-write")) return { told: `refused ${rec.op}`, refused };
+	if (!path.isAbsolute(refused)) return { told: "no path to grant", refused };
+	const why = ungrantable(refused, env);
+	if (why) return { told: why, refused };
+	const p = physical(refused) ?? refused;
+	const folder = b.folders.find((f) => p !== f.path && within(p, f.path));
+	if (folder) {
+		if (b.exact.includes(p)) return { told: "already granted", refused };
+		if (gitControlPaths(folder.path, env).some((g) => atOrUnder(p, g) || atOrUnder(p, physical(g) ?? g))) return { kind: "protected", path: p, undo: folder.undo, refused, onceOnly: true };
+		const rel = path.relative(folder.path, p);
+		// .github itself: the box denies the folder (copilot-instructions.md spans two parts), protectedRel names only the file.
+		const github = path.basename(rel).normalize("NFKC").toUpperCase().toLowerCase() === ".github";
+		if (protectedRel(rel) || github) return { kind: "protected", path: p, undo: folder.undo, refused };
+		return { told: "not a protected path in a session folder", refused };
+	}
+	const holder = path.dirname(p);
+	const offers = [holder, path.dirname(holder)].filter((d, i, all) => all.indexOf(d) === i && offerable(d, b, env));
+	if (offers[0] !== holder) return { told: "no folder outside the session can be offered for it", refused };
+	return { kind: "folder", offers, undo: false, refused };
+}
+
+/** wallAsk for each record of a run, one per refused thing: deduplicated by wallKey, a told wall by its text and path. */
+export function wallAsks(recs: readonly DenialRecord[], b: Boundary, env: Env): (WallAsk | WallTold)[] {
+	const seen = new Set<string>();
+	const out: (WallAsk | WallTold)[] = [];
+	for (const r of recs) {
+		const a = wallAsk(r, b, env);
+		const key = "told" in a ? `told:${a.told}\0${a.refused}` : wallKey(a);
+		if (seen.has(key)) continue;
+		seen.add(key);
+		out.push(a);
 	}
 	return out;
 }

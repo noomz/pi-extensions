@@ -11,7 +11,9 @@ import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createSeatbeltBackend, KeptLog, runBash, sandboxDenials, wallDenial } from "../src/box/seatbelt.ts";
 import type { BoxBackend, BoxPolicy, Denial, Wall } from "../src/box/types.ts";
-import { denialEvidence, logWalls, networkDenied, pathKind, recordedOf, verifyWall, wallFocus } from "../src/box/walls.ts";
+import { denialEvidence, logWalls, networkDenied, pathKind, recordedOf, verifyWall, wallAsk, wallAsks, wallFocus, wallKey } from "../src/box/walls.ts";
+import { buildBoundary, KEEP } from "../src/boundary.ts";
+import { containsNever } from "../src/box/policy.ts";
 import { relatedKeys } from "../src/box/related.ts";
 import { parseCommand } from "../src/parse.ts";
 import { CheckpointStore } from "../src/checkpoint/store.ts";
@@ -90,6 +92,69 @@ describe("verifyWall", () => {
 		expect(verifyWall(ev({ kind: "path", path: path.join(hooks, "pre-commit"), op: "create" }), pol, e)).toEqual({ kind: ".git/hooks", path: path.join(hooks, "pre-commit") });
 		expect(verifyWall(ev({ kind: "path", path: path.join(repo, ".git/config"), op: "write" }), pol, e)).toEqual({ kind: ".git/config", path: path.join(repo, ".git/config") });
 		expect(pathKind(path.join(repo, "GNUmakefile"), repo)).toBe("gnumakefile");
+	});
+});
+
+describe("T22 wallAsk: grant target only from a tagged write record, folder offer one step wider at most (V32, V37, I.wall)", () => {
+	const b = buildBoundary(env, {});
+	const rec = (target: string, o: Partial<{ op: string; attributed: boolean }> = {}) => ({ op: "file-write-create", target, process: "mkdir", attributed: true, ...o });
+	const h = (rel: string) => path.join(home, rel);
+	test("the boundary's one folder is the repo", () => {
+		expect(b.folders.map((f) => f.path)).toEqual([root]);
+	});
+	test("1: a record not attributed to this run (another run's tag, no tag, a time-window match) is told, never a target", () => {
+		expect(wallAsk(rec(path.join(root, ".github"), { attributed: false }), b, env)).toEqual({ told: "not attributed to this run", refused: path.join(root, ".github") });
+	});
+	test("2: a refused setuid exec is told, never a target (its record carries no tag)", () => {
+		expect("told" in wallAsk({ op: "forbidden-exec-sugid", target: "", process: "tart", attributed: false }, b, env)).toBe(true);
+		expect("told" in wallAsk(rec("/bin/ps", { op: "process-exec*" }), b, env)).toBe(true);
+	});
+	test("3: an attributed create of <repo>/.scratch/t69/control/.github is the exact protected path, with undo", () => {
+		const p = path.join(root, ".scratch/t69/control/.github");
+		expect(wallAsk(rec(p), b, env)).toEqual({ kind: "protected", path: p, undo: true, refused: p });
+	});
+	test("4: an attributed write under ~/.tart/vms/mac_jr offers the folder holding it, then one step wider, no undo", () => {
+		const p = h(".tart/vms/mac_jr/x");
+		expect(wallAsk(rec(p), b, env)).toEqual({ kind: "folder", offers: [h(".tart/vms/mac_jr"), h(".tart/vms")], undo: false, refused: p });
+	});
+	test("5: a write under ~/.ssh or of ~/.zshrc is told with the never list entry", () => {
+		expect(wallAsk(rec(h(".ssh/pg-live-probe")), b, env)).toEqual({ told: "never list: ~/.ssh", refused: h(".ssh/pg-live-probe") });
+		expect(wallAsk(rec(h(".zshrc")), b, env)).toEqual({ told: "never list: ~/.zshrc", refused: h(".zshrc") });
+	});
+	test("6: no offer is home, /, a session folder's ancestor or a folder holding a never entry", () => {
+		// ~/.config holds ~/.config/git: only ~/.config/foo is offered.
+		expect(wallAsk(rec(h(".config/foo/a")), b, env)).toMatchObject({ kind: "folder", offers: [h(".config/foo")] });
+		// The holder itself holds an entry (~/.config holds ~/.config/git): nothing offered, told.
+		expect("told" in wallAsk(rec(h(".config/new.json")), b, env)).toBe(true);
+		// A file directly in home: the holder is home.
+		expect("told" in wallAsk(rec(h("notes.txt")), b, env)).toBe(true);
+		// The wider folder is home: only the holder.
+		expect(wallAsk(rec(h("work/a.txt")), b, env)).toMatchObject({ kind: "folder", offers: [h("work")] });
+		expect(containsNever(home, env)).toBe(true);
+		expect(containsNever(h(".tart"), env)).toBe(false);
+		expect(containsNever(h(".cache"), env)).toBe(true); // ~/.cache/pre-commit is an exec dir
+	});
+	test("6a: secrets, guard paths, configured credentials, exec and $PATH dirs, system dirs and home are told, never offered", () => {
+		const cred = h("creds/aws");
+		const e = { ...env, pathDirs: [h("tools/bin")], credentialEnv: { AWS_SHARED_CREDENTIALS_FILE: cred } };
+		for (const p of [path.join(root, ".env"), path.join(root, ".pi/pi-guard.json"), h(".pi/agent/x.json"), cred, h(".local/bin/tool"), h("tools/bin/x"), "/etc/hosts", "/Library/x", home])
+			expect("told" in wallAsk(rec(p), b, e)).toBe(true);
+	});
+	test("7: a target that does not exist yet: the holder is its folder even when missing, the wider offer the holder's parent", () => {
+		const p = h("missing/a/b/c");
+		expect(wallAsk(rec(p), b, env)).toEqual({ kind: "folder", offers: [h("missing/a/b"), h("missing/a")], undo: false, refused: p });
+	});
+	test("8: git hooks and config are protected once only, and KEEP has a git-control rule that is never standing", () => {
+		const hook = path.join(root, ".git/hooks/pre-commit");
+		const config = path.join(root, ".git/config");
+		expect(wallAsk(rec(hook), b, env)).toEqual({ kind: "protected", path: hook, undo: true, refused: hook, onceOnly: true });
+		expect(wallAsk(rec(config, { op: "file-write-data" }), b, env)).toMatchObject({ kind: "protected", path: config, onceOnly: true });
+		expect(KEEP.control).toEqual({ card: "once", standing: false });
+	});
+	test("wallAsks: one per refused thing, deduplicated by key", () => {
+		const out = wallAsks([rec(h(".tart/vms/mac_jr/a")), rec(h(".tart/vms/mac_jr/b")), rec(h(".ssh/x")), rec(h(".ssh/x"))], b, env);
+		expect(out.length).toBe(2);
+		expect(out.filter((a) => !("told" in a)).map((a) => wallKey(a as Parameters<typeof wallKey>[0]))).toEqual([`folder:${h(".tart/vms/mac_jr")}`]);
 	});
 });
 
