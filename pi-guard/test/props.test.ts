@@ -8,8 +8,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
-import { boxable, cardedAfterBox } from "../src/box/boxable.ts";
-import { lifecycleOf } from "../src/route.ts";
+import { boxable, cardedAfterBox, outsideReason } from "../src/box/boxable.ts";
+import { planBox } from "../src/box/run.ts";
+import { BoxState } from "../src/box/state.ts";
+import { bashRoute, lifecycleOf, type RouteInput } from "../src/route.ts";
 import { allowCovers, bindGrant, grantFor, keptExactly } from "../src/grants.ts";
 import { candidate } from "../src/offers.ts";
 import { callEnv, gateOf } from "../src/gate.ts";
@@ -373,6 +375,72 @@ describe("sandbox (box) invariants", () => {
 			opts,
 		);
 	}, TIMEOUT);
+
+	describe("T22 route (SPEC-boundary V34, SPEC-decidable V17)", () => {
+		const route = (d: Decision, prep: ReturnType<typeof prepare>, o: Partial<RouteInput> = {}) =>
+			bashRoute({ decision: d.decision, stage: d.stage, forcedAsk: !!d.forcedAsk, hasUI: true, approved: false, outside: outsideReason(d, prep, env, env.root), walled: false, backend: "seatbelt", paused: false, configured: true, enabled: true, ...o });
+		const ruled = fc.constantFrom<"none" | "allow" | "ask" | "deny">("none", "allow", "ask", "deny");
+		const rulesOf = (cmd: string, kind: "none" | "allow" | "ask" | "deny") => (kind === "none" ? [] : kind === "allow" ? rulesFor(cmd, "args") : rulesWith(cmd, kind));
+
+		test("V34: on Seatbelt every call is boxed, has an outside reason, or is carded or blocked; with bwrap or paused every call is legacy", () => {
+			const seen = { box: 0, outside: 0, card: 0, block: 0 };
+			fc.assert(
+				fc.property(command, ruled, (cmd, kind) => {
+					const { d, prep } = run(cmd, rulesOf(cmd, kind));
+					const r = route(d, prep);
+					const outside = outsideReason(d, prep, env, env.root);
+					if (r === "legacy" && outside === undefined) throw new Error(explain(cmd, d, "legacy on Seatbelt with no outside reason"));
+					if (d.decision === "allow" && outside === undefined && r !== "box") throw new Error(explain(cmd, d, `allowed, no outside reason, routed ${r}`));
+					if (r === "box") seen.box++;
+					else if (r === "card") seen.card++;
+					else if (r === "block") seen.block++;
+					else seen.outside++;
+					for (const o of [{ backend: "bwrap" }, { backend: undefined }, { paused: true }, { enabled: false }] as Partial<RouteInput>[])
+						if (route(d, prep, o) !== "legacy") throw new Error(explain(cmd, d, `not legacy with ${JSON.stringify(o)}`));
+					return true;
+				}),
+				opts,
+			);
+			expect(seen.box).toBeGreaterThan(0);
+			expect(seen.outside).toBeGreaterThan(0);
+			expect(seen.card).toBeGreaterThan(0);
+			expect(seen.block).toBeGreaterThan(0);
+		}, TIMEOUT);
+
+		test("V17 route differential: nothing moves to the host, every block stays, every card owed to a person stays a card or a block", () => {
+			// The base route (a65ce6c) is planBox without a RouteCtx; the new route falls back to it when it says legacy.
+			type Eff = "host" | "box" | "card" | "block";
+			const baseOf = (d: Decision, prep: ReturnType<typeof prepare>, tainted: boolean): Eff => {
+				const st = new BoxState();
+				st.configured = st.enabled = true;
+				st.tainted = tainted;
+				const plan = planBox(d, prep, st, env, env.root);
+				if (d.decision === "deny") return d.stage === "monitor" ? "card" : "block";
+				if (plan?.kind === "box") return "box";
+				if (plan?.kind === "card" || d.decision === "ask") return "card";
+				return "host";
+			};
+			const seen = { hostToBox: 0, cardToBox: 0 };
+			fc.assert(
+				fc.property(command, ruled, fc.boolean(), (cmd, kind, tainted) => {
+					const { d, prep } = run(cmd, rulesOf(cmd, kind));
+					const base = baseOf(d, prep, tainted);
+					const r = route(d, prep);
+					const now: Eff = r === "legacy" ? base : r;
+					const owed = d.forcedAsk || d.stage === "monitor" || d.stage === "provenance" || d.stage === "script-changed" || outsideReason(d, prep, env, env.root) !== undefined;
+					if (now === "host" && base !== "host") throw new Error(explain(cmd, d, `moved from ${base} to the host`));
+					if (base === "block" && now !== "block") throw new Error(explain(cmd, d, `a base block became ${now}`));
+					if (base === "card" && owed && now !== "card" && now !== "block") throw new Error(explain(cmd, d, `a card owed to a person became ${now}`));
+					if (base === "card" && !owed && now === "box" && d.stage !== "fallback" && d.stage !== "jev" && d.decision !== "allow") throw new Error(explain(cmd, d, "a non-classifier card became a box"));
+					if (base === "host" && now === "box") seen.hostToBox++;
+					if (base === "card" && now === "box") seen.cardToBox++;
+					return true;
+				}),
+				opts,
+			);
+			expect(seen.hostToBox).toBeGreaterThan(0);
+		}, TIMEOUT);
+	});
 });
 
 describe("decidable requests (SPEC-decidable V18, V19)", () => {

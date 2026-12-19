@@ -41,6 +41,7 @@ import { DYN, parseCommand, SHELLS } from "../src/parse.ts";
 import { traceableArgs } from "../src/provenance.ts";
 import { bashSubjects, REMOTE_ENV, remoteSetsDir } from "../src/remote.ts";
 import { contains, globMatch, matches, parseRule, type Rule, type Subject } from "../src/rules.ts";
+import { bashRoute, type RouteInput } from "../src/route.ts";
 import { prepareSave, type Scope } from "../src/store.ts";
 import { projectFileReview } from "../src/trusted-dirs.ts";
 import { candidate } from "../src/offers.ts";
@@ -458,4 +459,29 @@ test("analyse() reaches the verdict Decide.Decide gives with the project's own w
 	expect(ROOTED_DISK.worktrees?.length).toBe(2);
 	fc.assert(fc.property(decisionCase(ROOTED_DISK, rootedCall), decisionAgrees(ROOTED_DISK)), { numRuns: Math.ceil(runs / 4) });
 	expect(ROOTED_DISK.roots?.length).toBeGreaterThanOrEqual(2);
+}, TIMEOUT);
+
+test("SPEC-boundary V34 (T22): route.ts bashRoute routes every input as Decide.BashRoute does", () => {
+	const STAGES = ["rule", "builtin", "fallback", "jev", "monitor", "provenance", "script-changed", "hard-deny", "deny-rule", "unsupervised", "folder-trust"] as const;
+	const input = fc.record({
+		decision: fc.constantFrom("allow", "ask", "deny"),
+		stage: fc.constantFrom(...STAGES),
+		forcedAsk: fc.boolean(),
+		hasUI: fc.boolean(),
+		approved: fc.boolean(),
+		outside: fc.constantFrom(undefined, "net", "remote", "host-only", "publish"),
+		walled: fc.boolean(),
+		backend: fc.constantFrom(undefined, "seatbelt", "bwrap"),
+		paused: fc.boolean(),
+		configured: fc.boolean(),
+		enabled: fc.boolean(),
+	}) as fc.Arbitrary<RouteInput>;
+	fc.assert(
+		fc.property(input, (i) => {
+			const ts = bashRoute(i);
+			tally("route", i.decision + " " + ts, ts === M.bashRoute(i));
+			if (ts !== M.bashRoute(i)) throw new Error("ts " + ts + ", model " + M.bashRoute(i) + "\n  input " + JSON.stringify(i));
+		}),
+		{ numRuns: runs },
+	);
 }, TIMEOUT);

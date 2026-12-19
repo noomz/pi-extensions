@@ -456,4 +456,30 @@ module Decide {
   lemma ClearKeepsLaterRead(tainted: bool, mark: nat, readsNow: nat)
     ensures readsNow != mark ==> ClearCommit(tainted, mark, readsNow) == tainted
   {}
+
+  // SPEC-boundary V34 (T22): route.ts bashRoute. classifierAsk: the stage is fallback or jev (the classifier's own ask);
+  // monitorStage: the monitor's verdict. Box: run it boxed now; Card: a person answers first; Block: refused; Legacy:
+  // the aeb7e07 route (box/run.ts planBox's own body).
+  datatype Route = Box | Card | Block | Legacy
+
+  function BashRoute(v: Decision, monitorStage: bool, classifierAsk: bool, forcedAsk: bool, hasUI: bool, approved: bool,
+                     outside: bool, walled: bool, seatbelt: bool, paused: bool, configured: bool, enabled: bool): Route {
+    if !seatbelt || paused || !configured || !enabled then Legacy
+    else if v == Denied then (if monitorStage && hasUI then (if approved && !outside && !walled then Box else Card) else Block)
+    else if outside || walled then Legacy
+    else if v == Allowed then Box
+    else if forcedAsk || !classifierAsk then (if approved then Box else Card)
+    else Box
+  }
+
+  // An allowed call that needs neither the network nor a host program, and never hit a wall, runs boxed on Seatbelt.
+  lemma AllowBoxableNeverHost(monitorStage: bool, classifierAsk: bool, forcedAsk: bool, hasUI: bool, approved: bool)
+    ensures BashRoute(Allowed, monitorStage, classifierAsk, forcedAsk, hasUI, approved, false, false, true, false, true, true) == Box
+  {}
+
+  // Linux (no Seatbelt) and a session whose box does not work keep the aeb7e07 route for every verdict.
+  lemma LinuxLegacy(v: Decision, monitorStage: bool, classifierAsk: bool, forcedAsk: bool, hasUI: bool, approved: bool,
+                    outside: bool, walled: bool, seatbelt: bool, paused: bool, configured: bool, enabled: bool)
+    ensures !seatbelt || !enabled ==> BashRoute(v, monitorStage, classifierAsk, forcedAsk, hasUI, approved, outside, walled, seatbelt, paused, configured, enabled) == Legacy
+  {}
 }

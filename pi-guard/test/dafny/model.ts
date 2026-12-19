@@ -5,6 +5,7 @@
  * an absent boolean is false, and a null cwd or touched entry is None.
  */
 import { createRequire } from "node:module";
+import type { BashRoute, RouteInput } from "../../src/route.ts";
 import type { Rule } from "../../src/rules.ts";
 import type { Features } from "../z3/encode.ts";
 import { buildModel } from "./build.ts";
@@ -148,6 +149,12 @@ export function loadModel() {
 			// No grants in generated rules: an exact rule is narrowed as one saved before grants (SPEC-decidable V20).
 			const o = D.OwedOfN(_dafny.Map.Empty, _dafny.Seq.of(...rules.map(toRule)), toReq(q));
 			return { denied: o.dtor_denied, review: o.dtor_review };
+		},
+		/** SPEC-boundary V34 (T22): Decide.BashRoute for route.ts bashRoute's input. */
+		bashRoute: (i: RouteInput): BashRoute => {
+			const v = i.decision === "allow" ? Decide.Decision.create_Allowed() : i.decision === "deny" ? Decide.Decision.create_Denied() : Decide.Decision.create_Asked();
+			const r = D.BashRoute(v, i.stage === "monitor", i.stage === "fallback" || i.stage === "jev", i.forcedAsk, i.hasUI, i.approved, i.outside !== undefined, i.walled, i.backend === "seatbelt", i.paused, i.configured, i.enabled);
+			return r.is_Box ? "box" : r.is_Card ? "card" : r.is_Block ? "block" : "legacy";
 		},
 		decide: (rules: Rule[], q: ModelReq): Verdict => {
 			const d = D.DecideN(_dafny.Map.Empty, _dafny.Seq.of(...rules.map(toRule)), toReq(q));

@@ -37,6 +37,15 @@ The free booleans make each check hold for every combination of effect facts, in
 
 Globs become Z3 regexes with the semantics of `globRe()`. `*` and `?` stay within one path segment, `**` crosses segments, and a trailing `/**` also matches the directory itself.
 
+## The bash route (SPEC-boundary V34, T22)
+
+`ROUTE_SMT` in `test/z3/encode.ts` encodes `bashRoute()` (`src/route.ts`) on its own, apart from
+`Encoding.parts()`, which encodes rule matching only. The verdict is an Int (0 allow, 1 ask, 2 deny) and every other
+input a Bool; `outside` is `features()`'s `net` or a remote host, or the facts `outsideReason()` reads beyond them
+(a host-only program, a push or publish tag). The V34 test checks two closed formulas (an allowed call with no outside
+reason and no earlier wall is `box` on Seatbelt; without Seatbelt or a working box every route is `legacy`) and
+replays each call Z3 finds inside a generated allow rule: the TS route equals the SMT route at the call's own facts.
+
 ## Bounds
 
 The surveys allow at most the longest `argv` + 2 positionals, 3 flags and 1 touched path. These bounds lose no counterexamples, because each flag and path condition is per element: a counterexample to "every flag (or path) passes" needs one witness, and "every element passes" over one element is the same condition. More touched variables make Z3's string solver answer `unknown`. Each query has a 20 s timeout. After several thousand queries one Z3 context starts answering `unknown` to easy queries, so on `unknown` the test replaces the context and asks again. A second `unknown` fails the test.

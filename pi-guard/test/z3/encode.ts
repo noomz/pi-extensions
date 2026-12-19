@@ -335,3 +335,19 @@ export function features(s: Subject, env: Env): Features {
 		neverW: false,
 	};
 }
+
+/**
+ * SPEC-boundary V34 (T22): route.ts bashRoute in SMT-LIB2, standalone (Encoding.parts encodes rule matching only). The
+ * verdict is an Int (0 allow, 1 ask, 2 deny) and route an Int (ROUTES). outside is features()'s net (the net tag) or
+ * remote (another machine), or the facts outsideReason reads beyond them (a host-only program, a push or publish tag).
+ */
+export const ROUTES = ["box", "card", "block", "legacy"] as const;
+export const ROUTE_VARS = ["monitorStage", "classifierAsk", "forcedAsk", "hasUI", "approved", "net", "remote", "hostOnly", "publish", "walled", "seatbelt", "paused", "configured", "enabled"] as const;
+export const ROUTE_SMT =
+	"(declare-const verdict Int)" +
+	ROUTE_VARS.map((v) => `(declare-const ${v} Bool)`).join("") +
+	"(assert (and (>= verdict 0) (<= verdict 2)))" +
+	"(define-fun outside () Bool (or net remote hostOnly publish))" +
+	"(define-fun route () Int (ite (or (not seatbelt) paused (not configured) (not enabled)) 3" +
+	" (ite (= verdict 2) (ite (and monitorStage hasUI) (ite (and approved (not outside) (not walled)) 0 1) 2)" +
+	" (ite (or outside walled) 3 (ite (= verdict 0) 0 (ite (or forcedAsk (not classifierAsk)) (ite approved 0 1) 0))))))";

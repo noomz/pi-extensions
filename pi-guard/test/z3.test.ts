@@ -7,7 +7,8 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import fc from "fast-check";
 import { init, killThreads } from "z3-solver";
-import { boxable } from "../src/box/boxable.ts";
+import { boxable, outsideReason } from "../src/box/boxable.ts";
+import { bashRoute } from "../src/route.ts";
 import { NEVER_WRITTEN } from "../src/box/policy.ts";
 import { gateOf } from "../src/gate.ts";
 import { analyse, type Call, type Decision, owedOf, prepare } from "../src/decide.ts";
@@ -20,7 +21,7 @@ import { DYN, parseCommand } from "../src/parse.ts";
 import { bashSubjects } from "../src/remote.ts";
 import { contains, matches, overlaps, type Rule, type Subject } from "../src/rules.ts";
 import { command, env, pair, ROOT_GLOBS, rooted, rootedSubjects, rule, rulesFor, runs, subjects } from "./gen.ts";
-import { Encoding, features, flagUniverse, lit } from "./z3/encode.ts";
+import { Encoding, features, flagUniverse, lit, ROUTE_SMT, ROUTES } from "./z3/encode.ts";
 
 const TIMEOUT = 600_000;
 type Z3 = Awaited<ReturnType<typeof init>>["Z3"];
@@ -418,5 +419,50 @@ test("V37 (SPEC-boundary): an edit or write Z3 finds inside an allow rule is nev
 	);
 	console.log("never-written: " + witnessed + " Z3 witnesses");
 	expect(witnessed).toBeGreaterThan(0);
+	expect(failures.slice(0, 8)).toEqual([]);
+}, TIMEOUT);
+
+test("V34 (SPEC-boundary): a call Z3 finds inside an allow rule is never routed to the host on Seatbelt unless it needs the network or a host program", async () => {
+	const on = "(assert seatbelt)(assert (not paused))(assert configured)(assert enabled)";
+	// Universal: no allowed call with no outside reason and no earlier wall leaves the box on Seatbelt.
+	expect(await run(`(reset)${ROUTE_SMT}${on}(assert (= verdict 0))(assert (not outside))(assert (not walled))(assert (not (= route 0)))(check-sat)`)).toBe("unsat");
+	// Linux, or a box that does not work: every verdict keeps the aeb7e07 route.
+	expect(await run(`(reset)${ROUTE_SMT}(assert (or (not seatbelt) (not enabled)))(assert (not (= route 3)))(check-sat)`)).toBe("unsat");
+	// Each call Z3 finds inside an allow rule, replayed: the TS route is the SMT route at its own facts.
+	let witnessed = 0;
+	let allowed = 0;
+	const failures: string[] = [];
+	await fc.assert(
+		fc.asyncProperty(command, async (cmd) => {
+			const rs = rulesFor(cmd, "args").filter((r) => r.tool === "bash");
+			for (const a of rs) {
+				const enc = boundsFor([a]);
+				const m = await solve(enc, [enc.matches(a)]);
+				if (!m) continue;
+				for (const call of replayCalls(m)) {
+					const deps = { env, cwd: env.root, rules: [a], monitor: new TraceMonitor(env) };
+					const an = analyse(call, deps);
+					const d = (an.final ?? an.pending) as Decision;
+					const prep = prepare(call, deps);
+					witnessed++;
+					if (d.decision !== "allow" || prep.command === undefined) continue;
+					allowed++;
+					const out = outsideReason(d, prep, env, env.root);
+					const f = prep.subjects.length ? features(prep.subjects[0], env) : undefined;
+					const facts: Record<string, boolean> = { monitorStage: false, classifierAsk: d.stage === "fallback" || d.stage === "jev", forcedAsk: !!d.forcedAsk, hasUI: true, approved: false, net: !!f?.net || out === "net", remote: f?.host !== undefined || out === "remote", hostOnly: out === "host-only", publish: out === "publish", walled: false, seatbelt: true, paused: false, configured: true, enabled: true };
+					const pin = Object.entries(facts).map(([k, v]) => (v ? `(assert ${k})` : `(assert (not ${k}))`)).join("");
+					if ((await run(`(reset)${ROUTE_SMT}(assert (= verdict 0))${pin}(check-sat)`)) !== "sat") throw new Error("facts unsat");
+					const got = await run("(get-value (route))");
+					const smt = ROUTES[Number(got.match(/route (\d)/)?.[1])];
+					const ts = bashRoute({ decision: "allow", stage: d.stage, forcedAsk: !!d.forcedAsk, hasUI: true, approved: false, outside: out, walled: false, backend: "seatbelt", paused: false, configured: true, enabled: true });
+					if (ts !== smt) failures.push(`${JSON.stringify(call.input)}: ts ${ts}, smt ${smt}`);
+					if (ts !== "box" && out === undefined) failures.push(`${JSON.stringify(call.input)}: allowed, no outside reason, routed ${ts}`);
+				}
+			}
+		}),
+		{ numRuns: Math.ceil(runs / 20) },
+	);
+	console.log(`route: ${witnessed} Z3 witnesses, ${allowed} allowed`);
+	expect(allowed).toBeGreaterThan(0);
 	expect(failures.slice(0, 8)).toEqual([]);
 }, TIMEOUT);

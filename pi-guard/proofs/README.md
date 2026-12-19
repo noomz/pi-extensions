@@ -6,7 +6,7 @@ The files in this directory are Dafny models of pi-guard's rule checks, with pro
 |---|---|---|
 | `Glob.dfy` | `globRe()`, `literalPrefix()` and `globContains()` in `src/rules.ts` | 13 |
 | `Rules.dfy` | `matches()`, `contains()` and `flagHits()` | 19 |
-| `Decide.dfy` | `checkS3()`, `prepareSave()` with the S2 check, the verdict order of `analyse()`, `owedOf()`, the exact-rule narrowing of `keptExactly()`, tool admission (`admitTool()`, attested packages included), and when kept answers are written (`commitKeeps()`, `finishBox()` not-run), and that a never-written path is never covered (`projectFileReview()`, `neverWritten()`) | 36 |
+| `Decide.dfy` | `checkS3()`, `prepareSave()` with the S2 check, the verdict order of `analyse()`, `owedOf()`, the exact-rule narrowing of `keptExactly()`, tool admission (`admitTool()`, attested packages included), and when kept answers are written (`commitKeeps()`, `finishBox()` not-run), that a never-written path is never covered (`projectFileReview()`, `neverWritten()`), and the bash route of `bashRoute()` in `src/route.ts` (SPEC-boundary `V34`) | 38 |
 
 ## Run the proofs
 
@@ -49,6 +49,8 @@ A call is the feature record that `features()` in `test/z3/encode.ts` builds. In
 | `NotRunNeverStarted` | `Decide.dfy` | A boxed run that waited is reported as having run only after its go-file said go, and only if no release failed, no wait gave up and nothing stopped it (SPEC-decidable `V22`). |
 | `KeptOnlyAfterRun` | `Decide.dfy` | Kept answers are written all or none, and none unless the call ran: a refused, aborted or not-run call leaves the store unchanged (SPEC-decidable `V21`). |
 | `ClearKeepsLaterRead` | `Decide.dfy` | A taint clear given on a card leaves the taint when a secret was read after the card was shown (SPEC-decidable `V21`). |
+| `AllowBoxableNeverHost` | `Decide.dfy` | On Seatbelt, with the box working and the guard on, an allowed bash call that needs neither the network nor a host program and never hit a wall is routed `Box`, never to the host (SPEC-boundary `V34`, `T22`). |
+| `LinuxLegacy` | `Decide.dfy` | Without Seatbelt, or with a box that does not work this session, every verdict keeps the `aeb7e07` route (`Legacy`). |
 | `S3Disjoint` | `Decide.dfy` | An allow rule that S3 accepts never matches a write to a protected path, a disk tool, or `dd`. If the rule takes extra arguments, it never matches a flag that hits a recursive or force option. The exception is `rm`, `chmod`, `chown`, `chgrp` and `find` under a confined path glob. |
 
 ## What is assumed
