@@ -2022,6 +2022,15 @@ describe("T22 P1.2: on Seatbelt every boxable bash call is boxed first (V34, V18
 		expect(noRepo.rendered.length).toBe(1);
 	});
 
+	test("Gemini review of P1.2, finding 6: a new env mid-session (ctx.cwd changed) keeps the session's folders", async () => {
+		await fresh();
+		fs.writeFileSync(path.join(umb, "g6.txt"), "a\n");
+		const moved = mkCtx({ keys: ["n"], cwd: umb });
+		const r = (await handlers.get("tool_call")?.({ toolName: "edit", toolCallId: "p12-g6", input: { path: path.join(umb, "g6.txt"), edits: [{ oldText: "a", newText: "b" }] } }, moved)) as Blocked;
+		expect(r?.block).toBe(true);
+		expect(moved.rendered.length).toBe(1);
+	});
+
 	test("P1.1 review finding 2: a scratch attach of an old session changes nothing of the new one", async () => {
 		let late!: (e: Error) => void;
 		attach = () => new Promise<Scratch>((_, reject) => (late = reject));
