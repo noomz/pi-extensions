@@ -6,6 +6,7 @@ import path from "node:path";
 import { gitControlPaths, protectedRel } from "../src/code-bearing.ts";
 import { BUILD_CACHE_DIRS, buildPolicy, containsNever, EXEC_DIRS, forgetSecretScan, forgetSecretScansUnder, HIDDEN_DIRS, NEVER_WRITTEN, neverWritten, piCodePaths, resetSecretScans } from "../src/box/policy.ts";
 import { buildBoundary } from "../src/boundary.ts";
+import { DOOR_HOME_REL, MARKER_HOME_REL } from "../src/door/places.ts";
 import { seatbeltProfile } from "../src/box/seatbelt.ts";
 import type { Wall } from "../src/box/types.ts";
 import { replayable, ungrantable, wallAsk, wallTarget } from "../src/box/walls.ts";
@@ -636,5 +637,12 @@ describe("T22: paths pi loads code from are never written; never-list edits refu
 		expect(buildBoundary(f.env, {}).folders.map((x) => x.path)).toContain(f.root);
 		expect(analyse({ tool: "edit", input: { path: path.join(f.root, "src/a.ts") } }, deps(f.env)).final).toMatchObject({ decision: "deny", stage: "never" });
 		expect(buildPolicy(f.env, { caches: false, processEnv: {} }).never).toContain(f.root);
+	});
+});
+
+describe("T23 (I.door, D2): the door's home is a never-written entry, its marker home is not", () => {
+	test("NEVER_WRITTEN holds DOOR_HOME_REL and nothing at or above the marker home", () => {
+		expect(NEVER_WRITTEN.includes(DOOR_HOME_REL)).toBe(true);
+		expect(NEVER_WRITTEN.some((e) => within(MARKER_HOME_REL, e))).toBe(false);
 	});
 });
