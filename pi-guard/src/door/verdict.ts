@@ -3,16 +3,18 @@
  * gate saw only the text), in this order: (1) the caller (the relay checked the pid; here: the run is in flight in this
  * session), (2) hard-deny, then saved deny rules, on the argv as one command, (3, 8) the monitor: a session marked by a
  * secret read asks at every door call whatever answer exists, (4) the program, resolved on the host PATH: refused when
- * not found, when the box could write it, or when it is a refused door program, (5) an argument naming a guard path or a
- * never-list entry, or a relative path: refused, (6) a service start: refused (V23), (9) an answer in scope, else a card.
+ * not found, when the box could write it, or when it is a refused door program, (5) an argument naming a guard path, a
+ * never-list entry or a secret-named file (also in a flag value, a short-flag tail, a file:// URL or after ~/), or a
+ * relative path: refused, (6) a service start: refused (V23), (9) an answer in scope, else a card.
  * A saved allow rule never skips a door card (Open question 8). P2.1 serves only the process-list helper (ps, pgrep).
  */
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { serviceKind } from "../admit.ts";
 import { type Boundary, crossingKey } from "../boundary.ts";
 import { BUILD_CACHE_DIRS, neverListEntry } from "../box/policy.ts";
 import { q } from "../box/seatbelt.ts";
-import { type Env, isGuardPath, scratchRoots, within } from "../effects.ts";
+import { type Env, isGuardPath, isSecretPath, scratchRoots, spellings, within } from "../effects.ts";
 import { hardDenyBash } from "../harddeny.ts";
 import { parseCommand } from "../parse.ts";
 import { matches, type Rule } from "../rules.ts";
@@ -67,6 +69,34 @@ function relativeArg(a: string, cwd: string, exists: (p: string) => boolean): bo
 }
 
 /**
+ * Review F6: the absolute paths one argument may name: itself, the value of --x=v (or k=v), the tail of a short-flag
+ * cluster (-f/abs, -f~/x, -ffile:///x), a file:// URL, each with ~ and ~/ expanded to home. Relative values are left to
+ * relativeArg, which reads the whole argument only: pgrep -fl tart and ps -o pid=,comm= name no path.
+ */
+export function argPaths(a: string, home: string): string[] {
+	const values = [a];
+	const eq = a.indexOf("=");
+	if (eq > 0 && !path.isAbsolute(a)) values.push(a.slice(eq + 1));
+	const tail = a.startsWith("--") ? null : /^-[A-Za-z0-9]+?((?:\/|~\/|file:\/\/).*)$/.exec(a);
+	if (tail) values.push(tail[1]);
+	const out = new Set<string>();
+	for (const v of values) {
+		let p = v;
+		if (p.startsWith("file://")) {
+			try {
+				p = fileURLToPath(p);
+			} catch {
+				continue;
+			}
+		}
+		if (p === "~") p = home;
+		else if (p.startsWith("~/")) p = path.join(home, p.slice(2));
+		if (path.isAbsolute(p)) out.add(path.normalize(p));
+	}
+	return [...out];
+}
+
+/**
  * The facts doorVerdict decides on, in its order. Each is computed on its own, so the order lives in doorFromFacts only
  * (the props, Z3 and Dafny check it; Decide.DoorVerdict mirrors it).
  */
@@ -110,17 +140,14 @@ export function doorFacts(call: DoorCall, ctx: DoorCtx): { facts: DoorFacts; why
 			argWhy = `pi-guard: ${name}: the door takes absolute paths only (${a})`;
 			break;
 		}
-		const p = a.includes("=") && !path.isAbsolute(a) ? a.slice(a.indexOf("=") + 1) : a;
-		if (!path.isAbsolute(p)) continue;
-		if (isGuardPath(p, ctx.env)) {
-			argWhy = `pi-guard: ${name}: ${p} is pi-guard's own`;
-			break;
+		for (const p of argPaths(a, ctx.env.home)) {
+			if (isGuardPath(p, ctx.env)) argWhy = `pi-guard: ${name}: ${p} is pi-guard's own`;
+			const never = argWhy ? undefined : neverListEntry(p, ctx.env);
+			if (never) argWhy = `pi-guard: ${name}: ${p} is under ${never.entry} (${never.list})`;
+			if (!argWhy && spellings(p).some((x) => isSecretPath(x, ctx.env, true))) argWhy = `pi-guard: ${name}: ${p} is a secret-named file`;
+			if (argWhy) break;
 		}
-		const never = neverListEntry(p, ctx.env);
-		if (never) {
-			argWhy = `pi-guard: ${name}: ${p} is under ${never.entry} (${never.list})`;
-			break;
-		}
+		if (argWhy) break;
 	}
 	const key = crossingKey({ kind: "helper" });
 	const answer = ctx.answers.get(key);

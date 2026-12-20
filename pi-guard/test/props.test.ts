@@ -1282,16 +1282,32 @@ describe("SPEC-boundary I.door, V19 (T23): the door verdict over generated argv"
 			fc.stringMatching(/^\/[a-z]{1,6}(\/[a-z]{1,6}){0,2}$/),
 			fc.stringMatching(/^[a-z-]{1,8}$/),
 		);
+		// Review F6: a guard, never-list or secret path hidden in a flag value, a short-flag tail, a file:// URL or ~/.
+		const hiddenPath = fc.oneof(
+			fc.constantFrom(...NEVER_WRITTEN, ...HIDDEN_DIRS, ".pi/agent/pi-guard/rules.json").map((e) => ({ abs: path.join(home, e), tilde: `~/${e}` })),
+			fc.constantFrom(".env", "prod.pem", ".env.local", "id_rsa").map((e) => ({ abs: path.join(env.root, e), tilde: undefined })),
+		);
+		const hiding = fc.tuple(hiddenPath, fc.constantFrom("flag", "short", "url", "url-flag", "tilde-flag", "tilde-short", "plain")).map(([p, form]) => {
+			if (form === "flag") return `--file=${p.abs}`;
+			if (form === "short") return `-f${p.abs}`;
+			if (form === "url") return `file://${p.abs}`;
+			if (form === "url-flag") return `--in=file://${p.abs}`;
+			if (form === "tilde-flag" && p.tilde) return `--file=${p.tilde}`;
+			if (form === "tilde-short" && p.tilde) return `-xf${p.tilde}`;
+			return p.abs;
+		});
 		const bins = new Map<string, string>([["ps", "/bin/ps"], ["pgrep", "/usr/bin/pgrep"], ["ls", "/bin/ls"], ["ssh", "/usr/bin/ssh"]]);
 		fc.assert(
-			fc.property(names, fc.array(words, { maxLength: 4 }), fc.boolean(), fc.boolean(), fc.constantFrom(undefined, "session" as const), (name, args, marked, link, answer) => {
+			fc.property(names, fc.array(words, { maxLength: 4 }), fc.boolean(), fc.boolean(), fc.constantFrom(undefined, "session" as const), fc.option(fc.tuple(hiding, fc.nat(4)), { freq: 2 }), (name, words0, marked, link, answer, hide) => {
+				const args = hide ? [...words0.slice(0, hide[1]), hide[0], ...words0.slice(hide[1])] : words0;
+				const hidden = hide !== null;
 				// link: the name resolves to a shell, as a link to one would.
 				const real = link ? "/bin/sh" : (bins.get(name) ?? (refusedDoorProgram(name) ? "/usr/bin/" + name : undefined));
 				const ctx = { env, boundary: { folders: [{ path: env.root, undo: true, from: "start" as const }] }, rules: [], marked, answers: new Map(answer ? [["helper", answer]] : []), refused: new Set<string>(), inflight: new Set([RUN]), resolve: () => real, exists: () => false };
 				const v = doorVerdict({ run: RUN, pid: 1, cwd: env.root, argv: [name, ...args] }, ctx);
 				const relative = args.some((a) => a === "." || a === ".." || a.startsWith("./") || a.startsWith("../") || a.startsWith("~"));
 				const never = args.some((a) => path.isAbsolute(a) && neverListEntry(a, env) !== undefined);
-				if (refusedDoorProgram(name) || link || relative || never) expect(v.kind).toBe("refuse");
+				if (refusedDoorProgram(name) || link || relative || never || hidden) expect(v.kind).toBe("refuse");
 				if (v.kind === "run") expect(["once", "session", "machine", "local"]).toContain(v.answer);
 				if (v.kind === "run") expect(marked).toBe(false);
 			}),
