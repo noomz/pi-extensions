@@ -250,7 +250,8 @@ function wallPath(run: BoxedRun, rel: string): string {
 	return at(dirs.find((d) => fs.existsSync(at(d))) ?? dirs.find((d) => fs.existsSync(path.dirname(at(d)))) ?? dirs[0]);
 }
 
-const runIdOf = (toolCallId: string) => `${toolCallId.replace(/[^\w.-]/g, "_").slice(0, 64)}-${randomBytes(4).toString("hex")}`;
+/** A run id: one path component starting with a word char (the door relay checks that shape, src/door/places.ts RUN_ID). */
+export const runIdOf = (toolCallId: string) => `${toolCallId.replace(/[^\w.-]/g, "_").replace(/^[.-]/, "_").slice(0, 64)}-${randomBytes(4).toString("hex")}`;
 
 /**
  * Wraps the command for the box. With no earlier call of the batch in flight, the checkpoint is taken now, and a failure

@@ -30,6 +30,8 @@ export const NEVER_WRITTEN: readonly string[] = [
 	".claude/settings.json", ".claude/settings.local.json", ".ccs/shared/settings.json",
 	".hammerspoon", ".config/herdr", ".config/exmen", ".config/kitty",
 	".pyenv/versions", ".volta/tools", ".nvm",
+	// T23 (I.door, D2): the door's home: its client, sockets and program links. src/door/places.ts DOOR_HOME_REL.
+	".local/state/pi-guard",
 ];
 
 /** pi's package sources that are not local paths (its isLocalPath, src/utils/paths.ts of pi-coding-agent). */
