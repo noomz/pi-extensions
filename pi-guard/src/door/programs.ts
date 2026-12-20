@@ -8,11 +8,9 @@ import path from "node:path";
 import { PROJECT_CODE } from "../box/boxable.ts";
 import { EXEC_DENIED } from "../box/seatbelt.ts";
 import { INTERPRETERS, PLAIN_WRAPPERS, SHELLS } from "../parse.ts";
+import { BUILTIN_DOOR_PROGRAMS, family } from "./families.ts";
 
-/** Programs with a built-in door of their own (P2.2): refusing them by name would refuse them at that door too. */
-export const BUILTIN_DOOR_PROGRAMS: ReadonlySet<string> = new Set(["git", "ssh", "scp", "rsync", "sftp"]);
-/** Review P2.3 #4: other names of a built-in door program (macOS ships rsync as openrsync). */
-const BUILTIN_ALIASES: Readonly<Record<string, string>> = { openrsync: "rsync" };
+export { BUILTIN_DOOR_PROGRAMS, builtinDoorFamily, family } from "./families.ts";
 
 const OTHERS = [
 	// Wrappers and launchers.
@@ -42,23 +40,6 @@ export const REFUSED_DOOR: ReadonlySet<string> = new Set([
 	// Programs that run the project's code, less the ones with a built-in door.
 	...[...PROJECT_CODE].filter((p) => !BUILTIN_DOOR_PROGRAMS.has(p)),
 ]);
-
-/** Versioned names count as their family: python3.12, pip3, node22, ruby3.3, git-2.47. */
-export const family = (name: string) => name.replace(/[-_]?[\d.]+$/, "");
-
-/**
- * Review P2.3 #4: the built-in door program a name belongs to, in any case and version (git2, ssh2, rsync3, git-2.47,
- * openrsync), or undefined. sftp is one too (refused at the door like scp). No other names are added: the refused lists
- * stay incomplete and the plain card is the last check.
- */
-export function builtinDoorFamily(name: string): string | undefined {
-	const n = name.toLowerCase();
-	for (const x of [n, family(n)]) {
-		const b = BUILTIN_ALIASES[x] ?? x;
-		if (BUILTIN_DOOR_PROGRAMS.has(b)) return b;
-	}
-	return undefined;
-}
 
 /** Review 2, finding 3: by name in any case (APFS opens BASH as bash; the Framework's Python is python). */
 export function refusedDoorProgram(name: string): boolean {
