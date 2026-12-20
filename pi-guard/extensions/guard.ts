@@ -1325,10 +1325,15 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				void box.ready
 					.then((ok) => {
 						if (!ok || !box.enabled || box.generation !== generation) return;
+						const before = box.answers.size;
 						replay("folder");
 						replay("protected");
 						// Review P2.2 F13: a session with no person present gets no socket answer back.
 						if (ctx.hasUI) replay("socket");
+						// Codex P2.4 #10: the start notice went out before this replay; what it restored is announced now, before any
+						// run (runs wait on box.ready after this).
+						const now = heldBoundary();
+						if (ctx.hasUI && now && box.answers.size > before) ctx.ui.notify(["pi-guard: restored from this session's answers:", ...boundaryLines(now)].join("\n"), "info");
 					})
 					.catch(() => undefined);
 		}

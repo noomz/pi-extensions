@@ -1517,6 +1517,18 @@ describe("T23 P2.4 review (Codex)", () => {
 		expect(text).toContain(`refused a connect to the unix socket ${sock}`);
 		await h.shutdown();
 	});
+	test("#10: a resumed socket answer is announced once it is restored (the start notice is sent again with it)", async () => {
+		const h = harness({ name: "seatbelt", watch: true, penv });
+		await h.start();
+		const here = fs.realpathSync(root);
+		h.entries.length = 0;
+		h.entries.push({ type: "custom", customType: "pi-guard", data: { type: "answer", key: `socket:${sock}`, kind: "socket", path: sock, scope: "session", undo: false, root: here, at: "" } });
+		const ctx = await h.start(h.mkCtx(), true);
+		await ready(h);
+		for (let i = 0; i < 50 && !ctx.notes.some((n) => n.includes(sock)); i++) await settle();
+		expect(ctx.notes.filter((n) => n.includes("sockets:") && n.includes(sock)).length).toBe(1);
+		await h.shutdown();
+	});
 	//CODEX-NEXT
 });
 
