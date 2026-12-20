@@ -504,6 +504,15 @@ static int relay(const char *path, const char *markers, const char *control, int
 						unasked++;
 					}
 				}
+				/* Review 2, finding 8: with every slot taken, the connection that has waited longest without its request line
+				 * makes room (closed, no line out), so idle connects from many pids cannot keep a member call out. */
+				if (slot < 0 && unasked < MAX_UNASKED) {
+					for (int i = 0; i < MAX_CONN; i++) {
+						struct conn *o = &conns[i];
+						if (o->fd >= 0 && !o->asked && !o->closing && (slot < 0 || o->deadline < conns[slot].deadline)) slot = i;
+					}
+					if (slot >= 0) conn_close(&conns[slot], 0);
+				}
 				if (slot < 0 || unasked >= MAX_UNASKED) {
 					struct conn tmp = {.fd = fd};
 					refuse(&tmp, "pi-guard: the door is busy; try again\n");

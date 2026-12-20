@@ -100,17 +100,29 @@ describe.if(!!compiler)("the relay under idle and stalled callers (real build, r
 		expect([r.code, r.out]).toEqual([3, "ps -p 1"]);
 	}, 30_000);
 
-	test("with 64 idle connects open, a member call still gets its frames within 3 s", async () => {
-		for (let i = 0; i < 64; i++) {
-			const s = net.connect(places.socket);
-			s.on("error", () => undefined);
-			held.push(s);
-		}
-		await Bun.sleep(100);
+	test("review 2, finding 8: 64 idle connects from 8 pids fill every slot; a member call still gets its frames within 3 s", async () => {
+		// Each holder opens MAX_UNASKED (8) connects and says how many it holds and how many closed.
+		const script = `const net = require("node:net"); let up = 0, down = 0; for (let i = 0; i < 8; i++) { const s = net.connect(process.argv[1]); s.on("connect", () => { if (++up === 8) console.log("held"); }); s.on("close", () => { down++; console.log("closed " + down); }); s.on("error", () => {}); } setTimeout(() => {}, 5000);`;
+		const holders = Array.from({ length: 8 }, () => Bun.spawn([process.execPath, "-e", script, places.socket], { stdout: "pipe", stderr: "ignore" }));
+		stalled.push(...holders);
+		const outs = holders.map(() => "");
+		await Promise.all(
+			holders.map(async (h, i) => {
+				const reader = (h.stdout as ReadableStream<Uint8Array>).getReader();
+				while (!outs[i].includes("held")) {
+					const { value, done } = await reader.read();
+					if (done) break;
+					outs[i] += new TextDecoder().decode(value);
+				}
+				reader.releaseLock();
+			}),
+		);
+		// All 64 slots are taken and none was refused.
+		expect(outs.every((o) => o.includes("held") && !o.includes("closed"))).toBe(true);
 		const r = await member(["aux"]);
 		expect([r.code, r.out]).toEqual([3, "ps aux"]);
 		expect(r.ms).toBeLessThan(3000);
-		for (const s of held.splice(0)) s.destroy();
+		for (const h of holders) h.kill("SIGKILL");
 	}, 30_000);
 
 	test("an idle connect is closed within about 2 s, with no line to pi-guard", async () => {
