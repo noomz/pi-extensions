@@ -90,8 +90,10 @@ export function boxCanWrite(p: string, ctx: Pick<DoorCtx, "env" | "boundary" | "
 	const homes = [...new Set([ctx.env.home, physical(ctx.env.home) ?? ctx.env.home])];
 	const caches = homes.flatMap((h) => BUILD_CACHE_DIRS.map((d) => path.join(h, d)));
 	const dirs = [...ctx.boundary.folders.map((f) => f.path), ...scratchRoots(ctx.env), ...caches, ...(ctx.writable ?? [])];
-	const key = foldName(p);
-	return dirs.some((d) => within(p, d) || within(key, foldName(d)));
+	// Review P2.3 #9: p as spelled and as resolved, against each folder as spelled and as resolved (a link into one counts).
+	const ps = spellings(p);
+	const ds = [...new Set(dirs.flatMap((d) => [d, physical(d) ?? d]))];
+	return ps.some((x) => ds.some((d) => within(x, d) || within(foldName(x), foldName(d))));
 }
 
 const relativeValue = (v: string) => v === "." || v === ".." || v.startsWith("./") || v.startsWith("../");
