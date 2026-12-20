@@ -162,6 +162,23 @@ describe("the plain door verdict (I.door, give-up 7)", () => {
 		const bins: Record<string, string> = { git2: "/usr/local/bin/git2", ssh2: "/usr/local/bin/ssh2", rsync3: "/usr/local/bin/rsync3", openrsync: "/usr/bin/openrsync", sftp: "/usr/bin/sftp", scp2: "/usr/local/bin/scp2", Git: "/usr/local/bin/Git", gt: "/usr/local/bin/git-2.47" };
 		for (const p of Object.keys(bins)) expect([p, why([p, "x"], { resolve: (q) => bins[q] })]).toEqual([p, expect.stringContaining("has no plain door")]);
 	});
+	test("review P2.3 #3: herdr options before the group or between group and verb are read by an allowlist; anything else is refused", () => {
+		for (const a of [
+			["pane", "--machine", "local", "send-text", PANE, "hi"],
+			["pane", "--json", "send-text", "p9", "hi"],
+			["pane", "--", "send-text", PANE, "hi"],
+			["agent", "--json", "prompt", "a1", "hi"],
+			["--socket", "/tmp/herdr.sock", "pane", "send-text", PANE, "hi"],
+			["--json", "pane", "list"],
+			["--", "pane", "list"],
+			["-x", "pane", "list"],
+		]) expect([a.join(" "), why(["herdr", ...a])]).toEqual([a.join(" "), expect.stringMatching(/^pi-guard: herdr/)]);
+		// Known prefix options keep the call's own rules.
+		expect(why(["herdr", "--session", "s1", "pane", "list"])).toBe("card");
+		expect(why(["herdr", "--machine=box", "pane", "list"])).toBe("card");
+		expect(why(["herdr", "--remote", "r", "pane", "send-text", PANE, "x"])).toMatch(/own pane/);
+		expect(why(["herdr", "pane", "--help"])).toBe("card");
+	});
 	test("6: a marked session gets a card (a plain call never runs without one)", () => {
 		expect(v(["tart", "list"], { marked: true }).kind).toBe("card");
 	});
