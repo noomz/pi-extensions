@@ -181,7 +181,7 @@ export function loadModel() {
 		},
 		/** V20 (T23 P2.4): Decide.SocketAllowed for socketAllowFromFacts. */
 		socketAllowed: (f: { answered: boolean; doorAnswer: boolean; doorOnly: boolean }): boolean => D.SocketAllowed(f.answered, f.doorAnswer, f.doorOnly),
-		fitsBudget: (bytes: number, args: number): boolean => D.FitsBudget(new BigNumber(bytes), new BigNumber(args), new BigNumber(BUDGET_BYTES), new BigNumber(BUDGET_ARGS)),
+		fitsBudget: (bytes: number, args: number, showable: boolean): boolean => D.FitsBudget(new BigNumber(bytes), new BigNumber(args), showable, new BigNumber(BUDGET_BYTES), new BigNumber(BUDGET_ARGS)),
 		/** SPEC-boundary I.door, V19, V20, V27 (T23 P2.2): Decide.BuiltinVerdictOf for door/builtin.ts builtinFromFacts's facts. */
 		builtinVerdict: (f: BuiltinFacts): BuiltinKind => {
 			const r = D.BuiltinVerdictOf(Decide.BuiltinFacts.create_BuiltinFacts(f.member, f.badProgram, f.denied, f.badOption, f.badArg, f.stdinScript, f.gitRefused, f.local, f.preflightRefused, f.configRefused, f.overBudget, f.refusedKey, f.push, f.marked, f.mustAsk, f.unexpandable, f.pin, f.machine, f.session));

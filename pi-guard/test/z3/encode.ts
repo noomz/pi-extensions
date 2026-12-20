@@ -412,10 +412,11 @@ export const SOCKET_SMT =
 
 /**
  * SPEC-decidable I.budget (T23 P2.3): the door budget over the bytes and words a card shows, standalone, with the limits
- * passed in (tests read them from src/budget.ts, so the T13 report changes one file). Ties DOOR_SMT's overBudget to them.
+ * passed in (tests read them from src/budget.ts, so the T13 report changes one file). Ties DOOR_SMT's overBudget to them;
+ * showable is false when a word holds a character the card cannot show (review P2.3 #13).
  */
 export const budgetSmt = (maxBytes: number, maxArgs: number) =>
-	`(declare-const bytes Int)(declare-const nargs Int)(assert (>= bytes 0))(assert (>= nargs 1))(assert (= overBudget (or (> bytes ${maxBytes}) (> nargs ${maxArgs}))))`;
+	`(declare-const bytes Int)(declare-const nargs Int)(declare-const showable Bool)(assert (>= bytes 0))(assert (>= nargs 1))(assert (= overBudget (or (not showable) (> bytes ${maxBytes}) (> nargs ${maxArgs}))))`;
 
 /**
  * SPEC-boundary V20, V27, V19 (T23 P2.2): door/builtin.ts builtinFromFacts as SMT, standalone (not in Encoding.parts()).
