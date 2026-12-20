@@ -2951,3 +2951,54 @@ describe("T22: the wall card at the walled run's tool_result (I.wall, V19, V20, 
 		});
 	});
 });
+
+
+describe("T23 (I.door): startBox gives a Seatbelt run its door and marker", () => {
+	test("with a door: the marker exists 0600 before the run, the policy names socket, marker and shims, and the run's cleanup removes it; bwrap and no door: none", async () => {
+		const { startBox } = await import("../src/box/run.ts");
+		const { BoxState } = await import("../src/box/state.ts");
+		const { CheckpointStore } = await import("../src/checkpoint/store.ts");
+		const { doorPlaces, markerOf } = await import("../src/door/places.ts");
+		const top = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "door-start-")));
+		try {
+			const home = path.join(top, "home");
+			const root = path.join(home, "proj");
+			fs.mkdirSync(root, { recursive: true });
+			const scratchDir = path.join(top, "vol");
+			fs.mkdirSync(scratchDir);
+			const places = doorPlaces({ home }, "sess");
+			const seen: (BoxPolicy | undefined)[] = [];
+			const backendOf = (name: "seatbelt" | "bwrap"): BoxBackend => ({
+				name,
+				available: () => true,
+				wrap: (command, _cwd, policy) => (seen.push(policy), { command, cleanup: () => {}, mode: "in-place" }),
+				walls: () => [],
+				selfTest: async () => ({ ok: true, detail: "" }),
+			});
+			const run = async (name: "seatbelt" | "bwrap", door: boolean, id: string) => {
+				const state = new BoxState();
+				state.enabled = true;
+				state.ready = Promise.resolve(true);
+				state.scratch = { mount: scratchDir, dev: fs.statSync(scratchDir).dev, writable: scratchDir, tmp: scratchDir, cache: scratchDir, bin: scratchDir };
+				const base = path.join(home, ".pi/agent/pi-guard/checkpoints");
+				const deps = { backend: backendOf(name), store: new CheckpointStore(base, { home }), lockBase: base, boxDir: path.join(top, "box"), state, ...(door ? { door: () => ({ places, waitMs: 1234 }) } : {}) };
+				const d = { decision: "ask", stage: "fallback", subjects: [] } as never;
+				return startBox(deps, { d, command: "true", cwd: root, env: { root, home, cdpath: false }, toolCallId: id, follows: false, roots: [] });
+			};
+			const r = await run("seatbelt", true, "call_1");
+			expect(r.ok).toBe(true);
+			if (!r.ok) return;
+			const marker = markerOf(places, r.run.runId);
+			expect(fs.statSync(marker).mode & 0o777).toBe(0o600);
+			expect(seen.at(-1)?.door).toEqual({ socket: places.socket, marker, shims: places.shims, waitMs: 1234 });
+			r.run.wrappedRun.cleanup();
+			expect(fs.existsSync(path.dirname(marker))).toBe(false);
+			const b = await run("bwrap", true, "call_2");
+			expect(b.ok && seen.at(-1)?.door).toBeUndefined();
+			const n = await run("seatbelt", false, "call_3");
+			expect(n.ok && seen.at(-1)?.door).toBeUndefined();
+		} finally {
+			fs.rmSync(top, { recursive: true, force: true });
+		}
+	});
+});

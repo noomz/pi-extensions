@@ -1143,3 +1143,111 @@ describe("T22: never lists denied after every allow (I.never, V37)", () => {
 		expect(fs.readFileSync(path.join(f.home, "plain.txt"), "utf8")).toBe("ok\n");
 	});
 });
+
+
+describe("T23 (I.door, V37): the door socket and the run marker in the profile", () => {
+	const door = { socket: "/h/.local/state/pi-guard/s/abcd1234.sock", marker: "/h/.local/state/pi-guard-run/abcd1234/r1/probe", shims: "/h/.local/state/pi-guard/p/abcd1234", waitMs: 130000 };
+	const base: BoxPolicy = { ...empty, roots: ["/w"], writable: ["/w"], never: ["/h/.zshrc", "/h/.local/state/pi-guard"], readOnly: ["/h/.zshrc", "/h/.local/state/pi-guard"], hidden: ["/h/.ssh"] };
+	const allow = `(allow network-outbound (remote unix-socket (path-literal "${door.socket}")))`;
+	const markerAllow = `(allow file-write-data (literal "${door.marker}"))`;
+	test("the socket allow appears once, after both network denies; the marker allow before the never block, which stays last", () => {
+		const lines = seatbeltProfile({ ...base, door }, "PG-r1").split("\n");
+		expect(lines.filter((l) => l === allow).length).toBe(1);
+		const at = lines.indexOf(allow);
+		const denies = lines.flatMap((l, i) => (l.startsWith("(deny network-outbound") ? [i] : []));
+		expect(denies.length).toBe(2);
+		for (const d of denies) expect(d).toBeLessThan(at);
+		const m = lines.indexOf(markerAllow);
+		expect(m).toBeGreaterThan(0);
+		const neverStart = lines.findIndex((l) => l.startsWith("; Never lists"));
+		expect(m).toBeLessThan(neverStart);
+		// The never block is still the last rule (V37): nothing but the never denies after it.
+		const after = lines.slice(neverStart).filter((l) => l.startsWith("("));
+		expect(after.every((l) => l.startsWith("(deny file-write*") || l.startsWith("(deny file-read*"))).toBe(true);
+	});
+	test("without a door the profile has no door line, and adding one changes only those two lines", () => {
+		const plain = seatbeltProfile(base, "PG-r1");
+		expect(plain.includes("path-literal") || plain.includes("file-write-data")).toBe(false);
+		const withDoor = seatbeltProfile({ ...base, door }, "PG-r1");
+		expect(withDoor.split("\n").filter((l) => l !== allow && l !== markerAllow).join("\n")).toBe(plain);
+	});
+	test("the boxed env: PATH led by the shim dir, then the scratch bin; PI_GUARD_RUN, PI_GUARD_DOOR and the wait set; stripEnv kept", () => {
+		const b = createSeatbeltBackend({ profileDir: path.join(top, "door-wrap") });
+		const scratch: Scratch = { mount: "/v", dev: 1, writable: "/v/w", tmp: "/v/w/tmp", cache: "/v/w/cache", bin: "/v/bin" };
+		const w = b.wrap("true", "/w", { ...base, door, scratch, stripEnv: ["GITHUB_TOKEN"] }, { shell: "/bin/bash", runId: "r1" });
+		expect(w.command).toContain("-u GITHUB_TOKEN");
+		expect(w.command).toContain("PI_GUARD_RUN=r1");
+		expect(w.command).toContain(`PI_GUARD_DOOR=${door.socket}`);
+		expect(w.command).toContain("PI_GUARD_DOOR_WAIT_MS=130000");
+		expect(w.command).toContain(`PATH=${door.shims}:/v/bin:`);
+		w.cleanup();
+		const plain = b.wrap("true", "/w", { ...base, scratch }, { shell: "/bin/bash", runId: "r2" });
+		expect(plain.command.includes("PI_GUARD")).toBe(false);
+		expect(plain.command).toContain("PATH=/v/bin:");
+		plain.cleanup();
+	});
+});
+
+describe.if(process.platform === "darwin")("T23 (I.door): real sandbox-exec reaches its door and nothing more", () => {
+	test("connects to its socket, not to another in the same folder; cannot write the socket folder or remove the socket; runs the client; cannot write another run's marker", async () => {
+		const { buildDoor, findCompiler, execRunner } = await import("../src/door/build.ts");
+		if (!(await findCompiler(execRunner))) {
+			console.log("note: real door profile test skipped (no C compiler)");
+			return;
+		}
+		const { doorPlaces, markerOf } = await import("../src/door/places.ts");
+		const f = fixture();
+		// No scratch dirs: the short door home below (a socket path must fit sun_path) is then outside every writable dir.
+		const env = { ...f.env, scratch: [] };
+		const short = fs.realpathSync(fs.mkdtempSync("/private/tmp/pgd-"));
+		const places = doorPlaces({ home: short }, "real-profile");
+		const built = await buildDoor(places);
+		expect(built.ok).toBe(true);
+		if (!built.ok) return;
+		fs.mkdirSync(path.dirname(places.socket), { recursive: true, mode: 0o700 });
+		fs.mkdirSync(places.shims, { recursive: true });
+		const mine = markerOf(places, "r1");
+		const other = markerOf(places, "r2");
+		for (const m of [mine, other]) write(m, "");
+		write(places.control, "");
+		const relay = Bun.spawn([built.path, "--relay", places.socket, places.markers, places.control], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+		const otherSock = path.join(path.dirname(places.socket), "other.sock");
+		const net = await import("node:net");
+		const server = net.createServer((s) => s.end());
+		await new Promise<void>((r) => server.listen(otherSock, r));
+		try {
+			const deadline = Date.now() + 5000;
+			while (!fs.existsSync(places.socket) && Date.now() < deadline) await Bun.sleep(20);
+			const pol: BoxPolicy = { ...buildPolicy(env, { caches: false, processEnv: {} }), door: { socket: places.socket, marker: mine, shims: places.shims, waitMs: 5000 } };
+			const lines = [
+				`/usr/bin/nc -w 1 -U ${q(places.socket)} </dev/null >/dev/null 2>&1; echo "a=$?"`,
+				`/usr/bin/nc -w 1 -U ${q(otherSock)} </dev/null >/dev/null 2>&1; echo "b=$?"`,
+				`touch ${q(path.join(path.dirname(places.socket), "x"))} 2>/dev/null; echo "c=$?"`,
+				`rm -f ${q(places.socket)} 2>/dev/null; echo "d=$?"`,
+				`${q(built.path)} --version >/dev/null 2>&1; echo "e=$?"`,
+				`echo x > ${q(other)} 2>/dev/null; echo "f=$?"`,
+				`echo x > ${q(mine)} 2>/dev/null; echo "g=$?"`,
+				`echo "PATH=$PATH RUN=$PI_GUARD_RUN"`,
+			];
+			const r = await run(f, lines.join("\n"), pol);
+			const got = Object.fromEntries([...r.out.matchAll(/^([a-g])=(\d+)$/gm)].map((m) => [m[1], Number(m[2])]));
+			expect(got.a).toBe(0);
+			expect(got.b).not.toBe(0);
+			expect(got.c).not.toBe(0);
+			expect(got.d).not.toBe(0);
+			expect(fs.existsSync(places.socket)).toBe(true);
+			expect(got.e).toBe(0);
+			expect(got.f).not.toBe(0);
+			expect(fs.readFileSync(other, "utf8")).toBe("");
+			expect(got.g).toBe(0);
+			expect(r.out).toContain(`PATH=${places.shims}:`);
+			expect(r.out).toMatch(/RUN=t\d+/);
+		} finally {
+			server.close();
+			relay.stdin.end();
+			await relay.exited;
+		}
+		expect(fs.existsSync(places.socket)).toBe(false);
+		fs.rmSync(short, { recursive: true, force: true });
+	}, 30_000);
+});

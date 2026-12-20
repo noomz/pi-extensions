@@ -56,6 +56,12 @@ export interface BoxPolicy {
 	/** Env var names removed from the boxed process. */
 	stripEnv: string[];
 	network: "none";
+	/**
+	 * SPEC-boundary I.door (T23, Seatbelt only): the session's door socket the run may connect to, the run's marker it may
+	 * write (the relay's caller check), the program links put first on its PATH, and how long the client waits for a frame.
+	 * Absent: doors off (or bwrap), and the profile is as before T23.
+	 */
+	door?: { socket: string; marker: string; shims: string; waitMs: number };
 }
 
 /** A wall a boxed run may have hit, read from its output. Candidates only: a grant needs verification first (spec §14). */
