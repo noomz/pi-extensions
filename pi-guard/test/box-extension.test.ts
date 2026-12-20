@@ -2725,12 +2725,19 @@ describe("T22: the wall card at the walled run's tool_result (I.wall, V19, V20, 
 
 	describe("P1.4: session answers survive resume; /guard keep lists (I.keep, V21, V28)", () => {
 		const standing = path.join(home, ".pi", "agent", "pi-guard", "standing.json");
-		const answers = () => entries.map((x) => x.data as { type?: string; key?: string; scope?: string; kind?: string; path?: string; undo?: boolean }).filter((d) => d.type === "answer");
+		const answers = () => entries.map((x) => x.data as { type?: string; key?: string; scope?: string; kind?: string; path?: string; undo?: boolean; root?: string }).filter((d) => d.type === "answer");
 		const guardCmd = async (args: string) => {
 			const ctx = mkCtx();
 			await commands.get("guard")?.handler(args, ctx);
 			return ctx.notes.map((n) => n.m).join("\n");
 		};
+		/** Resume the branch (pi --continue) and wait for the box set-up: answers replay only once it is ready (G-P1.4-3). */
+		const resume = async (ctx = mkCtx()) => {
+			await start(undefined, ctx, true);
+			await commands.get("guard")?.handler("box on", mkCtx());
+		};
+		const here = fs.realpathSync(root);
+		const add = (data: unknown) => entries.push({ type: "custom", customType: "pi-guard", data });
 		const boxedPolicy = async (cmd: string, id: string, ctx = mkCtx()) => {
 			const c = call(cmd, id);
 			expect(await toolCall(c, ctx)).toBeUndefined();
@@ -2759,7 +2766,7 @@ describe("T22: the wall card at the walled run's tool_result (I.wall, V19, V20, 
 			await walled("tart get mac_jr", "k2b", [path.join(vm, "config.json")], ["s"]);
 			const other = path.join(home, "other-k2/sub");
 			await walled("mkdir other", "k2c", [path.join(other, "x")], ["n"]);
-			await start(undefined, mkCtx(), true);
+			await resume();
 			const view = await guardCmd("boundary");
 			expect(view).toContain(`${vm} (no undo, session answer)`);
 			expect(view).toContain(gh);
@@ -2776,7 +2783,6 @@ describe("T22: the wall card at the walled run's tool_result (I.wall, V19, V20, 
 		test("2 (F7, V37): malformed or hand-edited answer entries are skipped; a never-list, guard, git hook or root path is never granted on resume", async () => {
 			await start();
 			const hook = path.join(root, ".git/hooks/pre-commit");
-			const add = (data: unknown) => entries.push({ type: "custom", customType: "pi-guard", data });
 			add({ type: "answer", key: 5, kind: "folder", path: "/x", scope: "session" });
 			add({ type: "answer", key: "folder:/", kind: "folder", path: "/", scope: "session", undo: true });
 			add({ type: "answer", key: `folder:${path.join(home, ".ssh/k")}`, kind: "folder", path: path.join(home, ".ssh"), scope: "session" });
@@ -2785,7 +2791,7 @@ describe("T22: the wall card at the walled run's tool_result (I.wall, V19, V20, 
 			// A key that names another folder than the answer: not what any card offered.
 			add({ type: "answer", key: `folder:${path.join(home, "a/b")}`, kind: "folder", path: path.join(home, "zzz"), scope: "session" });
 			add(null);
-			await start(undefined, mkCtx(), true);
+			await resume();
 			const p = await boxedPolicy("touch k2f", "k2f");
 			for (const bad of ["/", path.join(home, ".ssh"), path.join(home, ".pi/agent/pi-guard"), path.join(home, "zzz")]) expect(p.roots).not.toContain(bad);
 			expect(p.allowExact).not.toContain(hook);
@@ -2810,6 +2816,122 @@ describe("T22: the wall card at the walled run's tool_result (I.wall, V19, V20, 
 			expect(await guardCmd("keep 9")).toContain("no item 9");
 			expect(await guardCmd("keep x")).toContain("no item x");
 			expect(fs.existsSync(standing)).toBe(false);
+		});
+		test("G-P1.4-7: an exact path inside a folder a card added comes back on resume, after its folder", async () => {
+			await start();
+			await walled("tart get mac_jr", "k7a", [path.join(vm, "config.json")], ["s"]);
+			const vgh = path.join(vm, ".github");
+			await walled("mkdir .github", "k7b", [vgh], ["s"]);
+			expect(answers().map((a) => a.key)).toEqual([`folder:${vm}`, `protected:${vgh}`]);
+			await resume();
+			const p = await boxedPolicy("touch k7c", "k7c");
+			expect(p.roots).toContain(vm);
+			expect(p.allowExact).toContain(vgh);
+		});
+
+		test("G-P1.4-4, 10: a fork from before the answer, or a resume with pi started in another folder, gets no answer back", async () => {
+			await start();
+			const before = entries.length;
+			await walled("tart get mac_jr", "k4a", [path.join(vm, "config.json")], ["s"]);
+			expect(answers().at(-1)?.root).toBe(here);
+			const all = entries.splice(0);
+			// Fork: the branch ends before the answer.
+			entries.push(...all.slice(0, before));
+			await resume();
+			expect((await boxedPolicy("touch k4b", "k4b")).roots).not.toContain(vm);
+			// The whole branch, resumed with pi started in another repo.
+			entries.splice(0, entries.length, ...all);
+			const elsewhere = path.join(umb, "r");
+			await resume(mkCtx({ cwd: elsewhere }));
+			expect(await guardCmd("boundary")).not.toContain(vm);
+			// Back in the folder it was answered in: it holds.
+			entries.splice(0, entries.length, ...all);
+			await resume();
+			expect((await boxedPolicy("touch k4c", "k4c")).roots).toContain(vm);
+		});
+
+		test("G-P1.4-6: a wider folder on the branch comes back; not when it holds a folder refused on the branch", async () => {
+			await start();
+			const wider = path.dirname(vm);
+			add({ type: "answer", key: `folder:${vm}`, kind: "folder", path: wider, scope: "session", undo: true, root: here, at: "" });
+			await resume();
+			const p = await boxedPolicy("touch k6a", "k6a");
+			expect(p.roots).toContain(wider);
+			expect(p.checkpointRoots).not.toContain(wider);
+			await start();
+			add({ type: "answer", key: `folder:${path.join(wider, "secret")}`, kind: "folder", path: path.join(wider, "secret"), scope: "refused", undo: false, root: here, at: "" });
+			add({ type: "answer", key: `folder:${vm}`, kind: "folder", path: wider, scope: "session", undo: false, root: here, at: "" });
+			await resume();
+			expect((await boxedPolicy("touch k6b", "k6b")).roots).not.toContain(wider);
+		});
+
+		test("G-P1.4-3: when the box fails to set up, no resumed folder reaches the boundary or the edit tool", async () => {
+			await start();
+			await walled("tart get mac_jr", "k3s", [path.join(vm, "config.json")], ["s"]);
+			selfOk = false;
+			try {
+				await resume();
+				expect(await guardCmd("boundary")).not.toContain(vm);
+				const ctx = mkCtx({ keys: ["n"] });
+				const r = await handlers.get("tool_call")?.({ toolName: "write", toolCallId: "k3w", input: { path: path.join(vm, "notes.txt"), content: "x" } }, ctx) as Blocked;
+				expect(r?.block).toBe(true);
+			} finally {
+				selfOk = true;
+			}
+		});
+
+		test("G-P1.4-10 (Linux unchanged): with a bwrap backend, a resume replays no answer", async () => {
+			await start();
+			await walled("tart get mac_jr", "k10a", [path.join(vm, "config.json")], ["s"]);
+			const named = box22 as { name: string };
+			named.name = "bwrap";
+			try {
+				await resume();
+			} finally {
+				named.name = "seatbelt";
+			}
+			expect(await guardCmd("boundary")).not.toContain(vm);
+			expect(await guardCmd("keep")).toContain("no card granted anything");
+		});
+
+		test("G-P1.4-11: two batch siblings sharing one card answered No log one refusal", async () => {
+			await start();
+			const c1 = call("touch .scratch/t69/control/.github/a", "k11a");
+			await toolCall(c1);
+			const c2 = call("touch .scratch/t69/control/.github/b", "k11b");
+			await toolCall(c2);
+			records = (mark) => [write(gh, mark)];
+			const slow = mkCtx({ keys: [] });
+			let opened = false;
+			slow.ui.custom = ((factory: (tui: unknown, theme: unknown, kb: unknown, done: (r: unknown) => void) => Comp) =>
+				new Promise((resolve) => {
+					opened = true;
+					const comp = factory({ requestRender: () => {} }, theme, {}, resolve);
+					comp.render(80);
+					setTimeout(() => {
+						clock += 1000;
+						comp.handleInput("n");
+						clock += KEY_SETTLE_MS;
+						for (const run of [...held]) run();
+					}, 30);
+				})) as never;
+			const first = toolResult(result(c1, refusedOut(gh), c1.input, 1), slow);
+			for (let i = 0; i < 500 && !opened; i++) await sleep(1);
+			await Promise.all([first, toolResult(result(c2, refusedOut(gh), c2.input, 1), mkCtx({ keys: [] }))]);
+			records = () => [];
+			expect(answers().filter((a) => a.key === `protected:${gh}`)).toEqual([expect.objectContaining({ scope: "refused" })]);
+		});
+
+		test("G-P1.4-5: an exact path in a folder a card added is checked against that folder's git hooks: never standing", async () => {
+			await start();
+			const other = path.join(home, "repo-k5");
+			fs.mkdirSync(other, { recursive: true });
+			execFileSync("git", ["init", "-q", "."], { cwd: other });
+			await walled("mkdir repo-k5/x", "k5a", [path.join(other, "x")], ["s"]);
+			const hook = path.join(fs.realpathSync(other), ".git/hooks/pre-commit");
+			await walled("cp x repo-k5/.git/hooks/pre-commit", "k5b", [hook], ["y"]);
+			const list = await guardCmd("keep");
+			expect(list).toContain(`exact path ${hook} (once); standing: no, a git hook or config path`);
 		});
 	});
 });

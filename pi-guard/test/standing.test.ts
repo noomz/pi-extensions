@@ -23,10 +23,10 @@ const b = buildBoundary(env, { live: [] });
 const custom = (data: unknown) => ({ type: "custom", customType: LOG_TYPE, data });
 
 describe("answer entries (I.keep, V21)", () => {
-	const a = { key: "folder:/x/y", kind: "folder" as const, path: "/x/y", undo: false };
+	const a = { key: "folder:/x/y", kind: "folder" as const, path: "/x/y", undo: false, root: "/r" };
 	test("session and no leave an entry; once leaves none", () => {
 		expect(answerEntry(a, "once")).toBeUndefined();
-		expect(answerEntry(a, "session", "t")).toEqual({ type: "answer", key: "folder:/x/y", kind: "folder", path: "/x/y", scope: "session", undo: false, at: "t" });
+		expect(answerEntry(a, "session", "t")).toEqual({ type: "answer", key: "folder:/x/y", kind: "folder", path: "/x/y", scope: "session", undo: false, root: "/r", at: "t" });
 		expect(answerEntry(a, "no", "t")?.scope).toBe("refused");
 	});
 	test("answerEntries reads them back in order and skips a malformed one (F7)", () => {
@@ -42,9 +42,9 @@ describe("answer entries (I.keep, V21)", () => {
 			custom({ ...good, scope: "standing" }),
 			custom({ ...good, kind: "door" }),
 			custom({ v: 1, toolCallId: "t1" }),
-			custom({ ...good, undo: "yes", at: 5 }),
+			custom({ ...good, undo: "yes", at: 5, root: 7 }),
 		];
-		expect(answerEntries(branch)).toEqual([good as NonNullable<typeof good>, { ...(good as NonNullable<typeof good>), undo: false, at: "" }]);
+		expect(answerEntries(branch)).toEqual([good as NonNullable<typeof good>, { ...(good as NonNullable<typeof good>), undo: false, root: "", at: "" }]);
 	});
 });
 
@@ -52,9 +52,9 @@ describe("replayable (V37): a resumed answer is checked as its card was", () => 
 	const gh = path.join(root, ".github");
 	const vm = path.join(home, "vms/mac_jr");
 	test("a folder a card could offer, and the exact protected path in a session folder, hold", () => {
-		expect(replayable({ key: `folder:${vm}`, kind: "folder", path: vm }, b, env)).toBe(true);
-		expect(replayable({ key: `folder:${vm}`, kind: "folder", path: path.dirname(vm) }, b, env)).toBe(true);
-		expect(replayable({ key: `protected:${gh}`, kind: "protected", path: gh }, b, env)).toBe(true);
+		expect(replayable({ key: `folder:${vm}`, kind: "folder", path: vm }, b, env)).toEqual({ undo: false });
+		expect(replayable({ key: `folder:${vm}`, kind: "folder", path: path.dirname(vm) }, b, env)).toEqual({ undo: false });
+		expect(replayable({ key: `protected:${gh}`, kind: "protected", path: gh }, b, env)).toEqual({ undo: true });
 	});
 	test("never lists, guard paths, home, root, a session folder's ancestor, a git hook or config path, another key: never", () => {
 		const bad: [string, "folder" | "protected", string][] = [
@@ -69,7 +69,40 @@ describe("replayable (V37): a resumed answer is checked as its card was", () => 
 			[`protected:${gh}`, "protected", path.join(root, ".github2")],
 			[`protected:${home}/.pi/agent/pi-guard/standing.json`, "protected", path.join(home, ".pi/agent/pi-guard/standing.json")],
 		];
-		for (const [key, kind, p] of bad) expect([key, p, replayable({ key, kind, path: p }, b, env)]).toEqual([key, p, false]);
+		for (const [key, kind, p] of bad) expect([key, p, replayable({ key, kind, path: p }, b, env)]).toEqual([key, p, undefined]);
+	});
+	test("G-P1.4-1: an exact path in a session folder that no card offers (not .github, not a protected name, not the folder's .git) is never granted", () => {
+		for (const p of [path.join(root, "README.md"), path.join(root, ".git"), path.join(root, "src/a.ts")]) expect([p, replayable({ key: `protected:${p}`, kind: "protected", path: p }, b, env)]).toEqual([p, undefined]);
+	});
+	test("G-P1.4-2: a path that is not as the card wrote it (not its real path: a trailing slash, a dot, /tmp for /private/tmp, a case variant, a link) is never granted", () => {
+		fs.mkdirSync(path.join(home, "work/proj2"), { recursive: true });
+		fs.symlinkSync(path.join(home, "work"), path.join(home, "worklink"));
+		const bad: [string, string][] = [
+			["/private/tmp/", "/private/tmp/"],
+			["/tmp/x", "/tmp"],
+			["/Volumes/.", "/Volumes/."],
+			[`${home}/work/.`, `${home}/work/.`],
+			[`${home}/worklink/proj2`, `${home}/worklink`],
+			[`${home}/WORK/proj2`, `${home}/WORK/proj2`],
+		];
+		for (const [first, p] of bad) expect([first, p, replayable({ key: `folder:${first}`, kind: "folder", path: p }, b, env)]).toEqual([first, p, undefined]);
+		expect(replayable({ key: `protected:${root}/sub/../.github`, kind: "protected", path: `${root}/sub/../.github` }, b, env)).toBeUndefined();
+		// As the card wrote it, the same folder holds.
+		expect(replayable({ key: `folder:${home}/work/proj2`, kind: "folder", path: `${home}/work` }, b, env)).toEqual({ undo: false });
+	});
+	test("G-P1.4-4: a folder at or inside a session folder is never granted as a folder", () => {
+		for (const p of [root, path.join(root, "nested"), path.join(root, "nested/deeper")]) expect([p, replayable({ key: `folder:${p}`, kind: "folder", path: p }, b, env)]).toEqual([p, undefined]);
+	});
+	test("G-P1.4-6: the wider folder is not granted when it holds a folder refused on the branch; the folder first offered still is", () => {
+		const refused = [`folder:${path.join(home, "vms/secret")}`];
+		const first = path.join(home, "vms/other");
+		expect(replayable({ key: `folder:${first}`, kind: "folder", path: path.join(home, "vms") }, b, env, refused)).toBeUndefined();
+		expect(replayable({ key: `folder:${first}`, kind: "folder", path: first }, b, env, refused)).toEqual({ undo: false });
+	});
+	test("G-P1.4-7: an exact path takes its undo from the session folder holding it, not from the entry", () => {
+		const noUndo = { ...b, folders: b.folders.map((f) => ({ ...f, undo: false })) };
+		expect(replayable({ key: `protected:${gh}`, kind: "protected", path: gh }, noUndo, env)).toEqual({ undo: false });
+		expect(replayable({ key: `protected:${gh}`, kind: "protected", path: gh }, b, env)).toEqual({ undo: true });
 	});
 });
 
@@ -92,8 +125,7 @@ describe("previous builds load with standing.json and answer entries present (I.
 			expect(withNew.started).toBe(true);
 			expect(withNew.logEntries).toEqual(without.logEntries);
 			expect(withNew.logEntries.length).toBe(1);
-			expect(withNew.list).toEqual(without.list);
-			expect(withNew.warnings).toEqual(without.warnings);
+			expect(withNew.list).toEqual(without.list);			expect(withNew.warnings).toEqual(without.warnings);
 		}, 60_000);
 	}
 });

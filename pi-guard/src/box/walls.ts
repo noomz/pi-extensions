@@ -270,21 +270,31 @@ export function askFromFacts(f: WallFacts): WallAsk | WallTold {
 	return { kind: "folder", offers: f.widerOk ? [f.holder, f.wider] : [f.holder], undo: false, refused };
 }
 
+/** A file name no card target carries: the write a folder answer is replayed through (replayable). */
+const REPLAY_CHILD = "pi-guard-replay";
+
 /**
  * SPEC-boundary I.wall, V37 (T22, P1.4): a session answer read back from the branch at session_start still holds. The
- * session file can be edited outside the box, so each answer is checked as its card was: a folder only when a card could
- * offer it now (its key the folder first offered, the answer that folder or one step wider); an exact path only inside a
- * session folder and not a git hook or config path; neither when no answer opens the path.
+ * session file can be edited outside the box, so each answer goes through the card's own check again (wallFacts,
+ * askFromFacts) over the boundary now: an exact path only when that card names the same path and is not once only; a
+ * folder only when that card's first offer is its key and it offers the answer, the wider offer dropped when it holds a
+ * folder refused on the branch (as wallCardsAt drops it). A path not as the card wrote it (its real path) fails to match.
+ * The grant's undo is the card's, never the entry's. Gemini review of P1.4, findings 1, 2, 4, 6, 7.
  */
-export function replayable(a: { key: string; kind: "folder" | "protected"; path: string }, b: Boundary, env: Env): boolean {
-	if (!path.isAbsolute(a.path) || ungrantable(a.path, env) !== undefined) return false;
-	if (a.kind === "folder") {
-		const first = a.key.slice("folder:".length);
-		return (a.path === first || a.path === path.dirname(first)) && offerable(a.path, b, env);
+export function replayable(a: { key: string; kind: "folder" | "protected"; path: string }, b: Boundary, env: Env, refusals: Iterable<string> = []): { undo: boolean } | undefined {
+	if (!path.isAbsolute(a.path) || ungrantable(a.path, env) !== undefined) return undefined;
+	if (a.kind === "protected") {
+		if (a.key !== `protected:${a.path}`) return undefined;
+		const card = askFromFacts(wallFacts({ op: "file-write-create", target: a.path, process: "", attributed: true }, b, env));
+		return !("told" in card) && card.kind === "protected" && card.path === a.path && !card.onceOnly ? { undo: card.undo } : undefined;
 	}
-	if (a.key !== `protected:${a.path}`) return false;
-	const folder = b.folders.find((f) => a.path !== f.path && within(a.path, f.path));
-	return folder !== undefined && !gitControlPaths(folder.path, env).some((g) => atOrUnder(a.path, g) || atOrUnder(a.path, physical(g) ?? g));
+	const first = a.key.slice("folder:".length);
+	if (!path.isAbsolute(first)) return undefined;
+	const card = askFromFacts(wallFacts({ op: "file-write-create", target: path.join(first, REPLAY_CHILD), process: "", attributed: true }, b, env));
+	if ("told" in card || card.kind !== "folder" || card.offers[0] !== first) return undefined;
+	const refused = [...refusals];
+	const offers = card.offers.length > 1 && refused.some((k) => k.startsWith("folder:") && within(k.slice("folder:".length), card.offers[1])) ? [first] : card.offers;
+	return offers.includes(a.path) ? { undo: card.undo } : undefined;
 }
 
 /** SPEC-boundary V33: a card is shown for a key the session has neither answered (session scope) nor refused. */
