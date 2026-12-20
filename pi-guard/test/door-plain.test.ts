@@ -261,7 +261,7 @@ describe("the plain door at the server (D8, the choke point)", () => {
 	const until = async (f: () => unknown) => {
 		for (let i = 0; i < 200 && !f(); i++) await new Promise((r) => setTimeout(r, 10));
 	};
-	async function serve(o: { ask?: DoorAnswer; hasUI?: boolean; marked?: boolean }) {
+	async function serve(o: { ask?: DoorAnswer; hasUI?: boolean; marked?: boolean; ctx?: () => DoorCtx | BuiltinCtx; onAsk?: () => void }) {
 		const r = relay();
 		const ran: { program: string; args: string[]; cwd: string; env?: Record<string, string>; reap?: boolean }[] = [];
 		const asked: string[][] = [];
@@ -282,7 +282,7 @@ describe("the plain door at the server (D8, the choke point)", () => {
 				onStart?.();
 				return { stdout: "  PID COMMAND\n    1 /sbin/launchd\n", stderr: "", code: 0, pid: 2 };
 			},
-			hooks: { ctx: () => ctxOf({ resolve: (p) => (p === "ps" ? "/bin/ps" : HOST[p]) }), ask: async (card) => (asked.push(card.argv), o.ask ?? "once"), live: () => ({ hasUI: o.hasUI ?? true, marked: o.marked ?? false }), started: (card) => void started.push(card.key) },
+			hooks: { ctx: () => (o.ctx ? o.ctx() : ctxOf({ resolve: (p) => (p === "ps" ? "/bin/ps" : HOST[p]) })), ask: async (card) => (asked.push(card.argv), o.onAsk?.(), o.ask ?? "once"), live: () => ({ hasUI: o.hasUI ?? true, marked: o.marked ?? false }), started: (card) => void started.push(card.key) },
 		});
 		const s = server.start();
 		r.ready();
@@ -335,6 +335,52 @@ describe("the plain door at the server (D8, the choke point)", () => {
 		expect(performance.now() - t0).toBeLessThan(700);
 		await new Promise((r) => setTimeout(r, 1300));
 		expect(fs.existsSync(marker)).toBe(false);
+	});
+	describe("review P2.3 #1, Codex P2.4 #3 (V40): every door kind runs its verdict again right before spawn", () => {
+		const secret = path.join(home, ".ssh", "id_ed25519");
+		fs.mkdirSync(path.dirname(secret), { recursive: true });
+		fs.writeFileSync(secret, "k");
+		const swap = (p: string) => () => {
+			fs.rmSync(p, { force: true });
+			fs.symlinkSync(secret, p);
+		};
+		test("plain: an argument swapped for a link to a never-read file while the card was open is refused; nothing runs", async () => {
+			const note = path.join(root, "note-1.txt");
+			fs.writeFileSync(note, "n");
+			const { r, server, ran, asked } = await serve({ onAsk: swap(note), ctx: () => ctxOf({ resolve: (p) => (p === "cat" ? "/bin/cat" : HOST[p]) }) });
+			r.request(1, ["cat", note]);
+			await until(() => r.exit(1));
+			expect([r.exit(1), asked.length, ran.length]).toEqual(["1 x 126", 1, 0]);
+			const errText = r.written.filter((l) => l.startsWith("1 e ")).map((l) => Buffer.from(l.slice(4), "base64").toString("utf8")).join("");
+			expect(errText).toContain("~/.ssh");
+			server.stop();
+		});
+		test("plain: the program resolving elsewhere after the card is refused", async () => {
+			let after = false;
+			const { r, server, ran } = await serve({ onAsk: () => void (after = true), ctx: () => ctxOf({ resolve: (p) => (p === "tart" ? (after ? "/usr/local/bin/tart" : HOST.tart) : HOST[p]) }) });
+			r.request(1, ["tart", "list"]);
+			await until(() => r.exit(1));
+			expect([r.exit(1), ran.length]).toEqual(["1 x 126", 0]);
+			server.stop();
+		});
+		test("helper: a key refused by another card while this one was open is refused", async () => {
+			let after = false;
+			const { r, server, started } = await serve({ onAsk: () => void (after = true), ctx: () => ctxOf({ resolve: (p) => (p === "ps" ? "/bin/ps" : HOST[p]), refused: new Set(after ? [crossingKey({ kind: "helper" })] : []) }) });
+			r.request(1, ["ps"]);
+			await until(() => r.exit(1));
+			expect([r.exit(1), started.length]).toEqual(["1 x 126", 0]);
+			server.stop();
+		});
+		test("ssh -i: a key file swapped for a link to a never-read file while the card was open is refused", async () => {
+			const key = path.join(root, "deploy-key");
+			fs.writeFileSync(key, "k");
+			const bctx = (): BuiltinCtx => ({ ...ctxOf({ resolve: (p) => ({ ssh: "/usr/bin/ssh" })[p] }), machines: new Set(), sandboxes: [], monitor: new TraceMonitor(env), preflight: async () => ({ ok: true }), gitConfig: async () => ({ entries: [], commonDir: path.join(root, ".git") }) as never });
+			const { r, server, ran, asked } = await serve({ onAsk: swap(key), ctx: bctx });
+			r.request(1, ["ssh", "-i", key, "h", "uptime"]);
+			await until(() => r.exit(1));
+			expect([r.exit(1), asked.length, ran.length]).toEqual(["1 x 126", 1, 0]);
+			server.stop();
+		});
 	});
 	test("runProgram with reap kills a child the program left behind in its group", async () => {
 		const marker = path.join(top, "left-behind");
