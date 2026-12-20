@@ -3,7 +3,7 @@
  * compiled client under the real sandbox-exec with seatbeltProfile output, drives DoorServer with a scripted card
  * answerer instead of pi, and prints one line per scenario: <name> pass|fail <detail>. Exits non-zero on any fail.
  *   bun bench/door-harness.ts [--only <name>]
- * Scenarios: helper-once, unboxed-refused, other-session-refused, other-run-refused, no-compiler, relay-eof.
+ * Scenarios: helper-once, unboxed-refused, other-session-refused, other-run-refused, quiet-long-run, no-compiler, relay-eof.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -101,6 +101,30 @@ try {
 		const before = records.length + asked.length;
 		const r = await run(boxed(places, RUN, "ps"), OTHER_RUN);
 		results.push(["other-run-refused", r.code === 126 && records.length + asked.length === before, `exit ${r.code}`]);
+	}
+	if (want("quiet-long-run")) {
+		// Review F8c: its own server whose helper is silent for 1 s, with the client's wait between frames at 200 ms.
+		const quiet = doorPlaces(env, "quiet-session");
+		const QRUN = "toolu_h3-33333333";
+		const qm = markerOf(quiet, QRUN);
+		fs.mkdirSync(path.dirname(qm), { recursive: true });
+		fs.writeFileSync(qm, "");
+		const qs = new DoorServer({
+			binary: built.path,
+			places: quiet,
+			hooks: { ctx: () => ({ ...ctx(), inflight: new Set([QRUN]) }), ask: async (): Promise<DoorAnswer> => "once" },
+			helper: async () => (await Bun.sleep(1000), { stdout: "  101     1   101 me       S       01:02:03 /usr/bin/quiet\n", stderr: "", code: 0 }),
+		});
+		try {
+			if (!(await qs.start())) throw new Error("the quiet relay did not start");
+			const sb = path.join(top, "quiet.sb");
+			fs.writeFileSync(sb, seatbeltProfile({ ...buildPolicy(env, { caches: false, processEnv: {} }), door: { socket: quiet.socket, marker: qm, markerRoot: path.dirname(quiet.markers), shims: quiet.shims, waitMs: 200 } }, `PG-${QRUN}`));
+			const p = Bun.spawn(["/usr/bin/sandbox-exec", "-f", sb, path.join(quiet.shims, "ps"), "-p", "101", "-o", "pid="], { cwd: root, env: { PATH: "/usr/bin:/bin", PI_GUARD_DOOR: quiet.socket, PI_GUARD_RUN: QRUN, PI_GUARD_DOOR_WAIT_MS: "200" }, stdout: "pipe", stderr: "pipe" });
+			const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+			results.push(["quiet-long-run", code === 0 && out.trim() === "101", `exit ${code} (75 would be the wait), out ${JSON.stringify(out.trim())}${err ? `, err ${JSON.stringify(err.trim())}` : ""}`]);
+		} finally {
+			qs.stop();
+		}
 	}
 	if (want("no-compiler")) {
 		const fake: Runner = async (cmd) => (cmd === "/usr/bin/xcode-select" ? { code: 2, stdout: "", stderr: "" } : { code: 0, stdout: "", stderr: "" });

@@ -34,11 +34,12 @@ function fakeRelay() {
 		request: (id: number, run: string, argv: string[], cwd = "/") => stdout.write(`${JSON.stringify({ id, run, pid: 4242, cwd: b64(cwd), argv: argv.map(b64) })}\n`),
 		gone: (id: number) => stdout.write(`${JSON.stringify({ id, gone: true })}\n`),
 		raw: (s: string) => stdout.write(s),
-		frames: (id: number): { x?: number; o?: string; e?: string; l?: string }[] =>
+		frames: (id: number): { x?: number; o?: string; e?: string; l?: string; s?: true }[] =>
 			written
 				.filter((l) => l.startsWith(`${id} `))
 				.map((l) => {
 					const [, type, payload] = l.split(" ");
+					if (type === "s") return { s: true as const };
 					return type === "x" ? { x: Number(payload) } : { [type]: Buffer.from(payload, "base64").toString() };
 				}),
 	};
@@ -100,9 +101,43 @@ describe("DoorServer with a fake relay", () => {
 		await until(() => relay.frames(1).some((f) => f.x !== undefined));
 		expect(asked).toEqual([["helper", HELPER_ARGV[0], "pgrep", "-l", "tart"]]);
 		expect(helperCalls.length).toBe(1);
-		expect(relay.frames(1)).toEqual([{ o: "501 tart\n" }, { x: 0 }]);
+		expect(relay.frames(1)).toEqual([{ s: true }, { o: "501 tart\n" }, { x: 0 }]);
 		expect(records[0]).toMatchObject({ program: "pgrep", args: ["-l", "tart"], answer: "once", exit: 0 });
 		server.stop();
+	});
+	test("review F8c: the started frame goes out once the call is answered (or answered before), before the program starts; never on a refusal or a wait", async () => {
+		const cases: { ask?: DoorAnswer; answers?: Map<string, "once" | "session"> }[] = [{ ask: "once" }, { ask: "session" }, { answers: new Map([["helper", "session"]]) }];
+		for (const o of cases) {
+			const relay = fakeRelay();
+			let atStart: unknown[] = [];
+			const server = new DoorServer({
+				binary: "/bin/echo",
+				places,
+				spawnRelay: () => relay.proc,
+				helper: async () => {
+					atStart = relay.frames(1);
+					await new Promise((r) => setTimeout(r, 50));
+					return { stdout: PS_OUT, stderr: "", code: 0 };
+				},
+				hooks: { ctx: () => ctxOf(o.answers ? { answers: o.answers } : {}), ask: async (): Promise<DoorAnswer> => o.ask ?? "no" },
+			});
+			const started = server.start();
+			relay.ready();
+			await started;
+			relay.request(1, RUN, ["pgrep", "tart"]);
+			await until(() => relay.frames(1).some((f) => f.x !== undefined));
+			await settle();
+			expect(atStart).toEqual([{ s: true }]);
+			expect(relay.frames(1)).toEqual([{ s: true }, { o: "501\n" }, { x: 0 }]);
+			server.stop();
+		}
+		for (const answer of ["no", "waiting", "aborted", "no-ui"] as DoorAnswer[]) {
+			const { relay, server } = await serve({ ask: async () => answer });
+			relay.request(1, RUN, ["ps"]);
+			await until(() => relay.frames(1).some((f) => f.x !== undefined));
+			expect([answer, relay.frames(1).some((f) => f.s)]).toEqual([answer, false]);
+			server.stop();
+		}
 	});
 	test("No refuses with a V38 line; the session's refusal means the next helper call is refused with no card (V33)", async () => {
 		const refused = new Set<string>();
@@ -343,7 +378,7 @@ describe("the extension with doors (fake Seatbelt, fake relay)", () => {
 		relay.request(1, w?.runId as string, ["ps", "aux"]);
 		await until(() => relay.frames(1).some((f) => f.x !== undefined));
 		expect(relay.frames(1).at(-1)).toEqual({ x: 0 });
-		expect(relay.frames(1)[0].o).toContain("tart run vm1");
+		expect(relay.frames(1).find((f) => f.o)?.o).toContain("tart run vm1");
 		expect(ctx.rendered.length).toBe(1);
 		expect(ctx.rendered[0].join(" ")).toContain("pi-guard lists every process on this machine");
 		const cards = h.entries.map((e) => e.data as { type?: string; toolCallId?: string; cards?: { kind?: string; answer: string }[] }).filter((d) => d.type === "wall-card" && d.toolCallId === "d1");

@@ -7,13 +7,14 @@
  *           sandboxed, that cannot write <markers>/<run>/probe, or that can write <control> (prototype 1: both tests are
  *           needed). Accepted requests go to pi-guard as one JSON line on stdout:
  *             {"id":N,"run":"<run>","pid":P,"cwd":"<b64>","argv":["<b64>",...]}
- *           pi-guard's frames come back on stdin as "<id> <o|e|l|x> <payload>" and are copied to that connection; a
+ *           pi-guard's frames come back on stdin as "<id> <o|e|l|s|x> <payload>" and are copied to that connection; a
  *           caller that hangs up is told as {"id":N,"gone":true}. Stdin EOF: the socket is removed and the relay exits.
  *
  *   client  guard-door <program> <args...>, or a link named after the program (first in the box PATH).
  *           Sends "<run> <b64 argv0> <b64 arg1> ...\n" to $PI_GUARD_DOOR with the run id of $PI_GUARD_RUN, then copies
  *           frames: "o <b64>" to fd 1, "e <b64>" to fd 2, "l <b64 path>" execs that path with the original argv inside
- *           the box, "x <code>" exits with it. Waits at most $PI_GUARD_DOOR_WAIT_MS between frames.
+ *           the box, "x <code>" exits with it. Waits at most $PI_GUARD_DOOR_WAIT_MS between frames until "s" (started:
+ *           the call was answered and the program runs), then for "x" or a hang-up with no wait of its own.
  *
  *   guard-door --version          prints the build hash.
  *   guard-door --check-run <id>   exits 0 when <id> has the shape of a run id.
@@ -396,6 +397,7 @@ static int client(const char *prog, int argc, char **argv) {
 	}
 	free(req);
 	size_t bcap = 1 << 16, blen = 0;
+	int started = 0;
 	char *buf = malloc(bcap);
 	if (!buf) return 126;
 	for (;;) {
@@ -419,6 +421,8 @@ static int client(const char *prog, int argc, char **argv) {
 				free(d);
 			} else if (ln >= 2 && buf[0] == 'x' && buf[1] == ' ') {
 				return (int)strtol(buf + 2, NULL, 10);
+			} else if (ln >= 1 && buf[0] == 's' && (ln == 1 || buf[1] == ' ')) {
+				started = 1;
 			}
 			blen -= ln + 1;
 			memmove(buf, nl + 1, blen);
@@ -429,7 +433,7 @@ static int client(const char *prog, int argc, char **argv) {
 			if (!buf) return 126;
 		}
 		struct pollfd p = {fd, POLLIN, 0};
-		int pr = poll(&p, 1, (int)(waitms > INT_MAX ? INT_MAX : waitms));
+		int pr = poll(&p, 1, started ? -1 : (int)(waitms > INT_MAX ? INT_MAX : waitms));
 		if (pr < 0 && errno == EINTR) continue;
 		if (pr == 0) {
 			fprintf(stderr, "pi-guard: waiting for the person (no answer yet); run it again to ask again\n");
