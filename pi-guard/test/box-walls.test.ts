@@ -1005,7 +1005,7 @@ describe("T23 P2.4: socket walls (I.door, I.wall, V20, V32, Open question 15)", 
 		expect(ask).toEqual(expect.objectContaining({ session: false, door: "nc", doorOnly: "herdr's socket" }));
 	});
 	test("2 (review F10d): door per call only for a dialer found outside the box, not truncated, not refused, not a built-in door program", () => {
-		const o = (real: string | undefined, writable = false) => ({ resolve: () => real, boxWritable: () => writable, refused: (n: string) => ["bash", "python3"].includes(n), noPlain: new Set(["ssh", "rsync", "git", "herdr"]) });
+		const o = (real: string | undefined, writable = false) => ({ resolve: () => real, boxWritable: () => writable, refused: (n: string) => ["bash", "python3"].includes(n), noPlain: (n: string) => ["ssh", "rsync", "git", "herdr"].includes(n) });
 		expect(socketDialer("nc", o("/usr/bin/nc"))).toBe("nc");
 		expect(socketDialer("fifteen-chars-x", o("/usr/bin/x"))).toBeUndefined();
 		expect(socketDialer("nc", o(undefined))).toBeUndefined();

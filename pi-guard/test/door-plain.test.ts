@@ -158,6 +158,10 @@ describe("the plain door verdict (I.door, give-up 7)", () => {
 		expect(hostPath(`${link}:/usr/bin`, (d) => boxCanWrite(d, c))).toBe("/usr/bin");
 		expect(boxCanWrite("/usr/bin", c)).toBe(false);
 	});
+	test("review P2.3 #4: versioned or aliased built-in door programs and sftp never reach a plain door", () => {
+		const bins: Record<string, string> = { git2: "/usr/local/bin/git2", ssh2: "/usr/local/bin/ssh2", rsync3: "/usr/local/bin/rsync3", openrsync: "/usr/bin/openrsync", sftp: "/usr/bin/sftp", scp2: "/usr/local/bin/scp2", Git: "/usr/local/bin/Git", gt: "/usr/local/bin/git-2.47" };
+		for (const p of Object.keys(bins)) expect([p, why([p, "x"], { resolve: (q) => bins[q] })]).toEqual([p, expect.stringContaining("has no plain door")]);
+	});
 	test("6: a marked session gets a card (a plain call never runs without one)", () => {
 		expect(v(["tart", "list"], { marked: true }).kind).toBe("card");
 	});

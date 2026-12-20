@@ -46,7 +46,7 @@ import { pickBackend } from "../src/box/select.ts";
 import { BoxState, sweepBox, type WallRecord } from "../src/box/state.ts";
 import { answerKinds, type CardAsk, replayable, stillAsked, ungrantable, verifiedTargets, type WallAsk, wallAsk, wallKey, type WallSocketOpts, type WallTarget } from "../src/box/walls.ts";
 import { replayableSocket, type SocketAsk, socketDialer, socketDoorOnly, socketKey } from "../src/box/sockets.ts";
-import { BUILTIN_DOOR_PROGRAMS, refusedDoorProgram } from "../src/door/programs.ts";
+import { builtinDoorFamily, refusedDoorProgram } from "../src/door/programs.ts";
 import { finishPendingWalks } from "../src/box/links.ts";
 import { restoreMissing } from "../src/box/missing.ts";
 import { ensureScratch, type Scratch } from "../src/box/scratch.ts";
@@ -391,7 +391,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	const socketOpts = (policy: BoxPolicy, e: Env): WallSocketOpts | undefined => {
 		if (!doorsReady()) return undefined;
 		const where = { env: e, boundary: heldBoundary() ?? { folders: [] }, writable: [...policy.writable, ...policy.allowExact] };
-		const noPlain = new Set<string>([...BUILTIN_DOOR_PROGRAMS, ...SHIM_PROGRAMS]);
+		const shims = new Set<string>(SHIM_PROGRAMS);
+		const noPlain = (n: string) => builtinDoorFamily(n) !== undefined || shims.has(n);
 		const resolve = (p: string) => resolveOnHost(p, doorPenv().PATH, (dir) => boxCanWrite(dir, where));
 		return { penv: doorPenv(), dialer: (proc) => socketDialer(proc, { resolve, boxWritable: (p) => boxCanWrite(p, where), refused: refusedDoorProgram, noPlain }) };
 	};
