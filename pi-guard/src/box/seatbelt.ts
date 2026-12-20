@@ -241,8 +241,9 @@ export function seatbeltProfile(policy: BoxPolicy, mark?: string): string {
 		...denyRule("file-write*", [...sub(literals), ...lit(readOnlyAncestors(policy, literals))]),
 		"; Exact grants.",
 		...rule("allow file-write*", lit(policy.allowExact)),
-		// The run's marker: the door relay lets in a caller whose sandbox may write it (and not the control file).
-		...(policy.door ? [`(allow file-write-data (literal ${str(policy.door.marker)}))`] : []),
+		// The run's marker: the door relay lets in a caller whose sandbox may write it (and not the control file). Nothing
+		// else under the marker root is written (review F3): the deny comes just before the allow, which wins over it.
+		...(policy.door ? [deny("file-write*", [`(subpath ${str(policy.door.markerRoot)})`]), `(allow file-write-data (literal ${str(policy.door.marker)}))`] : []),
 		"; Secrets and hidden paths are never written either: checkpoints exclude them, so a change could not be undone.",
 		// Each deny is paired with its own dir's allows only, so the rule grows with the dirs, not their square.
 		...denyRule("file-write*", perDir.flatMap((s) => s.deny.map((d) => (s.allow.length ? `(require-all (regex ${str(d)}) ${s.allow.map((a) => `(require-not (regex ${str(a)}))`).join(" ")})` : `(regex ${str(d)})`)))),
@@ -267,6 +268,8 @@ export function seatbeltProfile(policy: BoxPolicy, mark?: string): string {
 		"; written: the entries, the dirs above them inside a writable dir, exec and $PATH dirs, home itself; never read: hidden.",
 		...denyRule("file-write*", [...sub(policy.never), ...lit(readOnlyAncestors(policy, policy.never)), ...lit([policy.home]), ...sub(hidden)]),
 		...denyRule("file-read*", sub(hidden)),
+		// Review F3: no session's markers are read, its own included (the relay checks a write, never a read).
+		...(policy.door ? [deny("file-read*", [`(subpath ${str(policy.door.markerRoot)})`])] : []),
 		"",
 	].join("\n");
 }

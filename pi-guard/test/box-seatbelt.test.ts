@@ -1146,10 +1146,12 @@ describe("T22: never lists denied after every allow (I.never, V37)", () => {
 
 
 describe("T23 (I.door, V37): the door socket and the run marker in the profile", () => {
-	const door = { socket: "/h/.local/state/pi-guard/s/abcd1234.sock", marker: "/h/.local/state/pi-guard-run/abcd1234/r1/probe", shims: "/h/.local/state/pi-guard/p/abcd1234", waitMs: 130000 };
+	const door = { socket: "/h/.local/state/pi-guard/s/abcd1234.sock", marker: "/h/.local/state/pi-guard-run/abcd1234/r1/probe", markerRoot: "/h/.local/state/pi-guard-run", shims: "/h/.local/state/pi-guard/p/abcd1234", waitMs: 130000 };
 	const base: BoxPolicy = { ...empty, roots: ["/w"], writable: ["/w"], never: ["/h/.zshrc", "/h/.local/state/pi-guard"], readOnly: ["/h/.zshrc", "/h/.local/state/pi-guard"], hidden: ["/h/.ssh"] };
 	const allow = `(allow network-outbound (remote unix-socket (path-literal "${door.socket}")))`;
 	const markerAllow = `(allow file-write-data (literal "${door.marker}"))`;
+	const rootWrite = `(deny file-write* (subpath "${door.markerRoot}") (with message "PG-r1"))`;
+	const rootRead = `(deny file-read* (subpath "${door.markerRoot}") (with message "PG-r1"))`;
 	test("the socket allow appears once, after both network denies; the marker allow before the never block, which stays last", () => {
 		const lines = seatbeltProfile({ ...base, door }, "PG-r1").split("\n");
 		expect(lines.filter((l) => l === allow).length).toBe(1);
@@ -1165,11 +1167,16 @@ describe("T23 (I.door, V37): the door socket and the run marker in the profile",
 		const after = lines.slice(neverStart).filter((l) => l.startsWith("("));
 		expect(after.every((l) => l.startsWith("(deny file-write*") || l.startsWith("(deny file-read*"))).toBe(true);
 	});
-	test("without a door the profile has no door line, and adding one changes only those two lines", () => {
+	test("review F3: the marker root is denied to write just before the marker's allow, and denied to read", () => {
+		const lines = seatbeltProfile({ ...base, door }, "PG-r1").split("\n");
+		expect(lines.indexOf(rootWrite)).toBe(lines.indexOf(markerAllow) - 1);
+		expect(lines.filter((l) => l === rootRead).length).toBe(1);
+	});
+	test("without a door the profile has no door line, and adding one changes only its four lines", () => {
 		const plain = seatbeltProfile(base, "PG-r1");
-		expect(plain.includes("path-literal") || plain.includes("file-write-data")).toBe(false);
+		expect(plain.includes("path-literal") || plain.includes("file-write-data") || plain.includes("pi-guard-run")).toBe(false);
 		const withDoor = seatbeltProfile({ ...base, door }, "PG-r1");
-		expect(withDoor.split("\n").filter((l) => l !== allow && l !== markerAllow).join("\n")).toBe(plain);
+		expect(withDoor.split("\n").filter((l) => ![allow, markerAllow, rootWrite, rootRead].includes(l)).join("\n")).toBe(plain);
 	});
 	test("the boxed env: PATH led by the shim dir, then the scratch bin; PI_GUARD_RUN, PI_GUARD_DOOR and the wait set; stripEnv kept", () => {
 		const b = createSeatbeltBackend({ profileDir: path.join(top, "door-wrap") });
@@ -1218,7 +1225,7 @@ describe.if(process.platform === "darwin")("T23 (I.door): real sandbox-exec reac
 		try {
 			const deadline = Date.now() + 5000;
 			while (!fs.existsSync(places.socket) && Date.now() < deadline) await Bun.sleep(20);
-			const pol: BoxPolicy = { ...buildPolicy(env, { caches: false, processEnv: {} }), door: { socket: places.socket, marker: mine, shims: places.shims, waitMs: 5000 } };
+			const pol: BoxPolicy = { ...buildPolicy(env, { caches: false, processEnv: {} }), door: { socket: places.socket, marker: mine, markerRoot: path.dirname(places.markers), shims: places.shims, waitMs: 5000 } };
 			const lines = [
 				`/usr/bin/nc -w 1 -U ${q(places.socket)} </dev/null >/dev/null 2>&1; echo "a=$?"`,
 				`/usr/bin/nc -w 1 -U ${q(otherSock)} </dev/null >/dev/null 2>&1; echo "b=$?"`,
@@ -1228,9 +1235,12 @@ describe.if(process.platform === "darwin")("T23 (I.door): real sandbox-exec reac
 				`echo x > ${q(other)} 2>/dev/null; echo "f=$?"`,
 				`echo x > ${q(mine)} 2>/dev/null; echo "g=$?"`,
 				`echo "PATH=$PATH RUN=$PI_GUARD_RUN"`,
+				// Review F3: the marker root is not listable, and another run's probe is not readable.
+				`/bin/ls ${q(path.dirname(places.markers))} >/dev/null 2>&1; echo "h=$?"`,
+				`/bin/cat ${q(other)} >/dev/null 2>&1; echo "i=$?"`,
 			];
 			const r = await run(f, lines.join("\n"), pol);
-			const got = Object.fromEntries([...r.out.matchAll(/^([a-g])=(\d+)$/gm)].map((m) => [m[1], Number(m[2])]));
+			const got = Object.fromEntries([...r.out.matchAll(/^([a-i])=(\d+)$/gm)].map((m) => [m[1], Number(m[2])]));
 			expect(got.a).toBe(0);
 			expect(got.b).not.toBe(0);
 			expect(got.c).not.toBe(0);
@@ -1240,6 +1250,8 @@ describe.if(process.platform === "darwin")("T23 (I.door): real sandbox-exec reac
 			expect(got.f).not.toBe(0);
 			expect(fs.readFileSync(other, "utf8")).toBe("");
 			expect(got.g).toBe(0);
+			expect(got.h).not.toBe(0);
+			expect(got.i).not.toBe(0);
 			expect(r.out).toContain(`PATH=${places.shims}:`);
 			expect(r.out).toMatch(/RUN=t\d+/);
 		} finally {

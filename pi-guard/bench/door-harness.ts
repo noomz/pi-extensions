@@ -65,7 +65,7 @@ if (!(await server.start())) {
 }
 const profileOf = (p: typeof places, run: string) => {
 	const file = path.join(top, `${run}-${path.basename(p.markers)}.sb`);
-	const policy = { ...buildPolicy(env, { caches: false, processEnv: {} }), door: { socket: places.socket, marker: markerOf(p, run), shims: places.shims, waitMs: 5000 } };
+	const policy = { ...buildPolicy(env, { caches: false, processEnv: {} }), door: { socket: places.socket, marker: markerOf(p, run), markerRoot: path.dirname(p.markers), shims: places.shims, waitMs: 5000 } };
 	fs.writeFileSync(file, seatbeltProfile(policy, `PG-${run}`));
 	return file;
 };

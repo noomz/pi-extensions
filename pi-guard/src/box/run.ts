@@ -308,7 +308,7 @@ export async function startBox(
 			markerDir = path.dirname(marker);
 			fs.mkdirSync(markerDir, { recursive: true, mode: 0o700 });
 			fs.writeFileSync(marker, "", { mode: 0o600 });
-			policy.door = { socket: door.places.socket, marker, shims: door.places.shims, waitMs: door.waitMs };
+			policy.door = { socket: door.places.socket, marker, markerRoot: path.dirname(door.places.markers), shims: door.places.shims, waitMs: door.waitMs };
 		} catch {
 			// No marker, no door for this run: the client is refused at the relay; the run itself goes on.
 			if (markerDir) fs.rmSync(markerDir, { recursive: true, force: true });

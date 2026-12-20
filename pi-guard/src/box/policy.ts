@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { gitControlPaths, gitPaths } from "../code-bearing.ts";
 import { configuredCredentials, credentialDirs, credentialFiles, CREDENTIAL_PATHS, credentialPath, type Env, foldName, inventory, isSecretPath, liveRoots, physical, scratchRoots, SECRET_BASENAME, SECRET_DIRS, spellings, statOf, within } from "../effects.ts";
+import { MARKER_HOME_REL } from "../door/places.ts";
 import type { Scratch } from "./scratch.ts";
 import type { BoxPolicy } from "./types.ts";
 
@@ -33,6 +34,15 @@ export const NEVER_WRITTEN: readonly string[] = [
 	// T23 (I.door, D2): the door's home: its client, sockets and program links. src/door/places.ts DOOR_HOME_REL.
 	".local/state/pi-guard",
 ];
+
+/**
+ * Relative to home: folders only pi-guard writes, kept out of NEVER_WRITTEN (SPEC-boundary I.door, D2, review F3). The run
+ * markers: the box writes its own run's probe by an exact allow, which the final never block would beat. So no wall card
+ * offers them (containsNever), the file tools never write them (neverListEntry, personOnly), and the profile denies the
+ * box reading them and writing anything there but its own probe (seatbeltProfile, policy.door.markerRoot).
+ */
+export const DOOR_PRIVATE: readonly string[] = [MARKER_HOME_REL];
+const doorPrivate = (env: Env) => inventory("door-private", DOOR_PRIVATE, env);
 
 /** pi's package sources that are not local paths (its isLocalPath, src/utils/paths.ts of pi-coding-agent). */
 const REMOTE_SOURCE = /^(npm|git|github|http|https|ssh|builtin):/;
@@ -130,9 +140,9 @@ export function neverListEntry(p: string, env: Env): { list: "never written" | "
 	// the file tools alike (V35; Gemini review of P1.3, finding 6). "/" on $PATH would name every file: left to the box.
 	const pathDirs = (env.pathDirs ?? []).filter((d) => path.isAbsolute(d) && d !== "/");
 	const execs = [...inventory("exec", EXEC_DIRS, env), ...pathDirs.map(foldName)];
-	if (!under(keys, neverWrittenEntries(env)) && !under(keys, hiddenEntries(env)) && !configured.some((c) => under(keys, spellings(c).map(foldName))) && !under(keys, execs)) return undefined;
+	if (!under(keys, neverWrittenEntries(env)) && !under(keys, doorPrivate(env)) && !under(keys, hiddenEntries(env)) && !configured.some((c) => under(keys, spellings(c).map(foldName))) && !under(keys, execs)) return undefined;
 	const home = (rel: string) => `~/${rel}`;
-	for (const rel of NEVER_WRITTEN) if (under(keys, spellings(path.join(env.home, rel)).map(foldName))) return { list: "never written", entry: home(rel) };
+	for (const rel of [...NEVER_WRITTEN, ...DOOR_PRIVATE]) if (under(keys, spellings(path.join(env.home, rel)).map(foldName))) return { list: "never written", entry: home(rel) };
 	for (const p of piCodePaths(env).paths) if (under(keys, [foldName(p)])) return { list: "never written", entry: within(p, env.home) ? home(path.relative(env.home, p)) : p };
 	for (const rel of EXEC_DIRS) if (under(keys, spellings(path.join(env.home, rel)).map(foldName))) return { list: "never written", entry: home(rel) };
 	for (const d of pathDirs) if (under(keys, [foldName(d)])) return { list: "never written", entry: `${d} (on $PATH)` };
@@ -151,6 +161,9 @@ export function containsNever(dir: string, env: Env): boolean {
 	const holds = (entries: string[]) => entries.some((e) => ds.some((d) => within(e, d)));
 	if ([env.home, real(env.home)].map(foldName).some((h) => ds.some((d) => within(h, d)))) return true;
 	if (holds(neverWrittenEntries(env)) || holds(hiddenEntries(env))) return true;
+	// Review F3: the marker root, a folder holding it, and any folder under it (another session's markers).
+	const priv = doorPrivate(env);
+	if (holds(priv) || ds.some((d) => priv.some((e) => within(d, e)))) return true;
 	const extra = [...EXEC_DIRS.map((r) => path.join(env.home, r)), ...(env.pathDirs ?? []).filter((d) => path.isAbsolute(d)), path.join(env.home, ".pi", "agent"), ...configuredHidden(env)];
 	return holds(extra.flatMap((p) => spellings(p).map(foldName)));
 }
@@ -166,7 +179,7 @@ export const SECRET_FILE = "secret-like file";
 export function personOnly(p: string, env: Env): string | undefined {
 	const ps = spellings(p);
 	const keys = ps.map(foldName);
-	if (under(keys, neverWrittenEntries(env)) || ps.some((x) => credentialPath(x, env))) return NEVER_CHANGED;
+	if (under(keys, neverWrittenEntries(env)) || under(keys, doorPrivate(env)) || ps.some((x) => credentialPath(x, env))) return NEVER_CHANGED;
 	if (ps.some((x) => isSecretPath(x, env, true)) || under(keys, hiddenEntries(env))) return SECRET_FILE;
 	return undefined;
 }

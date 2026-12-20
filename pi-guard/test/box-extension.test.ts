@@ -2990,7 +2990,7 @@ describe("T23 (I.door): startBox gives a Seatbelt run its door and marker", () =
 			if (!r.ok) return;
 			const marker = markerOf(places, r.run.runId);
 			expect(fs.statSync(marker).mode & 0o777).toBe(0o600);
-			expect(seen.at(-1)?.door).toEqual({ socket: places.socket, marker, shims: places.shims, waitMs: 1234 });
+			expect(seen.at(-1)?.door).toEqual({ socket: places.socket, marker, markerRoot: path.dirname(places.markers), shims: places.shims, waitMs: 1234 });
 			r.run.wrappedRun.cleanup();
 			expect(fs.existsSync(path.dirname(marker))).toBe(false);
 			const b = await run("bwrap", true, "call_2");
