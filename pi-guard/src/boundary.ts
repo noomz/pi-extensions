@@ -148,6 +148,8 @@ export interface BoundaryInput {
 	doors?: readonly string[];
 	/** T23 P2.5 (V36): the tools an admit entry admits, as the view lists them ("read from pi-better-sandbox (plain)"). */
 	tools?: readonly string[];
+	/** T23 P2.2 (V36): the machines answered for this session, as the view lists them ("omarchy-ts (session)"). */
+	machines?: readonly string[];
 }
 
 /**
@@ -176,7 +178,7 @@ export function buildBoundary(env: Env, i: BoundaryInput): Boundary {
 		hosts: [],
 		ports: [],
 		sockets: [],
-		machines: [],
+		machines: [...new Set(i.machines ?? [])],
 		doors: [...(i.doors ?? [])],
 		jobs: [],
 		tools: [...(i.tools ?? [])],

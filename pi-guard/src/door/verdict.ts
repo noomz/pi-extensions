@@ -47,10 +47,16 @@ export interface DoorCtx {
 	/** A path exists (for a bare word that may name a file under the caller's cwd). */
 	exists: (p: string) => boolean;
 }
+/** Where a built-in door call runs (git: the repo) and which machine an ssh call names (P2.2). */
+export interface DoorWhere {
+	cwd?: string;
+	machine?: string;
+}
 export type DoorVerdict =
 	| { kind: "refuse"; why: string }
-	| { kind: "card"; door: DoorKind; key: string; program: string; argv: string[] }
-	| { kind: "run"; door: DoorKind; key: string; program: string; argv: string[]; answer: "once" | "session" | "machine" | "local" };
+	| ({ kind: "card"; door: DoorKind; key: string; program: string; argv: string[]; offers?: ("once" | "session" | "machine")[]; note?: string } & DoorWhere)
+	/** pin: a sandbox pin covers the call as aeb7e07's sandboxCoverage did (review F5); local: it runs in the box. */
+	| ({ kind: "run"; door: DoorKind; key: string; program: string; argv: string[]; answer: "once" | "session" | "machine" | "local" | "pin" } & DoorWhere);
 
 /** The programs the helper door serves (P2.1). */
 export const HELPER_PROGRAMS: ReadonlySet<string> = new Set(["ps", "pgrep"]);

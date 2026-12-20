@@ -1,0 +1,443 @@
+/**
+ * SPEC-boundary I.door (T23 P2.2, D6): the built-in doors for ssh, scp, rsync and git. A built-in door call is judged on
+ * the argv the box expanded, with today's checks where they live: the full decide on the argv text (analyse: remote
+ * hard-deny under REMOTE_ENV, a lifetime form in a remote script (V23), saved deny rules, the monitor, provenance and a
+ * sandbox pin's sandboxCoverage), the ssh option allowlist before any ssh -G, the copy operand checks, and git's own
+ * checks (refused globals, gitIsLocal, gitPreflight, code-bearing config the box can write). builtinFacts gathers the
+ * facts (async: preflight and git config); builtinFromFacts orders them, pure, for the props, Z3 and Dafny.
+ *
+ * Scope of an answer (I.keep, Open questions 12 and 18): ssh takes once, the exact call for the session, or the machine
+ * for the session (V20: ssh to that destination only); git fetch and ls-remote take once or the exact call; push asks
+ * every time (V27); scp, rsync and a remote script expandRemote cannot read ask every time.
+ */
+import fs from "node:fs";
+import path from "node:path";
+import { protectedRel, gitControlPaths } from "../code-bearing.ts";
+import { analyse, type Decision } from "../decide.ts";
+import { crossingKey } from "../boundary.ts";
+import { neverListEntry, personOnly } from "../box/policy.ts";
+import type { Preflight } from "../box/git-preflight.ts";
+import { q } from "../box/seatbelt.ts";
+import { type Env, foldName, gitArgs, gitBuiltin, gitGlobals, isGuardPath, isSecretPath, physical, spellings, within } from "../effects.ts";
+import type { TraceMonitor } from "../monitor.ts";
+import { INTERPRETERS, parseCommand, SHELLS } from "../parse.ts";
+import { expandRemote } from "../remote.ts";
+import type { Sandbox, SshConfig } from "../sandbox.ts";
+import { argPaths, argValues, boxCanWrite, type DoorCall, type DoorCtx, type DoorVerdict } from "./verdict.ts";
+
+export type BuiltinProgram = "ssh" | "scp" | "rsync" | "git";
+export const BUILTIN_PROGRAMS: ReadonlySet<string> = new Set<BuiltinProgram>(["ssh", "scp", "rsync", "git"]);
+export type BuiltinOffer = "once" | "session" | "machine";
+
+export interface GitConfigEntry {
+	/** As git config --show-origin prints it: file:<path>, command line:, blob:... */
+	origin: string;
+	key: string;
+}
+export interface BuiltinCtx extends DoorCtx {
+	/** Machines answered for this session (ssh destinations as typed: host or user@host). */
+	machines: ReadonlySet<string>;
+	/** settings.sandboxes: a pin runs without a card only what sandboxCoverage let through at aeb7e07 (review F5). */
+	sandboxes: Sandbox[];
+	monitor: TraceMonitor;
+	sshConfig?: SshConfig;
+	/** gitPreflight on the call, before a git door call runs on the host. */
+	preflight: (argv: string[], cwd: string) => Promise<Preflight>;
+	/** git config --show-origin --list in the repo the call runs in. */
+	gitConfig: (cwd: string) => Promise<GitConfigEntry[]>;
+}
+
+/** The facts builtinFromFacts decides on, in its order. */
+export interface BuiltinFacts {
+	member: boolean;
+	/** Not found on the host PATH, not of its family by real path, or in a folder the box can write. */
+	badProgram: boolean;
+	/** analyse refused the argv text (hard-deny, a lifetime form, a saved deny rule, a never-list entry). */
+	denied: boolean;
+	badOption: boolean;
+	badArg: boolean;
+	/** ssh whose remote command reads a script from stdin, which the door closes (Open question 22). */
+	stdinScript: boolean;
+	/** git: a refused global, an ext:: URL, an alias, a folder outside the boundary, or pull, clone, submodule. */
+	gitRefused: boolean;
+	/** git that stays in the box (gitIsLocal), or rsync with no remote operand. */
+	local: boolean;
+	preflightRefused: boolean;
+	configRefused: boolean;
+	refusedKey: boolean;
+	push: boolean;
+	/** The monitor's mark, or the monitor would block this call's egress: a card whatever answer exists. */
+	marked: boolean;
+	/** ssh whose remote script expandRemote cannot read: a card every time, no answer covers it. */
+	unexpandable: boolean;
+	/** A sandbox pin covers the call as aeb7e07's sandboxCoverage did. */
+	pin: boolean;
+	machine: boolean;
+	session: boolean;
+}
+export const BUILTIN_FACTS = ["member", "badProgram", "denied", "badOption", "badArg", "stdinScript", "gitRefused", "local", "preflightRefused", "configRefused", "refusedKey", "push", "marked", "unexpandable", "pin", "machine", "session"] as const;
+export type BuiltinKind = "refuse" | "card" | "run-local" | "run-pin" | "run-machine" | "run-session";
+
+/** SPEC-boundary I.door, V19, V20, V27 (T23): the built-in verdict's kind from its facts. */
+export function builtinFromFacts(f: BuiltinFacts): BuiltinKind {
+	if (!f.member || f.badProgram || f.denied || f.badOption || f.badArg || f.stdinScript || f.gitRefused) return "refuse";
+	if (f.local) return "run-local";
+	if (f.preflightRefused || f.configRefused || f.refusedKey) return "refuse";
+	if (f.push || f.marked || f.unexpandable) return "card";
+	if (f.pin) return "run-pin";
+	if (f.machine) return "run-machine";
+	return f.session ? "run-session" : "card";
+}
+
+/** Subcommands that reach a remote at the built-in door. */
+const GIT_REMOTE = new Set(["fetch", "ls-remote", "push"]);
+/** Kept on the f432068 route (Open question 21): refused when one reaches the git shim from inside the box. */
+const GIT_LEGACY = new Set(["pull", "clone", "submodule"]);
+/** Globals that run host code or point git elsewhere (review F1). */
+const GIT_REFUSED_GLOBAL = /^(-c|--config-env|--exec-path|--git-dir|--work-tree)(=|$)|^-c./;
+/** Subcommand options that name a program to run (review F1). */
+const GIT_REFUSED_OPT = /^(-u|--upload-pack|--receive-pack|--exec)(=|$)|^-u./;
+/** Config keys that bear code, refused when a file the box can write sets them. */
+const CODE_KEY = /^(core\.sshcommand|core\.fsmonitor|core\.hookspath|core\.gitproxy|remote\..+\.(uploadpack|receivepack)|url\..+\.insteadof|filter\..+|include\.path|includeif\..+)$/i;
+/** Host git at the door runs with these (review F1). */
+export const GIT_HOST_FLAGS = ["-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never"];
+
+/** ssh options that take a value. */
+const SSH_VALUE = new Set("BbcDEeFIiJLlmOoPpQRSWw");
+/** Item 9 (review F2a, F2d): refused ssh options; -f, -M, -O and -w too (a master or a background ssh outlives the call). */
+const SSH_REFUSED = new Set("FESLRDWJAfMOw");
+const SSH_OPTION_KEYS = new Set(["batchmode", "connecttimeout", "serveraliveinterval", "serveralivecountmax", "stricthostkeychecking", "loglevel"]);
+/** scp: -S, -F, -o (item 9), -J (a proxy) and -A (agent forwarding), -D (a local sftp-server program). */
+const SCP_VALUE = new Set("cFiJloPSDX");
+const SCP_REFUSED = new Set("SFoJAD");
+/** rsync: options that run a program or follow links (item 8, 9), or read or write a host file the card does not show. */
+const RSYNC_REFUSED_LONG = /^--(rsh|rsync-path|copy-links|copy-unsafe-links|files-from|include-from|exclude-from|password-file|log-file|write-batch|read-batch|only-write-batch|temp-dir|backup-dir|partial-dir|compare-dest|copy-dest|link-dest|filter|daemon|config|remote-option|early-input|sockopts)(=|$)/;
+const RSYNC_REFUSED_SHORT = new Set("eLTfFM");
+
+/** A family name: the program as typed or resolved, case folded. */
+const fold = (s: string) => s.toLowerCase();
+const DOTDOT = /(?:^|\/)\.\.(?:\/|$)/;
+
+/** SPEC-boundary I.door (T23): git that stays in the box. Everything but fetch, ls-remote, push, pull, clone and submodule. */
+export function gitIsLocal(argv: readonly string[]): boolean {
+	const c = parseCommand(["git", ...argv.slice(1)].map(q).join(" "), "/", { home: "/", cdpath: false }).commands[0];
+	const sub = c ? gitArgs(c)[0] : undefined;
+	return sub === undefined || (!GIT_REMOTE.has(sub) && !GIT_LEGACY.has(sub));
+}
+
+interface SshSplit {
+	host?: string;
+	command: string[];
+	bad?: string;
+	/** -i values: identities, read by ssh only. */
+	identities: string[];
+}
+/** OpenSSH's own split: options, destination, more options, then the command. */
+export function sshSplit(args: readonly string[]): SshSplit {
+	const out: SshSplit = { command: [], identities: [] };
+	let optionsDone = false;
+	for (let i = 0; i < args.length; i++) {
+		const a = args[i];
+		if (!optionsDone && a === "--") {
+			optionsDone = true;
+			continue;
+		}
+		if (!optionsDone && a.startsWith("-") && a !== "-") {
+			for (let j = 1; j < a.length; j++) {
+				const ch = a[j];
+				if (SSH_REFUSED.has(ch)) return { ...out, bad: `-${ch}` };
+				if (!SSH_VALUE.has(ch)) continue;
+				const value = j + 1 < a.length ? a.slice(j + 1) : args[++i];
+				if (value === undefined) return { ...out, bad: `-${ch}` };
+				if (ch === "o") {
+					const key = value.split(/[=\s]/)[0].toLowerCase();
+					if (!SSH_OPTION_KEYS.has(key)) return { ...out, bad: `-o ${value}` };
+				}
+				if (ch === "i") out.identities.push(value);
+				break;
+			}
+			continue;
+		}
+		if (out.host !== undefined) return { ...out, command: args.slice(i) };
+		out.host = a;
+	}
+	return out;
+}
+
+/** Open question 22: a remote command that reads its script from stdin (none, a bare shell or interpreter, sh -s). */
+export function readsStdin(command: readonly string[]): boolean {
+	const words = command.flatMap((w) => w.split(/\s+/)).filter(Boolean);
+	if (!words.length) return true;
+	const prog = path.basename(words[0]);
+	if (!SHELLS.has(prog) && !INTERPRETERS.has(prog) && !INTERPRETERS.has(prog.replace(/[\d.]+$/, ""))) return false;
+	const rest = words.slice(1);
+	if (rest.some((w) => w === "-c" || w === "-e" || /^-[a-z]*c$/.test(w))) return false;
+	return rest.every((w) => w.startsWith("-"));
+}
+
+const isRemoteOperand = (a: string) => /^(rsync|scp|sftp):\/\//i.test(a) || (!a.startsWith("/") && /^[^/]*:/.test(a));
+
+interface Copy {
+	operands: string[];
+	recursive: boolean;
+	bad?: string;
+}
+function copySplit(program: "scp" | "rsync", args: readonly string[]): Copy {
+	const out: Copy = { operands: [], recursive: false };
+	let done = false;
+	for (let i = 0; i < args.length; i++) {
+		const a = args[i];
+		if (!done && a === "--") {
+			done = true;
+			continue;
+		}
+		if (done || !a.startsWith("-") || a === "-") {
+			out.operands.push(a);
+			continue;
+		}
+		if (a.startsWith("--")) {
+			if (program === "scp" || RSYNC_REFUSED_LONG.test(a)) return { ...out, bad: a.split("=")[0] };
+			if (a === "--recursive" || a === "--archive") out.recursive = true;
+			continue;
+		}
+		const value = program === "scp" ? SCP_VALUE : new Set("B");
+		const refused = program === "scp" ? SCP_REFUSED : RSYNC_REFUSED_SHORT;
+		for (let j = 1; j < a.length; j++) {
+			const ch = a[j];
+			if (refused.has(ch)) return { ...out, bad: `-${ch}` };
+			if (ch === "r" || (program === "rsync" && ch === "a")) out.recursive = true;
+			if (value.has(ch)) {
+				if (j + 1 === a.length) i++;
+				break;
+			}
+		}
+	}
+	return out;
+}
+
+/** The folders of the session's boundary, by real path. */
+const folderRoots = (ctx: Pick<DoorCtx, "boundary">) => ctx.boundary.folders.map((f) => physical(f.path) ?? f.path);
+const inFolders = (p: string, roots: readonly string[]) => roots.some((r) => within(p, r) || within(foldName(p), foldName(r)));
+
+/** Guard, never-list and (unless allowed) secret paths named by one argument; the V38 line or undefined. */
+function pathWhy(name: string, a: string, env: Env, o: { secretOk?: boolean } = {}): string | undefined {
+	const foldedEnv = { ...env, home: foldName(env.home) };
+	for (const p of argPaths(a, env.home)) {
+		const ps = spellings(p);
+		if (ps.some((x) => isGuardPath(x, env)) || ps.map(foldName).some((k) => isGuardPath(k, foldedEnv))) return `pi-guard: ${name}: ${p} is pi-guard's own`;
+		if (o.secretOk) continue;
+		const never = ps.map((x) => neverListEntry(x, env)).find((x) => x);
+		if (never) return `pi-guard: ${name}: ${p} is under ${never.entry} (${never.list})`;
+		if (ps.some((x) => isSecretPath(x, env, true))) return `pi-guard: ${name}: ${p} is a secret-named file`;
+	}
+	return undefined;
+}
+
+/** Item 8: an upload source, and with -r or -a everything under it: no link leaving the boundary, no secret, no never entry. */
+function uploadWhy(name: string, src: string, recursive: boolean, ctx: DoorCtx, roots: readonly string[], max = 20_000): string | undefined {
+	const stack = [src];
+	let seen = 0;
+	while (stack.length) {
+		const p = stack.pop() as string;
+		if (++seen > max) return `pi-guard: ${name}: ${src} holds more than ${max} entries, too many to check at the door`;
+		const st = fs.lstatSync(p, { throwIfNoEntry: false });
+		if (!st) continue;
+		if (st.isSymbolicLink()) {
+			const real = physical(p);
+			if (!real || !inFolders(real, roots)) return `pi-guard: ${name}: ${p} is a link that leaves the session's folders`;
+		}
+		const why = pathWhy(name, p, ctx.env);
+		if (why) return why;
+		if (recursive && st.isDirectory()) for (const e of fs.readdirSync(p)) stack.push(path.join(p, e));
+	}
+	return undefined;
+}
+
+/** Item 8: a download target is a real path in a boundary folder, not a link, not protected, not a person-only path. */
+function downloadWhy(name: string, dest: string, ctx: DoorCtx, roots: readonly string[]): string | undefined {
+	const st = fs.lstatSync(dest, { throwIfNoEntry: false });
+	if (st?.isSymbolicLink()) return `pi-guard: ${name}: the target ${dest} is a link`;
+	const real = st ? physical(dest) : (() => {
+		const dir = physical(path.dirname(dest));
+		return dir ? path.join(dir, path.basename(dest)) : null;
+	})();
+	const root = real ? roots.find((r) => within(real, r)) : undefined;
+	if (!real || !root) return `pi-guard: ${name}: the target ${dest} is outside the session's folders`;
+	if (protectedRel(path.relative(root, real)) || gitControlPaths(root, ctx.env).some((g) => within(real, g)) || personOnly(real, ctx.env))
+		return `pi-guard: ${name}: the target ${dest} is a protected path`;
+	return undefined;
+}
+
+export interface BuiltinGathered {
+	facts: BuiltinFacts;
+	why?: string;
+	program: BuiltinProgram;
+	key: string;
+	real?: string;
+	/** Where host git runs (the repo), for git only. */
+	cwd?: string;
+	offers: BuiltinOffer[];
+	machine?: string;
+	note?: string;
+}
+
+/** A built-in door call's facts and, for the first refusal, its V38 line. */
+export async function builtinFacts(call: DoorCall, program: BuiltinProgram, ctx: BuiltinCtx): Promise<BuiltinGathered> {
+	const [argv0 = "", ...args] = call.argv;
+	const name = program;
+	const real = ctx.resolve(argv0);
+	const roots = folderRoots(ctx);
+	const f: BuiltinFacts = { member: ctx.inflight.has(call.run), badProgram: false, denied: false, badOption: false, badArg: false, stdinScript: false, gitRefused: false, local: false, preflightRefused: false, configRefused: false, refusedKey: false, push: false, marked: ctx.marked, unexpandable: false, pin: false, machine: false, session: false };
+	const whys: [keyof BuiltinFacts, string][] = [];
+	const set = (k: keyof BuiltinFacts, why: string) => {
+		if (!f[k]) whys.push([k, why]);
+		f[k] = true;
+	};
+	if (!f.member) whys.push(["member", "pi-guard: the door is only for calls of this session that are running now"]);
+	if (!real) set("badProgram", `pi-guard: ${name} was not found on this machine's PATH outside the sandbox's folders`);
+	else if (fold(path.basename(real)) !== program) set("badProgram", `pi-guard: ${name} is ${real}, which is not ${program}, so it cannot run at its door`);
+	else if (boxCanWrite(real, ctx)) set("badProgram", `pi-guard: ${real} is in a folder the sandbox can write, so it cannot run at a door`);
+	const okCwd = path.isAbsolute(call.cwd) && !call.cwd.includes("\0");
+	if (!okCwd || call.argv.some((a) => a.includes("\0"))) set("badArg", okCwd ? `pi-guard: ${name}: an argument holds a NUL byte` : `pi-guard: ${name}: the door could not read the caller's folder`);
+
+	// D6 (2): the full decide on the argv text, as at aeb7e07 (review F2b). The option checks come first: analyse may run
+	// ssh -G for a pinned host (sandboxCoverage), which must never see a box-chosen -F.
+	const text = [program, ...args].map(q).join(" ");
+	let key = crossingKey({ kind: "builtin", program, args });
+	let offers: BuiltinOffer[] = ["once", "session"];
+	let machine: string | undefined;
+	let cwd: string | undefined;
+	let decided: Decision | undefined;
+	let gitSub: string | undefined;
+	const decide = () => {
+		const a = analyse({ tool: "bash", input: { command: text } }, { env: { ...ctx.env }, cwd: okCwd ? call.cwd : ctx.env.root, rules: [...ctx.rules], monitor: ctx.monitor, sandboxes: ctx.sandboxes, ...(ctx.sshConfig ? { sshConfig: ctx.sshConfig } : {}) });
+		return a.final ?? a.pending;
+	};
+
+	if (program === "ssh") {
+		const s = sshSplit(args);
+		if (s.bad) set("badOption", `pi-guard: ssh: ${s.bad} is not an option the ssh door takes (allowed: -o ${[...SSH_OPTION_KEYS].join(", ")}; no forwards, proxies, control sockets or config files)`);
+		else if (s.host === undefined) set("badArg", "pi-guard: ssh: no destination");
+		else if (readsStdin(s.command)) set("stdinScript", `pi-guard: ssh: the door gives ssh no stdin, so a script on stdin cannot reach ${s.host}; pass the script as the remote command (ssh ${s.host} 'cmd1 && cmd2')`);
+		for (const id of s.identities) {
+			if (path.isAbsolute(id) && !DOTDOT.test(id)) {
+				const why = pathWhy(name, id, ctx.env, { secretOk: true });
+				if (why) set("badArg", why);
+			} else set("badArg", `pi-guard: ssh: the door takes an absolute -i path only (${id})`);
+		}
+		if (s.host !== undefined && !f.badOption) {
+			machine = s.host;
+			offers = ["once", "session", "machine"];
+			const c = parseCommand(text, okCwd ? call.cwd : "/", ctx.env).commands[0];
+			if (!c || !expandRemote(c)) {
+				f.unexpandable = true;
+				offers = ["once"];
+			}
+		}
+	} else if (program === "scp" || program === "rsync") {
+		const cp = copySplit(program, args);
+		offers = ["once"];
+		if (cp.bad) set("badOption", `pi-guard: ${name}: ${cp.bad} is not an option the ${name} door takes`);
+		const remote = cp.operands.filter(isRemoteOperand);
+		const local = cp.operands.filter((a) => !isRemoteOperand(a));
+		for (const a of local) {
+			if (!path.isAbsolute(a)) set("badArg", `pi-guard: ${name}: the door takes absolute local paths only (${a})`);
+			else if (DOTDOT.test(a)) set("badArg", `pi-guard: ${name}: the door takes no .. in a path (${a})`);
+		}
+		if (!f.badArg && !f.badOption) {
+			const dest = cp.operands.at(-1);
+			const sources = cp.operands.slice(0, -1);
+			if (program === "rsync" && remote.length === 0) f.local = true;
+			else if (dest !== undefined && isRemoteOperand(dest)) {
+				for (const s of sources.filter((x) => !isRemoteOperand(x))) {
+					const why = uploadWhy(name, s, cp.recursive, ctx, roots);
+					if (why) set("badArg", why);
+				}
+			} else if (dest !== undefined) {
+				const why = pathWhy(name, dest, ctx.env) ?? downloadWhy(name, dest, ctx, roots);
+				if (why) set("badArg", why);
+			}
+		}
+	} else {
+		const c = parseCommand(text, okCwd ? call.cwd : "/", ctx.env).commands[0];
+		const globals = c ? gitGlobals(c) : [];
+		const rest = c ? gitArgs(c) : [];
+		gitSub = rest[0];
+		const refusedGlobal = globals.find((g) => GIT_REFUSED_GLOBAL.test(g));
+		const refusedOpt = rest.slice(1).find((x) => GIT_REFUSED_OPT.test(x));
+		const ext = call.argv.find((x) => argValues(x).some((v) => /^(ext|fd)::/i.test(v)));
+		// -C applied in order from the caller's real folder; the result must be inside a boundary folder (review F1).
+		let dir = okCwd ? call.cwd : "";
+		for (let i = 0; i < globals.length; i++) if (globals[i] === "-C" && globals[i + 1] !== undefined) dir = path.resolve(dir, globals[++i]);
+		const realDir = dir ? physical(dir) : null;
+		if (!c) set("gitRefused", "pi-guard: git: the door could not read this call");
+		else if (refusedGlobal) set("gitRefused", `pi-guard: git: ${refusedGlobal.split("=")[0]} is refused at the git door (it can run a program on this machine)`);
+		else if (refusedOpt) set("gitRefused", `pi-guard: git: ${refusedOpt.split("=")[0]} is refused at the git door (it names a program to run)`);
+		else if (ext) set("gitRefused", `pi-guard: git: an ext:: or fd:: URL is refused at the git door (${ext})`);
+		else if (gitSub !== undefined && GIT_LEGACY.has(gitSub)) set("gitRefused", `pi-guard: git ${gitSub} does not run at the git door (its merge, checkout and hooks would run outside the sandbox); run it as its own command, not inside a script`);
+		else if (gitSub !== undefined && !gitBuiltin(gitSub)) set("gitRefused", `pi-guard: git: ${gitSub} is not a git command (an alias or an add-on runs whatever it names), so it cannot run at the git door`);
+		else if (!realDir || !inFolders(realDir, roots)) set("gitRefused", `pi-guard: git: ${dir || "this folder"} is outside the session's folders, so git cannot run at its door there`);
+		if (!f.gitRefused) {
+			cwd = realDir ?? undefined;
+			if (gitIsLocal(call.argv)) f.local = true;
+			else {
+				for (const a of rest.slice(1)) {
+					if (DOTDOT.test(a)) set("badArg", `pi-guard: git: the door takes no .. in a path (${a})`);
+					const why = pathWhy(name, a, ctx.env);
+					if (why) set("badArg", why);
+				}
+				if (gitSub === "push") {
+					f.push = true;
+					key = crossingKey({ kind: "push" });
+					offers = ["once"];
+				}
+			}
+		}
+	}
+
+	if (f.member && !f.badProgram && !f.badOption && !f.stdinScript && !f.gitRefused) {
+		decided = decide();
+		const stage = decided?.stage;
+		if (decided?.decision === "deny") {
+			if (stage === "monitor") f.marked = true;
+			// A local exec stays in the box: only the refusals no answer opens apply to it (a marked session runs it too).
+			else if (!f.local || ["hard-deny", "unsupervised", "deny-rule", "never"].includes(stage ?? "")) set("denied", `pi-guard: ${name} refused at the door (${decided.reason})`);
+		}
+	}
+	// Item 10 (review F14b): a host, remote operand or repo URL that first appeared in third-party text: the card says so.
+	const traced = program === "ssh" ? (machine !== undefined ? [machine] : []) : program === "git" ? args.filter((a) => !a.startsWith("-")) : args.filter(isRemoteOperand);
+	const hit = ctx.monitor.cameFrom(traced);
+	let note: string | undefined = hit ? `"${hit.arg.slice(0, 80)}" first appeared in the output of ${hit.source}, which a third party wrote` : undefined;
+	if (!note && decided?.stage === "provenance" && decided.provenance) note = decided.reason;
+	if (decided?.decision === "allow" && /^covered by sandbox /.test(decided.reason)) f.pin = true;
+
+	// Before a host git runs: the preflight, then code-bearing config from a file the box can write.
+	if (program === "git" && !f.local && cwd && builtinFromFacts(f) !== "refuse") {
+		const pf = await ctx.preflight(call.argv, cwd).catch((e): Preflight => ({ ok: false, why: String(e) }));
+		if (!pf.ok) set("preflightRefused", `pi-guard: git: ${pf.why}`);
+		const entries = await ctx.gitConfig(cwd).catch(() => undefined);
+		if (!entries) set("configRefused", "pi-guard: git: the door could not read this repo's config");
+		else {
+			const hit = entries.find((e) => CODE_KEY.test(e.key) && e.origin.startsWith("file:") && boxCanWrite(path.resolve(cwd as string, e.origin.slice(5)), ctx));
+			if (hit) set("configRefused", `pi-guard: git: ${hit.key} is set in ${hit.origin.slice(5)}, a file the sandbox can write, so git cannot run at its door`);
+		}
+	}
+	f.refusedKey = ctx.refused.has(key);
+	if (f.refusedKey) whys.push(["refusedKey", `pi-guard: the person refused ${program} ${args.join(" ")} this session; it is not asked again`]);
+	if (machine !== undefined && !f.unexpandable && program === "ssh") f.machine = ctx.machines.has(machine);
+	f.session = offers.includes("session") && ctx.answers.get(key) === "session";
+	const order = BUILTIN_FACTS as readonly string[];
+	const first = whys.sort((a, b) => order.indexOf(a[0]) - order.indexOf(b[0]))[0];
+	return { facts: f, ...(first ? { why: first[1] } : {}), program, key, ...(real ? { real } : {}), ...(cwd ? { cwd } : {}), offers, ...(machine !== undefined && program === "ssh" ? { machine } : {}), ...(note ? { note } : {}) };
+}
+
+export async function builtinVerdict(call: DoorCall, program: BuiltinProgram, ctx: BuiltinCtx): Promise<DoorVerdict> {
+	const g = await builtinFacts(call, program, ctx);
+	const kind = builtinFromFacts(g.facts);
+	const real = g.real ?? program;
+	const extra = { ...(g.cwd ? { cwd: g.cwd } : {}), ...(g.machine !== undefined ? { machine: g.machine } : {}) };
+	if (kind === "refuse") return { kind: "refuse", why: g.why ?? `pi-guard: ${program} refused at the door` };
+	if (kind === "card") return { kind: "card", door: "builtin", key: g.key, program: real, argv: call.argv, offers: g.offers, ...extra, ...(g.note ? { note: g.note } : {}) };
+	const answer = kind === "run-local" ? "local" : kind === "run-pin" ? "pin" : kind === "run-machine" ? "machine" : "session";
+	return { kind: "run", door: "builtin", key: g.key, program: real, argv: call.argv, answer, ...extra };
+}
