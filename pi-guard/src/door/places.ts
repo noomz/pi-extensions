@@ -1,7 +1,9 @@
 /**
  * SPEC-boundary I.door (T23, D2): where the door lives. DOOR_HOME holds the compiled client (bin/<hash>/guard-door),
  * each session's socket (s/<session8>.sock) and program links (p/<session8>/), and build.log. It is never written by
- * the box or the file tools (NEVER_WRITTEN) and stays readable, so the box can run the client. Not under ~/.pi: that is
+ * the box or the file tools (NEVER_WRITTEN) and stays readable, so the box can run the client. Review 2, finding 4: each
+ * start of a session's doors adds its own instance to session8 (<session8>-<instance>), so a late stop of an earlier start
+ * of the same session (resume, reload, a second pi) never removes the live socket, links or markers. Not under ~/.pi: that is
  * hidden from the box. The run markers live in a sibling folder that is not on the never list (the final never deny
  * would beat a marker's allow) and not under a shared writable dir (another session's box could write a marker there).
  */
@@ -36,11 +38,11 @@ export interface DoorPlaces {
  */
 export const session8 = (sessionId: string) => createHash("sha256").update(sessionId).digest("hex").slice(0, 8);
 
-export function doorPlaces(env: Pick<Env, "home">, sessionId: string): DoorPlaces {
+export function doorPlaces(env: Pick<Env, "home">, sessionId: string, instance?: string): DoorPlaces {
 	const home = physical(env.home) ?? env.home;
 	const door = path.join(home, DOOR_HOME_REL);
 	const runs = path.join(home, MARKER_HOME_REL);
-	const s = session8(sessionId);
+	const s = instance ? `${session8(sessionId)}-${instance}` : session8(sessionId);
 	return {
 		home: door,
 		bin: path.join(door, "bin"),

@@ -50,6 +50,7 @@ import { restoreMissing } from "../src/box/missing.ts";
 import { ensureScratch, type Scratch } from "../src/box/scratch.ts";
 import { type DenialRecord, type Wall, type BoxBackend, type BoxPolicy, type BoxShell, DEFAULT_SHELL } from "../src/box/types.ts";
 import { CheckpointStore } from "../src/checkpoint/store.ts";
+import { randomBytes } from "node:crypto";
 import { buildDoor, type Built } from "../src/door/build.ts";
 import { doorPlaces, type DoorPlaces, SUN_PATH_MAX } from "../src/door/places.ts";
 import { type DoorAnswer, type DoorCard, type DoorRecord, type DoorRequest, DoorServer, type HelperRun, type RelayProc, resolveOnHost } from "../src/door/server.ts";
@@ -445,7 +446,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	 */
 	function startDoors(ctx: ExtensionContext, e: Env, generation: number): void {
 		const sessionId = (ctx.sessionManager as { getSessionId?: () => string }).getSessionId?.() ?? `${process.pid}-${Date.now()}`;
-		const places = doorPlaces(e, sessionId);
+		// Review 2, finding 4: this start's own places; a late stop of an earlier start of this session leaves them alone.
+		const places = doorPlaces(e, sessionId, randomBytes(4).toString("hex"));
 		const off = (why: string) => box.generation === generation && setDoorView([`off (${why})`]);
 		if (Buffer.byteLength(places.socket) >= SUN_PATH_MAX) return void off(`the socket path is too long: ${places.socket}`);
 		// Until the relay listens, calls keep the f432068 route; the view says the door is on its way.
