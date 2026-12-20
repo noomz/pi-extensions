@@ -4,15 +4,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { gitControlPaths, protectedRel } from "../src/code-bearing.ts";
-import { BUILD_CACHE_DIRS, buildPolicy, EXEC_DIRS, forgetSecretScan, forgetSecretScansUnder, HIDDEN_DIRS, NEVER_WRITTEN, neverWritten, piCodePaths, resetSecretScans } from "../src/box/policy.ts";
+import { BUILD_CACHE_DIRS, buildPolicy, containsNever, EXEC_DIRS, forgetSecretScan, forgetSecretScansUnder, HIDDEN_DIRS, NEVER_WRITTEN, neverWritten, piCodePaths, resetSecretScans } from "../src/box/policy.ts";
 import { buildBoundary } from "../src/boundary.ts";
 import { seatbeltProfile } from "../src/box/seatbelt.ts";
 import type { Wall } from "../src/box/types.ts";
-import { wallTarget } from "../src/box/walls.ts";
+import { ungrantable, wallTarget } from "../src/box/walls.ts";
 import { projectFileReview, trustedDir, trustedFile } from "../src/trusted-dirs.ts";
 import { analyse, decide } from "../src/decide.ts";
 import { TraceMonitor } from "../src/monitor.ts";
-import { CREDENTIAL_PATHS, type Env, isSecretPath, SECRET_BASENAME } from "../src/effects.ts";
+import { CREDENTIAL_PATHS, type Env, isGuardPath, isSecretPath, SECRET_BASENAME, within } from "../src/effects.ts";
 
 const top = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "box-policy-")));
 afterAll(() => fs.rmSync(top, { recursive: true, force: true }));
@@ -144,6 +144,19 @@ describe("buildPolicy", () => {
 		for (const x of [path.join(f.home, ".ssh"), path.join(f.home, ".pi"), path.join(f.home, ".git-credentials"), path.join(f.root, ".env")]) expect(p.hidden).toContain(x);
 		expect(p.hidden).not.toContain(path.join(f.root, "node_modules/x/.env"));
 		expect(p.hiddenPatterns.length).toBeGreaterThan(0);
+	});
+	test("P1.4 (I.keep): the box can neither read nor write ~/.pi/agent/pi-guard, edit and write refuse it, and no card offers a folder holding it", () => {
+		const dir = path.join(f.home, ".pi/agent/pi-guard");
+		const file = path.join(dir, "standing.json");
+		const hiddenBy = p.hidden.filter((h) => within(file, h));
+		expect(hiddenBy).toContain(path.join(f.home, ".pi"));
+		const sb = seatbeltProfile(p);
+		const deny = (op: string) => sb.split("\n(").some((b) => b.startsWith(`deny ${op}`) && b.includes(`(subpath "${path.join(f.home, ".pi")}")`));
+		expect(deny("file-read*")).toBe(true);
+		expect(deny("file-write*")).toBe(true);
+		expect(isGuardPath(file, f.env)).toBe(true);
+		for (const p of [file, dir]) expect([p, ungrantable(p, f.env)]).toEqual([p, expect.any(String)]);
+		for (const d of [path.join(f.home, ".pi/agent"), path.join(f.home, ".pi")]) expect([d, containsNever(d, f.env)]).toEqual([d, true]);
 	});
 	test("hidden follows credential env vars", () => {
 		const q = buildPolicy(f.env, { caches: false, processEnv: { AWS_SHARED_CREDENTIALS_FILE: "~/creds/aws", DOCKER_CONFIG: path.join(f.home, "dk") } });

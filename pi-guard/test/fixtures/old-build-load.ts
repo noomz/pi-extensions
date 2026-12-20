@@ -1,0 +1,77 @@
+/**
+ * SPEC-boundary I.keep (T22, P1.4): loads one pi-guard build (argv[2]) over a fixture home and session branch, with or
+ * without (argv[3]: "with" | "without") the new state of P1.4: ~/.pi/agent/pi-guard/standing.json and session "answer"
+ * entries. Prints JSON: whether session_start completed, the /guard list text, that build's logEntries of the branch,
+ * and the warnings shown. Run by test/standing.test.ts with an earlier commit's tree.
+ */
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const [dir, mode] = process.argv.slice(2);
+const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-old-build-")));
+const root = path.join(home, "proj");
+fs.mkdirSync(root, { recursive: true });
+execFileSync("git", ["init", "-q", "."], { cwd: root });
+(os as { homedir: () => string }).homedir = () => home;
+const agent = path.join(home, ".pi", "agent");
+fs.mkdirSync(path.join(agent, "pi-guard"), { recursive: true });
+fs.writeFileSync(path.join(agent, "pi-guard.json"), JSON.stringify({ sandbox: "on", rules: ["bun test"] }));
+const entries: unknown[] = [{ type: "custom", customType: "pi-guard", data: { v: 1, toolCallId: "t1", tool: "bash", stage: "rule", outcome: "allow", ms: 1 } }];
+if (mode === "with") {
+	fs.writeFileSync(path.join(agent, "pi-guard", "standing.json"), JSON.stringify({ v: 1, project: { [root]: [{ kind: "folder", path: path.join(home, "kept"), at: "2026-12-20T00:00:00Z" }] } }));
+	entries.push(
+		{ type: "custom", customType: "pi-guard", data: { type: "boundary", folders: [{ path: root, undo: true, from: "start" }], off: false, at: "2026-12-20T00:00:00Z" } },
+		{ type: "custom", customType: "pi-guard", data: { type: "answer", key: `protected:${root}/.github`, kind: "protected", path: `${root}/.github`, scope: "session", undo: true, at: "2026-12-20T00:00:00Z" } },
+		{ type: "custom", customType: "pi-guard", data: { type: "answer", key: `folder:${home}/vms/a`, kind: "folder", path: `${home}/vms/a`, scope: "refused", undo: false, at: "2026-12-20T00:00:00Z" } },
+	);
+}
+const vol = path.join(home, "vol");
+const scratch = { mount: vol, dev: fs.statSync(home).dev, writable: path.join(vol, "w"), tmp: path.join(vol, "w/tmp"), cache: path.join(vol, "w/cache"), bin: path.join(vol, "bin") };
+for (const d of [scratch.tmp, scratch.cache, scratch.bin]) fs.mkdirSync(d, { recursive: true });
+type Handler = (event: unknown, ctx: unknown) => Promise<unknown>;
+const handlers = new Map<string, Handler>();
+const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
+const BUILTIN = ["read", "grep", "find", "ls", "bash", "edit", "write"].map((name) => ({ name, sourceInfo: { path: `builtin:${name}`, source: "builtin", scope: "user", origin: "top-level" } }));
+const pi = {
+	on: (name: string, h: Handler) => void handlers.set(name, h),
+	registerCommand: (name: string, c: never) => void commands.set(name, c),
+	registerToolRenderer: () => {},
+	getAllTools: () => BUILTIN,
+	exec: async () => ({ code: 1, stdout: "", stderr: "" }),
+	appendEntry: (customType: string, data: unknown) => void entries.push({ type: "custom", customType, data }),
+};
+const notes: { m: string; level?: string }[] = [];
+const theme = { fg: (_c: string, s: string) => s, bold: (s: string) => s, bg: (_c: string, s: string) => s, inverse: (s: string) => s };
+const ctx = {
+	cwd: root,
+	hasUI: true,
+	mode: "rpc",
+	isProjectTrusted: () => true,
+	sessionManager: { getBranch: () => entries },
+	modelRegistry: { findOfType: () => undefined },
+	signal: undefined,
+	ui: { theme, notify: (m: string, level?: string) => void notes.push({ m, level }), setStatus: () => {}, input: async () => undefined, select: async () => undefined, confirm: async () => false, custom: async () => undefined },
+};
+const fake = { name: "seatbelt", available: () => true, wrap: (command: string) => ({ command, cleanup: () => {}, mode: "in-place" }), walls: () => [], selfTest: async () => ({ ok: true, detail: "fake" }) };
+const out: Record<string, unknown> = {};
+try {
+	const mod = await import(path.resolve(dir, "extensions/guard.ts"));
+	mod.createGuard(pi, { home, box: fake, scratch: async () => scratch });
+	await handlers.get("session_start")?.({}, ctx);
+	out.started = true;
+	const warnings = notes.filter((n) => n.level === "warning" || n.level === "error").map((n) => n.m);
+	notes.length = 0;
+	await commands.get("guard")?.handler("list", ctx);
+	const { logEntries } = await import(path.resolve(dir, "src/log.ts"));
+	const norm = (s: string) => s.split(home).join("~");
+	out.list = notes.map((n) => norm(n.m));
+	out.warnings = warnings.map(norm);
+	out.logEntries = logEntries(entries);
+} catch (err) {
+	out.error = String(err instanceof Error ? (err.stack ?? err.message) : err);
+} finally {
+	fs.rmSync(home, { recursive: true, force: true });
+}
+console.log(JSON.stringify(out));

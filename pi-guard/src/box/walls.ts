@@ -270,6 +270,23 @@ export function askFromFacts(f: WallFacts): WallAsk | WallTold {
 	return { kind: "folder", offers: f.widerOk ? [f.holder, f.wider] : [f.holder], undo: false, refused };
 }
 
+/**
+ * SPEC-boundary I.wall, V37 (T22, P1.4): a session answer read back from the branch at session_start still holds. The
+ * session file can be edited outside the box, so each answer is checked as its card was: a folder only when a card could
+ * offer it now (its key the folder first offered, the answer that folder or one step wider); an exact path only inside a
+ * session folder and not a git hook or config path; neither when no answer opens the path.
+ */
+export function replayable(a: { key: string; kind: "folder" | "protected"; path: string }, b: Boundary, env: Env): boolean {
+	if (!path.isAbsolute(a.path) || ungrantable(a.path, env) !== undefined) return false;
+	if (a.kind === "folder") {
+		const first = a.key.slice("folder:".length);
+		return (a.path === first || a.path === path.dirname(first)) && offerable(a.path, b, env);
+	}
+	if (a.key !== `protected:${a.path}`) return false;
+	const folder = b.folders.find((f) => a.path !== f.path && within(a.path, f.path));
+	return folder !== undefined && !gitControlPaths(folder.path, env).some((g) => atOrUnder(a.path, g) || atOrUnder(a.path, physical(g) ?? g));
+}
+
 /** SPEC-boundary V33: a card is shown for a key the session has neither answered (session scope) nor refused. */
 export const stillAsked = (a: WallAsk, s: { refused(key: string): boolean; answers: ReadonlyMap<string, unknown> }) => !s.refused(wallKey(a)) && !s.answers.has(wallKey(a));
 

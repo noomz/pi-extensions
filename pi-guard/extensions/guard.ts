@@ -17,8 +17,8 @@ import { defaultWhat, type OfferPlan, planOffers, type Where } from "../src/offe
 import { describe, matches, parseRule, type Rule, tildePath } from "../src/rules.ts";
 import { admitTool, type ToolIdentity, toolSource } from "../src/admit.ts";
 import { commitKeeps, type Keep } from "../src/keep.ts";
-import { type Boundary, type BoundaryShadow, buildBoundary, cardsFor, fileCrossings, predictedCrossings, sessionFolders } from "../src/boundary.ts";
-import { type BoundaryEntry, type BoxCostEntry, type WallCardEntry, type WallCardRecord, LOG_TYPE, type LogEntry, logEntries, logEntry, retryId, type Route, runEndEntry, statsText, type UserChoice, userChoice } from "../src/log.ts";
+import { type Boundary, type BoundaryShadow, buildBoundary, cardsFor, KEEP, fileCrossings, predictedCrossings, sessionFolders } from "../src/boundary.ts";
+import { answerEntries, answerEntry, type BoundaryEntry, type BoxCostEntry, type WallCardEntry, type WallCardRecord, LOG_TYPE, type LogEntry, logEntries, logEntry, retryId, type Route, runEndEntry, statsText, type UserChoice, userChoice } from "../src/log.ts";
 import { boxable } from "../src/box/boxable.ts";
 import { type ParseResult, parseCommand, resolveIn, resolveToolPath, type SimpleCommand } from "../src/parse.ts";
 import {
@@ -44,7 +44,7 @@ import { blockedLine, type BoxDeps, describeWalls, finishBox, type PendingWall, 
 import { measureBoxCost, PROBE_EVERY } from "../src/box/cost.ts";
 import { pickBackend } from "../src/box/select.ts";
 import { BoxState, sweepBox, type WallRecord } from "../src/box/state.ts";
-import { answerKinds, stillAsked, ungrantable, verifiedTargets, type WallAsk, wallAsk, wallKey, type WallTarget } from "../src/box/walls.ts";
+import { answerKinds, replayable, stillAsked, ungrantable, verifiedTargets, type WallAsk, wallAsk, wallKey, type WallTarget } from "../src/box/walls.ts";
 import { finishPendingWalks } from "../src/box/links.ts";
 import { restoreMissing } from "../src/box/missing.ts";
 import { ensureScratch, type Scratch } from "../src/box/scratch.ts";
@@ -92,7 +92,7 @@ import {
 	wallScreen,
 	withTag,
 } from "../src/ui.ts";
-import { buildFolderCard, type FolderCardModel, FolderCardState, type FolderChoice, folderCardScreen } from "../src/ui.ts";
+import { buildFolderCard, type FolderCardModel, FolderCardState, type FolderChoice, folderCardScreen, type KeepItem, keepLines } from "../src/ui.ts";
 
 const DEFAULT_MODEL = process.env.PI_GUARD_MODEL ?? "openrouter/~typesafe/jev-latest";
 
@@ -980,6 +980,29 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			sessionBoundary = buildBoundary(e, { paused, live: [], exact: legacyExact });
 			if (ctx.hasUI) ctx.ui.notify(`pi-guard: the repo's worktrees could not be read (${err instanceof Error ? err.message : String(err)}); the boundary lists only the folder pi started in.`, "warning");
 		}
+		// I.keep, V21 (P1.4): a resumed or forked branch gets its session answers and refusals back (only those on its branch),
+		// each answer checked as its card was (replayable: the session file can be edited outside the box). Refusals first, so
+		// a key refused on the branch is never granted. Folder answers never take a checkpoint (askFromFacts: undo false).
+		if (boxDeps.backend?.name === "seatbelt") {
+			let answers: ReturnType<typeof answerEntries> = [];
+			try {
+				answers = answerEntries(ctx.sessionManager.getBranch());
+			} catch {
+				answers = [];
+			}
+			for (const a of answers) if (a.scope === "refused") box.refuse(a.key);
+			// One path cache for the whole replay: each check resolves the same never-list and $PATH spellings.
+			withPathCache(() => {
+				for (const a of answers) {
+					try {
+						if (a.scope === "session" && !box.refused(a.key) && replayable(a, sessionBoundary as Boundary, e)) box.answer({ key: a.key, scope: "session", kind: a.kind, path: a.path, undo: a.kind === "protected" && a.undo });
+					} catch {
+						/* a check that throws grants nothing (review F7) */
+					}
+				}
+			});
+			if (box.answers.size) rebuildBoundary(e);
+		}
 		const held = heldBoundary() as Boundary;
 		// T22 (V35, I.boundary): on Seatbelt the box and the file tools take the session's folders from this value only. Set
 		// every session: the env lives on across sessions in the same folder, and a session without Seatbelt holds none.
@@ -1636,12 +1659,22 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				continue;
 			}
 			const picked = a.kind === "folder" ? (a.offers[o.choice.offer] ?? a.offers[0]) : a.path;
-			if (o.choice.answer === "no") box.refuse(key);
-			else if (!box.answers.has(key)) {
+			// I.keep, V21 (P1.4): a session answer or a refusal goes into the session (resume replays it), never into standing.json.
+			let entry: ReturnType<typeof answerEntry>;
+			if (o.choice.answer === "no") {
+				box.refuse(key);
+				entry = answerEntry({ key, kind: a.kind, path: picked, undo: a.undo }, "no");
+			} else if (!box.answers.has(key)) {
 				// A git hook or config path is once only, whatever the answer said (G5).
 				const scope = a.kind === "protected" && a.onceOnly ? "once" : o.choice.answer;
 				box.answer({ key, scope, kind: a.kind, path: picked, undo: a.undo });
 				granted = true;
+				entry = answerEntry({ key, kind: a.kind, path: picked, undo: a.undo }, scope);
+			}
+			try {
+				if (entry) pi.appendEntry(LOG_TYPE, entry);
+			} catch {
+				// The answer holds for this session either way; only a resume would ask again.
 			}
 			record(o.choice.answer === "session" && a.kind === "protected" && a.onceOnly ? "once" : o.choice.answer, o, picked);
 		}
@@ -1982,6 +2015,32 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		return `Nothing matched. Current folder grants: ${paths.length ? paths.join("\n") : "none"}`;
 	}
 
+	/**
+	 * SPEC-boundary I.keep (T22, P1.4): what the session's cards granted (once and session answers, resumed ones too), one
+	 * item per path, each with why it may not be standing: I.keep's table, a path no answer opens, a git hook or config path.
+	 */
+	function keepItems(e: Env): KeepItem[] {
+		const items = new Map<string, KeepItem>();
+		for (const a of box.used) {
+			const k = `${a.kind}:${a.path}`;
+			const x = items.get(k) ?? { kind: a.kind, path: a.path, scopes: [] };
+			if (!x.scopes.includes(a.scope)) x.scopes.push(a.scope);
+			items.set(k, x);
+		}
+		const start = (heldBoundary()?.folders ?? []).filter((f) => f.from === "start").map((f) => f.path);
+		for (const x of items.values()) {
+			try {
+				const folder = x.kind === "protected" ? start.find((f) => within(x.path, f)) : undefined;
+				x.notStanding = !KEEP[x.kind].standing
+					? "I.keep never makes it standing"
+					: (ungrantable(x.path, e) ?? (folder && gitControlPaths(folder, e).some((g) => within(x.path, g) || within(x.path, physical(g) ?? g)) ? "a git hook or config path: each run asks" : undefined));
+			} catch {
+				x.notStanding = "pi-guard could not check this path";
+			}
+		}
+		return [...items.values()];
+	}
+
 	async function boxCommand(ctx: ExtensionContext, arg: string | undefined): Promise<void> {
 		if (arg === "off") {
 			box.enabled = false;
@@ -2004,7 +2063,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	}
 
 	const command = {
-		description: "pi-guard rules: open the manager, or `scripts` / `untrust-script <path>` / `trust <path>` / `untrust <path>` / `reload` / `list` / `stats` / `rollback [diff] [n] [file]` / `box [on|off]` / `boundary`, or `off` / `on` to pause it for this session",
+		description: "pi-guard rules: open the manager, or `scripts` / `untrust-script <path>` / `trust <path>` / `untrust <path>` / `reload` / `list` / `stats` / `rollback [diff] [n] [file]` / `box [on|off]` / `boundary` / `keep` (what cards granted this session), or `off` / `on` to pause it for this session",
 		handler: async (args: string, ctx: ExtensionContext) => {
 			const { store: st, monitor: mon, env: e } = setup(ctx);
 			if (args.trim() === "scripts") {
@@ -2052,6 +2111,21 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					if (dir && folders.grant(dir, e)) ctx.ui.notify(folderScope(dir), "info");
 					else ctx.ui.notify(folderTrustRefusal(e) ?? `Folder trust refused: ${p} must be an eligible existing directory and the global store must be writable.`, "warning");
 				}
+				return;
+			}
+			const keep = /^keep(?:\s+(.*))?$/u.exec(args.trim());
+			if (keep) {
+				const items = keepItems(e);
+				if (keep[1] === undefined) {
+					ctx.ui.notify(keepLines(items).join("\n"), "info");
+					return;
+				}
+				// Task 15: paced typed-in keys pass the confirm show() gives, so nothing is written to standing.json yet (I.keep).
+				const n = /^\d+$/u.test(keep[1].trim()) ? Number(keep[1].trim()) : Number.NaN;
+				const item = items[n - 1];
+				if (!item) ctx.ui.notify(`pi-guard: no item ${keep[1].trim()}. /guard keep lists what cards granted this session.`, "warning");
+				else if (item.notStanding) ctx.ui.notify(`pi-guard: ${item.path} cannot be kept: ${item.notStanding}.`, "warning");
+				else ctx.ui.notify(`pi-guard: /guard keep ${n} is not available yet: needs a confirm step typed input cannot pass. Nothing was kept.`, "warning");
 				return;
 			}
 			const boxArg = /^box(?:\s+(on|off))?$/u.exec(args.trim());

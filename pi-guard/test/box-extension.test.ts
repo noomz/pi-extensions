@@ -2722,4 +2722,94 @@ describe("T22: the wall card at the walled run's tool_result (I.wall, V19, V20, 
 			}
 		});
 	});
+
+	describe("P1.4: session answers survive resume; /guard keep lists (I.keep, V21, V28)", () => {
+		const standing = path.join(home, ".pi", "agent", "pi-guard", "standing.json");
+		const answers = () => entries.map((x) => x.data as { type?: string; key?: string; scope?: string; kind?: string; path?: string; undo?: boolean }).filter((d) => d.type === "answer");
+		const guardCmd = async (args: string) => {
+			const ctx = mkCtx();
+			await commands.get("guard")?.handler(args, ctx);
+			return ctx.notes.map((n) => n.m).join("\n");
+		};
+		const boxedPolicy = async (cmd: string, id: string, ctx = mkCtx()) => {
+			const c = call(cmd, id);
+			expect(await toolCall(c, ctx)).toBeUndefined();
+			expect(c.input.command).toStartWith("FAKEBOX ");
+			const p = policies.at(-1) as BoxPolicy;
+			await toolResult(result(c), ctx);
+			return p;
+		};
+
+		test("1, 5: session appends an answer entry, No a refused one, Once none; no card answer writes standing.json", async () => {
+			await start();
+			expect(fs.existsSync(standing)).toBe(false);
+			await walled(GH, "k1a", [gh], ["y"]);
+			expect(answers()).toEqual([]);
+			await walled(GH, "k1b", [gh], ["s"]);
+			expect(answers()).toEqual([expect.objectContaining({ key: `protected:${gh}`, kind: "protected", path: gh, scope: "session" })]);
+			await walled("tart get mac_jr", "k1c", [path.join(vm, "config.json")], ["n"]);
+			expect(answers().at(-1)).toEqual(expect.objectContaining({ key: `folder:${vm}`, kind: "folder", scope: "refused", undo: false }));
+			expect(answers().length).toBe(2);
+			expect(fs.existsSync(standing)).toBe(false);
+		});
+
+		test("2: a resumed branch gets its session answers and refusals back; /guard boundary lists the folder as a session answer", async () => {
+			await start();
+			await walled(GH, "k2a", [gh], ["s"]);
+			await walled("tart get mac_jr", "k2b", [path.join(vm, "config.json")], ["s"]);
+			const other = path.join(home, "other-k2/sub");
+			await walled("mkdir other", "k2c", [path.join(other, "x")], ["n"]);
+			await start(undefined, mkCtx(), true);
+			const view = await guardCmd("boundary");
+			expect(view).toContain(`${vm} (no undo, session answer)`);
+			expect(view).toContain(gh);
+			const p = await boxedPolicy(GH, "k2d");
+			expect(p.allowExact).toContain(gh);
+			expect(p.roots).toContain(vm);
+			expect(p.checkpointRoots).not.toContain(vm);
+			// The refusal holds: no card, told it stays refused.
+			const again = await walled("mkdir other", "k2e", [path.join(other, "x")], ["s"]);
+			expect(again.ctx.rendered.length).toBe(0);
+			expect(cardsOf("k2e")).toEqual([expect.objectContaining({ answer: "refused-before" })]);
+		});
+
+		test("2 (F7, V37): malformed or hand-edited answer entries are skipped; a never-list, guard, git hook or root path is never granted on resume", async () => {
+			await start();
+			const hook = path.join(root, ".git/hooks/pre-commit");
+			const add = (data: unknown) => entries.push({ type: "custom", customType: "pi-guard", data });
+			add({ type: "answer", key: 5, kind: "folder", path: "/x", scope: "session" });
+			add({ type: "answer", key: "folder:/", kind: "folder", path: "/", scope: "session", undo: true });
+			add({ type: "answer", key: `folder:${path.join(home, ".ssh/k")}`, kind: "folder", path: path.join(home, ".ssh"), scope: "session" });
+			add({ type: "answer", key: `folder:${path.join(home, ".pi/agent/pi-guard/x")}`, kind: "folder", path: path.join(home, ".pi/agent/pi-guard"), scope: "session" });
+			add({ type: "answer", key: `protected:${hook}`, kind: "protected", path: hook, scope: "session", undo: true });
+			// A key that names another folder than the answer: not what any card offered.
+			add({ type: "answer", key: `folder:${path.join(home, "a/b")}`, kind: "folder", path: path.join(home, "zzz"), scope: "session" });
+			add(null);
+			await start(undefined, mkCtx(), true);
+			const p = await boxedPolicy("touch k2f", "k2f");
+			for (const bad of ["/", path.join(home, ".ssh"), path.join(home, ".pi/agent/pi-guard"), path.join(home, "zzz")]) expect(p.roots).not.toContain(bad);
+			expect(p.allowExact).not.toContain(hook);
+			expect(await guardCmd("keep")).toContain("no card granted anything");
+		});
+
+		test("3, 4: /guard keep lists what cards granted (once and session, not the start folders); /guard keep <n> keeps nothing yet; a git hook path is never standing", async () => {
+			await start();
+			await walled(GH, "k3a", [gh], ["y"]);
+			await walled("tart get mac_jr", "k3b", [path.join(vm, "config.json")], ["s"]);
+			const hook = path.join(root, ".git/hooks/pre-commit");
+			await walled("cp x .git/hooks/pre-commit", "k3c", [hook], ["y"]);
+			await walled("mkdir other", "k3d", [path.join(home, "other-k3/sub/x")], ["n"]);
+			const list = await guardCmd("keep");
+			expect(list).toContain(`1. exact path ${gh} (once); standing: allowed`);
+			expect(list).toContain(`2. folder ${vm} (session); standing: allowed`);
+			expect(list).toContain(`3. exact path ${hook} (once); standing: no, a git hook or config path`);
+			expect(list).not.toContain("other-k3");
+			expect(list).not.toContain(`folder ${root}`);
+			expect(await guardCmd("keep 2")).toContain("not available yet: needs a confirm step typed input cannot pass");
+			expect(await guardCmd("keep 3")).toContain("cannot be kept: a git hook or config path");
+			expect(await guardCmd("keep 9")).toContain("no item 9");
+			expect(await guardCmd("keep x")).toContain("no item x");
+			expect(fs.existsSync(standing)).toBe(false);
+		});
+	});
 });

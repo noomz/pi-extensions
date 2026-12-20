@@ -138,6 +138,41 @@ export interface BoundaryEntry {
 	at: string;
 }
 
+/**
+ * SPEC-boundary I.wall, I.keep, V21 (T22, P1.4): a wall card's session answer or refusal, written into the session so a
+ * resumed or forked branch gets it back at session_start. A once answer writes none. Never a standing answer. Has no `v`.
+ */
+export interface AnswerEntry {
+	type: "answer";
+	key: string;
+	kind: "folder" | "protected";
+	path: string;
+	scope: "session" | "refused";
+	undo: boolean;
+	at: string;
+}
+
+/** The entry a card answer leaves in the session: session and no only. */
+export function answerEntry(a: { key: string; kind: "folder" | "protected"; path: string; undo: boolean }, answer: "once" | "session" | "no", at = new Date().toISOString()): AnswerEntry | undefined {
+	if (answer === "once") return undefined;
+	return { type: "answer", key: a.key, kind: a.kind, path: a.path, scope: answer === "session" ? "session" : "refused", undo: a.undo, at };
+}
+
+/** The branch's answer entries, in order; one with a wrong shape (a hand-edited or newer session) is skipped. */
+export function answerEntries(branch: readonly unknown[]): AnswerEntry[] {
+	const out: AnswerEntry[] = [];
+	for (const raw of branch) {
+		const c = raw as { type?: unknown; customType?: unknown; data?: Partial<AnswerEntry> } | null;
+		const d = c?.type === "custom" && c.customType === LOG_TYPE ? c.data : undefined;
+		if (!d || typeof d !== "object" || d.type !== "answer") continue;
+		if (d.kind !== "folder" && d.kind !== "protected") continue;
+		if (typeof d.key !== "string" || !d.key.startsWith(`${d.kind}:`) || typeof d.path !== "string" || !d.path.startsWith("/")) continue;
+		if (d.scope !== "session" && d.scope !== "refused") continue;
+		out.push({ type: "answer", key: d.key, kind: d.kind, path: d.path, scope: d.scope, undo: d.undo === true, at: typeof d.at === "string" ? d.at : "" });
+	}
+	return out;
+}
+
 /** Logged at tool_result for a boxed call, under the same toolCallId as its LogEntry. Has no `v`, so stats skip it. */
 export interface BoxResultEntry {
 	type: "box-result";
