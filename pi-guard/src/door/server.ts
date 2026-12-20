@@ -9,6 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import type { DoorPlaces } from "./places.ts";
+import { ownerFile, sweepStale } from "./sweep.ts";
 import { HELPER_ARGV, helperView } from "./ps.ts";
 import { type DoorCall, type DoorCtx, type DoorKind, type DoorVerdict, doorVerdict, helperName } from "./verdict.ts";
 
@@ -146,6 +147,8 @@ export class DoorServer {
 			readyMs?: number;
 			/** Review 2, finding 7: the relay exited on its own (not by stop): the server has stopped itself. */
 			onExit?: () => void;
+			/** Is this pid alive (the sweep of stale door places; tests pass a fake). */
+			alive?: (pid: number) => boolean;
 		},
 	) {}
 
@@ -157,6 +160,15 @@ export class DoorServer {
 	/** Makes the session's folders and program links, starts the relay; resolves true once it listens. */
 	async start(): Promise<boolean> {
 		const p = this.o.places;
+		try {
+			// The owner record first, so another start's sweep never takes this start's places for stale ones.
+			fs.mkdirSync(path.dirname(p.socket), { recursive: true, mode: 0o700 });
+			fs.writeFileSync(ownerFile(p), JSON.stringify({ pid: process.pid }), { mode: 0o600 });
+		} catch {
+			return false;
+		}
+		await sweepStale(p, this.o.alive ? { alive: this.o.alive } : {}).catch(() => []);
+		if (this.stopped) return false;
 		try {
 			for (const d of [path.dirname(p.socket), p.markers]) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
 			fs.mkdirSync(this.workDir, { recursive: true, mode: 0o755 });
@@ -177,6 +189,10 @@ export class DoorServer {
 			return false;
 		}
 		this.relay = relay;
+		const relayPid = (relay as { pid?: number }).pid;
+		if (relayPid) try {
+			fs.writeFileSync(ownerFile(p), JSON.stringify({ pid: process.pid, relay: relayPid }), { mode: 0o600 });
+		} catch {}
 		relay.stdout.setEncoding?.("utf8");
 		relay.stdout.on("data", (d: string | Buffer) => this.feed(String(d)));
 		relay.once("exit", () => {
@@ -211,6 +227,7 @@ export class DoorServer {
 		try {
 			fs.rmSync(this.o.places.shims, { recursive: true, force: true });
 			fs.rmSync(this.o.places.markers, { recursive: true, force: true });
+			fs.rmSync(ownerFile(this.o.places), { force: true });
 		} catch {}
 	}
 
