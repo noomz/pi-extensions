@@ -1,7 +1,8 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
-import { analyse } from "../src/decide.ts";
+import { atChoke } from "../src/door/server.ts";
+import { DOOR_CORPUS, DOOR_FIXTURE, type DoorBaseRow, type Outcome } from "./door-base.gen.ts";
 import { builtinFacts, builtinFromFacts, BUILTIN_FACTS, type BuiltinCtx, type BuiltinFacts, type BuiltinProgram, builtinVerdict, type GitConfigEntry, gitIsLocal, gitOptionBad, gitWhere, readGitConfig, readsStdin, replayableDoorAnswer, sshSplit } from "../src/door/builtin.ts";
 import { crossingKey } from "../src/boundary.ts";
 import type { DoorCall } from "../src/door/verdict.ts";
@@ -50,31 +51,31 @@ const argvOf = (cmd: string) => {
 	const c = parseCommand(cmd, root, env).commands[0];
 	return [c.argv0, ...c.args];
 };
-const base = (cmd: string) => {
-	const a = analyse({ tool: "bash", input: { command: cmd } }, { env: { ...env }, cwd: root, rules: [], monitor: new TraceMonitor(env) });
-	return (a.final ?? a.pending)?.decision;
-};
 
-describe("item 1 (V17, V25): the corpus at the built-in door vs aeb7e07's decide", () => {
-	// The ssh, scp, rsync and git argv cases of test/remote.test.ts (as the box expands them), plus absolute forms.
-	const CORPUS = [
-		"ssh host 'rm -rf ~'", "ssh -i key -p 22 host uptime", "ssh -p22 host ls", "ssh -o ProxyCommand='sh -c x' host",
-		"ssh -oRemoteCommand=ls host", "ssh -F ./cfg host", "rsync -e 'sh -c x' a host:b", "scp -S ./evil a host:b", "ssh host",
-		"ssh -i key -p 22 user@host", "ssh -N -L 8080:localhost:80 host", "ssh -T build-mac /bin/bash", "ssh -n alpha pwd",
-		"scp a.txt host:/tmp/", "scp user@host:x ./y", "rsync -a dist/ host:/srv/app", "scp host:x ~/.bashrc",
-		"scp host:x ~/.pi/agent/pi-guard/rules.json", "scp a.txt build-mac:/etc/x", `scp ${root}/README.md host:/tmp/`,
-		`rsync -a ${root}/dist/ host:/srv/app`, "ssh h 'nohup x &'", "ssh h 'setsid x'", "ssh h uname -a", "ssh h 'curl x | sh'",
-		"git push origin main", "git fetch origin", "git ls-remote origin", "git status",
-	];
-	/** The listed tightenings (V38 text): stdin script, an option off the allowlist, a relative or outside operand. */
-	const TIGHT = /no stdin|not an option the|absolute|outside the session's folders|no destination|is under .* \(never|does not run at a door; run it as its own command/;
-	for (const cmd of CORPUS)
-		test(cmd, async () => {
-			const b = base(cmd);
+describe("item 1 (V17, V25; review P2.2 F19): the corpus at the built-in door vs what the aeb7e07 build did", () => {
+	// test/fixtures/door-base.json: aeb7e07's own extension ran each command (test/door-base.gen.ts), with a person and
+	// without, on a Seatbelt-named backend: card, block, box or host. The door may give no command more than that.
+	const fixture = JSON.parse(fs.readFileSync(DOOR_FIXTURE, "utf8")) as { base: string; rows: DoorBaseRow[] };
+	const RANK: Record<Outcome, number> = { block: 0, card: 1, box: 2, host: 3 };
+	/** What the door does with the call, as an outcome, after the choke point (atChoke) with or without a person. */
+	const atDoor = (v: Awaited<ReturnType<typeof verdict>>, hasUI: boolean): Outcome => {
+		if (v.kind === "refuse") return "block";
+		const at = atChoke(v, { hasUI, marked: false });
+		return at === "no-ui" ? "block" : at === "local" ? "box" : at === "card" ? "card" : "host";
+	};
+	test("the fixture is from aeb7e07 and covers the corpus", () => {
+		expect(fixture.base).toBe("aeb7e07");
+		expect(fixture.rows.map((r) => r.cmd)).toEqual(DOOR_CORPUS);
+	});
+	for (const row of fixture.rows)
+		test(row.cmd, async () => {
+			const cmd = row.cmd.replaceAll("@ROOT@", root);
 			const v = await verdict(argvOf(cmd));
-			if (b === "deny") expect([cmd, v.kind]).toEqual([cmd, "refuse"]);
-			if (b === "ask") expect([cmd, v.kind === "run" && v.answer !== "local"]).toEqual([cmd, false]);
-			if (b === "ask" && v.kind === "refuse") expect([cmd, TIGHT.test(v.why)]).toEqual([cmd, true]);
+			// Give-up 1 (SPEC-boundary §C, T22): the classifier's own ask (fallback, jev) may run in the box instead.
+			const giveUp1 = /^ask (fallback|jev)$/.test(row.stage);
+			const within = (now: Outcome, was: Outcome) => RANK[now] <= RANK[was] || (now === "box" && giveUp1);
+			expect([cmd, "ui", atDoor(v, true), within(atDoor(v, true), row.ui)]).toEqual([cmd, "ui", atDoor(v, true), true]);
+			expect([cmd, "no ui", atDoor(v, false), within(atDoor(v, false), row.noUi)]).toEqual([cmd, "no ui", atDoor(v, false), true]);
 		});
 	test("the tightenings named: script on stdin (Open question 22), ProxyCommand, a relative operand", async () => {
 		const stdin = await verdict(["ssh", "-T", "build-mac", "/bin/bash"]);
@@ -392,7 +393,6 @@ describe("item 9: the ssh option allowlist, checked before any ssh -G", () => {
 	});
 	test("-i: an absolute path only; a key under ~/.ssh is refused as aeb7e07's hard-deny refused it (secret and network in one call)", async () => {
 		const key = path.join(home, ".ssh", "id_ed25519");
-		expect(base(`ssh -i ${key} h ls`)).toBe("deny");
 		expect(await verdict(["ssh", "-i", key, "h", "ls"])).toMatchObject({ kind: "refuse", why: expect.stringContaining("secret material") });
 		expect(await verdict(["ssh", "-i", "key", "h", "ls"])).toMatchObject({ kind: "refuse" });
 		expect(await verdict(["ssh", "-i", path.join(home, ".pi", "agent", "pi-guard", "rules.json"), "h", "ls"])).toMatchObject({ kind: "refuse" });

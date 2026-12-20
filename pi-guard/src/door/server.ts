@@ -387,8 +387,9 @@ export class DoorServer {
 		// exact call, a resumed answer) runs: aeb7e07 refused these without UI. A session marked since the verdict asks.
 		const live = this.o.hooks.live ? this.o.hooks.live(req) : { hasUI: true, marked: false };
 		if (!live) return this.refuse(req, "pi-guard: the door is closed (the call or the session ended)", "refused", t0);
-		if (v.kind === "run" && v.answer !== "pin" && !live.hasUI) return this.refuse(req, noUi(name), "no-ui", t0);
-		if (v.kind === "run" && v.answer !== "pin" && live.marked) v = { kind: "card", door: v.door, key: v.key, program: v.program, argv: v.argv, ...(v.door === "builtin" ? { offers: ["once" as const] } : {}), ...(v.cwd ? { cwd: v.cwd } : {}), ...(v.machine !== undefined ? { machine: v.machine } : {}), ...(v.where !== undefined ? { where: v.where } : {}) };
+		const at = atChoke(v, live);
+		if (at === "no-ui") return this.refuse(req, noUi(name), "no-ui", t0);
+		if (at === "card" && v.kind === "run") v = { kind: "card", door: v.door, key: v.key, program: v.program, argv: v.argv, ...(v.door === "builtin" ? { offers: ["once" as const] } : {}), ...(v.cwd ? { cwd: v.cwd } : {}), ...(v.machine !== undefined ? { machine: v.machine } : {}), ...(v.where !== undefined ? { where: v.where } : {}) };
 		const card: DoorCard = { door: v.door, key: v.key, program: v.program, argv: v.argv, ...(v.kind === "card" && v.offers ? { offers: v.offers } : {}), ...(v.kind === "card" && v.note ? { note: v.note } : {}), ...(v.machine !== undefined ? { machine: v.machine } : {}), ...(v.cwd ? { cwd: v.cwd } : {}), ...(v.where !== undefined ? { where: v.where } : {}) };
 		let answer: DoorRecord["answer"] = v.kind === "run" ? (v.answer === "pin" || v.answer === "machine" ? v.answer : "session-before") : "no-ui";
 		if (v.kind === "card") {
@@ -443,6 +444,18 @@ export class DoorServer {
 		this.exit(req.id, view.code);
 		this.o.hooks.record?.(req, { program: req.argv[0], args: req.argv.slice(1), answer, exit: view.code, ms: Math.round(performance.now() - t0) });
 	}
+}
+
+/**
+ * Review P2.2 F13, F15 (V17): the choke point's rule, pure. With no person present only a local exec (in the box) and a
+ * sandbox pin (as aeb7e07's sandboxCoverage) run; a run on an earlier answer and a card are refused. A session marked
+ * since the verdict asks before an automatic run.
+ */
+export function atChoke(v: Exclude<DoorVerdict, { kind: "refuse" }>, live: { hasUI: boolean; marked: boolean }): "local" | "run" | "card" | "no-ui" {
+	if (v.kind === "run" && v.answer === "local") return "local";
+	if (v.kind === "run" && v.answer === "pin") return "run";
+	if (!live.hasUI) return "no-ui";
+	return v.kind === "card" || live.marked ? "card" : "run";
 }
 
 /** V38: a door call that needs a person when none is present. */
