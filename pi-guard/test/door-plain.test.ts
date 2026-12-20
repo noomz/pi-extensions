@@ -146,6 +146,18 @@ describe("the plain door verdict (I.door, give-up 7)", () => {
 		expect(why(["tart", "-o", "pid=,comm="])).toBe("card");
 		expect(why(["tart", `file://${root}/a%20b.txt`])).toBe("card");
 	});
+	test("review P2.3 #9: a folder linked into one the box can write counts as box-writable (hostPath drops it)", async () => {
+		const { boxCanWrite } = await import("../src/door/verdict.ts");
+		const { hostPath } = await import("../src/door/env.ts");
+		fs.mkdirSync(path.join(root, "bin"), { recursive: true });
+		const link = path.join(home, "bin-link");
+		if (!fs.existsSync(link)) fs.symlinkSync(path.join(root, "bin"), link);
+		const c = ctxOf();
+		expect(boxCanWrite(link, c)).toBe(true);
+		expect(boxCanWrite(path.join(link, "tool"), c)).toBe(true);
+		expect(hostPath(`${link}:/usr/bin`, (d) => boxCanWrite(d, c))).toBe("/usr/bin");
+		expect(boxCanWrite("/usr/bin", c)).toBe(false);
+	});
 	test("6: a marked session gets a card (a plain call never runs without one)", () => {
 		expect(v(["tart", "list"], { marked: true }).kind).toBe("card");
 	});
