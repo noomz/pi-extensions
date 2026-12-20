@@ -44,7 +44,7 @@ try {
 	const ctx = (): DoorCtx => ({ env, boundary: { folders: [] }, rules: [], marked: false, answers: new Map(), refused: new Set(), inflight: new Set([RUN]), resolve: () => "/bin/ps", exists: () => false });
 	server = new DoorServer({ binary: built.path, places, hooks: { ctx, ask: async () => "once" }, helper: async () => ({ stdout: "", stderr: "", code: 0 }) });
 	if (!(await server.start())) throw new Error("the relay did not start");
-	const policy = { ...buildPolicy(env, { caches: false, processEnv: {} }), door: { socket: places.socket, marker, shims: places.shims, waitMs: 5000 } };
+	const policy = { ...buildPolicy(env, { caches: false, processEnv: {} }), door: { socket: places.socket, marker, markerRoot: path.dirname(places.markers), shims: places.shims, waitMs: 5000 } };
 	const profile = path.join(home, "rtt.sb");
 	fs.writeFileSync(profile, seatbeltProfile(policy));
 	const envVars = { PATH: "/usr/bin:/bin", PI_GUARD_DOOR: places.socket, PI_GUARD_RUN: RUN, PI_GUARD_DOOR_WAIT_MS: "5000" };

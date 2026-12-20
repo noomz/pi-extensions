@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { gitControlPaths, protectedRel } from "../src/code-bearing.ts";
-import { BUILD_CACHE_DIRS, buildPolicy, containsNever, EXEC_DIRS, forgetSecretScan, forgetSecretScansUnder, HIDDEN_DIRS, NEVER_WRITTEN, neverWritten, piCodePaths, resetSecretScans } from "../src/box/policy.ts";
+import { BUILD_CACHE_DIRS, buildPolicy, containsNever, EXEC_DIRS, forgetSecretScan, forgetSecretScansUnder, HIDDEN_DIRS, NEVER_CHANGED, NEVER_WRITTEN, neverListEntry, neverWritten, personOnly, piCodePaths, resetSecretScans } from "../src/box/policy.ts";
 import { buildBoundary } from "../src/boundary.ts";
 import { DOOR_HOME_REL, MARKER_HOME_REL } from "../src/door/places.ts";
 import { seatbeltProfile } from "../src/box/seatbelt.ts";
@@ -660,5 +660,22 @@ describe("T23 (I.door, D2): the door's home is a never-written entry, its marker
 	test("NEVER_WRITTEN holds DOOR_HOME_REL and nothing at or above the marker home", () => {
 		expect(NEVER_WRITTEN.includes(DOOR_HOME_REL)).toBe(true);
 		expect(NEVER_WRITTEN.some((e) => within(MARKER_HOME_REL, e))).toBe(false);
+	});
+	test("review F3: the marker root is never offered by a wall card nor written by the file tools, and stays out of the box's never set", () => {
+		const f = fixture();
+		const markers = path.join(f.env.home, MARKER_HOME_REL);
+		fs.mkdirSync(path.join(markers, "abcd1234", "r1"), { recursive: true });
+		for (const p of [markers, path.join(markers, "abcd1234"), path.join(markers, "ffff0000"), path.join(markers, "abcd1234", "r1", "probe"), path.join(markers, "control")]) {
+			expect([p, ungrantable(p, f.env)]).toEqual([p, expect.stringContaining("never list")]);
+			expect([p, containsNever(p, f.env)]).toEqual([p, true]);
+			expect([p, neverListEntry(p, f.env)]).toEqual([p, { list: "never written", entry: `~/${MARKER_HOME_REL}` }]);
+			expect([p, personOnly(p, f.env)]).toEqual([p, NEVER_CHANGED]);
+		}
+		// Its parent holds it, so no card offers that either.
+		expect(containsNever(path.dirname(markers), f.env)).toBe(true);
+		// The final never block would beat the marker's allow: the marker root is not in the box's never set.
+		const pol = buildPolicy(f.env, { caches: false, processEnv: {} });
+		expect(pol.never.some((n) => within(markers, n) || within(n, markers))).toBe(false);
+		expect(pol.hidden.some((n) => within(markers, n) || within(n, markers))).toBe(false);
 	});
 });

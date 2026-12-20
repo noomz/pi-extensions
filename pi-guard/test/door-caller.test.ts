@@ -34,7 +34,7 @@ describe.if(!!compiler)("the relay's caller check (real build, real sandbox-exec
 	const lines: string[] = [];
 	const profileOf = (p: typeof places, run: string) => {
 		const file = path.join(top, `${run}-${path.basename(p.markers)}.sb`);
-		const policy = { ...buildPolicy(env, { caches: false, processEnv: {} }), door: { socket: places.socket, marker: markerOf(p, run), shims: p.shims, waitMs: 3000 } };
+		const policy = { ...buildPolicy(env, { caches: false, processEnv: {} }), door: { socket: places.socket, marker: markerOf(p, run), markerRoot: path.dirname(p.markers), shims: p.shims, waitMs: 3000 } };
 		fs.writeFileSync(file, seatbeltProfile(policy, `PG-${run}`));
 		return file;
 	};
@@ -134,7 +134,7 @@ describe.if(!!compiler)("the control file and big outputs (real build, real sand
 	let server: DoorServer | undefined;
 	const profile = (extra = "") => {
 		const file = path.join(top, `p${extra ? "-wide" : ""}.sb`);
-		const policy = { ...buildPolicy(env, { caches: false, processEnv: {} }), door: { socket: places.socket, marker: markerOf(places, RUN), shims: places.shims, waitMs: 10_000 } };
+		const policy = { ...buildPolicy(env, { caches: false, processEnv: {} }), door: { socket: places.socket, marker: markerOf(places, RUN), markerRoot: path.dirname(places.markers), shims: places.shims, waitMs: 10_000 } };
 		fs.writeFileSync(file, seatbeltProfile(policy, `PG-${RUN}`) + extra);
 		return file;
 	};
