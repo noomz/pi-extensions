@@ -132,14 +132,15 @@ describe.if(!!compiler)("the control file and big outputs (real build, real sand
 	const RUN = "toolu_03-cccc3333";
 	const BIG = Array.from({ length: 40_000 }, (_, i) => `${String(10_000 + i).padStart(5)}     1 ${String(10_000 + i).padStart(5)} me       S       01:02:03 /usr/bin/some-program --with a long argument list ${"x".repeat(60)} ${i}`).join("\n");
 	let server: DoorServer | undefined;
+	let helper = async (): Promise<{ stdout: string; stderr: string; code: number }> => ({ stdout: BIG, stderr: "", code: 0 });
 	const profile = (extra = "") => {
 		const file = path.join(top, `p${extra ? "-wide" : ""}.sb`);
 		const policy = { ...buildPolicy(env, { caches: false, processEnv: {} }), door: { socket: places.socket, marker: markerOf(places, RUN), markerRoot: path.dirname(places.markers), shims: places.shims, waitMs: 10_000 } };
 		fs.writeFileSync(file, seatbeltProfile(policy, `PG-${RUN}`) + extra);
 		return file;
 	};
-	const boxed = async (sb: string, argv: string[]) => {
-		const p = Bun.spawn(["/usr/bin/sandbox-exec", "-f", sb, ...argv], { cwd: root, env: { PATH: "/usr/bin:/bin", PI_GUARD_DOOR: places.socket, PI_GUARD_RUN: RUN, PI_GUARD_DOOR_WAIT_MS: "10000" }, stdout: "pipe", stderr: "pipe" });
+	const boxed = async (sb: string, argv: string[], waitMs = 10_000) => {
+		const p = Bun.spawn(["/usr/bin/sandbox-exec", "-f", sb, ...argv], { cwd: root, env: { PATH: "/usr/bin:/bin", PI_GUARD_DOOR: places.socket, PI_GUARD_RUN: RUN, PI_GUARD_DOOR_WAIT_MS: String(waitMs) }, stdout: "pipe", stderr: "pipe" });
 		const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
 		return { out, err, code };
 	};
@@ -152,7 +153,7 @@ describe.if(!!compiler)("the control file and big outputs (real build, real sand
 		fs.mkdirSync(path.dirname(m), { recursive: true });
 		fs.writeFileSync(m, "");
 		const ctx = (): DoorCtx => ({ env, boundary: { folders: [] }, rules: [], marked: false, answers: new Map(), refused: new Set(), inflight: new Set([RUN]), resolve: () => "/bin/ps", exists: () => false });
-		server = new DoorServer({ binary: built.path, places, hooks: { ctx, ask: async () => "once", record: (r) => void records.push(r.run) }, helper: async () => ({ stdout: BIG, stderr: "", code: 0 }) });
+		server = new DoorServer({ binary: built.path, places, hooks: { ctx, ask: async () => "once", record: (r) => void records.push(r.run) }, helper: () => helper() });
 		expect(await server.start()).toBe(true);
 		expect(BIG.length).toBeGreaterThan(5 << 20);
 	}, 30_000);
@@ -163,6 +164,18 @@ describe.if(!!compiler)("the control file and big outputs (real build, real sand
 		expect(r.out.trimEnd().split("\n").length).toBe(40_001);
 		expect(r.out).toContain("--with a long argument list");
 	}, 60_000);
+	test("review F8c: after Once, a program silent for longer than the client's wait ends with its own exit code, not 75", async () => {
+		helper = async () => {
+			await Bun.sleep(1000);
+			return { stdout: "  101     1   101 me       S       01:02:03 /usr/bin/quiet\n", stderr: "", code: 0 };
+		};
+		try {
+			const r = await boxed(profile(), [path.join(places.shims, "ps"), "-p", "101", "-o", "pid="], 200);
+			expect([r.code, r.out.trim(), r.err]).toEqual([0, "101", ""]);
+		} finally {
+			helper = async () => ({ stdout: BIG, stderr: "", code: 0 });
+		}
+	}, 30_000);
 	test("a boxed caller whose sandbox may also write the control file: refused (prototype 1: the control test is needed)", async () => {
 		const before = records.length;
 		const wide = profile(`(allow file-write* (literal ${JSON.stringify(places.control)}))\n`);

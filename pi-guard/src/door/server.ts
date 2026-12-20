@@ -311,6 +311,8 @@ export class DoorServer {
 			if (answer === "no-ui") return this.refuse(req, `pi-guard: ${name} runs outside the sandbox only after a person allows it at its door, and no person is present; it did not run`, "no-ui", t0);
 		}
 		if (signal.aborted) return this.refuse(req, `pi-guard: ${name}: the call ended; nothing ran`, "aborted", t0);
+		// Review F8c: answered, so the client stops its wait between frames; the call's end still kills the program (abortRun).
+		this.write(`${req.id} s\n`);
 		// P2.1: the process-list helper is the only door that runs.
 		const r = await (this.o.helper ?? runHelper)(this.workDir, signal);
 		if (signal.aborted) return;
