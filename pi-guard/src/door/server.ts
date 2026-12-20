@@ -118,7 +118,7 @@ export function runProgram(program: string, args: string[], cwd: string, signal:
 }
 
 /** D8: runs the helper's fixed command, no shell, stdin closed, in a fixed empty folder; killed with its group on abort. */
-export function runHelper(cwd: string, signal: AbortSignal, penv: NodeJS.ProcessEnv = process.env): Promise<HelperRun> {
+export function runHelper(cwd: string, signal: AbortSignal, onStart: () => void = () => {}, penv: NodeJS.ProcessEnv = process.env): Promise<HelperRun> {
 	return new Promise((resolve) => {
 		let child: ChildProcess;
 		try {
@@ -136,6 +136,8 @@ export function runHelper(cwd: string, signal: AbortSignal, penv: NodeJS.Process
 			} catch {}
 		};
 		signal.addEventListener("abort", kill, { once: true });
+		// Review P2.3 #8: the started hook (a helper Once is listed by /guard keep) fires once the program runs.
+		child.once("spawn", onStart);
 		child.stdout?.on("data", (d: Buffer) => {
 			size += d.length;
 			if (size <= 16 << 20) out.push(d);
@@ -197,7 +199,7 @@ export class DoorServer {
 			places: DoorPlaces;
 			hooks: DoorHooks;
 			spawnRelay?: (binary: string, args: string[]) => RelayProc;
-			helper?: (cwd: string, signal: AbortSignal) => Promise<HelperRun>;
+			helper?: (cwd: string, signal: AbortSignal, onStart?: () => void) => Promise<HelperRun>;
 			/** P2.2: runs a built-in door program on the host (tests pass a fake). */
 			program?: (program: string, args: string[], cwd: string, signal: AbortSignal, out: DoorOut, onStart: () => void, env?: Record<string, string>, reap?: boolean) => Promise<number>;
 			/** P2.3: the environment a plain door program's env and PATH are read from (tests pass a fake; default process.env). */
@@ -476,7 +478,8 @@ export class DoorServer {
 			return;
 		}
 		// The process-list helper.
-		const r = await (this.o.helper ?? runHelper)(this.workDir, signal);
+		const shownHelper = answer;
+		const r = await (this.o.helper ?? runHelper)(this.workDir, signal, () => this.o.hooks.started?.(card, shownHelper as DoorAnswer, req));
 		// After "s" the client waits for "x" with no timeout of its own: an ended call still sends one.
 		if (signal.aborted) return this.refuse(req, `pi-guard: ${name}: the call ended; the process list was stopped`, "aborted", t0);
 		// Review 2, finding 3: the view follows the program the host resolves (PGREP is pgrep), not the name as typed.
