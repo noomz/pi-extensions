@@ -548,6 +548,24 @@ test("SPEC-boundary I.door, V19, V20, V27 (T23 P2.2): door/builtin.ts builtinFro
 	expect([...seen].sort()).toEqual(["card", "refuse", "run-local", "run-machine", "run-pin", "run-session"]);
 }, TIMEOUT);
 
+test("SPEC-boundary I.door, V20, V32 (T23 P2.4): box/sockets.ts socketFromFacts and socketAllowFromFacts give what Decide.SocketAskOf and Decide.SocketAllowed give for every combination", async () => {
+	const { SOCKET_FACTS, socketAllowFromFacts, socketFromFacts } = await import("../src/box/sockets.ts");
+	const seen = new Set<string>();
+	for (let bits = 0; bits < 1 << SOCKET_FACTS.length; bits++) {
+		const f = Object.fromEntries(SOCKET_FACTS.map((k, i) => [k, ((bits >> i) & 1) === 1])) as Record<(typeof SOCKET_FACTS)[number], boolean>;
+		const ts = socketFromFacts(f);
+		const model = M.socketAsk(f);
+		seen.add(`${ts.ask}:${ts.session}:${ts.door}`);
+		tally("socketAsk", ts.ask, JSON.stringify(ts) === JSON.stringify(model));
+		if (JSON.stringify(ts) !== JSON.stringify(model)) throw new Error(`ts ${JSON.stringify(ts)}, model ${JSON.stringify(model)}: ${JSON.stringify(f)}`);
+	}
+	expect([...seen].sort()).toEqual(["card:false:false", "card:false:true", "card:true:false", "card:true:true", "none:false:false", "told:false:false"]);
+	for (let bits = 0; bits < 8; bits++) {
+		const f = { answered: (bits & 1) === 1, doorAnswer: (bits & 2) === 2, doorOnly: (bits & 4) === 4 };
+		expect([f, socketAllowFromFacts(f)]).toEqual([f, M.socketAllowed(f)]);
+	}
+}, TIMEOUT);
+
 test("SPEC-decidable I.budget (T23 P2.3): budget.ts fitsBudget gives what Decide.FitsBudget gives with src/budget.ts's limits", async () => {
 	const { argBytes, fitsBudget, BUDGET_ARGS, BUDGET_BYTES } = await import("../src/budget.ts");
 	const seen = new Set<boolean>();

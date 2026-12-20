@@ -27,7 +27,8 @@ import { bashSubjects } from "../src/remote.ts";
 import { contains, matches, overlaps, type Rule, type Subject } from "../src/rules.ts";
 import { command, env, pair, ROOT_GLOBS, rooted, rootedSubjects, rule, rulesFor, runs, subjects } from "./gen.ts";
 import { BUDGET_ARGS, BUDGET_BYTES } from "../src/budget.ts";
-import { BUILTIN_SMT, BUILTIN_VARS, budgetSmt, DOOR_SMT, DOOR_VARS, Encoding, features, flagUniverse, lit, ROUTE_SMT, ROUTES, STILL_SMT, WALL_SMT, WALL_VARS, wallOfferSmt } from "./z3/encode.ts";
+import { socketAllowFromFacts, socketFromFacts } from "../src/box/sockets.ts";
+import { BUILTIN_SMT, BUILTIN_VARS, budgetSmt, SOCKET_SMT, SOCKET_VARS, DOOR_SMT, DOOR_VARS, Encoding, features, flagUniverse, lit, ROUTE_SMT, ROUTES, STILL_SMT, WALL_SMT, WALL_VARS, wallOfferSmt } from "./z3/encode.ts";
 import { doorFromFacts } from "../src/door/verdict.ts";
 import { builtinFromFacts } from "../src/door/builtin.ts";
 
@@ -653,6 +654,27 @@ test("I.budget (SPEC-decidable): no door call Z3 finds over BUDGET_BYTES or BUDG
 	expect(await run("(reset)" + DOOR_SMT + "(assert ownPane)(assert (not (= door 0)))(check-sat)")).toBe("unsat");
 	// Built-in door: over budget and not a local exec is refused.
 	expect(await run("(reset)" + BUILTIN_SMT + "(assert overBudget)(assert (not local))(assert (not (= kind 0)))(check-sat)")).toBe("unsat");
+}, TIMEOUT);
+
+test("V20: no socket allow Z3 finds names a door-only socket", async () => {
+	// Universal: a door-only socket is never allowed and never offered for the session; an unattributed record is no card (V32).
+	expect(await run("(reset)" + SOCKET_SMT + "(assert doorOnly)(assert allow)(check-sat)")).toBe("unsat");
+	expect(await run("(reset)" + SOCKET_SMT + "(assert doorOnly)(assert offerSession)(check-sat)")).toBe("unsat");
+	expect(await run("(reset)" + SOCKET_SMT + "(assert (not attributed))(assert (= ask 2))(check-sat)")).toBe("unsat");
+	// An allow needs the session answer, never door per call.
+	expect(await run("(reset)" + SOCKET_SMT + "(assert allow)(assert (or (not answered) doorAnswer))(check-sat)")).toBe("unsat");
+	// Not vacuous: an allow, a session offer, and a door-only card with door per call are reachable.
+	expect(await run("(reset)" + SOCKET_SMT + "(assert allow)(check-sat)")).toBe("sat");
+	expect(await run("(reset)" + SOCKET_SMT + "(assert offerSession)(check-sat)")).toBe("sat");
+	expect(await run("(reset)" + SOCKET_SMT + "(assert doorOnly)(assert offerDoor)(check-sat)")).toBe("sat");
+	// The production functions agree with the encoding on every combination.
+	for (let bits = 0; bits < 1 << SOCKET_VARS.length; bits++) {
+		const f = Object.fromEntries(SOCKET_VARS.map((k, i) => [k, ((bits >> i) & 1) === 1])) as Record<(typeof SOCKET_VARS)[number], boolean>;
+		const v = socketFromFacts(f);
+		const ts = { ask: v.ask === "none" ? 0 : v.ask === "told" ? 1 : 2, offerSession: v.ask === "card" && v.session, allow: socketAllowFromFacts(f) };
+		const fix = SOCKET_VARS.map((k) => `(assert ${f[k] ? k : `(not ${k})`})`).join("");
+		expect([f, await run("(reset)" + SOCKET_SMT + fix + `(assert (not (and (= ask ${ts.ask}) (= offerSession ${ts.offerSession}) (= allow ${ts.allow}))))(check-sat)`)]).toEqual([f, "unsat"]);
+	}
 }, TIMEOUT);
 
 test("V20 (SPEC-boundary): a machine answer Z3 finds covers only ssh to that machine", async () => {

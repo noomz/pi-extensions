@@ -20,6 +20,8 @@ import { CREDENTIAL_PATHS, flagsOf, isSecretPath, physical, SECRET_BASENAME, wit
 import { buildPolicy, configuredHidden, containsNever, EXEC_DIRS, fixedHidden, HIDDEN_DIRS, HIDDEN_FILES, NEVER_WRITTEN } from "../src/box/policy.ts";
 import { replayable, stillAsked, wallAsk, wallAsks, wallKey } from "../src/box/walls.ts";
 import { buildBoundary } from "../src/boundary.ts";
+import { seatbeltProfile } from "../src/box/seatbelt.ts";
+import { socketAsk, socketDoorOnly } from "../src/box/sockets.ts";
 import { filterReaderOutput, type HiddenLists, NO_MATCH, type ReaderTool, readerRefusal } from "../src/readers.ts";
 import { analyse, type Call, type Decision, decidePaused, owedOf, prepare, stateFor } from "../src/decide.ts";
 import { buildRequest } from "../src/request.ts";
@@ -1465,6 +1467,42 @@ describe("SPEC-decidable I.budget, SPEC-boundary V33, I.keep (T23 P2.3): the pla
 				}
 			}),
 			{ numRuns: Math.ceil(runs / 4) },
+		);
+	});
+});
+
+describe("T23 P2.4: socket allows (V20, V32)", () => {
+	const top = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "props-sock-")));
+	afterAll(() => fs.rmSync(top, { recursive: true, force: true }));
+	const senv = { root: path.join(top, "p"), home: path.join(top, "h"), cdpath: false };
+	const penv = { SSH_AUTH_SOCK: "/private/tmp/agentx/agent.sock", HERDR_SOCKET_PATH: "/private/tmp/hz/herdr.sock" };
+	const sockArb = fc.oneof(
+		fc.stringMatching(/^[a-z0-9]{1,8}$/).map((n) => `/private/tmp/s/${n}.sock`),
+		fc.constantFrom(path.join(senv.home, ".config/herdr/herdr.sock"), "/var/run/docker.sock", path.join(senv.home, ".docker/run/docker.sock"), "/private/tmp/agentx/agent.sock", "/private/tmp/hz/herdr-client.sock", path.join(senv.home, ".ssh/cm.sock"), path.join(senv.home, ".local/state/pi-guard/s/ab.sock"), "/private/tmp/tmux-501/default", "rel.sock"),
+	);
+	test("V20: the socket allows in a profile are exactly the session's answered socket paths that are not door only; a door-only path never appears", { timeout: 120_000 }, () => {
+		fc.assert(
+			fc.property(fc.array(sockArb, { maxLength: 6 }), (answered) => {
+				const profile = seatbeltProfile(buildPolicy(senv, { caches: false, processEnv: penv, sockets: answered }), "PG-x");
+				const allows = [...profile.matchAll(/\(allow network-outbound \(remote unix-socket \(path-literal "([^"]*)"\)\)\)/g)].map((m) => m[1]);
+				const want = [...new Set(answered)].filter((p) => p.startsWith("/") && socketDoorOnly(p, senv, penv) === undefined);
+				expect(allows).toEqual(want);
+				for (const p of allows) expect(socketDoorOnly(p, senv, penv)).toBeUndefined();
+			}),
+			// buildPolicy scans the home for secrets each run: capped, as the other policy properties are.
+			{ numRuns: Math.min(runs, 100) },
+		);
+	});
+	test("V32, V20: only a record tagged with this run's mark is a card; its session offer never names a door-only socket", () => {
+		fc.assert(
+			fc.property(sockArb, fc.boolean(), fc.constantFrom("network-outbound", "file-write-create"), (target, attributed, op) => {
+				const a = socketAsk({ op, target, process: "nc", attributed }, senv, penv, () => "nc");
+				if (op !== "network-outbound" || !target.startsWith("/")) return expect(a).toBeUndefined();
+				if (!attributed) return expect(a).toEqual({ told: "not attributed to this run", refused: target });
+				if (!a || "told" in a) throw new Error("expected a card");
+				expect(a.session).toBe(socketDoorOnly(target, senv, penv) === undefined);
+			}),
+			opts,
 		);
 	});
 });

@@ -9,6 +9,7 @@ import type { BashRoute, RouteInput } from "../../src/route.ts";
 import type { WallFacts } from "../../src/box/walls.ts";
 import type { DoorFacts } from "../../src/door/verdict.ts";
 import type { BuiltinFacts, BuiltinKind } from "../../src/door/builtin.ts";
+import type { SocketFacts } from "../../src/box/sockets.ts";
 import type { Rule } from "../../src/rules.ts";
 import type { Features } from "../z3/encode.ts";
 import { buildModel } from "./build.ts";
@@ -173,6 +174,13 @@ export function loadModel() {
 			return r.is_DoorRefuse ? "refuse" : r.is_DoorCard ? "card" : "run";
 		},
 		/** SPEC-decidable I.budget (T23 P2.3): Decide.FitsBudget with src/budget.ts's limits. */
+		/** SPEC-boundary I.door, V20, V32 (T23 P2.4): Decide.SocketAskOf for box/sockets.ts socketFromFacts's facts. */
+		socketAsk: (f: SocketFacts): { ask: "none" | "told" | "card"; session: boolean; door: boolean } => {
+			const r = D.SocketAskOf(Decide.SocketFacts.create_SocketFacts(f.socket, f.attributed, f.doorOnly, f.dialer));
+			return r.is_SNone ? { ask: "none", session: false, door: false } : r.is_STold ? { ask: "told", session: false, door: false } : { ask: "card", session: r.dtor_session, door: r.dtor_door };
+		},
+		/** V20 (T23 P2.4): Decide.SocketAllowed for socketAllowFromFacts. */
+		socketAllowed: (f: { answered: boolean; doorAnswer: boolean; doorOnly: boolean }): boolean => D.SocketAllowed(f.answered, f.doorAnswer, f.doorOnly),
 		fitsBudget: (bytes: number, args: number): boolean => D.FitsBudget(new BigNumber(bytes), new BigNumber(args), new BigNumber(BUDGET_BYTES), new BigNumber(BUDGET_ARGS)),
 		/** SPEC-boundary I.door, V19, V20, V27 (T23 P2.2): Decide.BuiltinVerdictOf for door/builtin.ts builtinFromFacts's facts. */
 		builtinVerdict: (f: BuiltinFacts): BuiltinKind => {
