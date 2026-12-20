@@ -1205,8 +1205,8 @@ export const admitUnknownLine = (name: string) => `pi-guard: no tool named ${pri
 
 /** One item of /guard keep's list: a folder or exact path the session's cards granted; standing: why it may not be kept, or none. */
 export interface KeepItem {
-	/** T23 P2.2: machine (ssh to it for the session) and door call (one exact built-in call) too. */
-	kind: "folder" | "protected" | "machine" | "door call";
+	/** T23 P2.2: machine (ssh to it for the session) and door call (one exact built-in call) too; P2.3: a plain door call and the helper, once. */
+	kind: "folder" | "protected" | "machine" | "door call" | "helper";
 	path: string;
 	scopes: ("once" | "session")[];
 	notStanding?: string;
@@ -1238,7 +1238,7 @@ export function boundaryPrompt(b: Boundary): string {
 			? ` No call runs in the sandbox this session (${b.boxOff}).`
 			: "";
 	// T23 (I.door): a ready door is named, with the client the box calls it through.
-	const doors = b.doors.length && !b.off && !b.boxOff && !b.doors.some((d) => d.startsWith("off") || d.endsWith(": starting")) ? ` Doors to this machine outside the sandbox: ${b.doors.join(", ")}; ps, pgrep, ssh and git reach it through \`guard-door <program> <args>\` (already first on PATH), and the owner is asked (a local git runs in the sandbox; scp and rsync to another machine go as their own command).` : "";
+	const doors = b.doors.length && !b.off && !b.boxOff && !b.doors.some((d) => d.startsWith("off") || d.endsWith(": starting")) ? ` Doors to this machine outside the sandbox: ${b.doors.join(", ")}; ps, pgrep, ssh and git reach it through \`guard-door <program> <args>\` (already first on PATH), and the owner is asked (a local git runs in the sandbox; scp and rsync to another machine go as their own command). herdr (first on PATH too) and any other program that must run on this machine go through \`guard-door <program> <args>\`: the owner is asked for each call.` : "";
 	return `pi-guard session boundary: ${where}${exact} Reads: everything except the hidden list.${off}${doors} When a task needs something outside the boundary, try the command anyway.${b.off ? "" : " The system enforces the boundary."} If the owner is asked, the owner's answer will be told to you.`;
 }
 
@@ -1366,6 +1366,9 @@ export function buildFolderCard(ask: WallAsk, command: string): FolderCardModel 
  * no answer (V28: cancelled is not refused; Gemini review of P1.3, finding 9).
  */
 /** T23 (I.door, I.wall, V27): what a door card says about the helper. */
+/** One argv word as a shell would need it typed: bare when plain, else single-quoted (the card shows word boundaries). */
+export const shellWord = (w: string) => (/^[A-Za-z0-9_./:=@%+,-]+$/.test(w) ? w : `'${w.replace(/'/g, "'\\''")}'`);
+
 export const HELPER_CARD_TEXT = "pi-guard lists every process on this machine for the box; the output shows other programs' arguments";
 
 /**
@@ -1385,7 +1388,13 @@ export function doorCardModel(
 				printable(`It runs the fixed command ${card.program} -axww on the host; the call's own args (${card.argv.slice(1).join(" ") || "none"}) only filter its rows.`),
 				"The rest of the command stays in the box. Once: this call only. No: refused for this session.",
 			]
-		: [printable(`It runs ${[card.program, ...card.argv.slice(1)].join(" ")} on this machine, outside the box.`), "Once: this call only. No: refused for this session."];
+		: [
+				// P2.3 (I.door, V25 give-up 7): the argv exactly as it will run, each word quoted, and the program as resolved.
+				printable(`It runs ${card.program} on this machine, outside the box, with exactly these words:`),
+				printable(`  ${card.argv.map(shellWord).join(" ")}`),
+				"pi-guard does not know what this program does with its arguments.",
+				"Once: this call only. No: refused for this session.",
+			];
 	return {
 		title: printable(helper ? `A sandboxed command asks for the process list (${card.argv[0]})` : `A sandboxed command asks to run ${card.argv[0]} outside the box`),
 		command: command.split("\n").map((l) => printable(l.replace(/\t/g, "  "))),

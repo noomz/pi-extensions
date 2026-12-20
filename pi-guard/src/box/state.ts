@@ -141,6 +141,8 @@ export class BoxState {
 	readonly used: SessionAnswer[] = [];
 	/** T23 P2.2: door session answers by key (built-in exact calls and machines). */
 	readonly doorAnswers = new Map<string, DoorSessionAnswer>();
+	/** T23 P2.3 (I.keep): door calls run on a Once this session (plain calls and the helper), for /guard keep. */
+	readonly doorOnce: { key: string; kind: "plain" | "helper"; argv: string[] }[] = [];
 
 	/** A door card's session answer (one per key). */
 	doorAnswer(a: DoorSessionAnswer): void {
@@ -204,6 +206,7 @@ export class BoxState {
 		this.generation++;
 		this.answers.clear();
 		this.doorAnswers.clear();
+		this.doorOnce.length = 0;
 		this.refusals.clear();
 		this.once = [];
 		this.used.length = 0;

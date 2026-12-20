@@ -78,7 +78,7 @@ export interface HelperRun {
 
 
 /** The programs that get a link to the client in the session's shim folder (D4, Open question 9; no scp or rsync: owner decision 2026-12-20). */
-export const SHIM_PROGRAMS = ["ps", "pgrep", "ssh", "git"] as const;
+export const SHIM_PROGRAMS = ["ps", "pgrep", "ssh", "git", "herdr"] as const;
 
 /** One output chunk of a door program: o (stdout) or e (stderr). */
 export type DoorOut = (type: "o" | "e", chunk: Buffer) => void;
@@ -87,7 +87,7 @@ export type DoorOut = (type: "o" | "e", chunk: Buffer) => void;
  * D8 (P2.2): runs a built-in door program on the host, no shell, stdin closed, env from the allowlist with SSH_AUTH_SOCK,
  * in cwd; its output streams as it comes; killed with its process group on abort. Resolves the exit code.
  */
-export function runProgram(program: string, args: string[], cwd: string, signal: AbortSignal, out: DoorOut, onStart: () => void = () => {}, env: Record<string, string> = doorEnv(process.env, { builtin: true })): Promise<number> {
+export function runProgram(program: string, args: string[], cwd: string, signal: AbortSignal, out: DoorOut, onStart: () => void = () => {}, env: Record<string, string> = doorEnv(process.env, { builtin: true }), reap = false): Promise<number> {
 	return new Promise((resolve) => {
 		let child: ChildProcess;
 		try {
@@ -110,6 +110,8 @@ export function runProgram(program: string, args: string[], cwd: string, signal:
 		child.on("error", (e) => out("e", Buffer.from(`${String(e)}\n`)));
 		child.on("close", (code) => {
 			signal.removeEventListener("abort", kill);
+			// D8 (P2.3): a plain door program's group does not outlive its call (no jobs until T24).
+			if (reap) kill();
 			resolve(code ?? 126);
 		});
 	});
@@ -197,7 +199,9 @@ export class DoorServer {
 			spawnRelay?: (binary: string, args: string[]) => RelayProc;
 			helper?: (cwd: string, signal: AbortSignal) => Promise<HelperRun>;
 			/** P2.2: runs a built-in door program on the host (tests pass a fake). */
-			program?: (program: string, args: string[], cwd: string, signal: AbortSignal, out: DoorOut, onStart: () => void, env?: Record<string, string>) => Promise<number>;
+			program?: (program: string, args: string[], cwd: string, signal: AbortSignal, out: DoorOut, onStart: () => void, env?: Record<string, string>, reap?: boolean) => Promise<number>;
+			/** P2.3: the environment a plain door program's env and PATH are read from (tests pass a fake; default process.env). */
+			penv?: NodeJS.ProcessEnv;
 			readyMs?: number;
 			/** Review 2, finding 7: the relay exited on its own (not by stop): the server has stopped itself. */
 			onExit?: () => void;
@@ -436,6 +440,20 @@ export class DoorServer {
 			const env = isGit ? gitHostEnv(base, this.o.places.home) : base;
 			const shown = answer;
 			const code = await (this.o.program ?? runProgram)(v.program, args, v.cwd ?? this.workDir, signal, (type, chunk) => this.send(req.id, type, chunk), () => this.o.hooks.started?.(card, shown as DoorAnswer, req), env);
+			if (signal.aborted) return this.refuse(req, `pi-guard: ${name}: the call ended; it was stopped`, "aborted", t0);
+			this.exit(req.id, code);
+			this.o.hooks.record?.(req, { program: req.argv[0], args: req.argv.slice(1), answer, exit: code, ms: Math.round(performance.now() - t0) });
+			return;
+		}
+		if (v.door === "plain") {
+			// D8 (P2.3, give-up 7): the resolved program, no shell, stdin closed, in the fixed empty folder, an env from the
+			// allowlist (herdr: its socket only, never pi's pane), a PATH without folders the box can write; its group is
+			// killed when it exits. It passed the same choke point as every door (the live mark, no person: no run).
+			const penv = this.o.penv ?? process.env;
+			const herdr = path.basename(v.program).toLowerCase() === "herdr";
+			const env = { ...doorEnv(penv, { herdr }), PATH: hostPath(penv.PATH, (dir) => boxCanWrite(dir, ctx)) };
+			const shown = answer;
+			const code = await (this.o.program ?? runProgram)(v.program, v.argv.slice(1), this.workDir, signal, (type, chunk) => this.send(req.id, type, chunk), () => this.o.hooks.started?.(card, shown as DoorAnswer, req), env, true);
 			if (signal.aborted) return this.refuse(req, `pi-guard: ${name}: the call ended; it was stopped`, "aborted", t0);
 			this.exit(req.id, code);
 			this.o.hooks.record?.(req, { program: req.argv[0], args: req.argv.slice(1), answer, exit: code, ms: Math.round(performance.now() - t0) });

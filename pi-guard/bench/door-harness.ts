@@ -5,10 +5,12 @@
  *   bun bench/door-harness.ts [--only <name>]
  * Scenarios: helper-once, unboxed-refused, other-session-refused, other-run-refused, quiet-long-run, no-compiler, relay-eof;
  * P2.2: git-status-local, git-push-twice, ssh-machine, scp-no-door, rsync-local (owner decision 2026-12-20: scp and rsync have no door).
+ * P2.3: herdr-plain, own-pane-refused, over-budget, builtin-budget (a fake herdr and ssh on the harness host PATH).
  */
 import fs from "node:fs";
 import path from "node:path";
 import { outsideReason } from "../src/box/boxable.ts";
+import { BUDGET_BYTES, BUDGET_COMMANDS } from "../src/budget.ts";
 import { buildPolicy } from "../src/box/policy.ts";
 import { seatbeltProfile } from "../src/box/seatbelt.ts";
 import { prepare } from "../src/decide.ts";
@@ -243,6 +245,74 @@ try {
 			}
 		} finally {
 			bs.stop();
+		}
+	}
+	// ---- P2.3: plain doors (herdr) and the budget, on their own server. Never the real herdr: a fake on the host PATH. ----
+	const p23 = ["herdr-plain", "own-pane-refused", "over-budget", "builtin-budget"];
+	if (p23.some(want)) {
+		const pp = doorPlaces(env, "plain-session");
+		const PRUN = "toolu_h5-55555555";
+		const pm = markerOf(pp, PRUN);
+		fs.mkdirSync(path.dirname(pm), { recursive: true });
+		fs.writeFileSync(pm, "");
+		const PANE = "wH:pH1";
+		const fakebin = path.join(top, "fakebin-plain");
+		fs.mkdirSync(fakebin, { recursive: true });
+		fs.writeFileSync(path.join(fakebin, "herdr"), '#!/bin/sh\necho "fake-herdr $* pane=${HERDR_PANE_ID:-none} sock=${HERDR_SOCKET_PATH:-none}"\n', { mode: 0o755 });
+		fs.writeFileSync(path.join(fakebin, "ssh"), '#!/bin/sh\necho "fake-ssh $*"\n', { mode: 0o755 });
+		const penv = { PATH: `${fakebin}:/usr/bin:/bin`, HOME: home, HERDR_PANE_ID: PANE, HERDR_SOCKET_PATH: "/tmp/pg-fake-herdr.sock" };
+		const cards: string[][] = [];
+		const pctx = (): BuiltinCtx => ({
+			...ctx(),
+			inflight: new Set([PRUN]),
+			resolve: (p) => resolveOnHost(p, penv.PATH, () => false),
+			ownPane: PANE,
+			machines: new Set(),
+			sandboxes: [],
+			monitor: new TraceMonitor(env),
+			preflight: async () => ({ ok: true }),
+			gitConfig: () => Promise.reject(new Error("no git here")),
+		});
+		const ps = new DoorServer({ binary: built.path, places: pp, penv, hooks: { ctx: pctx, ask: async (card): Promise<DoorAnswer> => (cards.push(card.argv), "once") } });
+		try {
+			if (!(await ps.start())) throw new Error("the plain relay did not start");
+			const sb = path.join(top, "plain.sb");
+			fs.writeFileSync(sb, seatbeltProfile({ ...buildPolicy(env, { caches: false, processEnv: {} }), door: { socket: pp.socket, marker: pm, markerRoot: path.dirname(pp.markers), shims: pp.shims, waitMs: 5000 } }, `PG-${PRUN}`));
+			const prun = async (cmd: string) => {
+				const p = Bun.spawn(["/usr/bin/sandbox-exec", "-f", sb, "/bin/bash", "-c", cmd], { cwd: root, env: { PATH: `${pp.shims}:/usr/bin:/bin`, HOME: home, HERDR_PANE_ID: PANE, PI_GUARD_DOOR: pp.socket, PI_GUARD_RUN: PRUN, PI_GUARD_DOOR_WAIT_MS: "5000" }, stdout: "pipe", stderr: "pipe" });
+				const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+				return { out, err, code };
+			};
+			if (want("herdr-plain")) {
+				const n = cards.length;
+				const a = await prun('herdr pane layout --pane "$HERDR_PANE_ID"');
+				const b = await prun("herdr pane list");
+				const shown = cards.slice(n).map((c) => c.join(" "));
+				const ok = a.code === 0 && b.code === 0 && a.out.includes(`fake-herdr pane layout --pane ${PANE} pane=none sock=/tmp/pg-fake-herdr.sock`) && b.out.includes("fake-herdr pane list pane=none") && shown.length === 2 && shown[0] === `herdr pane layout --pane ${PANE}`;
+				results.push(["herdr-plain", ok, `exits ${a.code}/${b.code}, cards ${JSON.stringify(shown)}, out ${JSON.stringify(a.out.trim())}${a.err ? `, err ${JSON.stringify(a.err.trim().slice(0, 160))}` : ""}`]);
+			}
+			if (want("own-pane-refused")) {
+				const n = cards.length;
+				const a = await prun('herdr pane send-text "$HERDR_PANE_ID" hi');
+				const b = await prun("herdr pane send-keys");
+				const ok = a.code === 126 && b.code === 126 && cards.length === n && !a.out.includes("fake-herdr") && !b.out.includes("fake-herdr") && a.err.includes("pi's own pane");
+				results.push(["own-pane-refused", ok, `exits ${a.code}/${b.code}, cards ${cards.length - n}, err ${JSON.stringify(a.err.trim())}`]);
+			}
+			if (want("over-budget")) {
+				const n = cards.length;
+				const a = await prun(`herdr pane send-text p9 "$(printf 'x%.0s' $(seq ${BUDGET_BYTES + 1}))"`);
+				const ok = a.code === 126 && cards.length === n && !a.out.includes("fake-herdr") && a.err.includes(String(BUDGET_BYTES));
+				results.push(["over-budget", ok, `exit ${a.code}, cards ${cards.length - n}, err ${JSON.stringify(a.err.trim())}`]);
+			}
+			if (want("builtin-budget")) {
+				const n = cards.length;
+				const a = await prun(`ssh h "$(for i in $(seq ${BUDGET_COMMANDS + 1}); do printf 'echo %s; ' $i; done)"`);
+				const b = await prun(`ssh h "echo a$(printf '\\342\\200\\256')b"`);
+				const ok = a.code === 126 && b.code === 126 && cards.length === n && !a.out.includes("fake-ssh") && !b.out.includes("fake-ssh") && a.err.includes(String(BUDGET_COMMANDS)) && b.err.includes("U+202E");
+				results.push(["builtin-budget", ok, `exits ${a.code}/${b.code}, cards ${cards.length - n}, err ${JSON.stringify(a.err.trim())} / ${JSON.stringify(b.err.trim())}`]);
+			}
+		} finally {
+			ps.stop();
 		}
 	}
 	if (want("relay-eof")) {

@@ -6,7 +6,9 @@
  * not found, when the box could write it, or when it is a refused door program, (5) an argument naming a guard path, a
  * never-list entry or a secret-named file (also in a flag value, a short-flag tail, a file:// URL or after ~/), or a
  * relative path: refused, (6) a service start: refused (V23), (9) an answer in scope, else a card.
- * A saved allow rule never skips a door card (Open question 8). P2.1 serves only the process-list helper (ps, pgrep).
+ * A saved allow rule never skips a door card (Open question 8). P2.1 serves the process-list helper (ps, pgrep); P2.3
+ * adds plain doors: any other program not refused, within the budget (I.budget), never a built-in door program, and for
+ * herdr never into pi's own pane (plain.ts); a plain call is a card every time (once, I.keep; give-up 7).
  */
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,7 +21,9 @@ import { hardDenyBash } from "../harddeny.ts";
 import { parseCommand } from "../parse.ts";
 import { matches, type Rule } from "../rules.ts";
 import { HELPER_ARGV } from "./ps.ts";
-import { refusedDoorProgram } from "./programs.ts";
+import { BUILTIN_DOOR_PROGRAMS, refusedDoorProgram } from "./programs.ts";
+import { herdrOwnPane } from "./plain.ts";
+import { fitsBudget } from "../budget.ts";
 
 export type DoorKind = "helper" | "builtin" | "plain";
 export interface DoorCall {
@@ -46,6 +50,8 @@ export interface DoorCtx {
 	writable?: readonly string[];
 	/** A path exists (for a bare word that may name a file under the caller's cwd). */
 	exists: (p: string) => boolean;
+	/** P2.3 (review F9): pi's own herdr pane ($HERDR_PANE_ID of pi's process), if pi runs in herdr. */
+	ownPane?: string;
 }
 /** Where a built-in door call runs (git: the repo) and which machine an ssh call names (P2.2). */
 export interface DoorWhere {
@@ -152,21 +158,27 @@ export interface DoorFacts {
 	boxWritable: boolean;
 	badArg: boolean;
 	serviceStart: boolean;
+	/** P2.3 (I.budget): the argv is over the budget or holds a character the card cannot show. */
+	overBudget: boolean;
+	/** P2.3 (review F9): herdr would type into or close pi's own pane (or may). */
+	ownPane: boolean;
+	/** The helper serves it, or a plain door may (not a built-in door program by name or real path). */
 	served: boolean;
 	refusedKey: boolean;
 	marked: boolean;
+	/** An answer in scope: the helper's only; a plain door call is never answered before (once, I.keep). */
 	answered: boolean;
 }
-export const DOOR_FACTS = ["member", "hardDenied", "denyRule", "refusedName", "found", "refusedReal", "boxWritable", "badArg", "serviceStart", "served", "refusedKey", "marked", "answered"] as const;
+export const DOOR_FACTS = ["member", "hardDenied", "denyRule", "refusedName", "found", "refusedReal", "boxWritable", "badArg", "serviceStart", "overBudget", "ownPane", "served", "refusedKey", "marked", "answered"] as const;
 
 /** SPEC-boundary I.door, V19 (T23): the verdict's kind from its facts. */
 export function doorFromFacts(f: DoorFacts): DoorVerdict["kind"] {
-	if (!f.member || f.hardDenied || f.denyRule || f.refusedName || !f.found || f.refusedReal || f.boxWritable || f.badArg || f.serviceStart || !f.served || f.refusedKey) return "refuse";
+	if (!f.member || f.hardDenied || f.denyRule || f.refusedName || !f.found || f.refusedReal || f.boxWritable || f.badArg || f.serviceStart || f.overBudget || f.ownPane || !f.served || f.refusedKey) return "refuse";
 	return f.marked || !f.answered ? "card" : "run";
 }
 
 /** A door call's facts and, for each refusal, the V38 line that names it. */
-export function doorFacts(call: DoorCall, ctx: DoorCtx): { facts: DoorFacts; why: string | undefined; answer?: "once" | "session" } {
+export function doorFacts(call: DoorCall, ctx: DoorCtx): { facts: DoorFacts; why: string | undefined; answer?: "once" | "session"; plain: boolean; key: string; real?: string } {
 	const [argv0 = "", ...args] = call.argv;
 	const name = argv0.slice(argv0.lastIndexOf("/") + 1);
 	const real = name ? ctx.resolve(argv0) : undefined;
@@ -210,8 +222,14 @@ export function doorFacts(call: DoorCall, ctx: DoorCtx): { facts: DoorFacts; why
 		}
 		if (argWhy) break;
 	}
-	const key = crossingKey({ kind: "helper" });
-	const answer = ctx.answers.get(key);
+	// P2.3: the helper (ps, pgrep by name or real path), else a plain door; a built-in door program never reaches a plain one.
+	const helper = HELPER_PROGRAMS.has(fold(name)) || HELPER_PROGRAMS.has(fold(realName));
+	const builtinFamily = [fold(name), fold(realName)].find((n) => BUILTIN_DOOR_PROGRAMS.has(n));
+	const key = helper ? crossingKey({ kind: "helper" }) : crossingKey({ kind: "door", program: real ?? argv0, args });
+	// A plain door call asks every time (KEEP.door: once); only the helper reads an answer.
+	const answer = helper ? ctx.answers.get(key) : undefined;
+	const budget = fitsBudget(call.argv);
+	const paneWhy = [fold(name), fold(realName)].includes("herdr") ? herdrOwnPane(args, ctx.ownPane) : undefined;
 	const facts: DoorFacts = {
 		member: ctx.inflight.has(call.run),
 		hardDenied: hd !== undefined,
@@ -222,7 +240,9 @@ export function doorFacts(call: DoorCall, ctx: DoorCtx): { facts: DoorFacts; why
 		boxWritable: real !== undefined && boxCanWrite(real, ctx),
 		badArg: argWhy !== undefined,
 		serviceStart: cmds.some((cmd) => serviceKind(cmd) === "start"),
-		served: HELPER_PROGRAMS.has(fold(name)) || HELPER_PROGRAMS.has(fold(realName)),
+		overBudget: !budget.ok,
+		ownPane: paneWhy !== undefined,
+		served: helper || builtinFamily === undefined,
 		refusedKey: ctx.refused.has(key),
 		marked: ctx.marked,
 		answered: answer !== undefined,
@@ -238,17 +258,20 @@ export function doorFacts(call: DoorCall, ctx: DoorCtx): { facts: DoorFacts; why
 		[facts.boxWritable, `pi-guard: ${real} is in a folder the sandbox can write, so it cannot run at a door`],
 		[facts.badArg, argWhy ?? ""],
 		[facts.serviceStart, `pi-guard: ${name}: starting a service is refused (it would outlive the call)`],
-		[!facts.served, `pi-guard: no door for ${name} yet`],
-		[facts.refusedKey, `pi-guard: the process list was refused this session; ${name} is not asked again`],
+		[facts.overBudget, budget.ok ? "" : budget.why],
+		[facts.ownPane, paneWhy ?? ""],
+		[!facts.served, `pi-guard: ${name} is ${builtinFamily}, which has no plain door: call it as ${builtinFamily}, as its own command`],
+		[facts.refusedKey, helper ? `pi-guard: the process list was refused this session; ${name} is not asked again` : `pi-guard: the person refused ${[argv0, ...args].join(" ")} this session; it is not asked again`],
 	];
-	return { facts, why: whys.find(([hit]) => hit)?.[1], ...(answer ? { answer } : {}) };
+	return { facts, why: whys.find(([hit]) => hit)?.[1], ...(answer ? { answer } : {}), plain: !helper, key, ...(real ? { real } : {}) };
 }
 
 export function doorVerdict(call: DoorCall, ctx: DoorCtx): DoorVerdict {
-	const { facts, why, answer } = doorFacts(call, ctx);
+	const { facts, why, answer, plain, key, real } = doorFacts(call, ctx);
 	const kind = doorFromFacts(facts);
 	if (kind === "refuse") return { kind: "refuse", why: why ?? "pi-guard: refused at the door" };
-	const key = crossingKey({ kind: "helper" });
+	// P2.3 (I.door, give-up 7): a plain door call is a card showing the exact argv and the program as resolved, every time.
+	if (plain) return { kind: "card", door: "plain", key, program: real ?? call.argv[0], argv: call.argv };
 	const program = HELPER_ARGV[0];
 	// (3, 8) A marked session asks every time; else (9) an answer in scope runs, none asks.
 	return kind === "run" && answer ? { kind: "run", door: "helper", key, program, argv: call.argv, answer } : { kind: "card", door: "helper", key, program, argv: call.argv };
