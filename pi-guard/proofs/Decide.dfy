@@ -613,15 +613,17 @@ module Decide {
   // SPEC-boundary I.door, V19 (T23): door/verdict.ts doorFromFacts over its facts, each a free boolean, in its order:
   // the caller's run in flight, hard-deny, saved deny rules, a refused door program by name, found on the host PATH, a
   // refused program by real path, a program the box can write, a refused argument, a service start, a program a door
-  // serves, a key refused this session; then a marked session or no answer asks, an answer runs.
+  // serves, a key refused this session; then a marked session or no answer asks, an answer runs. P2.3: over the budget
+  // (overBudget, from FitsBudget) and herdr into pi's own pane (ownPane) refuse; a plain door call (plain) always asks.
   datatype DoorFacts = DoorFacts(member: bool, hardDenied: bool, denyRule: bool, refusedName: bool, found: bool, refusedReal: bool,
-                                 boxWritable: bool, badArg: bool, serviceStart: bool, served: bool, refusedKey: bool, marked: bool, answered: bool)
+                                 boxWritable: bool, badArg: bool, serviceStart: bool, overBudget: bool, ownPane: bool, served: bool,
+                                 refusedKey: bool, plain: bool, marked: bool, answered: bool)
   datatype DoorVerdict = DoorRefuse | DoorCard | DoorRun
 
   function DoorVerdictOf(f: DoorFacts): DoorVerdict {
     if !f.member || f.hardDenied || f.denyRule || f.refusedName || !f.found || f.refusedReal || f.boxWritable || f.badArg
-       || f.serviceStart || !f.served || f.refusedKey then DoorRefuse
-    else if f.marked || !f.answered then DoorCard
+       || f.serviceStart || f.overBudget || f.ownPane || !f.served || f.refusedKey then DoorRefuse
+    else if f.marked || f.plain || !f.answered then DoorCard
     else DoorRun
   }
 
@@ -642,21 +644,44 @@ module Decide {
     ensures DoorVerdictOf(f) != DoorRefuse && !f.answered ==> DoorVerdictOf(f) == DoorCard
   {}
 
+  // SPEC-decidable I.budget (T23 P2.3): budget.ts fitsBudget over the bytes and words a door card shows, with the limits
+  // as parameters (the model passes src/budget.ts's constants, so the T13 report changes one file and no proof).
+  function FitsBudget(bytes: nat, args: nat, maxBytes: nat, maxArgs: nat): bool {
+    bytes <= maxBytes && args <= maxArgs
+  }
+
+  // I.budget: a door call over the budget is refused at every door, whatever the answers; at a built-in door unless it is
+  // a local exec, which stays in the box and shows no card.
+  lemma OverBudgetRefused(f: DoorFacts, b: BuiltinFacts, bytes: nat, args: nat, maxBytes: nat, maxArgs: nat)
+    requires f.overBudget == !FitsBudget(bytes, args, maxBytes, maxArgs)
+    requires b.overBudget == !FitsBudget(bytes, args, maxBytes, maxArgs)
+    ensures (bytes > maxBytes || args > maxArgs) ==> DoorVerdictOf(f) == DoorRefuse
+    ensures (bytes > maxBytes || args > maxArgs) && !b.local ==> BuiltinVerdictOf(b) == BRefuse
+  {}
+
+  // I.keep (KEEP.door: once), V19: a plain door call never runs on an earlier answer: it is a card (answered Once, it runs
+  // that call only) or refused; and herdr into pi's own pane is refused (review F9).
+  lemma PlainOnceOnly(f: DoorFacts)
+    ensures f.plain ==> DoorVerdictOf(f) != DoorRun
+    ensures f.ownPane ==> DoorVerdictOf(f) == DoorRefuse
+  {}
+
   // SPEC-boundary I.door, V19, V20, V27 (T23 P2.2): door/builtin.ts builtinFromFacts over its facts, each a free boolean,
   // in its order: the caller's run in flight, a bad program (not found, not its family, box-writable), analyse refused the
   // argv text, an option off the allowlist, a bad argument, an ssh script on stdin, a refused git form; then a local exec
-  // runs in the box; then a failed git preflight, code-bearing config the box can write, a refused key refuse; push (git's
+  // runs in the box; then a failed git preflight, code-bearing config the box can write, over the budget (P2.3), a refused
+  // key refuse; push (git's
   // or a remote script's), a marked session, a saved ask rule or provenance (mustAsk; review P2.2 F12, F14) and an
   // unreadable remote script ask; a sandbox pin, a machine answer, a session answer run; else a card.
   datatype BuiltinFacts = BuiltinFacts(member: bool, badProgram: bool, denied: bool, badOption: bool, badArg: bool, stdinScript: bool,
-                                       gitRefused: bool, local: bool, preflightRefused: bool, configRefused: bool, refusedKey: bool,
+                                       gitRefused: bool, local: bool, preflightRefused: bool, configRefused: bool, overBudget: bool, refusedKey: bool,
                                        push: bool, marked: bool, mustAsk: bool, unexpandable: bool, pin: bool, machine: bool, session: bool)
   datatype BuiltinKind = BRefuse | BCard | BRunLocal | BRunPin | BRunMachine | BRunSession
 
   function BuiltinVerdictOf(f: BuiltinFacts): BuiltinKind {
     if !f.member || f.badProgram || f.denied || f.badOption || f.badArg || f.stdinScript || f.gitRefused then BRefuse
     else if f.local then BRunLocal
-    else if f.preflightRefused || f.configRefused || f.refusedKey then BRefuse
+    else if f.preflightRefused || f.configRefused || f.overBudget || f.refusedKey then BRefuse
     else if f.push || f.marked || f.mustAsk || f.unexpandable then BCard
     else if f.pin then BRunPin
     else if f.machine then BRunMachine

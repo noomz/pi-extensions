@@ -1430,3 +1430,41 @@ describe("SPEC-boundary V19, V20, V27 (T23 P2.2): the built-in door verdict over
 		expect([...seen].sort()).toEqual(["card", "refuse", "run-local", "run-machine", "run-session"]);
 	}, 120_000);
 });
+
+describe("SPEC-decidable I.budget, SPEC-boundary V33, I.keep (T23 P2.3): the plain door verdict over generated argv", () => {
+	test("no over-budget call gets card or run; a refused key is not asked again; a plain call never runs on an answer", async () => {
+		const { doorVerdict } = await import("../src/door/verdict.ts");
+		const { builtinVerdict } = await import("../src/door/builtin.ts");
+		const { fitsBudget, BUDGET_BYTES, BUDGET_ARGS } = await import("../src/budget.ts");
+		const { crossingKey } = await import("../src/boundary.ts");
+		const { TraceMonitor } = await import("../src/monitor.ts");
+		const RUN = "toolu_b-00000000";
+		const ch = (n: number) => String.fromCodePoint(n);
+		const word = fc.oneof(
+			fc.stringMatching(/^[a-z][a-z0-9:-]{0,10}$/),
+			fc.integer({ min: BUDGET_BYTES - 40, max: BUDGET_BYTES + 40 }).map((n) => "x".repeat(n)),
+			fc.constantFrom(0x1b, 0x7f, 0x85, 0x202e, 0x2066, 0x200f, 9, 10).map((n) => `a${ch(n)}b`),
+		);
+		const argvs = fc.tuple(fc.constantFrom("herdr", "tart", "ls", "ps", "x9"), fc.array(word, { maxLength: 6 }), fc.nat(BUDGET_ARGS + 4)).map(([p, ws, pad]) => [p, ...ws, ...(pad > BUDGET_ARGS - 6 ? Array.from({ length: pad }, () => "a") : [])]);
+		const bins: Record<string, string> = { herdr: "/opt/homebrew/bin/herdr", tart: "/opt/homebrew/bin/tart", ls: "/bin/ls", ps: "/bin/ps", x9: "/usr/local/bin/x9" };
+		await fc.assert(
+			fc.asyncProperty(argvs, fc.boolean(), fc.boolean(), fc.boolean(), async (argv, marked, answered, refusedIt) => {
+				const helper = argv[0] === "ps";
+				const key = helper ? "helper" : crossingKey({ kind: "door", program: bins[argv[0]], args: argv.slice(1) });
+				const ctx = { env, boundary: { folders: [{ path: env.root, undo: true, from: "start" as const }] }, rules: [], marked, answers: new Map(answered ? [[key, "session" as const]] : []), refused: new Set(refusedIt ? [key] : []), inflight: new Set([RUN]), resolve: (p: string) => bins[p], exists: () => false };
+				const v = doorVerdict({ run: RUN, pid: 1, cwd: env.root, argv }, ctx);
+				const fits = fitsBudget(argv).ok;
+				if (!fits) expect(v.kind).toBe("refuse");
+				if (refusedIt) expect(v.kind).toBe("refuse");
+				if (!helper) expect(v.kind).not.toBe("run");
+				if (v.kind === "card" && !helper) expect(v.door).toBe("plain");
+				// The built-in door: over budget and not local is refused, never a card or a host run.
+				if (!fits) {
+					const b = await builtinVerdict({ run: RUN, pid: 1, cwd: env.root, argv: ["ssh", "h", ...argv] }, "ssh", { ...ctx, resolve: (p: string) => (p === "ssh" ? "/usr/bin/ssh" : undefined), machines: new Set(["h"]), sandboxes: [], monitor: new TraceMonitor(env), preflight: async () => ({ ok: true }), gitConfig: () => Promise.reject(new Error("no")) } as never);
+					expect(b.kind).toBe("refuse");
+				}
+			}),
+			{ numRuns: Math.ceil(runs / 4) },
+		);
+	});
+});

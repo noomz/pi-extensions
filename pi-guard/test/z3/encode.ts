@@ -393,10 +393,17 @@ export const STILL_SMT = "(declare-const answered Bool)(declare-const refused Bo
  * refuse, 1 card, 2 run. The program class (refusedName, refusedReal, boxWritable), the argument class (badArg) and the
  * answer (answered, marked) are free booleans. P2.3: overBudget (I.budget) and ownPane (herdr into pi's own pane) refuse.
  */
-export const DOOR_VARS = ["member", "hardDenied", "denyRule", "refusedName", "found", "refusedReal", "boxWritable", "badArg", "serviceStart", "overBudget", "ownPane", "served", "refusedKey", "marked", "answered"] as const;
+export const DOOR_VARS = ["member", "hardDenied", "denyRule", "refusedName", "found", "refusedReal", "boxWritable", "badArg", "serviceStart", "overBudget", "ownPane", "served", "refusedKey", "plain", "marked", "answered"] as const;
 export const DOOR_SMT =
 	DOOR_VARS.map((v) => `(declare-const ${v} Bool)`).join("") +
-	"(define-fun door () Int (ite (or (not member) hardDenied denyRule refusedName (not found) refusedReal boxWritable badArg serviceStart overBudget ownPane (not served) refusedKey) 0 (ite (or marked (not answered)) 1 2)))";
+	"(define-fun door () Int (ite (or (not member) hardDenied denyRule refusedName (not found) refusedReal boxWritable badArg serviceStart overBudget ownPane (not served) refusedKey) 0 (ite (or marked plain (not answered)) 1 2)))";
+
+/**
+ * SPEC-decidable I.budget (T23 P2.3): the door budget over the bytes and words a card shows, standalone, with the limits
+ * passed in (tests read them from src/budget.ts, so the T13 report changes one file). Ties DOOR_SMT's overBudget to them.
+ */
+export const budgetSmt = (maxBytes: number, maxArgs: number) =>
+	`(declare-const bytes Int)(declare-const nargs Int)(assert (>= bytes 0))(assert (>= nargs 1))(assert (= overBudget (or (> bytes ${maxBytes}) (> nargs ${maxArgs}))))`;
 
 /**
  * SPEC-boundary V20, V27, V19 (T23 P2.2): door/builtin.ts builtinFromFacts as SMT, standalone (not in Encoding.parts()).

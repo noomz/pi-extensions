@@ -516,7 +516,7 @@ test("SPEC-boundary I.wall, V32 (T22): walls.ts askFromFacts gives the card Deci
 
 test("SPEC-boundary I.door, V19 (T23): door/verdict.ts doorFromFacts gives the verdict Decide.DoorVerdictOf gives for every combination of facts", async () => {
 	const { DOOR_FACTS, doorFromFacts } = await import("../src/door/verdict.ts");
-	// Every combination (2^13): drawn at random, a call passes all eleven refusing facts once in 2048 draws, so card and
+	// Every combination (2^16): drawn at random, a call passes all thirteen refusing facts once in 8192 draws, so card and
 	// run were never drawn in 2000 runs.
 	const seen = new Set<string>();
 	for (let bits = 0; bits < 1 << DOOR_FACTS.length; bits++) {
@@ -532,7 +532,7 @@ test("SPEC-boundary I.door, V19 (T23): door/verdict.ts doorFromFacts gives the v
 
 test("SPEC-boundary I.door, V19, V20, V27 (T23 P2.2): door/builtin.ts builtinFromFacts gives the kind Decide.BuiltinVerdictOf gives for every combination of facts", async () => {
 	const { BUILTIN_FACTS, builtinFromFacts } = await import("../src/door/builtin.ts");
-	// Every combination (2^17): drawn at random, a call passes all ten refusing facts once in 1024 draws.
+	// Every combination (2^19): drawn at random, a call passes all eleven refusing facts once in 2048 draws.
 	const seen = new Set<string>();
 	for (let bits = 0; bits < 1 << BUILTIN_FACTS.length; bits++) {
 		const f = Object.fromEntries(BUILTIN_FACTS.map((k, i) => [k, ((bits >> i) & 1) === 1])) as Record<(typeof BUILTIN_FACTS)[number], boolean>;
@@ -546,6 +546,24 @@ test("SPEC-boundary I.door, V19, V20, V27 (T23 P2.2): door/builtin.ts builtinFro
 	}
 	tally("builtinVerdict", "all", true);
 	expect([...seen].sort()).toEqual(["card", "refuse", "run-local", "run-machine", "run-pin", "run-session"]);
+}, TIMEOUT);
+
+test("SPEC-decidable I.budget (T23 P2.3): budget.ts fitsBudget gives what Decide.FitsBudget gives with src/budget.ts's limits", async () => {
+	const { argBytes, fitsBudget, BUDGET_ARGS, BUDGET_BYTES } = await import("../src/budget.ts");
+	const seen = new Set<boolean>();
+	fc.assert(
+		fc.property(fc.integer({ min: 0, max: BUDGET_BYTES + 64 }), fc.integer({ min: 1, max: BUDGET_ARGS + 4 }), (len, n) => {
+			// n words of printable text, about len bytes in all.
+			const argv = Array.from({ length: n }, (_, i) => "x".repeat(i === 0 ? Math.max(1, len - 2 * (n - 1)) : 1));
+			const ts = fitsBudget(argv).ok;
+			const model = M.fitsBudget(argBytes(argv), argv.length);
+			seen.add(ts);
+			tally("fitsBudget", String(ts), ts === model);
+			if (ts !== model) throw new Error("ts " + ts + ", model " + model + ": " + argBytes(argv) + " bytes, " + argv.length + " words");
+		}),
+		{ numRuns: runs, examples: [[BUDGET_BYTES, 1], [BUDGET_BYTES + 1, 1], [10, BUDGET_ARGS], [10, BUDGET_ARGS + 1]] },
+	);
+	expect([...seen].sort()).toEqual([false, true]);
 }, TIMEOUT);
 
 test("SPEC-decidable I.admit, V31 (T23 P2.5): admit.ts admitTool over an admit list gives the admission Decide.AdmitTool gives", async () => {

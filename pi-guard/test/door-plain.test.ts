@@ -57,7 +57,8 @@ describe("the plain door verdict (I.door, give-up 7)", () => {
 		// No answer covers a plain call: an earlier answer under its key still gives a card (once, I.keep).
 		expect(v(argv, { answers: new Map([[key, "session"]]) }).kind).toBe("card");
 		expect(v(argv, { answers: new Map([[key, "once"]]) }).kind).toBe("card");
-		expect(doorFacts(call(argv), ctxOf({ answers: new Map([[key, "session"]]) })).facts.answered).toBe(false);
+		// The plain fact, not a missing answer, makes it a card (Decide.PlainOnceOnly).
+		expect(doorFacts(call(argv), ctxOf({ answers: new Map([[key, "session"]]) })).facts).toMatchObject({ plain: true, answered: true });
 	});
 	test("2: herdr read, screen and act calls all ask at the door", () => {
 		for (const a of [["pane", "list"], ["pane", "read", "p1"], ["pane", "run", "p1", "ls"]]) expect([a.join(" "), why(["herdr", ...a])]).toEqual([a.join(" "), "card"]);
