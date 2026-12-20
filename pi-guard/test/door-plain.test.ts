@@ -179,6 +179,19 @@ describe("the plain door verdict (I.door, give-up 7)", () => {
 		expect(why(["herdr", "--remote", "r", "pane", "send-text", PANE, "x"])).toMatch(/own pane/);
 		expect(why(["herdr", "pane", "--help"])).toBe("card");
 	});
+	test("review P2.3 #6: the card tells a real newline or tab from a typed backslash, and escapes invisible characters in the command", () => {
+		const BS = String.fromCharCode(92);
+		const NL = String.fromCharCode(10);
+		const TAB = String.fromCharCode(9);
+		const real = doorCardModel({ door: "plain", program: HOST.herdr, argv: ["herdr", "pane", "send-text", "p9", `hi${NL}rm -rf /tmp/x`, `a${TAB}b`, `c${BS}d`] }, "herdr x");
+		const typed = doorCardModel({ door: "plain", program: HOST.herdr, argv: ["herdr", "pane", "send-text", "p9", `hi${BS}nrm -rf /tmp/x`, `a${BS}tb`, `c${BS}d`] }, "herdr x");
+		expect(real.lines[1]).toBe(`  herdr pane send-text p9 $'hi${BS}nrm -rf /tmp/x' $'a${BS}tb' 'c${BS}d'`);
+		expect(typed.lines[1]).toBe(`  herdr pane send-text p9 'hi${BS}nrm -rf /tmp/x' 'a${BS}tb' 'c${BS}d'`);
+		// $'...' escapes its own backslash and quote.
+		expect(doorCardModel({ door: "plain", program: "/bin/x", argv: ["x", `a${BS}b${NL}'`] }, "x").lines[1]).toBe(`  x $'a${BS}${BS}b${BS}n${BS}''`);
+		const cmd = doorCardModel({ door: "plain", program: "/bin/x", argv: ["x"] }, `echo safe${String.fromCodePoint(0x202e)}txt${String.fromCodePoint(0x2028)}x${String.fromCodePoint(0xe0041)}`);
+		expect(cmd.command.join("")).toBe(`echo safe${BS}u202etxt${BS}u2028x${BS}u{e0041}`);
+	});
 	test("6: a marked session gets a card (a plain call never runs without one)", () => {
 		expect(v(["tart", "list"], { marked: true }).kind).toBe("card");
 	});

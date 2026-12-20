@@ -40,6 +40,13 @@ describe("fitsBudget (I.budget): door calls", () => {
 		expect(why(r)).toContain("U+202E");
 		expect(why(r)).toContain("argument 4");
 	});
+	test("review P2.3 #6: invisible format characters and line or paragraph separators are refused (Cf, Zl, Zp)", () => {
+		for (const n of [0x200b, 0x200c, 0x200d, 0x2060, 0xfeff, 0x00ad, 0xe0041, 0xe007f, 0x2028, 0x2029]) {
+			expect([n.toString(16), fitsBudget(["herdr", `a${ch(n)}b`]).ok]).toEqual([n.toString(16), false]);
+			expect(unshowable(ch(n))).toBe(true);
+		}
+		expect(why(fitsBudget(["herdr", `a${ch(0xe0041)}`]))).toContain("U+E0041");
+	});
 	test("the refusal suggests nothing that changes the call's meaning: no split, no script, no dropped option (I.budget)", () => {
 		const texts = [why(fitsBudget(["p", "x".repeat(BUDGET_BYTES)])), why(fitsBudget(Array.from({ length: BUDGET_ARGS + 1 }, () => "a"))), why(fitsBudget(["p", ch(0x202e)]))];
 		for (const t of texts) {

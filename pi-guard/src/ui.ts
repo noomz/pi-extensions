@@ -218,11 +218,13 @@ export function tilde(p: string, env: Env): string {
 	return within(p, env.home) ? `~${p.slice(env.home.length)}` : p;
 }
 
-/** Make terminal controls visible before passing command-derived text to the theme. */
+/** Make terminal controls, invisible format characters and line or paragraph separators visible before passing command-derived text to the theme (review P2.3 #6). */
 function printable(text: string): string {
-	return text.replace(/\p{Cc}/gu, (ch) => {
+	return text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (ch) => {
 		const escaped = JSON.stringify(ch).slice(1, -1);
-		return escaped === ch ? `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}` : escaped;
+		if (escaped !== ch && !/[\p{Cf}\p{Zl}\p{Zp}]/u.test(escaped)) return escaped;
+		const cp = ch.codePointAt(0) ?? 0;
+		return cp > 0xffff ? `\\u{${cp.toString(16)}}` : `\\u${cp.toString(16).padStart(4, "0")}`;
 	});
 }
 
@@ -1366,8 +1368,18 @@ export function buildFolderCard(ask: WallAsk, command: string): FolderCardModel 
  * no answer (V28: cancelled is not refused; Gemini review of P1.3, finding 9).
  */
 /** T23 (I.door, I.wall, V27): what a door card says about the helper. */
-/** One argv word as a shell would need it typed: bare when plain, else single-quoted (the card shows word boundaries). */
-export const shellWord = (w: string) => (/^[A-Za-z0-9_./:=@%+,-]+$/.test(w) ? w : `'${w.replace(/'/g, "'\\''")}'`);
+/**
+ * One argv word as a shell would need it typed: bare when plain, else single-quoted (the card shows word boundaries). Review
+ * P2.3 #6: a word holding a control character (a real newline or tab) is shown as $'...' with its escapes, and its own
+ * backslashes and quotes escaped, so it never reads like a word that holds a typed backslash.
+ */
+export const shellWord = (w: string) => {
+	if (/^[A-Za-z0-9_./:=@%+,-]+$/.test(w)) return w;
+	if (!/\p{Cc}/u.test(w)) return `'${w.replace(/'/g, "'\\''")}'`;
+	const named: Record<string, string> = { "\n": "\\n", "\t": "\\t", "\r": "\\r" };
+	const body = w.replace(/[\\']/g, (c) => `\\${c}`).replace(/\p{Cc}/gu, (c) => named[c] ?? `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
+	return `$'${body}'`;
+};
 
 export const HELPER_CARD_TEXT = "pi-guard lists every process on this machine for the box; the output shows other programs' arguments";
 
