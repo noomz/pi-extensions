@@ -3,7 +3,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { doorPlaces } from "../src/door/places.ts";
-import { ownerFile, sweepStale } from "../src/door/sweep.ts";
+import { ownerFile, probeSocket, sweepStale } from "../src/door/sweep.ts";
 import { DoorServer, type RelayProc } from "../src/door/server.ts";
 import { PassThrough } from "node:stream";
 
@@ -50,6 +50,36 @@ describe("I.door: a door start sweeps stale door places, never a live session's"
 		expect(gone(old)).toBe(true);
 		expect(kept(young)).toBe(true);
 		expect(fs.existsSync(listening.shims)).toBe(true);
+	});
+	test("review P2.2 F18: an inconclusive probe (timeout, permission, resources) keeps a name; an owner that wrote its record during the probe decides", async () => {
+		const home = path.join(top, "f18");
+		const mine = lay(home, "s-mine", "abababab", { pid: process.pid });
+		const unsure = lay(home, "s-unsure", "cdcdcdcd");
+		const late = lay(home, "s-late", "efefefef");
+		const past = new Date(Date.now() - 10 * 60_000);
+		for (const p of [unsure, late]) for (const f of [p.socket, p.shims, p.markers]) fs.utimesSync(f, past, past);
+		const probe = async (sock: string) => {
+			if (sock === unsure.socket) return "unknown" as const;
+			// The owner of "late" writes its record while the probe waits: a live pi.
+			fs.writeFileSync(ownerFile(late), JSON.stringify({ pid: 4242 }));
+			return "gone" as const;
+		};
+		expect(await sweepStale(mine, { alive: (pid) => pid === 4242 || pid === process.pid, graceMs: 60_000, probe })).toEqual([]);
+		expect(kept(unsure)).toBe(true);
+		expect(kept(late)).toBe(true);
+	});
+	test("review P2.2 F18: probeSocket: a listener is live; no socket, a plain file or a refused connect is gone", async () => {
+		const dir = path.join(top, "probe");
+		fs.mkdirSync(dir, { recursive: true });
+		const sock = path.join(dir, "l.sock");
+		const srv = net.createServer().listen(sock);
+		await new Promise((r) => srv.once("listening", r));
+		expect(await probeSocket(sock)).toBe("live");
+		srv.close();
+		await new Promise((r) => setTimeout(r, 20));
+		expect(await probeSocket(path.join(dir, "none.sock"))).toBe("gone");
+		fs.writeFileSync(path.join(dir, "file.sock"), "");
+		expect(await probeSocket(path.join(dir, "file.sock"))).toBe("gone");
 	});
 	test("names that are not door places, and the control file, are never touched", async () => {
 		const home = path.join(top, "c");

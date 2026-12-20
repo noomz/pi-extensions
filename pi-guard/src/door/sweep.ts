@@ -4,7 +4,9 @@
  * that died (a crash, SIGKILL) never ran stop(), so its places stay. At its own start a door removes the places of every
  * other name whose owner pi is gone. A live owner's places are never removed: a pid that is alive keeps them, even when
  * it was reused (the safe side). A name with no owner record (left by a build before the record) goes only when its
- * socket refuses a connect and every part of it is older than the grace, so a start in progress is never swept.
+ * socket is definitely gone (the connect is refused, or there is no socket) and every part of it is older than the grace,
+ * so a start in progress is never swept. Review P2.2 F18: a timeout, a permission error or a lack of resources proves
+ * nothing, so such a name is kept; the owner record is read again right before anything is removed.
  */
 import fs from "node:fs";
 import net from "node:net";
@@ -28,17 +30,21 @@ export function pidAlive(pid: number): boolean {
 	}
 }
 
-/** True when something accepts a connect on the socket (a live relay). */
-function connectable(sock: string): Promise<boolean> {
+/** What a connect to the socket shows: live (accepted), gone (refused, or no socket there), or unknown (anything else). */
+export type Probe = "live" | "gone" | "unknown";
+export function probeSocket(sock: string, ms = 500): Promise<Probe> {
 	return new Promise((resolve) => {
 		const c = net.connect(sock);
-		const done = (ok: boolean) => {
+		let settled = false;
+		const done = (p: Probe) => {
+			if (settled) return;
+			settled = true;
 			c.destroy();
-			resolve(ok);
+			resolve(p);
 		};
-		c.once("connect", () => done(true));
-		c.once("error", () => done(false));
-		setTimeout(() => done(false), 500).unref?.();
+		c.once("connect", () => done("live"));
+		c.once("error", (e: NodeJS.ErrnoException) => done(e.code === "ECONNREFUSED" || e.code === "ENOENT" || e.code === "ENOTSOCK" ? "gone" : "unknown"));
+		setTimeout(() => done("unknown"), ms).unref?.();
 	});
 }
 
@@ -52,7 +58,8 @@ const names = (dir: string, strip?: RegExp) => {
 const mtime = (p: string) => fs.lstatSync(p, { throwIfNoEntry: false })?.mtimeMs;
 
 /** Removes the places of other door starts whose owner is gone; returns the names removed. */
-export async function sweepStale(own: DoorPlaces, o: { alive?: (pid: number) => boolean; graceMs?: number; now?: number } = {}): Promise<string[]> {
+export async function sweepStale(own: DoorPlaces, o: { alive?: (pid: number) => boolean; graceMs?: number; now?: number; probe?: (sock: string) => Promise<Probe> } = {}): Promise<string[]> {
+	const probe = o.probe ?? probeSocket;
 	const alive = o.alive ?? pidAlive;
 	const grace = o.graceMs ?? SWEEP_GRACE_MS;
 	const now = o.now ?? Date.now();
@@ -66,20 +73,24 @@ export async function sweepStale(own: DoorPlaces, o: { alive?: (pid: number) => 
 		const sock = path.join(sDir, `${n}.sock`);
 		const owner = path.join(sDir, `${n}.owner`);
 		const parts = [sock, path.join(pDir, n), path.join(mDir, n)];
-		let stale: boolean;
-		let rec: { pid?: unknown; relay?: unknown } | undefined;
-		try {
-			rec = JSON.parse(fs.readFileSync(owner, "utf8"));
-		} catch {
-			rec = undefined;
-		}
-		if (rec && typeof rec.pid === "number") stale = !alive(rec.pid) && !(typeof rec.relay === "number" && alive(rec.relay));
-		else {
+		const ownerGone = (): boolean | undefined => {
+			let rec: { pid?: unknown; relay?: unknown } | undefined;
+			try {
+				rec = JSON.parse(fs.readFileSync(owner, "utf8"));
+			} catch {
+				return undefined;
+			}
+			return typeof rec?.pid === "number" ? !alive(rec.pid) && !(typeof rec.relay === "number" && alive(rec.relay)) : undefined;
+		};
+		let stale = ownerGone();
+		if (stale === undefined) {
 			const young = parts.some((p) => {
 				const t = mtime(p);
 				return t !== undefined && now - t < grace;
 			});
-			stale = !young && !(fs.existsSync(sock) && (await connectable(sock)));
+			stale = !young && (!fs.existsSync(sock) || (await probe(sock)) === "gone");
+			// The probe took a while: an owner that wrote its record since then decides.
+			if (stale && fs.existsSync(owner)) stale = ownerGone() === true;
 		}
 		if (!stale) continue;
 		for (const p of [...parts, owner]) fs.rmSync(p, { recursive: true, force: true });
