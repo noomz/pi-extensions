@@ -563,14 +563,24 @@ test("I.door (SPEC-boundary): no door call Z3 finds runs a refused program or ru
 	expect(await run("(reset)" + DOOR_SMT + "(assert (not member))(assert (not (= door 0)))(check-sat)")).toBe("unsat");
 	// The TS order is the SMT order at every combination Z3 is asked about.
 	const names = ["refuse", "card", "run"] as const;
+	type F = Record<(typeof DOOR_VARS)[number], boolean>;
+	// Drawn uniformly, a call passes all eleven refusing facts once in 2048 draws: the generator also draws calls that pass
+	// them all (card or run by marked and answered) and calls that fail exactly one, so every verdict is reached.
+	const PASS: F = { member: true, hardDenied: false, denyRule: false, refusedName: false, found: true, refusedReal: false, boxWritable: false, badArg: false, serviceStart: false, served: true, refusedKey: false, marked: false, answered: false };
+	const gates = DOOR_VARS.filter((k) => k !== "marked" && k !== "answered");
+	const free = fc.array(fc.boolean(), { minLength: DOOR_VARS.length, maxLength: DOOR_VARS.length }).map((bits) => Object.fromEntries(DOOR_VARS.map((k, i) => [k, bits[i]])) as F);
+	const passing = fc.record({ marked: fc.boolean(), answered: fc.boolean() }).map((o) => ({ ...PASS, ...o }));
+	const oneOff = fc.tuple(fc.constantFrom(...gates), fc.boolean(), fc.boolean()).map(([k, marked, answered]) => ({ ...PASS, marked, answered, [k]: !PASS[k] }));
+	const seen = new Set<string>();
 	await fc.assert(
-		fc.asyncProperty(fc.array(fc.boolean(), { minLength: DOOR_VARS.length, maxLength: DOOR_VARS.length }), async (bits) => {
-			const f = Object.fromEntries(DOOR_VARS.map((k, i) => [k, bits[i]])) as Record<(typeof DOOR_VARS)[number], boolean>;
+		fc.asyncProperty(fc.oneof(free, passing, oneOff), async (f) => {
 			const pin = DOOR_VARS.map((k) => (f[k] ? "(assert " + k + ")" : "(assert (not " + k + "))")).join("");
 			if ((await run("(reset)" + DOOR_SMT + pin + "(check-sat)")) !== "sat") throw new Error("facts unsat");
 			const smt = names[Number((await run("(get-value (door))")).match(/door (\d)/)?.[1])];
+			seen.add(doorFromFacts(f));
 			if (doorFromFacts(f) !== smt) throw new Error("ts " + doorFromFacts(f) + ", smt " + smt + ": " + JSON.stringify(f));
 		}),
-		{ numRuns: Math.ceil(runs / 20) },
+		{ numRuns: Math.ceil(runs / 20), examples: [[PASS], [{ ...PASS, answered: true }], [{ ...PASS, member: false }]] },
 	);
+	expect([...seen].sort()).toEqual(["card", "refuse", "run"]);
 }, TIMEOUT);

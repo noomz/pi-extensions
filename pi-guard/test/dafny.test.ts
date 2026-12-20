@@ -516,15 +516,18 @@ test("SPEC-boundary I.wall, V32 (T22): walls.ts askFromFacts gives the card Deci
 
 test("SPEC-boundary I.door, V19 (T23): door/verdict.ts doorFromFacts gives the verdict Decide.DoorVerdictOf gives for every combination of facts", async () => {
 	const { DOOR_FACTS, doorFromFacts } = await import("../src/door/verdict.ts");
-	const facts = fc.record(Object.fromEntries(DOOR_FACTS.map((k) => [k, fc.boolean()])) as Record<(typeof DOOR_FACTS)[number], fc.Arbitrary<boolean>>);
-	fc.assert(
-		fc.property(facts, (f) => {
-			const ts = doorFromFacts(f);
-			tally("doorVerdict", ts, ts === M.doorVerdict(f));
-			if (ts !== M.doorVerdict(f)) throw new Error("ts " + ts + ", model " + M.doorVerdict(f) + "\n  facts " + JSON.stringify(f));
-		}),
-		{ numRuns: runs },
-	);
+	// Every combination (2^13): drawn at random, a call passes all eleven refusing facts once in 2048 draws, so card and
+	// run were never drawn in 2000 runs.
+	const seen = new Set<string>();
+	for (let bits = 0; bits < 1 << DOOR_FACTS.length; bits++) {
+		const f = Object.fromEntries(DOOR_FACTS.map((k, i) => [k, ((bits >> i) & 1) === 1])) as Record<(typeof DOOR_FACTS)[number], boolean>;
+		const ts = doorFromFacts(f);
+		const model = M.doorVerdict(f);
+		seen.add(ts);
+		tally("doorVerdict", ts, ts === model);
+		if (ts !== model) throw new Error("ts " + ts + ", model " + model + "\n  facts " + JSON.stringify(f));
+	}
+	expect([...seen].sort()).toEqual(["card", "refuse", "run"]);
 }, TIMEOUT);
 
 test("SPEC-decidable I.admit, V31 (T23 P2.5): admit.ts admitTool over an admit list gives the admission Decide.AdmitTool gives", async () => {
