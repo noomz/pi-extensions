@@ -1419,13 +1419,14 @@ describe("T21: refused exec, read and Mach lookup are recorded, never walls", ()
 	});
 	const boxResult = (id: string) => logOf(id).find((d) => d.type === "box-result") as { walls: Wall[]; recorded?: unknown[] } | undefined;
 
-	test("a Mach-lookup denial, then the same unit again: boxed again, no card", async () => {
+	// T22 (plan Task 13 tests 9, 9b): a failed run's attributed Mach record is a wall; an exit-0 run's is recorded only.
+	test("a Mach-lookup denial in a run that exited 0, then the same unit again: boxed again, no card", async () => {
 		await start();
 		records = (mark) => [{ process: "python3", pid: 1, op: "mach-lookup", path: "com.apple.sysmond", time: Date.now(), mark, kernel: true }];
 		const c1 = call(PY, "t21m1");
 		expect(await toolCall(c1)).toBeUndefined();
 		expect(c1.input.command).toStartWith("FAKEBOX ");
-		const res1 = await toolResult(result(c1, "sysmond service not found", c1.input, 3));
+		const res1 = await toolResult(result(c1, "sysmond service not found", c1.input, 0));
 		expect(boxResult("t21m1")?.recorded).toEqual([{ op: "mach-lookup", target: "com.apple.sysmond", process: "python3", attributed: true }]);
 		expect(boxResult("t21m1")?.walls).toEqual([]);
 		expect(res1?.content).toBeUndefined();
@@ -1638,7 +1639,7 @@ describe("T21: box cost after host calls", () => {
 		const c = call(`${HOST}; echo x`, `walled${++walled}`);
 		expect(await toolCall(c)).toBeUndefined();
 		expect(c.input.command).toStartWith("FAKEBOX ");
-		await toolResult(result(c, "echo: /etc/pg-wall: Operation not permitted"));
+		await toolResult(result(c, `echo: ${home}/pg-wall/x: Operation not permitted`));
 	}
 	/** A rule-allowed call on the host (its card answered yes when it has one), run to its result; the result must come back unchanged. */
 	async function host(command: string, id: string) {
@@ -1957,7 +1958,8 @@ describe("T22 P1.2: on Seatbelt every boxable bash call is boxed first (V34, V18
 		const c = call("mkdir -p x", "p12-10a");
 		expect(await toolCall(c)).toBeUndefined();
 		expect(c.input.command).toStartWith("FAKEBOX ");
-		await toolResult(result(c, "mkdir: /etc/pg-p12: Operation not permitted", c.input, 1));
+		// A path outside every root that an answer may open (a system dir is told, never today's card: G-P1.3-2).
+		await toolResult(result(c, `mkdir: ${home}/pg-p12/x: Operation not permitted`, c.input, 1));
 		const ctx = mkCtx({ keys: ["y"] });
 		const c2 = call("mkdir -p x", "p12-10b");
 		expect(await toolCall(c2, ctx)).toBeUndefined();
@@ -2028,7 +2030,7 @@ describe("T22 P1.2: on Seatbelt every boxable bash call is boxed first (V34, V18
 		const c = call("cat a.txt; echo x", "p12-g1a");
 		expect(await toolCall(c)).toBeUndefined();
 		expect(c.input.command).toStartWith("FAKEBOX ");
-		await toolResult(result(c, "echo: /etc/pg-g1: Operation not permitted"));
+		await toolResult(result(c, `echo: ${home}/pg-g1/x: Operation not permitted`));
 		const no = mkCtx({ keys: ["n"] });
 		const c2 = call("cat a.txt", "p12-g1b");
 		expect((await toolCall(c2, no))?.block).toBe(true);
@@ -2046,6 +2048,23 @@ describe("T22 P1.2: on Seatbelt every boxable bash call is boxed first (V34, V18
 		expect(await toolCall(c3, quiet)).toBeUndefined();
 		expect(quiet.rendered.length).toBe(0);
 		expect(c3.input.command).toBe("cat a.txt");
+	});
+
+	test("plan Task 13 test 12 (Linux unchanged): with a bwrap backend a walled run shows no card at its result; the retry gets today's card", async () => {
+		await fresh();
+		backendName = "bwrap";
+		await start(RULES);
+		const c = call("python3 - <<'PY'\nprint(1)\nPY", "p12-t12a");
+		expect(await toolCall(c)).toBeUndefined();
+		expect(c.input.command).toStartWith("FAKEBOX ");
+		const at = mkCtx();
+		await toolResult(result(c, `python3: ${home}/pg-t12/x: Operation not permitted`, c.input, 1), at);
+		expect(at.rendered.length).toBe(0);
+		const again = call("python3 - <<'PY'\nprint(1)\nPY", "p12-t12b");
+		const ctx2 = mkCtx({ keys: ["n"] });
+		await toolCall(again, ctx2);
+		expect(ctx2.rendered.length).toBe(1);
+		backendName = "seatbelt";
 	});
 
 	test("main-thread decision 2 (Gemini review of P1.2, finding 5): a boxed git status that cannot read hidden *.pem fixtures records reads, and the next one is boxed again with no card", async () => {
@@ -2160,6 +2179,10 @@ describe("T22: the wall card at the walled run's tool_result (I.wall, V19, V20, 
 	/** Records the watch returns per run, by the run's mark: what the kernel refused. */
 	let records: (mark: string) => Denial[] = () => [];
 	let lastRunId = "";
+	/** Gemini review of P1.3: read walls with the real Seatbelt reader (a write under a hidden path reads as op "read"). */
+	let realWalls = false;
+	/** The kernel watch fails: no records at all. */
+	let watchFails = false;
 	const box22: BoxBackend = {
 		...fake,
 		name: "seatbelt",
@@ -2167,9 +2190,16 @@ describe("T22: the wall card at the walled run's tool_result (I.wall, V19, V20, 
 			lastRunId = o.runId;
 			return fake.wrap(command, cwd, policy, o);
 		},
+		walls: (output, policy) => (realWalls ? seatbeltWalls(output, policy) : fake.walls(output, policy)),
 		watch: async () => {
 			const mark = markOf(lastRunId);
-			return { stop() {}, collect: async () => records(mark) };
+			return {
+				stop() {},
+				collect: async () => {
+					if (watchFails) throw new Error("log stream lost");
+					return records(mark);
+				},
+			};
 		},
 	};
 	beforeAll(async () => {
@@ -2418,5 +2448,278 @@ describe("T22: the wall card at the walled run's tool_result (I.wall, V19, V20, 
 		await pending;
 		records = () => [];
 		await toolResult(result(c2));
+	});
+
+	describe("Gemini review of P1.3", () => {
+		const textOf = (r: { content?: { text: string }[] } | undefined) => r?.content?.map((b) => b.text).join("") ?? "";
+		/** The same command again: boxed, with no card (never the host route). */
+		async function boxedAgain(command: string, id: string) {
+			const c = call(command, id);
+			const ctx = mkCtx();
+			expect(await toolCall(c, ctx)).toBeUndefined();
+			expect(ctx.rendered.length).toBe(0);
+			expect(c.input.command).toStartWith("FAKEBOX ");
+			await toolResult(result(c));
+		}
+
+		test("G-P1.3-1 (V32): another run's record of an in-repo Makefile in this run's window is no evidence: the retry's card never grants it in the box", async () => {
+			await start();
+			const mk = path.join(root, "Makefile");
+			records = () => [write(mk, "PG-someone-else")];
+			const c = call("make gen", "g1a");
+			await toolCall(c);
+			await toolResult(result(c, `make: ${mk}: Operation not permitted`, c.input, 2), mkCtx());
+			records = () => [];
+			const c2 = call("make gen", "g1b");
+			const ctx2 = mkCtx({ keys: ["y"] });
+			expect(await toolCall(c2, ctx2)).toBeUndefined();
+			expect(ctx2.rendered.length).toBe(1);
+			// Today's card: a yes runs it as at aeb7e07, never a box with the Makefile writable on that record's word.
+			expect(c2.input.command).toBe("make gen");
+			expect(policies.at(-1)?.allowExact ?? []).not.toContain(mk);
+		});
+
+		test("G-P1.3-2 (V37): a never-list write that Seatbelt's output reading calls a read is told, no card; the retry is boxed, never the host route", async () => {
+			await start();
+			realWalls = true;
+			try {
+				const probe = path.join(home, ".ssh/pg-live-probe");
+				const { text, ctx } = await walled("python3 probe.py", "g2a", [probe], ["y"]);
+				expect(ctx.rendered.length).toBe(0);
+				expect(text).toContain("never list: ~/.ssh");
+				await boxedAgain("python3 probe.py", "g2b");
+			} finally {
+				realWalls = false;
+			}
+		});
+
+		test("G-P1.3-2: with no kernel records (the watch failed), a never-list wall is still told and never sent to the host route", async () => {
+			await start();
+			watchFails = true;
+			try {
+				const z = path.join(home, ".zshrc");
+				const c = call("python3 setup.py", "g2c");
+				await toolCall(c);
+				const res = await toolResult(result(c, `python3: ${z}: Operation not permitted`, c.input, 1), mkCtx());
+				expect(textOf(res)).toContain("never list: ~/.zshrc");
+			} finally {
+				watchFails = false;
+			}
+			await boxedAgain("python3 setup.py", "g2d");
+		});
+
+		test("G-P1.3-2 (V38): a failed run's attributed never-list write that no output line names is still told", async () => {
+			await start();
+			const z = path.join(home, ".zshrc");
+			records = (mark) => [write(z, mark, "python3")];
+			const c = call("python3 setup.py", "g2e");
+			await toolCall(c);
+			const res = await toolResult(result(c, "setup failed", c.input, 1), mkCtx());
+			records = () => [];
+			expect(textOf(res)).toContain("never list: ~/.zshrc");
+		});
+
+		test("G-P1.3-8 (V37): a failed run's refused read of a never-read file is told; its retry is boxed again, never the host route", async () => {
+			await start();
+			realWalls = true;
+			try {
+				const key = path.join(home, ".ssh/id_ed25519");
+				records = (mark) => [{ ...write(key, mark, "python3"), op: "file-read-data" }];
+				const c = call("python3 read_key.py", "g8a");
+				await toolCall(c);
+				const res = await toolResult(result(c, `cat: ${key}: Operation not permitted`, c.input, 1), mkCtx());
+				records = () => [];
+				expect(textOf(res)).toContain("never list: ~/.ssh");
+				await boxedAgain("python3 read_key.py", "g8b");
+			} finally {
+				realWalls = false;
+			}
+		});
+
+		test("G-P1.3-8, plan Task 13 test 9 (V32, V38): a failed run's attributed Mach lookup is told as a wall, and its retry takes today's card", async () => {
+			await start();
+			records = (mark) => [{ process: "python3", pid: 1, op: "mach-lookup", path: "com.apple.sysmond", time: Date.now(), mark, kernel: true }];
+			const c = call("python3 ps.py", "g9a");
+			await toolCall(c);
+			const res = await toolResult(result(c, "sysmond service not found", c.input, 3), mkCtx());
+			records = () => [];
+			expect(textOf(res)).toContain("mach-lookup com.apple.sysmond");
+			const again = call("python3 ps.py", "g9b");
+			const ctx2 = mkCtx();
+			await toolCall(again, ctx2);
+			expect(ctx2.rendered.length).toBe(1);
+		});
+
+		test("G-P1.3-3 (B27, F4): after a session answer for a VM folder, tart list (read-only) runs in a box that holds it, unchecked", async () => {
+			await start();
+			await walled("tart get mac_jr", "g3a", [path.join(vm, "config.json")], ["s"]);
+			const c = call("tart list", "g3b");
+			expect(await toolCall(c)).toBeUndefined();
+			expect(c.input.command).toStartWith("FAKEBOX ");
+			expect(policies.at(-1)?.roots).toContain(vm);
+			expect(policies.at(-1)?.checkpointRoots ?? []).not.toContain(vm);
+			await toolResult(result(c));
+		});
+
+		test("G-P1.3-3, 11 (V20): a once answer goes to the next boxed run also when it is read-only, and to no later one", async () => {
+			await start();
+			await walled(GH, "g3c", [gh], ["y"]);
+			const c1 = call("cat a.txt", "g3d");
+			await toolCall(c1);
+			expect(policies.at(-1)?.allowExact).toContain(gh);
+			// The exact path is written only with its folder's checkpoint, also from a read-only run.
+			expect(policies.at(-1)?.checkpointRoots).toContain(root);
+			await toolResult(result(c1));
+			const c2 = call("touch .scratch/t69/control/.github/y", "g3e");
+			await toolCall(c2);
+			expect(policies.at(-1)?.allowExact).not.toContain(gh);
+			await toolResult(result(c2));
+		});
+
+		test("G-P1.3-4 (V33, V34): two refused files in one folder outside the session: one card; after This session the retry is boxed with no card", async () => {
+			await start();
+			const d = path.join(home, "two-in-one");
+			const { ctx } = await walled("make two", "g4a", [path.join(d, "a"), path.join(d, "b")], ["s"]);
+			expect(ctx.rendered.length).toBe(1);
+			await boxedAgain("make two", "g4b");
+		});
+
+		test("G-P1.3-5 (V33, V38): a batch sibling walled on a folder its sibling's card just allowed is told to run again; its retry is boxed with no card", async () => {
+			await start();
+			const d = path.join(home, "batch-shared");
+			const [a, bb] = [path.join(d, "a"), path.join(d, "b")];
+			const c1 = call("touch ~/batch-shared/a", "g5a");
+			await toolCall(c1);
+			const m1 = markOf(lastRunId);
+			const c2 = call("touch ~/batch-shared/b", "g5b");
+			await toolCall(c2);
+			records = (mark) => [write(mark === m1 ? a : bb, mark)];
+			await toolResult(result(c1, refusedOut(a), c1.input, 1), mkCtx({ keys: ["s"] }));
+			const res2 = await toolResult(result(c2, refusedOut(bb), c2.input, 1), mkCtx({ keys: [] }));
+			records = () => [];
+			expect(textOf(res2)).toContain("run the command again");
+			await boxedAgain("touch ~/batch-shared/b", "g5c");
+		});
+
+		test("G-P1.3-15 (V33): a wider folder answered for the session covers its sibling's card in the same run; a refused folder is never inside a wider offer", async () => {
+			await start();
+			const vms = path.join(home, "vms15");
+			const first = await walled("make vms", "g15a", [path.join(vms, "a/x"), path.join(vms, "b/y")], ["w"]);
+			expect(first.ctx.rendered.length).toBe(1);
+			expect(first.text).toContain("for this session already");
+			await start();
+			await walled("make a", "g15b", [path.join(vms, "a/x")], ["n"]);
+			const second = await walled("make b", "g15c", [path.join(vms, "b/y")], ["n"]);
+			expect(second.ctx.rendered.length).toBe(1);
+			expect(cardText(second.ctx).replace(/\s/g, "")).not.toContain("orthewider");
+		});
+
+		test("G-P1.3-7: a new session without the box keeps no folder the last session answered", async () => {
+			await start();
+			await walled("tart get mac_jr", "g7a", [path.join(vm, "config.json")], ["s"]);
+			await start({ rules: [] });
+			// The new session's boundary (its first entry) holds no folder of the last session's answers.
+			const bound = entries.map((x) => x.data as { type?: string; folders?: { path: string }[] }).filter((d) => d.type === "boundary").at(-1);
+			expect(bound?.folders?.map((f) => f.path)).not.toContain(vm);
+			const ctx = mkCtx({ keys: ["n"] });
+			await handlers.get("tool_call")?.({ toolName: "write", toolCallId: "g7b", input: { path: path.join(vm, "notes.txt"), content: "x" } }, ctx);
+			expect(ctx.rendered.length).toBe(1);
+		});
+
+		test("G-P1.3-9 (V28): Esc closes the folder card with no answer, never a refusal: the next wall asks again", async () => {
+			await start();
+			const first = await walled(GH, "g9c", [gh], ["\x1b"]);
+			expect(first.text).toContain("nothing was allowed");
+			expect(cardsOf("g9c")).toEqual([expect.objectContaining({ answer: "aborted" })]);
+			const again = await walled(GH, "g9d", [gh], ["\x1b"]);
+			expect(again.ctx.rendered.length).toBe(1);
+		});
+
+		test("G-P1.3-10: a card whose signal aborted before it was built closes at once as stopped; a card pi removes unanswered settles as stopped", async () => {
+			for (const [id, mode] of [["g10a", "pre-aborted"], ["g10b", "disposed"]] as const) {
+				await start();
+				records = (mark) => [write(gh, mark)];
+				const c = call(GH, id);
+				await toolCall(c);
+				const ac = new AbortController();
+				const ctx = mkCtx({ keys: [] });
+				ctx.ui.custom = ((factory: (tui: unknown, theme: unknown, kb: unknown, done: (r: unknown) => void) => Comp & { dispose(): void }) =>
+					new Promise((resolve) => {
+						if (mode === "pre-aborted") ac.abort();
+						const comp = factory({ requestRender: () => {} }, theme, {}, resolve);
+						if (mode === "disposed") comp.dispose();
+					})) as never;
+				await toolResult(result(c, refusedOut(gh), c.input, 1), { ...ctx, signal: ac.signal } as unknown as ReturnType<typeof mkCtx>);
+				records = () => [];
+				expect([id, cardsOf(id)?.map((x) => x.answer)]).toEqual([id, ["aborted"]]);
+			}
+		});
+
+		test("G-P1.3-11 (V20): an unused once answer is dropped at the next agent turn also when pi sends no prompt guidelines", async () => {
+			await start();
+			await walled(GH, "g11a", [gh], ["y"]);
+			await handlers.get("before_agent_start")?.({ systemPromptOptions: {} }, mkCtx());
+			const c = call("touch .scratch/t69/control/.github/x", "g11b");
+			await toolCall(c);
+			expect(policies.at(-1)?.allowExact).not.toContain(gh);
+			await toolResult(result(c));
+		});
+
+		test("G-P1.3-11 (V20): two batch siblings sharing one card answered Once give one boxed run the path, not two", async () => {
+			await start();
+			const c1 = call("touch .scratch/t69/control/.github/a", "g11c");
+			await toolCall(c1);
+			const c2 = call("touch .scratch/t69/control/.github/b", "g11d");
+			await toolCall(c2);
+			records = (mark) => [write(gh, mark)];
+			const slow = mkCtx({ keys: [] });
+			let opened = false;
+			slow.ui.custom = ((factory: (tui: unknown, theme: unknown, kb: unknown, done: (r: unknown) => void) => Comp) =>
+				new Promise((resolve) => {
+					opened = true;
+					const comp = factory({ requestRender: () => {} }, theme, {}, resolve);
+					comp.render(80);
+					setTimeout(() => {
+						clock += 1000;
+						comp.handleInput("y");
+						clock += KEY_SETTLE_MS;
+						for (const run of [...held]) run();
+					}, 30);
+				})) as never;
+			const first = toolResult(result(c1, refusedOut(gh), c1.input, 1), slow);
+			// c2 reaches its result while c1's card is open: it awaits that card's answer instead of opening another.
+			for (let i = 0; i < 500 && !opened; i++) await sleep(1);
+			await Promise.all([first, toolResult(result(c2, refusedOut(gh), c2.input, 1), mkCtx({ keys: [] }))]);
+			records = () => [];
+			expect(cardsOf("g11d")?.map((x) => x.answer)).toEqual(["once"]);
+			const n1 = call("touch .scratch/t69/control/.github/c", "g11e");
+			await toolCall(n1);
+			expect(policies.at(-1)?.allowExact).toContain(gh);
+			await toolResult(result(n1));
+			const n2 = call("touch .scratch/t69/control/.github/d", "g11f");
+			await toolCall(n2);
+			expect(policies.at(-1)?.allowExact).not.toContain(gh);
+			await toolResult(result(n2));
+		});
+
+		test("G-P1.3-18 (Open question 5): a saved box grant reaches the box when the session starts in a folder spelled through a link", async () => {
+			const ci = path.join(root, ".github/workflows/ci.yml");
+			const st = new RuleStore({ env: { root, home, cdpath: false } as never, globalDir: path.join(home, ".pi", "agent", "pi-guard"), projectFile: path.join(root, ".pi", "pi-guard.json"), trusted: () => true, configFile });
+			st.load();
+			expect(st.grantBoxWrite(root, ci)).toBe(true);
+			const link = path.join(home, "proj-link-18");
+			fs.symlinkSync(root, link);
+			try {
+				await start(undefined, mkCtx({ cwd: link }));
+				const c = call("touch x18", "g18a");
+				await toolCall(c, mkCtx({ cwd: link }));
+				expect(c.input.command).toStartWith("FAKEBOX ");
+				expect(policies.at(-1)?.allowExact).toContain(ci);
+				await toolResult(result(c), mkCtx({ cwd: link }));
+			} finally {
+				st.revokeBoxWrite(root, ci);
+				fs.rmSync(link);
+			}
+		});
 	});
 });

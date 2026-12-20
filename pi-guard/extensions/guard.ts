@@ -44,11 +44,11 @@ import { blockedLine, type BoxDeps, describeWalls, finishBox, type PendingWall, 
 import { measureBoxCost, PROBE_EVERY } from "../src/box/cost.ts";
 import { pickBackend } from "../src/box/select.ts";
 import { BoxState, sweepBox, type WallRecord } from "../src/box/state.ts";
-import { answerKinds, stillAsked, verifiedTargets, type WallAsk, wallAsks, wallKey, type WallTarget } from "../src/box/walls.ts";
+import { answerKinds, stillAsked, ungrantable, verifiedTargets, type WallAsk, wallAsk, wallKey, type WallTarget } from "../src/box/walls.ts";
 import { finishPendingWalks } from "../src/box/links.ts";
 import { restoreMissing } from "../src/box/missing.ts";
 import { ensureScratch, type Scratch } from "../src/box/scratch.ts";
-import { type DenialRecord, type Wall, type BoxBackend, type BoxShell, DEFAULT_SHELL } from "../src/box/types.ts";
+import { type DenialRecord, type Wall, type BoxBackend, type BoxPolicy, type BoxShell, DEFAULT_SHELL } from "../src/box/types.ts";
 import { CheckpointStore } from "../src/checkpoint/store.ts";
 
 /** Session entries that change the monitor's state (clears, vouches); replayed on session_start. */
@@ -176,9 +176,17 @@ function show<T>(ctx: ExtensionContext, render: (width: number, theme: ThemeLike
 		const guard = guarded ? new KeyGuard(guarded.now, guarded.defer) : undefined;
 		// T22 (P2-card-timing): ctx.ui.custom takes no timeout or signal, so the card closes itself on either.
 		let timer: ReturnType<typeof setTimeout> | undefined;
+		// Gemini review of P1.3, finding 10: done runs once; a signal that aborted before the card was built closes it
+		// at once, not after the timeout; dispose clears the timer and the listener.
+		let settled = false;
 		const aborted = () => finish(close?.onAbort);
+		const release = () => {
+			clearTimeout(timer);
+			close?.signal?.removeEventListener("abort", aborted);
+		};
 		if (close?.timeoutMs !== undefined) timer = setTimeout(() => finish(close.onTimeout), close.timeoutMs);
 		close?.signal?.addEventListener("abort", aborted, { once: true });
+		if (close?.signal?.aborted) queueMicrotask(aborted);
 		let focused = false;
 		let cache: { width: number; screen: Screen } | undefined;
 		const screen = (width: number) => {
@@ -187,10 +195,11 @@ function show<T>(ctx: ExtensionContext, render: (width: number, theme: ThemeLike
 		};
 		const finish = (r: T | undefined) => {
 			cache = undefined;
+			if (settled) return;
 			if (r === undefined) return tui.requestRender();
+			settled = true;
 			guard?.drop();
-			clearTimeout(timer);
-			close?.signal?.removeEventListener("abort", aborted);
+			release();
 			done(r);
 		};
 		return {
@@ -218,6 +227,10 @@ function show<T>(ctx: ExtensionContext, render: (width: number, theme: ThemeLike
 			/** pi calls this when it removes the card, also on a path that skips done and the focus change. */
 			dispose() {
 				guard?.drop();
+				// Removed with no answer: a card with a close answer settles as stopped (nothing granted); its timer goes either way.
+				if (close && !settled) finish(close.onAbort);
+				settled = true;
+				release();
 			},
 			handleMouse(ev: TuiMouseEvent): TuiMouseEventResult | undefined {
 				const hit = screen(ev.width).regions.find((r) => r.row === ev.y && ev.x >= r.x0 && ev.x < r.x1);
@@ -872,14 +885,15 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	});
 
 	pi.on("before_agent_start", async (event, ctx) => {
+		// T22 (Open question 15): a once answer no boxed run used is dropped when the next agent turn begins, with or without
+		// prompt guidelines (Gemini review of P1.3, finding 11).
+		box.dropOnce();
 		const guidelines = event.systemPromptOptions?.promptGuidelines;
 		if (!Array.isArray(guidelines)) return;
 		// I.boundary: the boundary goes into the prompt also when paused, so the prompt never hides that the guard is off.
 		const held = heldBoundary();
 		const boundaryText = held && boundaryPrompt(held);
 		if (boundaryText && !guidelines.includes(boundaryText)) guidelines.push(boundaryText);
-		// T22 (Open question 15): a once answer no boxed run used is dropped when the next agent turn begins.
-		box.dropOnce();
 		if (paused) return;
 		const { store: st } = setup(ctx);
 		if (st.settings.suggestScripts === false) return;
@@ -898,6 +912,12 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		suggester.reset();
 		counters.auto = counters.asking = counters.blocked = 0;
 		box.reset();
+		// Gemini review of P1.3, finding 7: nothing of the last session reaches this one. setup() copies the held boundary's
+		// folders into a new env when the backend is Seatbelt, and a card of the last session is never this one's answer.
+		sessionBoundary = undefined;
+		boxDeps.backend = undefined;
+		pendingCards.clear();
+		cardChain = Promise.resolve();
 		// P1.1 review finding 2: the box set-up below changes box state only while this session is the current one.
 		const generation = box.generation;
 		// Gemini review 2, G2-3: a call of the old session that ends now is not this session's to log or observe.
@@ -944,7 +964,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		// Open question 5 (G18): the old saved box grants, filtered by the never lists, personOnly and the git-control rule.
 		legacyExact = [];
 		try {
-			legacyExact = [...new Set(sessionFolders(e).flatMap((root) => {
+			// Gemini review of P1.3, finding 18: grants are saved under the run's real root; a start folder may be spelled through a link.
+			legacyExact = [...new Set([...new Set(sessionFolders(e).flatMap((r) => [r, physical(r) ?? r]))].flatMap((root) => {
 				const grants = st.boxGrants(root);
 				// gitControlPaths runs git: only for a root that has old grants (most have none).
 				const control = grants.length ? gitControlPaths(root, e) : [];
@@ -1038,7 +1059,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					const { env: e } = setup(ctx);
 					// A card that cannot be built leaves the walls recorded as at aeb7e07 (fail closed to today's retry card).
 					const c = await wallCardsAt(event.toolCallId, ctx, e, run, res, stale).catch(() => {
-						if (res.wall) recordWall(box, res.wall);
+						// Still no host route for a wall no answer opens (main-thread decision on the Gemini review of P1.3).
+						if (res.wall) recordWall(box, res.wall, res.wall.rec.walls.filter((w) => finalWall(w, e) === undefined));
 						return { text: undefined, cards: [] as WallCardRecord[] };
 					});
 					if (c.cards.length && !stale()) pi.appendEntry(LOG_TYPE, { type: "wall-card", toolCallId: event.toolCallId, cards: c.cards } satisfies WallCardEntry);
@@ -1189,8 +1211,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		}
 		if (event.toolName === "read") {
 			const p = typeof input.path === "string" ? (resolveToolPath(input.path, ctx.cwd, e.home) ?? undefined) : undefined;
-			// SPEC-boundary V35, V37 (T22): a path at or under a never-read entry is refused, with the guard on or off.
-			const reason = p === undefined ? undefined : readRefusal(p, readerLists(e), e);
+			// SPEC-boundary V35, V37 (T22): a path at or under a never-read entry is refused, with the guard on or off. A path
+			// pi-guard cannot resolve is refused as grep, find and ls refuse one (Gemini review of P1.3, finding 16).
+			const reason = p === undefined ? (typeof input.path === "string" ? unresolvedRefusal("read", input.path) : undefined) : readRefusal(p, readerLists(e), e);
 			if (reason) {
 				counters.blocked++;
 				refreshStatus(ctx);
@@ -1414,13 +1437,22 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		// T22 (V21, G6, G13): on Seatbelt the session's answers and the pending once-grants are the only grants: the boundary's
 		// folders not started in (no undo unless answered so) and its exact paths, legacy box grants among them.
 		const held = boxDeps.backend?.name === "seatbelt" ? heldBoundary() : undefined;
-		const once = held && !readOnly ? box.takeOnce() : [];
-		const answered = held && !readOnly ? [...held.folders.filter((f) => f.from !== "start"), ...once.filter((a) => a.kind === "folder").map((a) => ({ path: a.path, undo: a.undo }))] : [];
-		const roots = [...new Set([...rr.roots, ...answered.map((f) => f.path)])];
+		// Gemini review of P1.3, findings 3 and 11: a read-only run is a boxed run too. It takes the pending once-grants and
+		// the session's answered folders (no checkpoint: undo false), so tart list after a session answer for its VM folder
+		// walls nowhere; a once-grant goes back to the queue when the box cannot start.
+		const once = held ? box.takeOnce() : [];
+		const answered = held ? [...held.folders.filter((f) => f.from !== "start"), ...once.filter((a) => a.kind === "folder").map((a) => ({ path: a.path, undo: a.undo }))] : [];
+		const exact = held ? [...held.exact, ...once.filter((a) => a.kind === "protected").map((a) => a.path)] : [];
+		// A granted exact path is written only with its folder's checkpoint, also from a read-only run (finding 3C).
+		const exactRoots = held && readOnly ? held.folders.filter((f) => f.undo && exact.some((p) => within(p, f.path))).map((f) => f.path) : [];
+		const roots = [...new Set([...rr.roots, ...exactRoots, ...answered.map((f) => f.path)])];
 		const checkpointRoots = held ? roots.filter((r) => !answered.some((f) => f.path === r && !f.undo)) : undefined;
-		const allowExact = held ? [...held.exact, ...once.filter((a) => a.kind === "protected").map((a) => a.path), ...(o.extra ?? [])] : [...roots.flatMap((root) => st.boxGrants(root)), ...(o.extra ?? [])];
+		const allowExact = held ? [...exact, ...(o.extra ?? [])] : [...roots.flatMap((root) => st.boxGrants(root)), ...(o.extra ?? [])];
 		const r = await startBox(boxDeps, { d, command, cwd: ctx.cwd, env: e, toolCallId, follows: o.follows, allowExact, roots, ...(checkpointRoots ? { checkpointRoots } : {}), signal: ctx.signal ?? undefined });
-		if (!r.ok) return r.why;
+		if (!r.ok) {
+			box.untakeOnce(once);
+			return r.why;
+		}
 		input.command = r.run.wrapped;
 		box.boxed.set(toolCallId, r.run);
 		// Even a run boxed to no root taints: it can write the system temp dir and caches, which later calls read (review 20).
@@ -1468,7 +1500,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	}
 
 	/** What the agent reads about one card (V38): what was refused, the answer and its scope, and what to do next. */
-	function cardLine(a: WallAsk, o: WallCardRecord["answer"], picked?: string): string {
+	function cardLine(a: WallAsk, o: WallCardRecord["answer"] | "session-before", picked?: string): string {
 		const what = a.kind === "folder" ? `the folder ${picked ?? a.offers[0]}` : `the protected path ${a.path}`;
 		const head = `pi-guard: the box refused a write to ${a.refused}.`;
 		switch (o) {
@@ -1476,6 +1508,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				return `${head} The person allowed ${what} once: run the command again; its next boxed run may write there.`;
 			case "session":
 				return `${head} The person allowed ${what} for this session: run the command again; it runs in the box with that allowed.`;
+			case "session-before":
+				return `${head} The person allowed ${what} for this session already: run the command again; it runs in the box with that allowed.`;
 			case "no":
 				return `${head} The person refused ${what}; it stays refused for this session.`;
 			case "refused-before":
@@ -1492,36 +1526,80 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	}
 
 	/**
-	 * SPEC-boundary I.wall, V19, V20, V33, V38 (T22): the cards of one boxed run, at its tool_result, one per refused thing
-	 * (at most 3), queued. A grant target only from a record with this run's mark (wallAsks). Answers go into BoxState and
-	 * a new Boundary. Walls answered here, refused, waiting or past the cap stay out of needsOutside (G10): the retry is
-	 * boxed again; every other wall is recorded as before (recordWall). Returns the text for the agent, or none.
+	 * SPEC-boundary I.never, V37 (main-thread decision on the Gemini review of P1.3, findings 2 and 8): what no answer opens
+	 * in the path a wall names, or none. Any op: Seatbelt's output reading calls a write under a hidden path a read. A read
+	 * is final only at or under a never-read entry (a project secret-named file keeps the aeb7e07 retry card, Open question
+	 * 12); a write whenever ungrantable says so. A check that throws is final too: told, never the host route.
 	 */
-	async function wallCardsAt(toolCallId: string, ctx: ExtensionContext, e: Env, run: { original: string }, res: { wall?: PendingWall; recorded?: DenialRecord[]; failed?: boolean }, stale: () => boolean): Promise<{ text?: string; cards: WallCardRecord[] }> {
+	function finalWall(w: Wall, e: Env): { path: string; line: string } | undefined {
+		const p = w.kind === "path" ? w.path : w.kind === "other" ? /^write (.*) \(sandbox log\)$/.exec(w.text)?.[1] : undefined;
+		if (p === undefined || !path.isAbsolute(p)) return undefined;
+		const read = w.kind === "path" && w.op === "read";
+		let why: string | undefined;
+		try {
+			const hit = read ? neverListEntry(p, e) : undefined;
+			why = read ? (hit?.list === "never read" ? `never list: ${hit.entry}` : undefined) : ungrantable(p, e);
+		} catch {
+			why = "pi-guard could not check this path";
+		}
+		return why === undefined ? undefined : { path: p, line: `pi-guard: the box refused ${read ? "access to" : "a write to"} ${p}: ${why}. No answer opens it.` };
+	}
+
+	/**
+	 * SPEC-boundary I.wall, V19, V20, V33, V38 (T22): the cards of one boxed run, at its tool_result, one per refused thing
+	 * (at most 3), queued. A grant target only from a record with this run's mark (wallAsk). Answers go into BoxState and
+	 * a new Boundary. Walls answered here, refused, waiting or past the cap stay out of needsOutside (G10): the retry is
+	 * boxed again; so do walls no answer opens (told) and walls the person allowed after the run started (told: run again).
+	 * Every other wall is recorded as before (recordWall). Returns the text for the agent, or none.
+	 */
+	async function wallCardsAt(toolCallId: string, ctx: ExtensionContext, e: Env, run: { original: string; policy: BoxPolicy }, res: { wall?: PendingWall; recorded?: DenialRecord[]; failed?: boolean }, stale: () => boolean): Promise<{ text?: string; cards: WallCardRecord[] }> {
 		const endedAt = performance.now();
 		const b = heldBoundary();
 		const cards: WallCardRecord[] = [];
-		if (!b || !res.recorded) {
-			if (res.wall) recordWall(box, res.wall);
-			return { cards };
-		}
 		const real = (p: string) => physical(p) ?? p;
-		const wallPath = (w: Wall) => (w.kind === "path" && w.op !== "read" ? real(w.path) : w.kind === "other" ? /^write (.*) \(sandbox log\)$/.exec(w.text)?.[1] : undefined);
-		const walled = new Set((res.wall?.rec.walls ?? []).map(wallPath).filter((p): p is string => p !== undefined).map(real));
-		const asks = wallAsks(res.recorded, b, e);
+		const walls = res.wall?.rec.walls ?? [];
+		const wallPath = (w: Wall) => (w.kind === "path" ? real(w.path) : w.kind === "other" ? /^write (.*) \(sandbox log\)$/.exec(w.text)?.[1] : undefined);
+		const walled = new Set(walls.map(wallPath).filter((p): p is string => p !== undefined).map(real));
 		// A refused write the run did not fail on and no wall names is reported only: a tool probing a cache dir is no card.
-		const shown = asks.filter((a): a is WallAsk => !("told" in a) && (res.failed === true || walled.has(real(a.refused))));
-		const final = asks.filter((a) => "told" in a && a.final === true && walled.has(real(a.refused))) as { told: string; refused: string }[];
-		if (!shown.length && !final.length) {
+		const named = (p: string) => res.failed === true || walled.has(real(p));
+		/** By real path: told, never a card and never the host route (also with no boundary or no kernel records). */
+		const finals = new Map<string, string>();
+		for (const w of walls) {
+			const f = finalWall(w, e);
+			if (f && !finals.has(real(f.path))) finals.set(real(f.path), f.line);
+		}
+		const each = b ? (res.recorded ?? []).map((r) => ({ r, a: wallAsk(r, b, e) })) : [];
+		for (const { a } of each) if ("told" in a && a.final === true && named(a.refused) && !finals.has(real(a.refused))) finals.set(real(a.refused), `pi-guard: the box refused a write to ${a.refused}: ${a.told}. No answer opens it.`);
+		// Finding 5: a write the person allowed for the session after this run's profile was written (a batch sibling's card).
+		const nowAllowed = new Map<string, string>();
+		for (const { r, a } of each) {
+			const p = real(r.target);
+			if (!b || !("told" in a) || a.final === true || !r.attributed || !named(r.target) || finals.has(p) || nowAllowed.has(p)) continue;
+			const exactNow = b.exact.includes(p) && !run.policy.allowExact.includes(p);
+			const folderNow = b.folders.some((f) => f.from === "session" && within(p, f.path)) && !run.policy.roots.some((x) => within(p, x));
+			if (exactNow || folderNow) nowAllowed.set(p, `pi-guard: the box refused a write to ${r.target}. The person allowed it for this session after this run started: run the command again; it runs in the box with that allowed.`);
+		}
+		// One per refused thing (wallAsks): deduplicated by wallKey, a told wall by its text and path.
+		const seen = new Set<string>();
+		const shown: WallAsk[] = [];
+		for (const { a } of each) {
+			const key = "told" in a ? `told:${a.told}\0${a.refused}` : wallKey(a);
+			if (seen.has(key)) continue;
+			seen.add(key);
+			if (!("told" in a) && named(a.refused)) shown.push(a);
+		}
+		if (!shown.length && !finals.size && !nowAllowed.size) {
 			if (res.wall) recordWall(box, res.wall);
 			return { cards };
 		}
 		// G10: batch siblings waiting on their go-file are released before any card is awaited.
-		await box.finished(toolCallId);
+		if (shown.length) await box.finished(toolCallId);
 		const lines: string[] = [];
 		let granted = false;
 		let asked = 0;
-		for (const a of shown) {
+		for (const first of shown) {
+			// Finding 15: a wider offer holding a folder the person refused this session is not offered.
+			const a: WallAsk = first.kind === "folder" && first.offers.length > 1 && [...box.refusals].some((k) => k.startsWith("folder:") && within(k.slice("folder:".length), first.offers[1])) ? { ...first, offers: [first.offers[0]] } : first;
 			const key = wallKey(a);
 			const m = buildFolderCard(a, run.original);
 			const record = (answer: WallCardRecord["answer"], o: Partial<CardOutcome> = {}, picked?: string) => {
@@ -1532,7 +1610,11 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				record("refused-before");
 				continue;
 			}
-			if (!stillAsked(a, box)) continue;
+			// Findings 5 and 15: answered for the session (by a sibling's card, or a wider folder): told, run again.
+			if (!stillAsked(a, box) || (a.kind === "folder" && [...box.answers.values()].some((x) => x.kind === "folder" && within(a.offers[0], x.path)))) {
+				lines.push(cardLine(a, "session-before"));
+				continue;
+			}
 			if (asked >= 3) {
 				record("over-cap");
 				continue;
@@ -1563,10 +1645,12 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			}
 			record(o.choice.answer === "session" && a.kind === "protected" && a.onceOnly ? "once" : o.choice.answer, o, picked);
 		}
-		for (const t of final) lines.push(`pi-guard: the box refused a write to ${t.refused}: ${t.told}. No answer opens it.`);
+		lines.push(...finals.values(), ...nowAllowed.values());
 		if (granted) rebuildBoundary(e);
-		const handled = new Set([...shown.map((a) => real(a.refused)), ...final.map((t) => real(t.refused))]);
-		const rest = (res.wall?.rec.walls ?? []).filter((w) => {
+		// Finding 4: every record of a key shown here is handled, not only the one its card names.
+		const shownKeys = new Set(shown.map(wallKey));
+		const handled = new Set([...each.flatMap(({ a }) => (!("told" in a) && shownKeys.has(wallKey(a)) ? [real(a.refused)] : [])), ...finals.keys(), ...nowAllowed.keys()]);
+		const rest = walls.filter((w) => {
 			const p = wallPath(w);
 			return p === undefined || !handled.has(real(p));
 		});

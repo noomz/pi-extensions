@@ -6,7 +6,7 @@
 import path from "node:path";
 import { gitControlPaths, gitPaths, protectedRel } from "../code-bearing.ts";
 import type { Boundary } from "../boundary.ts";
-import { type Env, isGuardPath, isSecretPath, isSystemPath, physical, spellings, within } from "../effects.ts";
+import { type Env, foldName, isGuardPath, isSecretPath, isSystemPath, physical, spellings, within } from "../effects.ts";
 import { configuredHidden, containsNever, EXEC_DIRS, neverListEntry, personOnly } from "./policy.ts";
 import type { WallRecord } from "./state.ts";
 import type { BoxPolicy, Denial, DenialRecord, Wall } from "./types.ts";
@@ -85,11 +85,14 @@ const wholeTarget = (d: Denial) => d.mark === undefined || /^PG-[^\s]+$/.test(d.
 
 /**
  * Spec §14: the candidates a kernel denial record names, by any process of the run: a file-write denial on the same
- * canonical path, timestamped inside the run's own window [start, end]. Records without a time never count.
+ * canonical path, timestamped inside the run's own window [start, end]. Records without a time never count. With a mark
+ * (Seatbelt), only the kernel's own record carrying exactly this run's mark counts (V32, Gemini review of P1.3, finding 1):
+ * another run's record in the same window never becomes this run's evidence, so never a grant on the retry's card.
  */
-export function denialEvidence(denials: Denial[], candidates: string[], start: number, end: number): string[] {
+export function denialEvidence(denials: Denial[], candidates: string[], start: number, end: number, mark?: string): string[] {
 	const canon = (p: string) => physical(p) ?? p;
-	const seen = new Set(denials.filter((d) => d.op.startsWith("file-write") && d.path !== "" && wholeTarget(d) && d.time !== undefined && d.time >= start && d.time <= end).map((d) => canon(d.path)));
+	const ours = (d: Denial) => mark === undefined || (d.kernel === true && d.mark === mark);
+	const seen = new Set(denials.filter((d) => d.op.startsWith("file-write") && d.path !== "" && wholeTarget(d) && ours(d) && d.time !== undefined && d.time >= start && d.time <= end).map((d) => canon(d.path)));
 	return candidates.filter((c) => seen.has(canon(c)));
 }
 
@@ -151,20 +154,30 @@ export type WallTold = { told: string; refused: string; final?: true };
 /** One card per key: the folder first offered, or the exact path. */
 export const wallKey = (a: WallAsk) => (a.kind === "folder" ? `folder:${a.offers[0]}` : `protected:${a.path}`);
 
-/** A system dir outside scratch (os.tmpdir and /tmp stay offerable, as offLimitsRoot keeps them). */
+/** A system dir outside scratch (folders in os.tmpdir and /tmp stay offerable, as offLimitsRoot keeps them). */
 const systemDir = (p: string) => isSystemPath(p) && !["/private/tmp", "/private/var/folders"].some((r) => within(p, r));
+/**
+ * Gemini review of P1.3, finding 12: shared parents a card never offers whole. /tmp itself (the box keeps it unwritable
+ * with a scratch volume, review 9), the per-user temp root, and /Volumes (every mounted disk).
+ */
+const SHARED_PARENTS = ["/tmp", "/private/tmp", "/var/folders", "/private/var/folders", "/Volumes"];
 
-/** Why p may not be granted at all, whatever the folder: the never lists, a secret, a guard path, an exec dir, a system dir, home. */
-function ungrantable(p: string, env: Env): string | undefined {
+/**
+ * Why p may not be granted at all, whatever the folder: the never lists, a secret, a guard path, an exec dir, a system dir,
+ * home. Exec dirs and guard paths compare folded over spellings (Gemini review of P1.3, finding 6): APFS opens ~/.LOCAL/BIN
+ * and <repo>/.PI/pi-guard.json, and a linked exec dir is matched by its target.
+ */
+export function ungrantable(p: string, env: Env): string | undefined {
 	const ps = spellings(p);
+	const keys = ps.map(foldName);
 	const never = ps.map((x) => neverListEntry(x, env)).find((x) => x);
 	if (never) return `never list: ${never.entry}`;
-	if (ps.some((x) => isGuardPath(x, env))) return "pi-guard's own settings";
+	if (ps.some((x) => isGuardPath(x, env)) || keys.some((k) => isGuardPath(k, { ...env, home: foldName(env.home) }))) return "pi-guard's own settings";
 	if (ps.some((x) => configuredHidden(env).some((c) => within(x, c)))) return "never list: a configured credential location";
 	if (personOnly(p, env) !== undefined || ps.some((x) => isSecretPath(x, env, true))) return "a secret-named file only a person may change";
 	const home = physical(env.home) ?? env.home;
-	const execs = [...EXEC_DIRS.map((r) => path.join(home, r)), ...(env.pathDirs ?? []).filter((d) => path.isAbsolute(d)).map((d) => physical(d) ?? d)];
-	if (ps.some((x) => execs.some((d) => within(x, d)))) return "a folder of programs the machine runs";
+	const execs = [...EXEC_DIRS.map((r) => path.join(home, r)), ...(env.pathDirs ?? []).filter((d) => path.isAbsolute(d))].flatMap(spellings).map(foldName);
+	if (keys.some((x) => execs.some((d) => within(x, d)))) return "a folder of programs the machine runs";
 	if (ps.some(systemDir)) return "a system folder";
 	if (ps.some((x) => within(home, x))) return "the home folder";
 	return undefined;
@@ -172,7 +185,7 @@ function ungrantable(p: string, env: Env): string | undefined {
 
 /** A folder a card may offer: not /, not home or above it, not a session folder's ancestor, not a system dir, holding no never entry. */
 function offerable(dir: string, b: Boundary, env: Env): boolean {
-	if (dir === "/" || systemDir(dir) || containsNever(dir, env)) return false;
+	if (dir === "/" || SHARED_PARENTS.includes(dir) || systemDir(dir) || containsNever(dir, env)) return false;
 	return !b.folders.some((f) => within(f.path, dir));
 }
 

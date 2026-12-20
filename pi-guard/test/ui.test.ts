@@ -1107,8 +1107,11 @@ describe("T22 folder card (I.wall)", () => {
 		expect(st.handle("s")).toEqual({ answer: "session", offer: 0 });
 		expect(st.handle("w")).toEqual({ answer: "session", offer: 1 });
 		expect(st.handle("n")).toEqual({ answer: "no", offer: 0 });
-		expect(st.handle("escape")).toEqual({ answer: "no", offer: 0 });
+		// G-P1.3-9 (V28): Esc closes the card with no answer; it is never a refusal.
+		expect(st.handle("escape")).toBe("aborted");
 		expect(st.handle("a")).toBeUndefined();
+		// G-P1.3-19: the card says This session also opens the folder to the edit and write tools.
+		expect(text.replace(/\s+/g, " ")).toContain("edit and write tools");
 	});
 	test("a git hook or config path offers No and Once only", () => {
 		const st = new FolderCardState(buildFolderCard(hookAsk, "npx husky install"));

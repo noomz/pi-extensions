@@ -153,6 +153,24 @@ describe("T22 wallAsk: grant target only from a tagged write record, folder offe
 		expect(wallAsk(rec(config, { op: "file-write-data" }), b, env)).toMatchObject({ kind: "protected", path: config, onceOnly: true });
 		expect(KEEP.control).toEqual({ card: "once", standing: false });
 	});
+	test("G-P1.3-12: /tmp, the per-user temp root and /Volumes are never offered whole", () => {
+		expect("told" in wallAsk(rec("/private/tmp/pg-g12"), b, env)).toBe(true);
+		expect(wallAsk(rec("/private/var/folders/zz/pg-g12"), b, env)).toMatchObject({ kind: "folder", offers: ["/private/var/folders/zz"] });
+		expect(wallAsk(rec("/Volumes/PGDisk/x"), b, env)).toMatchObject({ kind: "folder", offers: ["/Volumes/PGDisk"] });
+	});
+	test("G-P1.3-6: an exec dir reached through a link or spelled in another case, and <repo>/.PI/pi-guard.json, are never offered", () => {
+		const real = h("my-bin-real");
+		fs.mkdirSync(real, { recursive: true });
+		fs.mkdirSync(h(".local"), { recursive: true });
+		fs.symlinkSync(real, h(".local/bin"));
+		try {
+			expect("told" in wallAsk(rec(path.join(real, "sub/x")), b, env)).toBe(true);
+			expect("told" in wallAsk(rec(h(".LOCAL/BIN/sub/x")), b, env)).toBe(true);
+		} finally {
+			fs.rmSync(h(".local/bin"));
+		}
+		expect(wallAsk(rec(path.join(root, ".PI/pi-guard.json")), b, env)).toMatchObject({ told: "pi-guard's own settings", final: true });
+	});
 	test("wallAsks: one per refused thing, deduplicated by key", () => {
 		const out = wallAsks([rec(h(".tart/vms/mac_jr/a")), rec(h(".tart/vms/mac_jr/b")), rec(h(".ssh/x")), rec(h(".ssh/x"))], b, env);
 		expect(out.length).toBe(2);
@@ -225,6 +243,16 @@ describe("logWalls", () => {
 });
 
 describe("denialEvidence", () => {
+	test("G-P1.3-1 (V32): with this run's mark, only the kernel's own record with that mark is evidence", () => {
+		const p = "/repo/Makefile";
+		const d = (o: Partial<Denial>): Denial => ({ process: "make", pid: 1, op: "file-write-create", path: p, time: 5, ...o });
+		expect(denialEvidence([d({ mark: "PG-other", kernel: true })], [p], 0, 10, "PG-mine")).toEqual([]);
+		expect(denialEvidence([d({})], [p], 0, 10, "PG-mine")).toEqual([]);
+		expect(denialEvidence([d({ mark: "PG-mine" })], [p], 0, 10, "PG-mine")).toEqual([]);
+		expect(denialEvidence([d({ mark: "PG-mine", kernel: true })], [p], 0, 10, "PG-mine")).toEqual([p]);
+		// No mark (bwrap, or a run before T21): the time window, as at aeb7e07.
+		expect(denialEvidence([d({})], [p], 0, 10)).toEqual([p]);
+	});
 	const denials = sandboxDenials(SAMPLE);
 	test("a write denial on the exact path inside the run's window, by any process, is evidence", () => {
 		expect(denialEvidence(denials, ["/private/tmp/claude-501/sbx/ro/st55", "/Users/x/proj/My Makefile"], T1 - 1, T2 + 1)).toEqual(["/private/tmp/claude-501/sbx/ro/st55", "/Users/x/proj/My Makefile"]);

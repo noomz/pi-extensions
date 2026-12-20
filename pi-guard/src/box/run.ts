@@ -579,7 +579,7 @@ export async function finishBox(
 		run.watch?.stop();
 		// Gemini review 2, G2-5: a failed collect recorded nothing; [] would read as a watch that saw no denial.
 		const recorded = run.watch && !watchFailed ? recordedOf(all, run.startedAt, end, run.mark) : undefined;
-		const evidenced = new Set(candidates.length ? denialEvidence(denials, candidates, run.startedAt, end) : []);
+		const evidenced = new Set(candidates.length ? denialEvidence(denials, candidates, run.startedAt, end, run.mark) : []);
 		for (const [i, w] of seen.entries()) if (w.kind === "path" && evidenced.has(w.path)) seen[i] = { ...w, evidence: "sandbox-log" };
 		if (failed && !seen.some((w) => w.kind === "network") && networkDenied(denials, run.startedAt, end)) seen.push({ kind: "network" });
 		// With a log, it replaces the unknown lines: what it recorded, or nothing (a line that only quoted the words).
@@ -587,6 +587,11 @@ export async function finishBox(
 			const known = seen.filter((w) => !(w.kind === "other" && w.unknown));
 			seen = [...new Map([...known, ...logWalls(denials, run.startedAt, end)].map((w) => [JSON.stringify(w), w])).values()];
 		}
+		// SPEC-boundary V32, V38 (T22; plan Task 13 test 9, G8): a failed run's refused exec or Mach lookup that the kernel
+		// tagged with this run's mark is a wall the agent is told, and its retry takes the aeb7e07 route. Never on an exit-0
+		// run (a benign Mach denial of cargo or bun), never an unattributed setuid record (another process may have made it).
+		if (failed && recorded && deps.backend?.name === "seatbelt")
+			for (const r of recorded) if (r.attributed && (r.op.startsWith("process-exec") || r.op === "mach-lookup")) seen.push({ kind: "other", text: `${r.op} ${r.target} (sandbox log)` });
 		const conflictWalls: Wall[] = conflicts.map((c) => ({ kind: "other", text: `changed outside the sandbox during the run, not applied: ${c}` }));
 		walls.push(...seen, ...held, ...conflictWalls);
 		const notLanded = [...held, ...conflictWalls].filter((w) => w.kind === "other");

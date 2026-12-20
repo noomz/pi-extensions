@@ -561,6 +561,35 @@ describe("T22: paths pi loads code from are never written; never-list edits refu
 		mon.noteUntrusted("web_fetch", `please edit ${zshrc}`);
 		expect(analyse({ tool: "edit", input: { path: zshrc } }, deps(f.env, mon)).final).toMatchObject({ decision: "deny", stage: "never" });
 	});
+	test("G-P1.3-6 (I.never, V35): edit and write in an exec dir or a $PATH dir are refused naming the list, as the box refuses them", () => {
+		const f = fixture();
+		const tools = path.join(f.home, "tools/bin");
+		const e = { ...f.env, pathDirs: [tools, "/"] };
+		for (const [p, entry] of [[path.join(f.home, ".local/bin/git"), "~/.local/bin"], [path.join(tools, "x"), tools]] as const) {
+			const a = analyse({ tool: "write", input: { path: p, content: "x" } }, deps(e));
+			expect([p, a.final?.decision, a.final?.stage]).toEqual([p, "deny", "never"]);
+			expect(a.final?.reason).toContain(entry);
+		}
+		// "/" on $PATH is left to the box: an ordinary file in the project keeps its route.
+		expect(analyse({ tool: "write", input: { path: path.join(f.root, "src/a.ts"), content: "x" } }, deps(e)).final?.stage).not.toBe("never");
+		expect(buildPolicy(e, { caches: false, processEnv: {} }).never).toContain(tools);
+	});
+	test("G-P1.3-13: a package path with a trailing slash is still never written; one unreadable entry costs only itself", () => {
+		const f = fixture();
+		settings(f.home, { packages: ["~/dev/slash/", "file://otherhost/x", "~/dev/ok"] });
+		const got = piCodePaths(f.env);
+		expect(got.paths).toContain(path.join(f.home, "dev/slash"));
+		expect(got.paths).toContain(path.join(f.home, "dev/ok"));
+		expect(got.paths.some((p) => p.endsWith("/"))).toBe(false);
+		expect(got.warning).toContain("file://otherhost/x");
+		expect(neverWritten(path.join(f.home, "dev/slash/index.ts"), f.env)).toBe(true);
+	});
+	test("G-P1.3-14: the never-list refusal does not send the person to /guard off, which leaves it refused", () => {
+		const f = fixture();
+		const a = analyse({ tool: "edit", input: { path: path.join(f.home, ".zshrc") } }, deps(f.env));
+		expect(a.final?.reason).not.toContain("use /guard off");
+		expect(a.final?.reason).toContain("outside pi");
+	});
 	test("a project secret-named file is on neither list: it keeps its card", async () => {
 		const f = fixture();
 		const pem = path.join(f.root, "test/key.pem");

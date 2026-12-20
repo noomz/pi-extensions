@@ -58,15 +58,23 @@ export function piCodePaths(env: Env): { paths: string[]; folded: string[]; warn
 				...list(s.packages).map((p) => (typeof p === "string" ? p : p && typeof p === "object" && typeof (p as { source?: unknown }).source === "string" ? (p as { source: string }).source : undefined)),
 				...list(s.extensions).map((p) => (typeof p === "string" ? p : undefined)),
 			];
-			const local = sources.filter((x): x is string => x !== undefined && x.trim() !== "" && !REMOTE_SOURCE.test(x.trim())).map((x) => {
+			// Gemini review of P1.3, finding 13: each entry resolved (no trailing slash: within() and Seatbelt's subpath
+			// would miss everything under "~/dev/ext/"), and one entry pi-guard cannot read costs only that entry.
+			const bad: string[] = [];
+			const local = sources.filter((x): x is string => x !== undefined && x.trim() !== "" && !REMOTE_SOURCE.test(x.trim())).flatMap((x) => {
 				const t = x.trim();
-				if (t === "~") return env.home;
-				if (t.startsWith("~/")) return path.join(env.home, t.slice(2));
-				if (/^file:\/\//.test(t)) return fileURLToPath(t);
-				return path.resolve(agent, t);
+				try {
+					if (t === "~") return [env.home];
+					if (t.startsWith("~/")) return [path.resolve(env.home, t.slice(2))];
+					if (/^file:\/\//.test(t)) return [path.resolve(fileURLToPath(t))];
+					return [path.resolve(agent, t)];
+				} catch {
+					bad.push(t.slice(0, 80));
+					return [];
+				}
 			});
 			const paths = uniq(local.flatMap(spellings));
-			out = { mtimeMs, paths, folded: uniq(paths.map(foldName)) };
+			out = { mtimeMs, paths, folded: uniq(paths.map(foldName)), ...(bad.length ? { warning: `pi-guard: cannot read ${bad.length} entr${bad.length === 1 ? "y" : "ies"} of ${file} (${bad.join(", ")}); ${bad.length === 1 ? "it is" : "they are"} not on the never-written list this session.` } : {}) };
 		} catch (e) {
 			out = { mtimeMs, paths: [], folded: [], warning: `pi-guard: cannot read the paths pi loads code from in ${file} (${String(e).slice(0, 120)}); they are not on the never-written list this session.` };
 		}
@@ -116,10 +124,16 @@ export function neverListEntry(p: string, env: Env): { list: "never written" | "
 	const keys = folded(p);
 	// The cached inventories answer the common miss; only a hit walks the lists for the entry's name.
 	const configured = configuredHidden(env);
-	if (!under(keys, neverWrittenEntries(env)) && !under(keys, hiddenEntries(env)) && !configured.some((c) => under(keys, spellings(c).map(foldName)))) return undefined;
+	// I.never: folders that hold programs the machine runs are never written, by the box (buildPolicy's never set) and by
+	// the file tools alike (V35; Gemini review of P1.3, finding 6). "/" on $PATH would name every file: left to the box.
+	const pathDirs = (env.pathDirs ?? []).filter((d) => path.isAbsolute(d) && d !== "/");
+	const execs = [...inventory("exec", EXEC_DIRS, env), ...pathDirs.map(foldName)];
+	if (!under(keys, neverWrittenEntries(env)) && !under(keys, hiddenEntries(env)) && !configured.some((c) => under(keys, spellings(c).map(foldName))) && !under(keys, execs)) return undefined;
 	const home = (rel: string) => `~/${rel}`;
 	for (const rel of NEVER_WRITTEN) if (under(keys, spellings(path.join(env.home, rel)).map(foldName))) return { list: "never written", entry: home(rel) };
 	for (const p of piCodePaths(env).paths) if (under(keys, [foldName(p)])) return { list: "never written", entry: within(p, env.home) ? home(path.relative(env.home, p)) : p };
+	for (const rel of EXEC_DIRS) if (under(keys, spellings(path.join(env.home, rel)).map(foldName))) return { list: "never written", entry: home(rel) };
+	for (const d of pathDirs) if (under(keys, [foldName(d)])) return { list: "never written", entry: `${d} (on $PATH)` };
 	for (const rel of [...HIDDEN_DIRS, ...HIDDEN_FILES, ...CREDENTIAL_PATHS]) if (under(keys, spellings(path.join(env.home, rel)).map(foldName))) return { list: "never read", entry: home(rel) };
 	for (const c of configured) if (under(keys, spellings(c).map(foldName))) return { list: "never read", entry: c };
 	return undefined;
