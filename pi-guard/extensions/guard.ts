@@ -36,7 +36,7 @@ import {
 import { inlineBlockHint, inlineResultTip, isInlineCodeCall, SCRIPT_GUIDELINE, SuggestionTracker } from "../src/suggest.ts";
 import { originOwnerOf, untrustedSource } from "../src/provenance.ts";
 import { gitControlPaths } from "../src/code-bearing.ts";
-import { buildPolicy, configuredHidden, configuredHiddenDirs, fixedHidden, forgetSecretScan, neverListEntry, personOnly, piCodePaths, resetSecretScans } from "../src/box/policy.ts";
+import { buildPolicy, configuredHidden, configuredHiddenDirs, containsNever, fixedHidden, forgetSecretScan, neverListEntry, personOnly, piCodePaths, resetSecretScans } from "../src/box/policy.ts";
 import { filterReaderOutput, grepHits, type HiddenLists, NO_MATCH, READER_TOOLS, type ReaderTool, readerRefusal, readerRoot, readRefusal, unresolvedRefusal } from "../src/readers.ts";
 import { gitPreflight } from "../src/box/git-preflight.ts";
 import { runRoots } from "../src/box/roots.ts";
@@ -980,28 +980,44 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			sessionBoundary = buildBoundary(e, { paused, live: [], exact: legacyExact });
 			if (ctx.hasUI) ctx.ui.notify(`pi-guard: the repo's worktrees could not be read (${err instanceof Error ? err.message : String(err)}); the boundary lists only the folder pi started in.`, "warning");
 		}
-		// I.keep, V21 (P1.4): a resumed or forked branch gets its session answers and refusals back (only those on its branch),
-		// each answer checked as its card was (replayable: the session file can be edited outside the box). Refusals first, so
-		// a key refused on the branch is never granted. Folder answers never take a checkpoint (askFromFacts: undo false).
+		// I.keep, V21 (P1.4): a resumed or forked branch gets its session answers and refusals back (only those on its branch,
+		// and only those answered with pi started in this folder), each answer put through its card's check again (replayable:
+		// the session file can be edited outside the box). Refusals now, so a key refused on the branch is never granted.
 		if (boxDeps.backend?.name === "seatbelt") {
 			let answers: ReturnType<typeof answerEntries> = [];
 			try {
-				answers = answerEntries(ctx.sessionManager.getBranch());
+				const here = physical(e.root) ?? e.root;
+				answers = answerEntries(ctx.sessionManager.getBranch()).filter((a) => a.root === here);
 			} catch {
 				answers = [];
 			}
 			for (const a of answers) if (a.scope === "refused") box.refuse(a.key);
-			// One path cache for the whole replay: each check resolves the same never-list and $PATH spellings.
-			withPathCache(() => {
-				for (const a of answers) {
-					try {
-						if (a.scope === "session" && !box.refused(a.key) && replayable(a, sessionBoundary as Boundary, e)) box.answer({ key: a.key, scope: "session", kind: a.kind, path: a.path, undo: a.kind === "protected" && a.undo });
-					} catch {
-						/* a check that throws grants nothing (review F7) */
+			// Gemini review of P1.4, finding 3: answers grant only once the box has set up (scratch volume, self-test over the
+			// start folders), so a box that fails leaves no resumed folder in the file tools' boundary. Folders first, then the
+			// exact paths against the boundary holding them (finding 7).
+			const replay = (kind: "folder" | "protected") => {
+				const refusals = [...box.refusals];
+				withPathCache(() => {
+					for (const a of answers) {
+						if (a.kind !== kind || a.scope !== "session" || box.refused(a.key) || box.answers.has(a.key)) continue;
+						try {
+							const grant = replayable(a, sessionBoundary as Boundary, e, refusals);
+							if (grant) box.answer({ key: a.key, scope: "session", kind: a.kind, path: a.path, undo: grant.undo });
+						} catch {
+							/* a check that throws grants nothing (review F7) */
+						}
 					}
-				}
-			});
-			if (box.answers.size) rebuildBoundary(e);
+				});
+				if (box.answers.size) rebuildBoundary(e);
+			};
+			if (answers.some((a) => a.scope === "session"))
+				void box.ready
+					.then((ok) => {
+						if (!ok || !box.enabled || box.generation !== generation) return;
+						replay("folder");
+						replay("protected");
+					})
+					.catch(() => undefined);
 		}
 		const held = heldBoundary() as Boundary;
 		// T22 (V35, I.boundary): on Seatbelt the box and the file tools take the session's folders from this value only. Set
@@ -1661,15 +1677,17 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			const picked = a.kind === "folder" ? (a.offers[o.choice.offer] ?? a.offers[0]) : a.path;
 			// I.keep, V21 (P1.4): a session answer or a refusal goes into the session (resume replays it), never into standing.json.
 			let entry: ReturnType<typeof answerEntry>;
+			const answered = { key, kind: a.kind, path: picked, undo: a.undo, root: physical(e.root) ?? e.root };
+			// Gemini review of P1.4, finding 11: batch siblings awaiting one card log its refusal once.
 			if (o.choice.answer === "no") {
+				if (!box.refused(key)) entry = answerEntry(answered, "no");
 				box.refuse(key);
-				entry = answerEntry({ key, kind: a.kind, path: picked, undo: a.undo }, "no");
 			} else if (!box.answers.has(key)) {
 				// A git hook or config path is once only, whatever the answer said (G5).
 				const scope = a.kind === "protected" && a.onceOnly ? "once" : o.choice.answer;
 				box.answer({ key, scope, kind: a.kind, path: picked, undo: a.undo });
 				granted = true;
-				entry = answerEntry({ key, kind: a.kind, path: picked, undo: a.undo }, scope);
+				entry = answerEntry(answered, scope);
 			}
 			try {
 				if (entry) pi.appendEntry(LOG_TYPE, entry);
@@ -2027,13 +2045,16 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			if (!x.scopes.includes(a.scope)) x.scopes.push(a.scope);
 			items.set(k, x);
 		}
-		const start = (heldBoundary()?.folders ?? []).filter((f) => f.from === "start").map((f) => f.path);
+		// Gemini review of P1.4, finding 5: the folder holding an exact path may be one a card added, not only a start folder.
+		const folders = (heldBoundary()?.folders ?? []).map((f) => f.path);
 		for (const x of items.values()) {
 			try {
-				const folder = x.kind === "protected" ? start.find((f) => within(x.path, f)) : undefined;
+				const folder = x.kind === "protected" ? folders.find((f) => x.path !== f && within(x.path, f)) : undefined;
 				x.notStanding = !KEEP[x.kind].standing
 					? "I.keep never makes it standing"
-					: (ungrantable(x.path, e) ?? (folder && gitControlPaths(folder, e).some((g) => within(x.path, g) || within(x.path, physical(g) ?? g)) ? "a git hook or config path: each run asks" : undefined));
+					: (ungrantable(x.path, e) ??
+						(x.kind === "folder" && containsNever(x.path, e) ? "it holds a never-list entry" : undefined) ??
+						(folder && gitControlPaths(folder, e).some((g) => within(x.path, g) || within(x.path, physical(g) ?? g)) ? "a git hook or config path: each run asks" : undefined));
 			} catch {
 				x.notStanding = "pi-guard could not check this path";
 			}

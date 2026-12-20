@@ -18,7 +18,7 @@ import { candidate } from "../src/offers.ts";
 import { callEnv, gateOf } from "../src/gate.ts";
 import { CREDENTIAL_PATHS, flagsOf, isSecretPath, physical, SECRET_BASENAME, within } from "../src/effects.ts";
 import { buildPolicy, configuredHidden, containsNever, EXEC_DIRS, fixedHidden, HIDDEN_DIRS, HIDDEN_FILES, NEVER_WRITTEN } from "../src/box/policy.ts";
-import { stillAsked, wallAsk, wallAsks, wallKey } from "../src/box/walls.ts";
+import { replayable, stillAsked, wallAsk, wallAsks, wallKey } from "../src/box/walls.ts";
 import { buildBoundary } from "../src/boundary.ts";
 import { filterReaderOutput, type HiddenLists, NO_MATCH, type ReaderTool, readerRefusal } from "../src/readers.ts";
 import { analyse, type Call, type Decision, decidePaused, owedOf, prepare, stateFor } from "../src/decide.ts";
@@ -1186,6 +1186,41 @@ describe("T22 walls (SPEC-boundary I.wall, V32, V37, V33)", () => {
 			{ numRuns: runs },
 		);
 	});
+	/** The ways a hand-edited entry may spell a path the card wrote otherwise (Gemini review of P1.4, finding 2). */
+	const spelled = (p: string, n: number) => [p, `${p}/`, `${p}/.`, `${p}/x/..`, p.toUpperCase(), p.replace(/^\/private(?=\/)/, ""), path.dirname(p), path.join(p, "sub")][n % 8];
+	test("V37, I.keep (P1.4, G-P1.4-1, 2, 4, 6, 10): a resumed answer replays exactly what its card offered; any other spelling, key or folder grants nothing a card could not", { timeout: 120_000 }, () => {
+		let granted = 0;
+		fc.assert(
+			fc.property(target, fc.nat(7), fc.nat(7), target, (t, i, j, other) => {
+				const card = wallAsk({ op: "file-write-create", target: t, process: "p", attributed: true }, b, henv);
+				if ("told" in card) return;
+				const key = wallKey(card);
+				// Every offer of the card replays, with the card's undo; a once-only path never does.
+				if (card.kind === "folder") for (const o of card.offers) expect([key, o, replayable({ key, kind: "folder", path: o }, b, henv)]).toEqual([key, o, { undo: false }]);
+				else expect([key, replayable({ key, kind: "protected", path: card.path }, b, henv)]).toEqual([key, card.onceOnly ? undefined : { undo: card.undo }]);
+				// A forged entry: the key or the answer spelled otherwise, or another target's folder refused on the branch.
+				const first = key.slice(key.indexOf(":") + 1);
+				const k = card.kind === "folder" ? `folder:${spelled(first, i)}` : key;
+				const p = spelled(card.kind === "folder" ? (card.offers.at(-1) as string) : card.path, j);
+				const refusedCard = wallAsk({ op: "file-write-create", target: other, process: "p", attributed: true }, b, henv);
+				const refusals = "told" in refusedCard ? [] : [wallKey(refusedCard)];
+				const g = replayable({ key: k, kind: card.kind, path: p }, b, henv, refusals);
+				if (!g) return;
+				granted++;
+				// What it grants is what this card or another card for a write under it offers: the real path, outside the never
+				// lists, a folder outside the session's folders and not holding them, an exact path inside one, never a refused child.
+				expect([p, physical(p)]).toEqual([p, p]);
+				for (const e of ENTRIES) expect([p, e, holds(path.join(home, e), p)]).toEqual([p, e, false]);
+				if (card.kind === "folder") {
+					expect([p, containsNever(p, henv), holds(p, home), holds(p, repo), holds(repo, p)]).toEqual([p, false, false, false, false]);
+					for (const r of refusals) if (r.startsWith("folder:") && p !== k.slice("folder:".length)) expect([p, r, within(r.slice("folder:".length), p)]).toEqual([p, r, false]);
+					expect(p === k.slice("folder:".length) || p === path.dirname(k.slice("folder:".length))).toBe(true);
+				} else expect([p, within(p, repo) && p !== repo && !within(p, path.join(repo, ".git"))]).toEqual([p, true]);
+			}),
+			{ numRuns: Math.ceil(runs / 4) },
+		);
+		expect(granted).toBeGreaterThan(0);
+	});
 });
 
 describe("T22 P1.4 session answers (SPEC-boundary I.keep, V21, V28)", () => {
@@ -1199,13 +1234,15 @@ describe("T22 P1.4 session answers (SPEC-boundary I.keep, V21, V28)", () => {
 				// As wallCardsAt: no refuses; once or session answers a key not yet answered for the session.
 				for (const s of steps) {
 					const key = `${s.kind}:${s.dir}`;
-					const a = { key, kind: s.kind, path: s.dir, undo: false };
+					const a = { key, kind: s.kind, path: s.dir, undo: false, root: "/w" };
 					let entry: AnswerEntry | undefined;
+					// As wallCardsAt (G-P1.4-10, 11): a refused key shows no card again; its refusal is logged once.
+					if (box.refused(key)) continue;
 					if (s.answer === "no") {
 						box.refuse(key);
 						entry = answerEntry(a, "no");
 					} else if (!box.answers.has(key)) {
-						box.answer({ ...a, scope: s.answer });
+						box.answer({ key, kind: s.kind, path: s.dir, undo: false, scope: s.answer });
 						entry = answerEntry(a, s.answer);
 					}
 					if (entry) branch.push({ type: "custom", customType: "pi-guard", data: entry });
@@ -1220,6 +1257,8 @@ describe("T22 P1.4 session answers (SPEC-boundary I.keep, V21, V28)", () => {
 				for (const e of read) if (e.scope === "refused") again.refuse(e.key);
 				for (const e of read) if (e.scope === "session" && !again.refused(e.key)) again.answer({ key: e.key, kind: e.kind, path: e.path, undo: e.undo, scope: "session" });
 				expect(again.refusals).toEqual(box.refusals);
+				const refusedKeys = read.filter((e) => e.scope === "refused").map((e) => e.key);
+				expect(new Set(refusedKeys).size).toBe(refusedKeys.length);
 				for (const [k, v] of again.answers) expect(box.answers.get(k)).toEqual(v);
 				// Every session answer not refused comes back after a resume; nothing comes back that the session did not answer.
 				for (const k of box.answers.keys()) if (!box.refused(k)) expect(again.answers.has(k)).toBe(true);

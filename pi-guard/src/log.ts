@@ -149,13 +149,15 @@ export interface AnswerEntry {
 	path: string;
 	scope: "session" | "refused";
 	undo: boolean;
+	/** The real path of the folder pi started in when the card was answered: a resume elsewhere replays none (G-P1.4-4). */
+	root: string;
 	at: string;
 }
 
 /** The entry a card answer leaves in the session: session and no only. */
-export function answerEntry(a: { key: string; kind: "folder" | "protected"; path: string; undo: boolean }, answer: "once" | "session" | "no", at = new Date().toISOString()): AnswerEntry | undefined {
+export function answerEntry(a: { key: string; kind: "folder" | "protected"; path: string; undo: boolean; root: string }, answer: "once" | "session" | "no", at = new Date().toISOString()): AnswerEntry | undefined {
 	if (answer === "once") return undefined;
-	return { type: "answer", key: a.key, kind: a.kind, path: a.path, scope: answer === "session" ? "session" : "refused", undo: a.undo, at };
+	return { type: "answer", key: a.key, kind: a.kind, path: a.path, scope: answer === "session" ? "session" : "refused", undo: a.undo, root: a.root, at };
 }
 
 /** The branch's answer entries, in order; one with a wrong shape (a hand-edited or newer session) is skipped. */
@@ -168,7 +170,7 @@ export function answerEntries(branch: readonly unknown[]): AnswerEntry[] {
 		if (d.kind !== "folder" && d.kind !== "protected") continue;
 		if (typeof d.key !== "string" || !d.key.startsWith(`${d.kind}:`) || typeof d.path !== "string" || !d.path.startsWith("/")) continue;
 		if (d.scope !== "session" && d.scope !== "refused") continue;
-		out.push({ type: "answer", key: d.key, kind: d.kind, path: d.path, scope: d.scope, undo: d.undo === true, at: typeof d.at === "string" ? d.at : "" });
+		out.push({ type: "answer", key: d.key, kind: d.kind, path: d.path, scope: d.scope, undo: d.undo === true, root: typeof d.root === "string" ? d.root : "", at: typeof d.at === "string" ? d.at : "" });
 	}
 	return out;
 }
