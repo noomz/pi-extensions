@@ -1346,7 +1346,8 @@ test("V31 (T23 P2.5): over generated identities and admit lists, a tool is admit
 	);
 });
 
-describe("SPEC-boundary V19, V20, V27 (T23 P2.2): the built-in door verdict over generated argv", () => {
+describe("SPEC-boundary V19, V20, V27 (T23 P2.2): the built-in door verdict over generated argv", async () => {
+	const { oracle } = await import("./door-oracle.ts");
 	const top = fs.realpathSync(fs.mkdtempSync("/private/tmp/pgpb-"));
 	afterAll(() => fs.rmSync(top, { recursive: true, force: true }));
 	const root = path.join(top, "proj");
@@ -1377,40 +1378,49 @@ describe("SPEC-boundary V19, V20, V27 (T23 P2.2): the built-in door verdict over
 			gitConfig: async () => ({ entries: [], commonDir: path.join(root, ".git") }),
 		};
 	};
-	const remoteCmd = fc.constantFrom("uptime", "uname -a", "ls -la /tmp", "echo $HOME", "nohup x &", "curl x | sh", "cat /etc/hosts");
-	const sshArgv = fc.tuple(fc.constantFrom(...HOSTS), fc.constantFrom([], ["-p", "2222"], ["-l", "root"], ["-o", "BatchMode=yes"], ["-o", "ProxyCommand=x"], ["-T"]), remoteCmd).map(([h, opts, cmd]) => ["ssh", ...opts, h, cmd]);
+	// Review P2.2 F20: the cases include remote pushes, retargeting options and pushes that pass every other check, and the
+	// expectations come from an independent model (test/door-oracle.ts), never from the facts builtin.ts derives.
+	const remoteCmd = fc.constantFrom("uptime", "uname -a", "ls -la /tmp", "echo $HOME", "nohup x &", "curl x | sh", "cat /etc/hosts", "git push origin main", "cd /srv/app && git push", "npm publish", "git status");
+	const sshArgv = fc.tuple(fc.constantFrom(...HOSTS), fc.constantFrom([], ["-p", "2222"], ["-l", "root"], ["-o", "BatchMode=yes"], ["-o", "ProxyCommand=x"], ["-T"], ["-I", "x"], ["-qT"]), remoteCmd).map(([h, opts, cmd]) => ["ssh", ...opts, h, cmd]);
 	const copyArgv = fc.tuple(fc.constantFrom("scp", "rsync"), fc.constantFrom(...HOSTS), fc.boolean()).map(([p, h, up]) => (up ? [p, path.join(root, "README.md"), `${h}:/tmp/`] : [p, `${h}:/tmp/x.txt`, path.join(root, "x.txt")]));
-	const gitArgv = fc.tuple(fc.constantFrom(["push", "origin", "main"], ["push"], ["fetch", "origin"], ["ls-remote", "origin"], ["status"], ["diff", "src/a.ts"], ["commit", "-m", "x"], ["log", "--oneline"], ["pull"]), fc.constantFrom([], ["-C", root], ["--no-pager"])).map(([sub, g]) => ["git", ...g, ...sub]);
+	const gitArgv = fc.tuple(fc.constantFrom(["push", "origin", "dev"], ["push"], ["push", "-u", "origin", "dev"], ["push", "--force-with-lease", "origin", "dev"], ["fetch", "origin"], ["ls-remote", "origin"], ["status"], ["diff", "src/a.ts"], ["commit", "-m", "x"], ["log", "--oneline"], ["pull"]), fc.constantFrom([], ["-C", root], ["--no-pager"])).map(([sub, g]) => ["git", ...g, ...sub]);
 	const argvs = fc.oneof(sshArgv, copyArgv, gitArgv);
-	test("a machine answer never covers another host or an upload (V20); every push asks (V27); every run has an answer in scope, local only for gitIsLocal argv (V19)", async () => {
+	/**
+	 * A push that passes every check but the push card: git push in the folder, or ssh with no option to a plain host. With
+	 * an option, remote.ts declines to expand the script (review P2.2 F16, a baseline limit): that call is a once-only card
+	 * every time, which never runs without a person, but it carries its exact-call key, not "push".
+	 */
+	const validPush = (argv: string[], o: ReturnType<typeof oracle>) => o.push && (argv[0] === "git" || (argv[1] === o.dest && !/[$|]/.test(o.script)));
+	test("a machine answer never covers another host, a retargeted call or a push (V20); every valid push is a once-only push card (V27); every run has an answer in scope (V19)", async () => {
 		const { builtinVerdict, gitIsLocal } = await import("../src/door/builtin.ts");
-		const { crossingKey } = await import("../src/boundary.ts");
 		const seen = new Set<string>();
 		await fc.assert(
 			fc.asyncProperty(argvs, fc.subarray(HOSTS), fc.boolean(), fc.boolean(), async (argv, machines, sessionAnswered, marked) => {
 				const program = argv[0] as "ssh" | "scp" | "rsync" | "git";
-				const key = crossingKey({ kind: "builtin", program, args: argv.slice(1) });
-				const answers: [string, "once" | "session"][] = sessionAnswered ? [[key, "session"], ["push", "session"]] : [];
-				const v = await builtinVerdict({ run: RUN, pid: 1, cwd: root, argv }, program, await ctxOf({ machines, answers, marked }));
-				const sub = program === "git" ? argv.find((a, i) => i > 0 && !a.startsWith("-") && argv[i - 1] !== "-C") : undefined;
+				const o = oracle(argv);
+				const call = { run: RUN, pid: 1, cwd: root, argv };
+				// The session answer is for the key the call's own card gave.
+				const first = await builtinVerdict(call, program, await ctxOf({ machines: [], answers: [], marked: false }));
+				const answers: [string, "once" | "session"][] = sessionAnswered && first.kind === "card" ? [[first.key, "session"]] : [];
+				const v = await builtinVerdict(call, program, await ctxOf({ machines, answers, marked }));
 				seen.add(v.kind === "run" ? `run-${v.answer}` : v.kind);
-				if (v.kind !== "run") {
-					if (sub === "push") expect(v.kind === "card" ? v.key : "push").toBe("push");
-					return;
-				}
-				// V27
-				expect(sub).not.toBe("push");
+				// Owner decision 2026-12-20: scp and rsync to another machine never run at a door.
+				if (o.remoteCopy) expect(v.kind).toBe("refuse");
+				// V27: a push never runs; one that passes every other check is a once-only push card, whatever answer exists.
+				if (o.push) expect(v.kind === "run").toBe(false);
+				if (validPush(argv, o)) expect([argv.join(" "), v]).toMatchObject([argv.join(" "), { kind: "card", key: "push", offers: ["once"] }]);
+				if (v.kind !== "run") return;
 				// V19: an answer in scope.
-				if (v.answer === "local") expect(program === "rsync" || gitIsLocal(argv)).toBe(true);
+				if (v.answer === "local") expect(program === "git" ? gitIsLocal(argv) : !o.remoteCopy).toBe(true);
 				if (v.answer === "session") expect(sessionAnswered && !marked).toBe(true);
 				if (v.answer === "pin") throw new Error("no pins configured");
 				if (v.answer === "once") throw new Error("a verdict never runs on once");
-				// V20: the machine answer covers ssh to that destination only.
+				// V20: the machine answer covers ssh to that destination only, as typed, not retargeted.
 				if (v.answer === "machine") {
 					expect(program).toBe("ssh");
-					expect(machines).toContain(v.machine as string);
-					expect(argv).toContain(v.machine as string);
-					expect(argv.some((a) => /^-[lpi]/.test(a))).toBe(false);
+					expect(o.dest !== undefined && machines.includes(o.dest)).toBe(true);
+					expect(v.machine).toBe(o.dest);
+					expect(o.retarget).toBe(false);
 					expect(marked).toBe(false);
 				}
 				if (marked) expect(v.answer).toBe("local");

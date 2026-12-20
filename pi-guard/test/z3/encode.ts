@@ -402,7 +402,8 @@ export const DOOR_SMT =
  * SPEC-boundary V20, V27, V19 (T23 P2.2): door/builtin.ts builtinFromFacts as SMT, standalone (not in Encoding.parts()).
  * The machine fact is not free: it holds only for ssh (prog 0) whose destination is the answered machine and whose remote
  * script pi-guard can read; scp (1), rsync (2) and git (3) never have it. A push is git's (3) or a remote script's (ssh, 0;
- * review P2.2 F12); mustAsk (a saved ask rule, provenance; F14) asks like push and marked. kind: 0 refuse, 1 card, 2 run-local, 3 run-pin,
+ * review P2.2 F12); mustAsk (a saved ask rule, provenance; F14) asks like push and marked. retarget (ssh -l, -p, -i:
+ * another account, port or key than the destination word names; F20) keeps the machine fact off. kind: 0 refuse, 1 card, 2 run-local, 3 run-pin,
  * 4 run-machine, 5 run-session.
  */
 export const BUILTIN_VARS = ["member", "badProgram", "denied", "badOption", "badArg", "stdinScript", "gitRefused", "local", "preflightRefused", "configRefused", "refusedKey", "push", "marked", "mustAsk", "unexpandable", "pin", "session"] as const;
@@ -410,5 +411,5 @@ export const BUILTIN_SMT =
 	BUILTIN_VARS.map((v) => `(declare-const ${v} Bool)`).join("") +
 	"(declare-const prog Int)(declare-const dest Int)(declare-const answeredMachine Int)(declare-const hasMachine Bool)" +
 	"(assert (and (>= prog 0) (<= prog 3)))(assert (=> push (or (= prog 0) (= prog 3))))" +
-	"(define-fun machine () Bool (and hasMachine (= prog 0) (= dest answeredMachine) (not unexpandable)))" +
+	"(declare-const retarget Bool)(define-fun machine () Bool (and hasMachine (= prog 0) (= dest answeredMachine) (not unexpandable) (not retarget)))" +
 	"(define-fun kind () Int (ite (or (not member) badProgram denied badOption badArg stdinScript gitRefused) 0 (ite local 2 (ite (or preflightRefused configRefused refusedKey) 0 (ite (or push marked mustAsk unexpandable) 1 (ite pin 3 (ite machine 4 (ite session 5 1))))))))";

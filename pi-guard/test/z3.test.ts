@@ -4,6 +4,8 @@
  * Every SAT model is replayed as a concrete call through the TS matches(), so a
  * reported mismatch says whether a real command reproduces it.
  */
+import fs from "node:fs";
+import path from "node:path";
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import fc from "fast-check";
 import { init, killThreads } from "z3-solver";
@@ -586,6 +588,55 @@ test("I.door (SPEC-boundary): no door call Z3 finds runs a refused program or ru
 	expect([...seen].sort()).toEqual(["card", "refuse", "run"]);
 }, TIMEOUT);
 
+test("review P2.2 F20: production facts (builtinFacts) give the kind Z3 gives with push and machine from an independent model", async () => {
+	const { builtinFacts } = await import("../src/door/builtin.ts");
+	const { oracle } = await import("./door-oracle.ts");
+	const { TraceMonitor } = await import("../src/monitor.ts");
+	const top = fs.realpathSync(fs.mkdtempSync("/private/tmp/pgz3b-"));
+	try {
+		const root = path.join(top, "proj");
+		const home = path.join(top, "home");
+		fs.mkdirSync(root, { recursive: true });
+		fs.mkdirSync(home, { recursive: true });
+		const benv = { root, home, cdpath: false };
+		const RUN = "toolu_z3b-00000000";
+		const BIN: Record<string, string> = { ssh: "/usr/bin/ssh", scp: "/usr/bin/scp", rsync: "/usr/bin/rsync", git: "/usr/bin/git" };
+		const HOSTS = ["omarchy-ts", "other", "root@omarchy-ts"];
+		const PROG: Record<string, number> = { ssh: 0, scp: 1, rsync: 2, git: 3 };
+		const argvs: string[][] = [];
+		for (const h of HOSTS)
+			for (const opts of [[], ["-p", "2222"], ["-l", "root"], ["-i", path.join(root, "deploy")], ["-T"], ["-o", "ProxyCommand=x"]])
+				for (const cmd of ["uptime", "git push origin main", "cd /srv && git push", "npm publish", "echo $HOME", "nohup x &"]) argvs.push(["ssh", ...opts, h, cmd]);
+		for (const g of [["push", "origin", "dev"], ["fetch", "origin"], ["status"], ["-C", root, "push"], ["pull"]]) argvs.push(["git", ...g]);
+		for (const p of ["scp", "rsync"]) argvs.push([p, path.join(root, "x"), "omarchy-ts:/tmp/"], [p, path.join(root, "x"), path.join(root, "y")]);
+		const names = ["refuse", "card", "run-local", "run-pin", "run-machine", "run-session"] as const;
+		const seen = new Set<string>();
+		for (const argv of argvs)
+			for (const machines of [[], ["omarchy-ts"], HOSTS])
+				for (const marked of [false, true]) {
+					const program = argv[0] as "ssh" | "scp" | "rsync" | "git";
+					const ctx = { env: { ...benv }, boundary: { folders: [{ path: root, undo: true, from: "start" as const }] }, rules: [], marked, answers: new Map<string, "once" | "session">(), refused: new Set<string>(), inflight: new Set([RUN]), resolve: (p: string) => BIN[path.basename(p)], exists: (p: string) => fs.existsSync(p), machines: new Set(machines), sandboxes: [], monitor: new TraceMonitor(benv), preflight: async () => ({ ok: true as const }), gitConfig: async () => ({ entries: [], commonDir: path.join(root, ".git") }) };
+					const g = await builtinFacts({ run: RUN, pid: 1, cwd: root, argv }, program, ctx);
+					const o = oracle(argv);
+					const dest = o.dest === undefined ? 9 : HOSTS.indexOf(o.dest);
+					const has = o.dest !== undefined && machines.includes(o.dest);
+					// Every production fact but push and machine; push from the model, machine from the SMT's own definition.
+					const pin =
+						BUILTIN_VARS.filter((k) => k !== "push").map((k) => (g.facts[k] ? "(assert " + k + ")" : "(assert (not " + k + "))")).join("") +
+						(o.push ? "(assert push)" : "(assert (not push))") +
+						`(assert (= prog ${PROG[program]}))(assert (= dest ${dest}))(assert (= answeredMachine ${has ? dest : 99}))(assert ${has ? "hasMachine" : "(not hasMachine)"})(assert ${o.retarget ? "retarget" : "(not retarget)"})`;
+					if ((await run("(reset)" + BUILTIN_SMT + pin + "(check-sat)")) !== "sat") throw new Error("facts unsat: " + argv.join(" "));
+					const smt = names[Number((await run("(get-value (kind))")).match(/kind (\d)/)?.[1])];
+					const ts = builtinFromFacts(g.facts);
+					seen.add(ts);
+					if (ts !== smt) throw new Error(`ts ${ts}, smt ${smt}: ${argv.join(" ")} machines ${machines.join(",")} marked ${marked}`);
+				}
+		expect([...seen].sort()).toEqual(["card", "refuse", "run-local", "run-machine"]);
+	} finally {
+		fs.rmSync(top, { recursive: true, force: true });
+	}
+}, TIMEOUT);
+
 test("V20 (SPEC-boundary): a machine answer Z3 finds covers only ssh to that machine", async () => {
 	// Universal: a run on the machine answer is ssh (prog 0) to the answered destination; never scp, rsync, git or another host.
 	expect(await run("(reset)" + BUILTIN_SMT + "(assert (= kind 4))(assert (or (not (= prog 0)) (not (= dest answeredMachine))))(check-sat)")).toBe("unsat");
@@ -611,7 +662,7 @@ test("V20 (SPEC-boundary): a machine answer Z3 finds covers only ssh to that mac
 	await fc.assert(
 		fc.asyncProperty(facts, where, async (f0, w) => {
 			const f = { ...f0, push: f0.push && (w.prog === 3 || w.prog === 0) };
-			const pin = BUILTIN_VARS.map((k) => (f[k] ? "(assert " + k + ")" : "(assert (not " + k + "))")).join("") + `(assert (= prog ${w.prog}))(assert (= dest ${w.dest}))(assert (= answeredMachine ${w.m}))(assert ${w.has ? "hasMachine" : "(not hasMachine)"})`;
+			const pin = BUILTIN_VARS.map((k) => (f[k] ? "(assert " + k + ")" : "(assert (not " + k + "))")).join("") + `(assert (= prog ${w.prog}))(assert (= dest ${w.dest}))(assert (= answeredMachine ${w.m}))(assert ${w.has ? "hasMachine" : "(not hasMachine)"})(assert (not retarget))`;
 			if ((await run("(reset)" + BUILTIN_SMT + pin + "(check-sat)")) !== "sat") throw new Error("facts unsat");
 			const smt = names[Number((await run("(get-value (kind))")).match(/kind (\d)/)?.[1])];
 			const machine = w.has && w.prog === 0 && w.dest === w.m && !f.unexpandable;
