@@ -2880,6 +2880,22 @@ describe("T22: the wall card at the walled run's tool_result (I.wall, V19, V20, 
 			}
 		});
 
+		test("G-P1.4-3: a folder a card granted leaves the file tools while the box is off, and comes back when it is on (V35, V34)", async () => {
+			await start();
+			await walled("tart get mac_jr", "k3o", [path.join(vm, "config.json")], ["s"]);
+			const write = async (id: string) => {
+				const ctx = mkCtx({ keys: ["n"] });
+				return (await handlers.get("tool_call")?.({ toolName: "write", toolCallId: id, input: { path: path.join(vm, "notes.txt"), content: "x" } }, ctx)) as Blocked;
+			};
+			expect(await write("k3o1")).toBeUndefined();
+			await guardCmd("box off");
+			expect((await write("k3o2"))?.block).toBe(true);
+			const inStart = mkCtx({ keys: ["n"] });
+			expect(await handlers.get("tool_call")?.({ toolName: "write", toolCallId: "k3o4", input: { path: path.join(root, "k3o.txt"), content: "x" } }, inStart)).toBeUndefined();
+			await guardCmd("box on");
+			expect(await write("k3o5")).toBeUndefined();
+		});
+
 		test("G-P1.4-10 (Linux unchanged): with a bwrap backend, a resume replays no answer", async () => {
 			await start();
 			await walled("tart get mac_jr", "k10a", [path.join(vm, "config.json")], ["s"]);
