@@ -15,7 +15,7 @@ import { hasBinaryPatch, pushSummary, readGitDiff, readGitInfo, reviewTarget } f
 import { observationOf, TraceMonitor } from "../src/monitor.ts";
 import { defaultWhat, type OfferPlan, planOffers, type Where } from "../src/offers.ts";
 import { describe, matches, parseRule, type Rule, tildePath } from "../src/rules.ts";
-import { type AdmitEntry, admitList, admitTool, type ToolIdentity, toolSource } from "../src/admit.ts";
+import { ADMIT_READS_SETTINGS, type AdmitEntry, admitList, admittedBy, admitTool, type ToolIdentity, toolSource } from "../src/admit.ts";
 import { commitKeeps, type Keep } from "../src/keep.ts";
 import { type Boundary, type BoundaryShadow, buildBoundary, cardsFor, KEEP, fileCrossings, predictedCrossings, sessionFolders } from "../src/boundary.ts";
 import { answerEntries, answerEntry, type BoundaryEntry, type DoorEntry, type BoxCostEntry, type WallCardEntry, type WallCardRecord, LOG_TYPE, type LogEntry, logEntries, logEntry, retryId, type Route, runEndEntry, statsText, type UserChoice, userChoice } from "../src/log.ts";
@@ -97,7 +97,7 @@ import {
 	wallScreen,
 	withTag,
 } from "../src/ui.ts";
-import { buildFolderCard, type FolderCardModel, FolderCardState, type FolderChoice, folderCardScreen, type KeepItem, keepLines } from "../src/ui.ts";
+import { admitLines, admitListLines, admitUnknownLine, buildFolderCard, type FolderCardModel, FolderCardState, type FolderChoice, folderCardScreen, type KeepItem, keepLines } from "../src/ui.ts";
 
 const DEFAULT_MODEL = process.env.PI_GUARD_MODEL ?? "openrouter/~typesafe/jev-latest";
 
@@ -349,7 +349,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	function rebuildBoundary(e: Env): void {
 		if (!sessionBoundary) return;
 		const live = sessionBoundary.folders.filter((f) => f.from === "start").map((f) => f.path);
-		sessionBoundary = buildBoundary(e, { paused, live, answers: box.folders(), exact: [...legacyExact, ...box.exact()], boxOff: boxOffWhy(), doors: doorView });
+		sessionBoundary = buildBoundary(e, { paused, live, answers: box.folders(), exact: [...legacyExact, ...box.exact()], boxOff: boxOffWhy(), doors: doorView, tools: toolsView() });
 		if (boxDeps.backend?.name === "seatbelt") e.boundaryFolders = e.roots = folderSpellings(sessionBoundary, e);
 	}
 	/** Why no call runs in the box (V36: the view says so), or none when the box is on. */
@@ -706,6 +706,21 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		const from = st.settings.admit;
 		if (!admitCache || admitCache.from !== from) admitCache = { from, list: admitList(from, path.join(home, ".pi", "agent")) };
 		return admitCache.list;
+	}
+
+	/** V36 (T23 P2.5): the loaded tools an admit entry admits, for the boundary view and /guard admit. */
+	function toolsView(): string[] {
+		const list = store ? admitListOf(store) : admitList(undefined, path.join(home, ".pi", "agent"));
+		let all: ToolIdentity[];
+		try {
+			all = pi.getAllTools() as ToolIdentity[];
+		} catch {
+			return [];
+		}
+		return all.flatMap((t) => {
+			const e = admittedBy(t.name, t, list);
+			return e ? [`${t.name} from ${e.pkg ?? toolSource(t)} (${e.role})`] : [];
+		});
 	}
 
 	/** Outside the TUI (RPC): a plain select with the same choices. */
@@ -1116,9 +1131,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			legacyExact = [];
 		}
 		try {
-			sessionBoundary = buildBoundary(e, { paused, exact: legacyExact, doors: doorView });
+			sessionBoundary = buildBoundary(e, { paused, exact: legacyExact, doors: doorView, tools: toolsView() });
 		} catch (err) {
-			sessionBoundary = buildBoundary(e, { paused, live: [], exact: legacyExact, doors: doorView });
+			sessionBoundary = buildBoundary(e, { paused, live: [], exact: legacyExact, doors: doorView, tools: toolsView() });
 			if (ctx.hasUI) ctx.ui.notify(`pi-guard: the repo's worktrees could not be read (${err instanceof Error ? err.message : String(err)}); the boundary lists only the folder pi started in.`, "warning");
 		}
 		// I.keep, V21 (P1.4): a resumed or forked branch gets its session answers and refusals back (only those on its branch,
@@ -2237,7 +2252,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	}
 
 	const command = {
-		description: "pi-guard rules: open the manager, or `scripts` / `untrust-script <path>` / `trust <path>` / `untrust <path>` / `reload` / `list` / `stats` / `rollback [diff] [n] [file]` / `box [on|off]` / `boundary` / `keep` (what cards granted this session), or `off` / `on` to pause it for this session",
+		description: "pi-guard rules: open the manager, or `scripts` / `untrust-script <path>` / `trust <path>` / `untrust <path>` / `reload` / `list` / `stats` / `rollback [diff] [n] [file]` / `box [on|off]` / `boundary` / `keep` (what cards granted this session) / `admit [tool]` (the admitted tools, or what pi records about one; the write waits for a confirm step), or `off` / `on` to pause it for this session",
 		handler: async (args: string, ctx: ExtensionContext) => {
 			const { store: st, monitor: mon, env: e } = setup(ctx);
 			if (args.trim() === "scripts") {
@@ -2349,8 +2364,32 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				ctx.ui.notify("pi-guard: off for this session. Calls run without asking, except ones that may fetch code (curl, git pull, npm install), ssh or copies to a host you have not trusted, secret reads and writes to startup files. Hard rules and your deny rules still block. /guard on turns it back on.", "warning");
 				return;
 			}
+			// SPEC-decidable I.admit, V31 (T23 P2.5): the facts and the entry; nothing is written until a confirm step typed input
+			// cannot pass exists (P1.4), so no tool can be admitted this step.
+			const admitArg = /^admit(?:\s+(\S+))?$/u.exec(args.trim());
+			if (admitArg) {
+				const name = admitArg[1];
+				if (!name) {
+					ctx.ui.notify(admitListLines(toolsView(), ADMIT_READS_SETTINGS ? 0 : (st.settings.admit?.length ?? 0), CONFIG_FILE).join("\n"), "info");
+					return;
+				}
+				const info = toolIdentity(name);
+				if (!info) {
+					ctx.ui.notify(admitUnknownLine(name), "warning");
+					return;
+				}
+				const file = info.sourceInfo?.path;
+				let real: string | undefined;
+				try {
+					real = file && path.isAbsolute(file) ? fs.realpathSync(file) : undefined;
+				} catch {
+					real = undefined;
+				}
+				ctx.ui.notify(admitLines({ name, info, real, admission: admitTool(name, info, admitListOf(st)), agentDir: path.join(home, ".pi", "agent"), configFile: CONFIG_FILE }).join("\n"), "warning");
+				return;
+			}
 			if (args.trim() === "boundary") {
-				ctx.ui.notify(boundaryLines(heldBoundary() ?? buildBoundary(e, { paused, boxOff: boxOffWhy() })).join("\n"), "info");
+				ctx.ui.notify(boundaryLines(heldBoundary() ?? buildBoundary(e, { paused, boxOff: boxOffWhy(), tools: toolsView() })).join("\n"), "info");
 				return;
 			}
 			if (args.trim() === "reload") {

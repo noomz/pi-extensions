@@ -141,6 +141,24 @@ export function toolSource(info: ToolIdentity | undefined): string {
 	return info?.sourceInfo?.path || "unknown";
 }
 
+/**
+ * /guard admit <tool>: the settings entry that would admit this tool as pi recorded it, every fact exact (source escaped,
+ * path relative to the agent dir when under it), role from its name; or why no entry can.
+ */
+export function admitEntryFor(name: string, info: ToolIdentity | undefined, agentDir: string): { entry: { tool: string; pkg?: string; source: string; scope: string; origin: string; path: string; role: AdmitEntry["role"] } } | { why: string } {
+	const s = info?.sourceInfo;
+	if (s?.source === "builtin" && s.path === `${BUILTIN_PREFIX}${name}`) return { why: `${name} is pi's built-in ${name}; nothing to admit` };
+	if (name === "job_run") return { why: "job_run is refused by name (V23): it starts a job pi-guard cannot supervise, and no entry admits it" };
+	if (!s || typeof s.source !== "string" || !s.source || typeof s.path !== "string" || !path.isAbsolute(s.path)) return { why: `pi records no source and path for ${name}, so it cannot be admitted` };
+	if ((s.scope !== "user" && s.scope !== "temporary") || (s.origin !== "package" && s.origin !== "top-level"))
+		return { why: `${name} cannot be admitted: pi records scope ${s.scope ?? "none"}, origin ${s.origin ?? "none"} (only scope user or temporary, origin package or top-level; a project's package lives where the agent can write)` };
+	const role = BUILTIN_GATED.has(name) ? "gated" : "plain";
+	const pkg = /^npm:((?:@[^/@]+\/)?[^@]+)(?:@.*)?$/.exec(s.source)?.[1];
+	const rel = path.relative(agentDir, s.path);
+	const file = rel && !rel.startsWith("..") && !path.isAbsolute(rel) ? rel : s.path;
+	return { entry: { tool: name, ...(pkg ? { pkg } : {}), source: s.source.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), scope: s.scope, origin: s.origin, path: file, role } };
+}
+
 /** V38: what a refused tool's reason ends with. */
 export const admitHint = (name: string) => `; to admit it after you look at it: /guard admit ${name}`;
 

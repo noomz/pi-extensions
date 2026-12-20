@@ -146,6 +146,8 @@ export interface BoundaryInput {
 	boxOff?: string;
 	/** T23 (V36): the session's doors as the view lists them ("process list (helper)", or "off (<why>)"). */
 	doors?: readonly string[];
+	/** T23 P2.5 (V36): the tools an admit entry admits, as the view lists them ("read from pi-better-sandbox (plain)"). */
+	tools?: readonly string[];
 }
 
 /**
@@ -177,7 +179,7 @@ export function buildBoundary(env: Env, i: BoundaryInput): Boundary {
 		machines: [],
 		doors: [...(i.doors ?? [])],
 		jobs: [],
-		tools: [],
+		tools: [...(i.tools ?? [])],
 		off: i.paused === true,
 		...(i.boxOff ? { boxOff: i.boxOff } : {}),
 	};
