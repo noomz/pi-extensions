@@ -5,7 +5,7 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import { getAllTools } from "./builtin-tools.ts";
 import type { BoxBackend, BoxPolicy } from "../src/box/types.ts";
-import { doorPlaces } from "../src/door/places.ts";
+import { doorPlaces, session8 } from "../src/door/places.ts";
 import { type DoorAnswer, type DoorHooks, type DoorRecord, DoorServer, type HelperRun, REFUSED_EXIT, type RelayProc, WAITING_EXIT, WAITING_LINE } from "../src/door/server.ts";
 import type { DoorCtx } from "../src/door/verdict.ts";
 import { HELPER_ARGV } from "../src/door/ps.ts";
@@ -255,7 +255,7 @@ fs.mkdirSync(path.join(vol, "bin"), { recursive: true });
 const scratch = { mount: vol, dev: fs.statSync(vol).dev, writable: path.join(vol, "w"), tmp: path.join(vol, "w/tmp"), cache: path.join(vol, "w/cache"), bin: path.join(vol, "bin") };
 
 /** One createGuard per backend name and door option. */
-function harness(o: { name: "seatbelt" | "bwrap"; doorOff?: boolean; build?: "ok" | "fail" }) {
+function harness(o: { name: "seatbelt" | "bwrap"; doorOff?: boolean; build?: "ok" | "fail"; readyMs?: number[] }) {
 	const handlers = new Map<string, Handler>();
 	const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
 	const entries: { type: "custom"; customType: string; data: unknown }[] = [];
@@ -342,9 +342,10 @@ function harness(o: { name: "seatbelt" | "bwrap"; doorOff?: boolean; build?: "ok
 				off: o.doorOff,
 				build: async () => (o.build === "fail" ? { ok: false, why: "no C compiler: xcode-select --install" } : { ok: true, path: "/bin/echo", hash: "fakehash" }),
 				spawnRelay: () => {
-					relay = fakeRelay();
-					setTimeout(() => relay.ready(), 1);
-					return relay.proc;
+					const mine = fakeRelay();
+					relay = mine;
+					setTimeout(() => mine.ready(), o.readyMs?.shift() ?? 1);
+					return mine.proc;
 				},
 				helper: async () => ({ stdout: PS_OUT, stderr: "", code: 0, pid: 999 }),
 			},
@@ -395,7 +396,7 @@ describe("the extension with doors (fake Seatbelt, fake relay)", () => {
 		const r = await h.call("ps aux | grep tart", "d1", ctx);
 		expect(r).toBeUndefined();
 		const w = h.wrapped.at(-1);
-		expect(w?.door?.socket).toBe(doorPlaces({ home }, "door-ext-session").socket);
+		expect(w?.door?.socket).toMatch(new RegExp(`/s/${session8("door-ext-session")}-[0-9a-f]{8}\\.sock$`));
 		const relay = h.relay();
 		relay.request(1, w?.runId as string, ["ps", "aux"]);
 		await until(() => relay.frames(1).some((f) => f.x !== undefined));
@@ -452,6 +453,24 @@ describe("the extension with doors (fake Seatbelt, fake relay)", () => {
 		await h.shutdown();
 		const relay = h.relay();
 		expect(relay.proc.stdin.writableEnded).toBe(true);
+	});
+});
+
+describe("review 2, finding 4: a second start of the same session", () => {
+	test("an earlier start whose relay gets ready late stops without removing the live start's links, socket or markers", async () => {
+		const h = harness({ name: "seatbelt", readyMs: [150] });
+		await h.start();
+		await settle();
+		// The first start's relay is not ready yet; the session starts again (resume, reload) with the same session id.
+		await h.start();
+		await new Promise((r) => setTimeout(r, 300));
+		expect(await h.view()).toContain("doors: process list (helper)");
+		await h.call("ps aux", "r1", h.mkCtx(["n"]));
+		const door = h.wrapped.at(-1)?.door;
+		expect(door).toBeDefined();
+		expect(fs.existsSync(path.join(door?.shims as string, "ps"))).toBe(true);
+		expect(fs.existsSync(path.dirname(door?.marker as string))).toBe(true);
+		await h.shutdown();
 	});
 });
 
