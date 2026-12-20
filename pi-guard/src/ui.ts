@@ -1205,7 +1205,8 @@ export const admitUnknownLine = (name: string) => `pi-guard: no tool named ${pri
 
 /** One item of /guard keep's list: a folder or exact path the session's cards granted; standing: why it may not be kept, or none. */
 export interface KeepItem {
-	kind: "folder" | "protected";
+	/** T23 P2.2: machine (ssh to it for the session) and door call (one exact built-in call) too. */
+	kind: "folder" | "protected" | "machine" | "door call";
 	path: string;
 	scopes: ("once" | "session")[];
 	notStanding?: string;
@@ -1216,7 +1217,7 @@ export function keepLines(items: readonly KeepItem[]): string[] {
 	if (!items.length) return ["pi-guard keep: no card granted anything this session (the folders it started in are in the boundary already)."];
 	return [
 		"pi-guard keep: what cards granted this session",
-		...items.map((x, i) => `  ${i + 1}. ${x.kind === "folder" ? "folder" : "exact path"} ${printable(x.path)} (${x.scopes.join(", ")}); standing: ${x.notStanding ? `no, ${x.notStanding}` : "allowed"}`),
+		...items.map((x, i) => `  ${i + 1}. ${x.kind === "protected" ? "exact path" : x.kind} ${printable(x.path)} (${x.scopes.join(", ")}); standing: ${x.notStanding ? `no, ${x.notStanding}` : "allowed"}`),
 		"/guard keep <n> is not available yet: needs a confirm step typed input cannot pass.",
 	];
 }
@@ -1237,7 +1238,7 @@ export function boundaryPrompt(b: Boundary): string {
 			? ` No call runs in the sandbox this session (${b.boxOff}).`
 			: "";
 	// T23 (I.door): a ready door is named, with the client the box calls it through.
-	const doors = b.doors.length && !b.off && !b.boxOff && !b.doors.some((d) => d.startsWith("off") || d.endsWith(": starting")) ? ` Doors to this machine outside the sandbox: ${b.doors.join(", ")}; ps and pgrep reach it through \`guard-door <program> <args>\` (already first on PATH), and the owner is asked.` : "";
+	const doors = b.doors.length && !b.off && !b.boxOff && !b.doors.some((d) => d.startsWith("off") || d.endsWith(": starting")) ? ` Doors to this machine outside the sandbox: ${b.doors.join(", ")}; ps, pgrep, ssh, scp, rsync and git reach it through \`guard-door <program> <args>\` (already first on PATH), and the owner is asked (a local git or rsync runs in the sandbox).` : "";
 	return `pi-guard session boundary: ${where}${exact} Reads: everything except the hidden list.${off}${doors} When a task needs something outside the boundary, try the command anyway.${b.off ? "" : " The system enforces the boundary."} If the owner is asked, the owner's answer will be told to you.`;
 }
 
@@ -1371,7 +1372,12 @@ export const HELPER_CARD_TEXT = "pi-guard lists every process on this machine fo
  * SPEC-boundary I.door, I.wall (T23, Open question 6): a door card is a folder card's machinery with Once and No (the
  * helper asks once, I.keep): one question about one door call, shown while the boxed process waits at the socket.
  */
-export function doorCardModel(card: { door: "helper" | "builtin" | "plain"; program: string; argv: readonly string[] }, command: string): FolderCardModel {
+export function doorCardModel(
+	card: { door: "helper" | "builtin" | "plain"; program: string; argv: readonly string[]; offers?: readonly ("once" | "session" | "machine")[]; machine?: string; note?: string; key?: string },
+	command: string,
+	push?: { commits: number; files: string[]; lines: string[]; secretFound?: boolean; binary?: boolean },
+): FolderCardModel {
+	if (card.door === "builtin") return builtinCardModel(card, command, push);
 	const helper = card.door === "helper";
 	const lines = helper
 		? [
@@ -1386,6 +1392,46 @@ export function doorCardModel(card: { door: "helper" | "builtin" | "plain"; prog
 		lines,
 		offers: [],
 		onceOnly: true,
+	};
+}
+
+/**
+ * SPEC-boundary I.door, I.keep, V20, V27 (T23 P2.2): the built-in door card. ssh: Once, This session (the exact call), This
+ * session: put the host in the task (ssh to it for the session); git fetch and ls-remote: Once, This session (the exact
+ * call); push: Once only, with today's push review (V27); scp, rsync and an ssh script pi-guard cannot read: Once only.
+ */
+export function builtinCardModel(
+	card: { program: string; argv: readonly string[]; offers?: readonly ("once" | "session" | "machine")[]; machine?: string; note?: string; key?: string },
+	command: string,
+	push?: { commits: number; files: string[]; lines: string[]; secretFound?: boolean; binary?: boolean },
+): FolderCardModel {
+	const offers = card.offers ?? ["once"];
+	const session = offers.includes("session");
+	const machine = offers.includes("machine") && card.machine !== undefined;
+	const isPush = card.key === "push";
+	const lines = [printable(`It runs ${[card.program, ...card.argv.slice(1)].join(" ")} on this machine, outside the box, with your ssh agent.`)];
+	if (card.note) lines.push(printable(`Careful: ${card.note}.`));
+	if (isPush) {
+		lines.push(push ? printable(`It pushes ${push.commits} commit${push.commits === 1 ? "" : "s"} touching ${push.files.length} file${push.files.length === 1 ? "" : "s"}${push.secretFound ? " (a secret-looking value is in the patch)" : ""}${push.binary ? " (binary changes)" : ""}.`) : "pi-guard could not list the commits it pushes.");
+		for (const l of push?.lines ?? []) lines.push(printable(`  ${l}`));
+		lines.push("A push asks every time. Once: this push only. No: refused for this session.");
+	} else
+		lines.push(
+			[
+				"Once: this call only.",
+				session ? "This session: this exact call, until the session ends." : "",
+				machine ? printable(`Put ${card.machine} in the task: ssh to ${card.machine} runs without asking until the session ends (never scp, rsync or a push).`) : "",
+				"No: refused for this session.",
+			]
+				.filter(Boolean)
+				.join(" "),
+		);
+	return {
+		title: printable(isPush ? `A sandboxed command asks to push: ${card.argv.join(" ")}` : `A sandboxed command asks to run ${card.argv.join(" ")} outside the box`),
+		command: command.split("\n").map((l) => printable(l.replace(/\t/g, "  "))),
+		lines,
+		offers: session ? ["the exact call", ...(machine ? [`put ${card.machine} in the task`] : [])] : [],
+		onceOnly: !session,
 	};
 }
 

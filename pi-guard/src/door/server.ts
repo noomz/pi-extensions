@@ -12,30 +12,36 @@ import type { DoorPlaces } from "./places.ts";
 import { ownerFile, sweepStale } from "./sweep.ts";
 import { HELPER_ARGV, helperView } from "./ps.ts";
 import { type DoorCall, type DoorCtx, type DoorKind, type DoorVerdict, doorVerdict, helperName } from "./verdict.ts";
+import { BUILTIN_PROGRAMS, type BuiltinCtx, type BuiltinOffer, type BuiltinProgram, builtinVerdict, GIT_HOST_FLAGS } from "./builtin.ts";
 
 export interface DoorRequest extends DoorCall {
 	id: number;
 }
 /** What a door card got: an answer, or why there is none (waiting: the card timed out, V28). */
-export type DoorAnswer = "once" | "session" | "no" | "waiting" | "aborted" | "no-ui";
+export type DoorAnswer = "once" | "session" | "machine" | "no" | "waiting" | "aborted" | "no-ui";
 export interface DoorCard {
 	door: DoorKind;
 	key: string;
 	program: string;
 	argv: string[];
+	/** P2.2: the answers a built-in card offers, the machine an ssh call names, git's repo, a provenance note. */
+	offers?: BuiltinOffer[];
+	machine?: string;
+	cwd?: string;
+	note?: string;
 }
 /** One door call as the run's log entry records it. */
 export interface DoorRecord {
 	program: string;
 	args: string[];
-	answer: DoorAnswer | "session-before" | "refused";
+	answer: DoorAnswer | "session-before" | "refused" | "local" | "pin";
 	exit: number;
 	ms: number;
 	why?: string;
 }
 export interface DoorHooks {
-	/** The verdict's context for this request, or none (doors not ready, or the session is gone): refused. */
-	ctx(req: DoorRequest): DoorCtx | undefined;
+	/** The verdict's context for this request, or none (doors not ready, or the session is gone): refused. P2.2: a BuiltinCtx serves the built-in doors. */
+	ctx(req: DoorRequest): DoorCtx | BuiltinCtx | undefined;
 	/** Shows the door card for the call's run; signal aborts when the caller hangs up. */
 	ask(card: DoorCard, req: DoorRequest, signal: AbortSignal): Promise<DoorAnswer>;
 	/** A card's answer, to keep (session) or refuse (no) in the session. */
@@ -56,11 +62,48 @@ export interface HelperRun {
 	pid?: number;
 }
 
-/** D8: the door process's environment, from an allowlist. */
-export function doorEnv(penv: NodeJS.ProcessEnv): Record<string, string> {
+/** D8: the door process's environment, from an allowlist; SSH_AUTH_SOCK for the built-in doors only. */
+export function doorEnv(penv: NodeJS.ProcessEnv, o: { builtin?: boolean } = {}): Record<string, string> {
 	const out: Record<string, string> = { TERM: "dumb" };
-	for (const [k, v] of Object.entries(penv)) if (v !== undefined && (["HOME", "USER", "LOGNAME", "LANG", "PATH"].includes(k) || k.startsWith("LC_"))) out[k] = v;
+	const keep = ["HOME", "USER", "LOGNAME", "LANG", "PATH", ...(o.builtin ? ["SSH_AUTH_SOCK"] : [])];
+	for (const [k, v] of Object.entries(penv)) if (v !== undefined && (keep.includes(k) || k.startsWith("LC_"))) out[k] = v;
 	return out;
+}
+
+/** The programs that get a link to the client in the session's shim folder (D4, Open question 9). */
+export const SHIM_PROGRAMS = ["ps", "pgrep", "ssh", "scp", "rsync", "git"] as const;
+
+/** One output chunk of a door program: o (stdout) or e (stderr). */
+export type DoorOut = (type: "o" | "e", chunk: Buffer) => void;
+
+/**
+ * D8 (P2.2): runs a built-in door program on the host, no shell, stdin closed, env from the allowlist with SSH_AUTH_SOCK,
+ * in cwd; its output streams as it comes; killed with its process group on abort. Resolves the exit code.
+ */
+export function runProgram(program: string, args: string[], cwd: string, signal: AbortSignal, out: DoorOut, penv: NodeJS.ProcessEnv = process.env): Promise<number> {
+	return new Promise((resolve) => {
+		let child: ChildProcess;
+		try {
+			child = spawn(program, args, { cwd, env: doorEnv(penv, { builtin: true }), stdio: ["ignore", "pipe", "pipe"], detached: true });
+		} catch (e) {
+			out("e", Buffer.from(`${String(e)}\n`));
+			resolve(126);
+			return;
+		}
+		const kill = () => {
+			try {
+				if (child.pid) process.kill(-child.pid, "SIGKILL");
+			} catch {}
+		};
+		signal.addEventListener("abort", kill, { once: true });
+		child.stdout?.on("data", (d: Buffer) => out("o", d));
+		child.stderr?.on("data", (d: Buffer) => out("e", d));
+		child.on("error", (e) => out("e", Buffer.from(`${String(e)}\n`)));
+		child.on("close", (code) => {
+			signal.removeEventListener("abort", kill);
+			resolve(code ?? 126);
+		});
+	});
 }
 
 /** D8: runs the helper's fixed command, no shell, stdin closed, in a fixed empty folder; killed with its group on abort. */
@@ -144,6 +187,8 @@ export class DoorServer {
 			hooks: DoorHooks;
 			spawnRelay?: (binary: string, args: string[]) => RelayProc;
 			helper?: (cwd: string, signal: AbortSignal) => Promise<HelperRun>;
+			/** P2.2: runs a built-in door program on the host (tests pass a fake). */
+			program?: (program: string, args: string[], cwd: string, signal: AbortSignal, out: DoorOut) => Promise<number>;
 			readyMs?: number;
 			/** Review 2, finding 7: the relay exited on its own (not by stop): the server has stopped itself. */
 			onExit?: () => void;
@@ -174,7 +219,7 @@ export class DoorServer {
 			fs.mkdirSync(this.workDir, { recursive: true, mode: 0o755 });
 			fs.rmSync(p.shims, { recursive: true, force: true });
 			fs.mkdirSync(p.shims, { recursive: true, mode: 0o755 });
-			for (const name of ["ps", "pgrep"]) fs.symlinkSync(this.o.binary, path.join(p.shims, name));
+			for (const name of SHIM_PROGRAMS) fs.symlinkSync(this.o.binary, path.join(p.shims, name));
 			if (!fs.existsSync(p.control)) fs.writeFileSync(p.control, "", { mode: 0o600 });
 		} catch {
 			return false;
@@ -286,8 +331,8 @@ export class DoorServer {
 	}
 
 	/** One frame line per FRAME_BYTES slice: the relay reads lines of at most 4 MiB, so a big output goes in many. */
-	private send(id: number, type: "o" | "e" | "l", text: string): void {
-		const bytes = Buffer.from(text, "utf8");
+	private send(id: number, type: "o" | "e" | "l", text: string | Buffer): void {
+		const bytes = typeof text === "string" ? Buffer.from(text, "utf8") : text;
 		for (let at = 0; at < bytes.length; at += FRAME_BYTES) this.write(`${id} ${type} ${bytes.subarray(at, at + FRAME_BYTES).toString("base64")}\n`);
 	}
 
@@ -313,21 +358,31 @@ export class DoorServer {
 		const name = path.basename(req.argv[0]);
 		if (!ctx) return this.refuse(req, "pi-guard: the door is closed (this session's doors are not ready)", "refused", t0);
 		let v: DoorVerdict;
+		// P2.2: ssh, scp, rsync and git by the name the box called (the verdict checks the resolved program's family too).
+		const family = name.toLowerCase();
+		const builtin = BUILTIN_PROGRAMS.has(family) && "machines" in ctx ? (family as BuiltinProgram) : undefined;
 		try {
-			v = doorVerdict(req, ctx);
+			v = builtin ? await builtinVerdict(req, builtin, ctx as BuiltinCtx) : doorVerdict(req, ctx);
 		} catch (e) {
 			return this.refuse(req, `pi-guard: ${name}: the door could not check this call (${e instanceof Error ? e.message : String(e)})`, "refused", t0);
 		}
 		if (v.kind === "refuse") return this.refuse(req, v.why, "refused", t0);
-		const card: DoorCard = { door: v.door, key: v.key, program: v.program, argv: v.argv };
-		let answer: DoorRecord["answer"] = v.kind === "run" ? "session-before" : "no-ui";
+		if (signal.aborted) return this.refuse(req, `pi-guard: ${name}: the call ended; nothing ran`, "aborted", t0);
+		// P2.2: a local git or rsync execs in the box: the client runs the host program's absolute path, never through PATH.
+		if (v.kind === "run" && v.answer === "local") {
+			this.send(req.id, "l", v.program);
+			this.o.hooks.record?.(req, { program: req.argv[0], args: req.argv.slice(1), answer: "local", exit: 0, ms: Math.round(performance.now() - t0) });
+			return;
+		}
+		const card: DoorCard = { door: v.door, key: v.key, program: v.program, argv: v.argv, ...(v.kind === "card" && v.offers ? { offers: v.offers } : {}), ...(v.kind === "card" && v.note ? { note: v.note } : {}), ...(v.machine !== undefined ? { machine: v.machine } : {}), ...(v.cwd ? { cwd: v.cwd } : {}) };
+		let answer: DoorRecord["answer"] = v.kind === "run" ? (v.answer === "pin" || v.answer === "machine" ? v.answer : "session-before") : "no-ui";
 		if (v.kind === "card") {
 			try {
 				answer = await this.o.hooks.ask(card, req, signal);
 			} catch {
 				answer = "aborted";
 			}
-			if (signal.aborted && (answer === "once" || answer === "session")) answer = "aborted";
+			if (signal.aborted && (answer === "once" || answer === "session" || answer === "machine")) answer = "aborted";
 			this.o.hooks.answered?.(card, answer, req);
 			if (answer === "no") return this.refuse(req, `pi-guard: the person refused ${what(card)}; ${name} did not run and is not asked again this session`, "no", t0);
 			if (answer === "waiting") return this.refuse(req, WAITING_LINE, "waiting", t0, WAITING_EXIT);
@@ -337,7 +392,16 @@ export class DoorServer {
 		if (signal.aborted) return this.refuse(req, `pi-guard: ${name}: the call ended; nothing ran`, "aborted", t0);
 		// Review F8c: answered, so the client stops its wait between frames; the call's end still kills the program (abortRun).
 		this.write(`${req.id} s\n`);
-		// P2.1: the process-list helper is the only door that runs.
+		if (v.door === "builtin") {
+			// D8 (P2.2): no shell, stdin closed, SSH_AUTH_SOCK; git in its repo with fsmonitor off and ext:: never (review F1).
+			const args = path.basename(v.program) === "git" ? [...GIT_HOST_FLAGS, ...v.argv.slice(1)] : v.argv.slice(1);
+			const code = await (this.o.program ?? runProgram)(v.program, args, v.cwd ?? this.workDir, signal, (type, chunk) => this.send(req.id, type, chunk));
+			if (signal.aborted) return this.refuse(req, `pi-guard: ${name}: the call ended; it was stopped`, "aborted", t0);
+			this.exit(req.id, code);
+			this.o.hooks.record?.(req, { program: req.argv[0], args: req.argv.slice(1), answer, exit: code, ms: Math.round(performance.now() - t0) });
+			return;
+		}
+		// The process-list helper.
 		const r = await (this.o.helper ?? runHelper)(this.workDir, signal);
 		// After "s" the client waits for "x" with no timeout of its own: an ended call still sends one.
 		if (signal.aborted) return this.refuse(req, `pi-guard: ${name}: the call ended; the process list was stopped`, "aborted", t0);

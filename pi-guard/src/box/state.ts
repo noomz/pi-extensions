@@ -78,6 +78,12 @@ export interface SessionAnswer {
 	undo: boolean;
 }
 
+/**
+ * SPEC-boundary I.keep, I.door (T23 P2.2): a door card's session answer. builtin: one exact built-in call (ssh, git
+ * fetch, ls-remote); machine: ssh to that destination for the session (V20). Never standing (Override 5).
+ */
+export type DoorSessionAnswer = { key: string; kind: "builtin"; argv: string[] } | { key: string; kind: "machine"; machine: string };
+
 const DAY_MS = 86_400_000;
 /** How long a waiting wrapper polls for its go-file. */
 export const WAIT_S = 60;
@@ -133,6 +139,18 @@ export class BoxState {
 	readonly refusals = new Set<string>();
 	private once: SessionAnswer[] = [];
 	readonly used: SessionAnswer[] = [];
+	/** T23 P2.2: door session answers by key (built-in exact calls and machines). */
+	readonly doorAnswers = new Map<string, DoorSessionAnswer>();
+
+	/** A door card's session answer (one per key). */
+	doorAnswer(a: DoorSessionAnswer): void {
+		if (!this.doorAnswers.has(a.key)) this.doorAnswers.set(a.key, a);
+	}
+
+	/** The machines answered for this session. */
+	machines(): string[] {
+		return [...this.doorAnswers.values()].flatMap((a) => (a.kind === "machine" ? [a.machine] : []));
+	}
 
 	/**
 	 * A card's yes: a session answer holds from now on; a once answer waits for the next boxed run (takeOnce). One answer
@@ -185,6 +203,7 @@ export class BoxState {
 	reset(): void {
 		this.generation++;
 		this.answers.clear();
+		this.doorAnswers.clear();
 		this.refusals.clear();
 		this.once = [];
 		this.used.length = 0;

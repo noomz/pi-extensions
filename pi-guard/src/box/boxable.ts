@@ -17,8 +17,17 @@ const commandsOf = (prep: Prepared) => prep.parsed?.commands ?? [];
 /** ssh -G, -V and -Q only print local configuration or capabilities and never connect, so their host is no remote. */
 const localSshQuery = (c: SimpleCommand) => c.program === "ssh" && c.args.some((a) => /^-[GVQ]+$/.test(a));
 
-const remoteCall = (d: Decision, prep: Prepared, env: Env) =>
-	!!prep.remotes?.length || !!prep.transports?.some((s) => s.tool !== "bash" || !localSshQuery(s.cmd)) || d.subjects.some((s) => s.tool === "bash" && s.host !== undefined) || commandsOf(prep).some((c) => tagsOf(c, env).has("remote-exec"));
+/** Every ssh command of the call is door-served, and there is at least one (prepared remotes come from ssh commands). */
+const sshAllServed = (prep: Prepared, served: (c: SimpleCommand) => boolean) => {
+	const ssh = commandsOf(prep).filter((c) => c.program === "ssh");
+	return ssh.length > 0 && ssh.every(served);
+};
+/** served: a command a ready door serves (T23, D5); its remote reach goes through the door, so it is no reason here. */
+const remoteCall = (d: Decision, prep: Prepared, env: Env, served: (c: SimpleCommand) => boolean = () => false) =>
+	(!!prep.remotes?.length && !sshAllServed(prep, served)) ||
+	!!prep.transports?.some((s) => s.tool !== "bash" || (!localSshQuery(s.cmd) && !served(s.cmd))) ||
+	d.subjects.some((s) => s.tool === "bash" && s.host !== undefined && !served(s.outer ?? s.cmd)) ||
+	commandsOf(prep).some((c) => tagsOf(c, env).has("remote-exec") && !served(c));
 
 /**
  * Programs that cannot work in the box, so a boxed run only wastes a try (feedback F1, F4, 2026-12-16): ps is setuid,
@@ -49,8 +58,10 @@ export const OUTSIDE_ROOT_KEEPS_CARD = false;
  * network, a host program, or a push or publish (the tags followsBox reads; npm run publish sets publish without net).
  */
 export function outsideReason(d: Decision, prep: Prepared, env: Env, cwd: string, doors?: ReadonlySet<string>): Outside {
-	if (remoteCall(d, prep, env)) return "remote";
-	const tags = commandsOf(prep).map((c) => tagsOf(c, env));
+	// T23 (D5): ssh, scp, rsync and git remote commands a ready door serves reach the host through it (P2.2).
+	const served = (c: SimpleCommand) => doorServed(c, doors);
+	if (remoteCall(d, prep, env, served)) return "remote";
+	const tags = commandsOf(prep).filter((c) => !served(c)).map((c) => tagsOf(c, env));
 	if (tags.some((t) => t.has("net"))) return "net";
 	if (hostOnly(prep, doors)) return "host-only";
 	if (tags.some((t) => t.has("push") || t.has("publish"))) return "publish";
