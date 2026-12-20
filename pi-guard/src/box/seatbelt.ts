@@ -226,6 +226,9 @@ export function seatbeltProfile(policy: BoxPolicy, mark?: string): string {
 		"; No network, and no local IPC over unix sockets: a plain bash needs none (probed on macOS 27.2.1).",
 		deny("network-outbound", ["(remote ip)"]),
 		deny("network-outbound", ["(remote unix-socket)"]),
+		// SPEC-boundary I.door (T23): the session's door socket only, after both network denies. Its folder is never written,
+		// so the box can neither unlink it nor bind its own there.
+		...(policy.door ? [`(allow network-outbound (remote unix-socket (path-literal ${str(policy.door.socket)})))`] : []),
 		deny("file-write*"),
 		...rule("allow file-write*", [...sub(policy.writable), ...DEVICES]),
 		"; Code-bearing names and settings dirs under a root or a shared dir (/tmp), in any case.",
@@ -238,6 +241,8 @@ export function seatbeltProfile(policy: BoxPolicy, mark?: string): string {
 		...denyRule("file-write*", [...sub(literals), ...lit(readOnlyAncestors(policy, literals))]),
 		"; Exact grants.",
 		...rule("allow file-write*", lit(policy.allowExact)),
+		// The run's marker: the door relay lets in a caller whose sandbox may write it (and not the control file).
+		...(policy.door ? [`(allow file-write-data (literal ${str(policy.door.marker)}))`] : []),
 		"; Secrets and hidden paths are never written either: checkpoints exclude them, so a change could not be undone.",
 		// Each deny is paired with its own dir's allows only, so the rule grows with the dirs, not their square.
 		...denyRule("file-write*", perDir.flatMap((s) => s.deny.map((d) => (s.allow.length ? `(require-all (regex ${str(d)}) ${s.allow.map((a) => `(require-not (regex ${str(a)}))`).join(" ")})` : `(regex ${str(d)})`)))),
@@ -655,7 +660,11 @@ export function createSeatbeltBackend(opts: { profileDir?: string; shells?: stri
 		const script = o.prefix ? `${o.prefix}\n${command}` : command;
 		// With a scratch volume: TMPDIR and caches on it, and its mktemp first on PATH (the wrapper's own PATH follows).
 		const s = policy.scratch;
-		const vars = s ? [...Object.entries(scratchEnv(s)).map(([k, v]) => q(`${k}=${v}`)), `${q(`PATH=${s.bin}:`)}"$PATH"`] : [];
+		// T23 (I.door): the door's program links lead PATH, then the scratch volume's bin.
+		const d = policy.door;
+		const lead = [...(d ? [d.shims] : []), ...(s ? [s.bin] : [])];
+		const doorVars = d ? [`PI_GUARD_RUN=${o.runId}`, `PI_GUARD_DOOR=${d.socket}`, `PI_GUARD_DOOR_WAIT_MS=${d.waitMs}`].map(q) : [];
+		const vars = [...(s ? Object.entries(scratchEnv(s)).map(([k, v]) => q(`${k}=${v}`)) : []), ...doorVars, ...(lead.length ? [`${q(`PATH=${lead.join(":")}:`)}"$PATH"`] : [])];
 		const head = ["/usr/bin/env", ...policy.stripEnv.flatMap((n) => ["-u", n])].map(q);
 		const tail = [SANDBOX_EXEC, "-f", file, o.shell, "-c", script].map(q);
 		return { command: [...head, ...vars, ...tail].join(" "), cleanup: () => fs.rmSync(file, { force: true }), mode: "in-place" };

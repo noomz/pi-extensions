@@ -25,6 +25,7 @@ import type { BoxBackend, BoxPolicy, DenialRecord, Wall } from "./types.ts";
 import { denialEvidence, logWalls, networkDenied, recordedOf, verifiedTargets, wallTarget } from "./walls.ts";
 import { markOf, RECORD_SETTLE_MS, wallDenial } from "./seatbelt.ts";
 import { relatedKeys } from "./related.ts";
+import { type DoorPlaces, markerOf } from "../door/places.ts";
 
 export interface BoxDeps {
 	backend: BoxBackend | undefined;
@@ -36,6 +37,11 @@ export interface BoxDeps {
 	state: BoxState;
 	/** How long a checkpoint that missed its budget may go on in the background (default WARM_CAP_MS). */
 	warmCapMs?: number;
+	/**
+	 * SPEC-boundary I.door (T23, Seatbelt only): the session's door, when its relay is ready. startBox creates the run's
+	 * marker and lets the run reach the socket; the marker goes with the run's files.
+	 */
+	door?: () => { places: Pick<DoorPlaces, "socket" | "markers" | "shims">; waitMs: number } | undefined;
 	/** SPEC-decidable I.shadow (T21): the session's seen set for the boundary shadow, read and replaced by finishBox. Log only. */
 	boundary?: { seen(): ReadonlySet<string>; next(seen: Set<string>): void };
 }
@@ -291,10 +297,28 @@ export async function startBox(
 		if (!snap.ok) return snap;
 	}
 	for (const r of policy.checkpointRoots) state.boxedRoots.add(r);
+	// T23 (I.door): the run's marker exists before the run (a missing one reads as denied: the relay refuses, fail closed).
+	const door = backend.name === "seatbelt" ? deps.door?.() : undefined;
+	let markerDir: string | undefined;
+	if (door) {
+		try {
+			const marker = markerOf(door.places, runId);
+			markerDir = path.dirname(marker);
+			fs.mkdirSync(markerDir, { recursive: true, mode: 0o700 });
+			fs.writeFileSync(marker, "", { mode: 0o600 });
+			policy.door = { socket: door.places.socket, marker, shims: door.places.shims, waitMs: door.waitMs };
+		} catch {
+			// No marker, no door for this run: the client is refused at the relay; the run itself goes on.
+			if (markerDir) fs.rmSync(markerDir, { recursive: true, force: true });
+			markerDir = undefined;
+		}
+	}
+	const dropMarker = () => markerDir && fs.rmSync(markerDir, { recursive: true, force: true });
 	let w: BoxedRun["wrappedRun"];
 	try {
 		w = backend.wrap(a.command, a.cwd, policy, { shell: state.shell.path, runId });
 	} catch (e) {
+		dropMarker();
 		return fail(`the sandbox could not wrap the command: ${message(e)}`);
 	}
 	const go = goFile(deps.boxDir, runId);
@@ -303,7 +327,7 @@ export async function startBox(
 	const watch = w.mode === "in-place" && backend.watch ? await backend.watch().catch(() => undefined) : undefined;
 	const wrappedRun = {
 		...w,
-		cleanup: () => (watch?.stop(), w.cleanup(), fs.rmSync(go, { force: true }), fs.rmSync(`${go}.tmp`, { force: true })),
+		cleanup: () => (watch?.stop(), w.cleanup(), fs.rmSync(go, { force: true }), fs.rmSync(`${go}.tmp`, { force: true }), dropMarker()),
 	};
 	const run: BoxedRun = {
 		original: a.command,
