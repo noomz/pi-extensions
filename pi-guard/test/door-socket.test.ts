@@ -1504,6 +1504,19 @@ describe("T23 P2.4 review (Codex)", () => {
 		expect(h.wrapped.length).toBe(n + 1);
 		await h.shutdown();
 	});
+	test("#9 (V32, V38): a run that exits 0 after a refused socket connect still gets the socket card and a line for the agent", async () => {
+		const h = harness({ name: "seatbelt", watch: true, penv });
+		await h.start();
+		await ready(h);
+		h.setRecords((mark) => [rec(sock, mark)]);
+		expect(await h.call("cat a.txt", "c9")).toBeUndefined();
+		const ctx = h.mkCtx(["n"]);
+		const text = await h.result("c9", "", 0, ctx);
+		h.setRecords(() => []);
+		expect(ctx.rendered.length).toBe(1);
+		expect(text).toContain(`refused a connect to the unix socket ${sock}`);
+		await h.shutdown();
+	});
 	//CODEX-NEXT
 });
 
