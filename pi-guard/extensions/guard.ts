@@ -508,6 +508,13 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					server.stop();
 					return void off("the door relay did not start");
 				}
+				// Review 2, finding 12b: a box that cannot start (no scratch volume, a failed self-test) never calls a door.
+				const boxOk = await box.ready.catch(() => false);
+				if (box.generation !== generation) return void server.stop();
+				if (!boxOk) {
+					server.stop();
+					return void off("the sandbox did not start");
+				}
 				doorServer = server;
 				doorAt = places;
 				setDoorView(["process list (helper)"]);
@@ -1685,7 +1692,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		input.command = r.run.wrapped;
 		box.boxed.set(toolCallId, r.run);
 		// T23 (D7): a door call from this run finds its card's ctx by the run id the box carries.
-		if (r.run.policy.door) doorRuns.set(r.run.runId, { ctx, toolCallId, command, generation: box.generation });
+		// Review 2, finding 12c: under the generation its box started in; a run of a session that has since reset gets no door.
+		if (r.run.policy.door && r.run.generation === box.generation) doorRuns.set(r.run.runId, { ctx, toolCallId, command, generation: r.run.generation });
 		// Even a run boxed to no root taints: it can write the system temp dir and caches, which later calls read (review 20).
 		box.tainted = true;
 		log.box = { backend: boxDeps.backend?.name ?? "none", checkpoints: r.run.checkpoints.map((c) => c.id), follows: o.follows, from: d.stage, roots };

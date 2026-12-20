@@ -271,7 +271,7 @@ fs.mkdirSync(path.join(vol, "bin"), { recursive: true });
 const scratch = { mount: vol, dev: fs.statSync(vol).dev, writable: path.join(vol, "w"), tmp: path.join(vol, "w/tmp"), cache: path.join(vol, "w/cache"), bin: path.join(vol, "bin") };
 
 /** One createGuard per backend name and door option. */
-function harness(o: { name: "seatbelt" | "bwrap"; doorOff?: boolean; build?: "ok" | "fail"; readyMs?: number[] }) {
+function harness(o: { name: "seatbelt" | "bwrap"; doorOff?: boolean; build?: "ok" | "fail"; readyMs?: number[]; scratchFail?: boolean; resetInWrap?: boolean }) {
 	const handlers = new Map<string, Handler>();
 	const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
 	const entries: { type: "custom"; customType: string; data: unknown }[] = [];
@@ -287,7 +287,15 @@ function harness(o: { name: "seatbelt" | "bwrap"; doorOff?: boolean; build?: "ok
 	const backend: BoxBackend = {
 		name: o.name,
 		available: () => true,
-		wrap: (command, _cwd, policy, w) => (wrapped.push({ runId: w.runId, door: policy.door }), { command: `FAKEBOX ${command}`, cleanup: () => {}, mode: "in-place" }),
+		wrap: (command, _cwd, policy, w) => {
+			wrapped.push({ runId: w.runId, door: policy.door });
+			// A session that starts again while this run's box is being set up (finding 12c).
+			if (o.resetInWrap) {
+				o.resetInWrap = false;
+				void handlers.get("session_start")?.({}, mkCtx());
+			}
+			return { command: `FAKEBOX ${command}`, cleanup: () => {}, mode: "in-place" };
+		},
 		walls: () => [],
 		selfTest: async () => ({ ok: true, detail: "fake" }),
 	};
@@ -352,7 +360,10 @@ function harness(o: { name: "seatbelt" | "bwrap"; doorOff?: boolean; build?: "ok
 			now: () => clock,
 			defer,
 			box: backend,
-			scratch: async () => scratch,
+			scratch: async () => {
+				if (o.scratchFail) throw new Error("no volume");
+				return scratch;
+			},
 			cardTimeoutMs: 200,
 			door: {
 				off: o.doorOff,
@@ -380,7 +391,7 @@ function harness(o: { name: "seatbelt" | "bwrap"; doorOff?: boolean; build?: "ok
 		await commands.get("guard")?.handler("boundary", ctx);
 		return ctx.notes.join("\n");
 	};
-	return { handlers, commands, entries, wrapped, mkCtx, start, call, view, relay: () => relay, maxOpen: () => maxOpen, shutdown: () => handlers.get("session_shutdown")?.({}, mkCtx()) };
+	return { handlers, commands, entries, wrapped, mkCtx, start, call, view, relay: () => relay, maxOpen: () => maxOpen, resetInWrap: () => void (o.resetInWrap = true), shutdown: () => handlers.get("session_shutdown")?.({}, mkCtx()) };
 }
 
 describe("the extension with doors (fake Seatbelt, fake relay)", () => {
@@ -518,6 +529,43 @@ describe("review 2, finding 4: a second start of the same session", () => {
 		expect(door).toBeDefined();
 		expect(fs.existsSync(path.join(door?.shims as string, "ps"))).toBe(true);
 		expect(fs.existsSync(path.dirname(door?.marker as string))).toBe(true);
+		await h.shutdown();
+	});
+});
+
+describe("review 2, finding 12: doors and the box's own start", () => {
+	test("(b) no scratch volume: the box is off, so the relay is stopped and the view says why", async () => {
+		const h = harness({ name: "seatbelt", scratchFail: true });
+		await h.start();
+		for (let i = 0; i < 100 && !(await h.view()).includes("doors: off"); i++) await settle();
+		expect(await h.view()).toContain("doors: off (the sandbox did not start)");
+		expect(h.relay().proc.stdin.writableEnded).toBe(true);
+		await h.shutdown();
+	});
+	test("(c) a run whose box started before the session started again gets no door in the new session", async () => {
+		const h = harness({ name: "seatbelt" });
+		await h.start();
+		const ready = async () => {
+			for (let i = 0; i < 100; i++) {
+				const v = await h.view();
+				if (v.includes("doors: process list (helper)") && !v.includes("starting")) return;
+				await settle();
+			}
+			throw new Error("doors not ready");
+		};
+		await ready();
+		const ctx = h.mkCtx(["y"]);
+		const calls = h.wrapped.length;
+		h.resetInWrap();
+		await h.call("ps aux", "g1", ctx);
+		expect(h.wrapped.length).toBe(calls + 1);
+		const old = h.wrapped.at(-1)?.runId as string;
+		await ready();
+		const relay = h.relay();
+		relay.request(91, old, ["ps", "aux"]);
+		await until(() => relay.frames(91).some((f) => f.x !== undefined));
+		expect(relay.frames(91)[0].e).toContain("only for calls of this session");
+		expect(ctx.rendered.length).toBe(0);
 		await h.shutdown();
 	});
 });
