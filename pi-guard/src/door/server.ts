@@ -315,7 +315,8 @@ export class DoorServer {
 		this.write(`${req.id} s\n`);
 		// P2.1: the process-list helper is the only door that runs.
 		const r = await (this.o.helper ?? runHelper)(this.workDir, signal);
-		if (signal.aborted) return;
+		// After "s" the client waits for "x" with no timeout of its own: an ended call still sends one.
+		if (signal.aborted) return this.refuse(req, `pi-guard: ${name}: the call ended; the process list was stopped`, "aborted", t0);
 		const view = r.code === 0 ? helperView(name === "pgrep" ? "pgrep" : "ps", req.argv.slice(1), r.stdout, r.pid) : { out: "", err: r.stderr || `pi-guard: the process list failed (exit ${r.code})\n`, code: r.code };
 		this.send(req.id, "o", view.out);
 		this.send(req.id, "e", view.err);

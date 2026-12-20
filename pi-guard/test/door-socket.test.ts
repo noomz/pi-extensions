@@ -139,6 +139,28 @@ describe("DoorServer with a fake relay", () => {
 			server.stop();
 		}
 	});
+	test("review F8c: a call that ends after the started frame still gets its exit frame (the client no longer times out)", async () => {
+		const relay = fakeRelay();
+		const records: DoorRecord[] = [];
+		const server = new DoorServer({
+			binary: "/bin/echo",
+			places,
+			spawnRelay: () => relay.proc,
+			helper: (_cwd, signal) => new Promise<HelperRun>((resolve) => signal.addEventListener("abort", () => resolve({ stdout: "", stderr: "", code: 137 }), { once: true })),
+			hooks: { ctx: () => ctxOf(), ask: async () => "once", record: (_r, rec) => void records.push(rec) },
+		});
+		const started = server.start();
+		relay.ready();
+		await started;
+		relay.request(1, RUN, ["ps"]);
+		await until(() => relay.frames(1).some((f) => f.s));
+		server.abortRun(RUN);
+		await until(() => relay.frames(1).some((f) => f.x !== undefined));
+		expect(relay.frames(1).at(-1)).toEqual({ x: REFUSED_EXIT });
+		expect(relay.frames(1).find((f) => f.e)?.e).toContain("the call ended");
+		expect(records.at(-1)).toMatchObject({ answer: "aborted", exit: REFUSED_EXIT });
+		server.stop();
+	});
 	test("No refuses with a V38 line; the session's refusal means the next helper call is refused with no card (V33)", async () => {
 		const refused = new Set<string>();
 		let asks = 0;
