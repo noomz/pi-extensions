@@ -325,7 +325,7 @@ export class DoorServer {
 		// After "s" the client waits for "x" with no timeout of its own: an ended call still sends one.
 		if (signal.aborted) return this.refuse(req, `pi-guard: ${name}: the call ended; the process list was stopped`, "aborted", t0);
 		// Review 2, finding 3: the view follows the program the host resolves (PGREP is pgrep), not the name as typed.
-		const view = r.code === 0 ? helperView(helperName(req, ctx), req.argv.slice(1), r.stdout, r.pid) : { out: "", err: r.stderr || `pi-guard: the process list failed (exit ${r.code})\n`, code: r.code };
+		const view = r.code === 0 ? await helperView(helperName(req, ctx), req.argv.slice(1), r.stdout, r.pid) : { out: "", err: r.stderr || `pi-guard: the process list failed (exit ${r.code})\n`, code: r.code };
 		this.send(req.id, "o", view.out);
 		this.send(req.id, "e", view.err);
 		this.exit(req.id, view.code);

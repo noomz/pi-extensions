@@ -19,33 +19,46 @@ describe("the helper's command", () => {
 		a.push("x");
 		expect(helperCommand()).toEqual([...HELPER_ARGV]);
 	});
-	test("rows parse, commands with spaces kept; the helper's own row is left out", () => {
+	test("rows parse, commands with spaces kept; the helper's own row is left out", async () => {
 		expect(rows.length).toBe(5);
 		expect(rows[1]).toEqual({ pid: 501, ppid: 1, pgid: 501, user: "noomz", stat: "S", etime: "01:02:03", command: "/opt/homebrew/bin/tart run vm1 --no-graphics" });
-		expect(helperView("ps", [], STDOUT, 777).out).not.toContain("/bin/ps -axww");
+		expect((await helperView("ps", [], STDOUT, 777)).out).not.toContain("/bin/ps -axww");
 	});
 });
 
 describe("pgrepFilter", () => {
-	test("a plain pattern matches the process name; -f the whole command; -l prints the name or command", () => {
-		expect(pgrepFilter(["tart"], rows)).toEqual({ out: "501\n", err: "", code: 0 });
-		expect(pgrepFilter(["vm1"], rows).code).toBe(1);
-		expect(pgrepFilter(["-f", "vm1"], rows).out).toBe("501\n502\n");
-		expect(pgrepFilter(["-l", "tart"], rows).out).toBe("501 tart\n");
-		expect(pgrepFilter(["-lf", "ssh"], rows).out).toBe("502 /usr/bin/ssh admin@vm1\n");
+	test("a plain pattern matches the process name; -f the whole command; -l prints the name or command", async () => {
+		expect(await pgrepFilter(["tart"], rows)).toEqual({ out: "501\n", err: "", code: 0 });
+		expect((await pgrepFilter(["vm1"], rows)).code).toBe(1);
+		expect((await pgrepFilter(["-f", "vm1"], rows)).out).toBe("501\n502\n");
+		expect((await pgrepFilter(["-l", "tart"], rows)).out).toBe("501 tart\n");
+		expect((await pgrepFilter(["-lf", "ssh"], rows)).out).toBe("502 /usr/bin/ssh admin@vm1\n");
 	});
-	test("-x exact, -i case, -u user", () => {
-		expect(pgrepFilter(["-x", "tar"], rows).code).toBe(1);
-		expect(pgrepFilter(["-x", "tart"], rows).out).toBe("501\n");
-		expect(pgrepFilter(["-i", "TART"], rows).out).toBe("501\n");
-		expect(pgrepFilter(["-u", "_www", "httpd"], rows).out).toBe("900\n");
-		expect(pgrepFilter(["-u", "noomz", "httpd"], rows).code).toBe(1);
+	test("-x exact, -i case, -u user", async () => {
+		expect((await pgrepFilter(["-x", "tar"], rows)).code).toBe(1);
+		expect((await pgrepFilter(["-x", "tart"], rows)).out).toBe("501\n");
+		expect((await pgrepFilter(["-i", "TART"], rows)).out).toBe("501\n");
+		expect((await pgrepFilter(["-u", "_www", "httpd"], rows)).out).toBe("900\n");
+		expect((await pgrepFilter(["-u", "noomz", "httpd"], rows)).code).toBe(1);
 	});
-	test("pkill-style signals and unknown flags are refused", () => {
-		for (const a of ["-9", "-KILL", "-SIGTERM", "-HUP"]) expect([a, pgrepFilter([a, "tart"], rows).code]).toEqual([a, 2]);
-		expect(pgrepFilter(["-n", "tart"], rows).err).toContain("not supported");
-		expect(pgrepFilter([], rows).code).toBe(2);
+	test("pkill-style signals and unknown flags are refused", async () => {
+		for (const a of ["-9", "-KILL", "-SIGTERM", "-HUP"]) expect([a, (await pgrepFilter([a, "tart"], rows)).code]).toEqual([a, 2]);
+		expect((await pgrepFilter(["-n", "tart"], rows)).err).toContain("not supported");
+		expect((await pgrepFilter([], rows)).code).toBe(2);
 	});
+});
+
+describe("review 2, finding 10: the pgrep pattern runs out of pi's loop", () => {
+	test("(a+)+$ against rows of long runs of a's answers in well under a second; ERE as pgrep reads it; a bad pattern is exit 2", async () => {
+		// JSC gives up on one such row after about 300 ms (with a wrong "no match"); a box can start many such processes.
+		const evil = parseRows(Array.from({ length: 8 }, (_, i) => `  60${i}     1   600 noomz    S          00:01 /bin/${"a".repeat(29)}!`).join("\n"));
+		const t = performance.now();
+		const r = await pgrepFilter(["-f", "(a+)+$"], evil);
+		expect(performance.now() - t).toBeLessThan(1000);
+		expect(r.code).toBe(1);
+		expect((await pgrepFilter(["-f", "tart (run|stop) vm[0-9]+"], rows)).out).toBe("501\n");
+		expect((await pgrepFilter(["["], rows)).code).toBe(2);
+	}, 15_000);
 });
 
 describe("psView", () => {
