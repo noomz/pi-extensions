@@ -354,7 +354,8 @@ test("prepareSave() agrees with Decide.PrepareSave", () => {
 // analyse() vs Decide.DecideN (Decide with exact rules narrowed, SPEC-decidable V20): the deterministic verdict only
 // ---------------------------------------------------------------------------
 
-const CALL_PATHS = ["src/a.ts", ".env", "/tmp/a.ts", "~/.ssh/config", "~/.pi/agent/pi-guard.json", "~bob/x", "../other/x", "README.md", WIDE];
+// Gemini review of P1.3, finding 17: never-list paths that no hard rule takes (~/.zshrc, ~/.config/gh), so NeverHit is replayed.
+const CALL_PATHS = ["src/a.ts", ".env", "/tmp/a.ts", "~/.ssh/config", "~/.pi/agent/pi-guard.json", "~/.zshrc", "~/.config/gh/hosts.yml", "~bob/x", "../other/x", "README.md", WIDE];
 const guardCall: fc.Arbitrary<Call> = fc.oneof(
 	{ weight: 3, arbitrary: fc.oneof(command, edge, simple.map((c) => "ssh build-mac '" + c + "'")).map((c) => ({ tool: "bash", input: { command: c } })) },
 	{ weight: 1, arbitrary: fc.tuple(fc.constantFrom("edit", "write"), fc.constantFrom(...CALL_PATHS)).map(([tool, p]) => ({ tool, input: { path: p } })) },

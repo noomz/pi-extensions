@@ -504,21 +504,27 @@ test("V37 (SPEC-boundary, T22): no folder offer Z3 finds contains a never entry,
 	const failures: string[] = [];
 	const blocked: string[] = [];
 	let witnesses = 0;
+	// Gemini review of P1.3, finding 17: the offer check must run on some witness, not only on told ones.
+	let offersChecked = 0;
 	// Home itself is checked on every offer below; as an entry it would put every target under it.
 	const enc = wallOfferSmt(entries);
 	for (;;) {
 		const res = await run(`(reset)${enc.smt}${blocked.join("")}(check-sat)`);
 		if (res === "unsat") break;
 		if (res !== "sat") throw new Error(`z3 said ${res}`);
-		const [oi, ni] = [...(await run("(get-value (oi ni))")).matchAll(/\((\w+) (\d+)\)/g)].map((x) => Number(x[2]));
-		const t = enc.target(oi, ni);
+		const [oi, ni, di] = [...(await run("(get-value (oi ni di))")).matchAll(/\((\w+) (\d+)\)/g)].map((x) => Number(x[2]));
+		const t = enc.target(oi, ni, di);
 		witnesses++;
 		const a = wallAsk({ op: "file-write-create", target: t, process: "p", attributed: true }, b, henv);
-		if (!("told" in a) && a.kind === "folder") for (const o of a.offers) for (const e of [...entries, home]) if (e === o || e.startsWith(`${o}/`)) failures.push(`${t}: offers ${o}, which holds ${e}`);
-		blocked.push(`(assert (not (and (= oi ${oi}) (= ni ${ni}))))`);
+		if (!("told" in a) && a.kind === "folder") {
+			offersChecked++;
+			for (const o of a.offers) for (const e of [...entries, home]) if (e === o || e.startsWith(`${o}/`)) failures.push(`${t}: offers ${o}, which holds ${e}`);
+		}
+		blocked.push(`(assert (not (and (= oi ${oi}) (= ni ${ni}) (= di ${di}))))`);
 	}
 	console.log(`wall offers: ${witnesses} Z3 targets beside never entries replayed`);
 	expect(witnesses).toBeGreaterThan(10);
+	expect(offersChecked).toBeGreaterThan(0);
 	expect(failures).toEqual([]);
 }, TIMEOUT);
 
