@@ -1458,6 +1458,32 @@ describe("T23 P2.4 review (Codex)", () => {
 			await h.shutdown();
 		}
 	});
+	test("#6: two runs waiting on one socket card get the dialer that card showed, and only it gets a link", async () => {
+		const h = harness({ name: "seatbelt", watch: true, penv });
+		await h.start();
+		await ready(h);
+		const herdrSock = path.join(home, ".config/herdr/herdr.sock");
+		const procs = ["nc", "ls"];
+		let n = 0;
+		h.setRecords((mark) => [rec(herdrSock, mark, procs[n++ % 2])]);
+		let release: (k: string[]) => void = () => {};
+		const later = new Promise<string[]>((r) => (release = r));
+		expect(await h.call("cat a.txt", "c6a")).toBeUndefined();
+		const a = h.result("c6a", "connect: Operation not permitted", 1, h.mkCtx(later));
+		await settle();
+		expect(await h.call("cat b.txt", "c6b")).toBeUndefined();
+		const b = h.result("c6b", "connect: Operation not permitted", 1, h.mkCtx("hold"));
+		await settle();
+		release(["d"]);
+		const texts = await Promise.all([a, b]);
+		expect(texts[1]).toContain("door for nc");
+		expect(texts[1]).not.toContain("door for ls");
+		h.setRecords(() => []);
+		const shims = h.wrapped.at(-1)?.door?.shims as string;
+		expect(fs.existsSync(path.join(shims, "nc"))).toBe(true);
+		expect(fs.existsSync(path.join(shims, "ls"))).toBe(false);
+		await h.shutdown();
+	});
 	//CODEX-NEXT
 });
 
