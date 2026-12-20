@@ -279,7 +279,10 @@ static void refuse(struct conn *c, const char *why) {
 static int member(const struct conn *c, const char *markers, const char *control, const char *run, size_t runlen) {
 	char probe[PATH_MAX];
 	if (snprintf(probe, sizeof probe, "%s/%.*s/probe", markers, (int)runlen, run) >= (int)sizeof probe) return 0;
-	if (check_token && c->has_token) {
+	/* Review 2, finding 11a: with the token check in use, a caller whose token could not be read is refused, never checked
+	 * by its pid instead. */
+	if (check_token && !c->has_token) return 0;
+	if (check_token) {
 		if (check_token(c->token, NULL, SANDBOX_FILTER_NONE) != 1) return 0;
 		if (check_token(c->token, "file-write-data", SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, probe) != 0) return 0;
 		if (check_token(c->token, "file-write-data", SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, control) == 0) return 0;
@@ -314,8 +317,10 @@ static void handle_request(struct conn *c, const char *markers, const char *cont
 	}
 	if (!argc) return refuse(c, "pi-guard: bad door request\n");
 	struct proc_vnodepathinfo vpi;
-	const char *cwd = "";
-	if (proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &vpi, sizeof vpi) == (int)sizeof vpi) cwd = vpi.pvi_cdir.vip_path;
+	/* Review 2, finding 11b: a cwd that cannot be read is refused, never sent as "" (pi-guard reads bare words under it). */
+	if (proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &vpi, sizeof vpi) != (int)sizeof vpi || vpi.pvi_cdir.vip_path[0] != '/') return refuse(c, "pi-guard: the door could not read the caller's folder\n");
+	vpi.pvi_cdir.vip_path[sizeof vpi.pvi_cdir.vip_path - 1] = 0;
+	const char *cwd = vpi.pvi_cdir.vip_path;
 	/* The cwd was read by pid: the same process still holds it. */
 	if (start_of(pid) != c->start) return refuse(c, "pi-guard: the door could not tell who called\n");
 	char *cwd64 = b64enc((const unsigned char *)cwd, strlen(cwd));
@@ -468,6 +473,8 @@ static int relay(const char *path, const char *markers, const char *control, int
 			if (!p[k].revents) continue;
 			if (idx[k] == -2) {
 				ssize_t r = read(0, in + inlen, MAX_REQ * 4 - inlen);
+				/* Review 2, finding 11c: an interrupted read is not pi-guard's end. */
+				if (r < 0 && (errno == EINTR || errno == EAGAIN)) continue;
 				if (r <= 0) relay_exit(0);
 				inlen += (size_t)r;
 				char *s = in, *nl;
@@ -508,6 +515,8 @@ static int relay(const char *path, const char *markers, const char *control, int
 				conns[slot].has_token = getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &conns[slot].token, &tl) == 0 && tl == sizeof conns[slot].token;
 			} else {
 				struct conn *c = &conns[idx[k]];
+				/* The slot may have closed, or been taken by a new connection, earlier in this round: its events are not this one's. */
+				if (c->fd != p[k].fd) continue;
 				if (c->fd >= 0 && (p[k].revents & POLLOUT)) conn_flush(c);
 				if (c->fd >= 0 && (p[k].revents & (POLLIN | POLLHUP | POLLERR))) conn_read(c, markers, control);
 			}
@@ -568,6 +577,8 @@ static int client(const char *prog, int argc, char **argv) {
 				long dn = b64dec(buf + 2, ln - 2, &d);
 				if (dn >= 0 && buf[0] == 'l') {
 					char *pathz = malloc((size_t)dn + 1);
+					/* Review 2, finding 11d. */
+					if (!pathz) return 126;
 					memcpy(pathz, d, (size_t)dn);
 					pathz[dn] = 0;
 					argv[0] = (char *)prog;

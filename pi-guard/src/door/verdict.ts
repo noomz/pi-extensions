@@ -142,8 +142,9 @@ export function doorFacts(call: DoorCall, ctx: DoorCtx): { facts: DoorFacts; why
 	const deny = !!cmd && ctx.rules.some((r) => r.effect === "deny" && matches(r, { tool: "bash", cmd }, ctx.env));
 	const real = name ? ctx.resolve(argv0) : undefined;
 	const realName = real ? path.basename(real) : "";
-	let argWhy: string | undefined;
-	for (const a of args) {
+	// Review 2, finding 11b: a bare word is read under the caller's cwd; a call whose cwd is not known is refused.
+	let argWhy: string | undefined = path.isAbsolute(call.cwd) ? undefined : `pi-guard: ${name}: the door could not read the caller's folder`;
+	for (const a of argWhy ? [] : args) {
 		if (relativeArg(a, call.cwd, ctx.exists)) {
 			argWhy = `pi-guard: ${name}: the door takes absolute paths only (${a})`;
 			break;
