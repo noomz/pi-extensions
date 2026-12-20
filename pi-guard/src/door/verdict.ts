@@ -100,12 +100,14 @@ const DOTDOT = /(?:^|\/)\.\.(?:\/|$)/;
 
 /**
  * Review 2, finding 5: the values one argument may carry: itself, the text after each "=", ":" and "@" (--x=k=v=/abs,
- * @/abs, host:/abs), and each tail of a short-flag cluster (-f/abs, -f~, -fa/../x).
+ * @/abs, host:/abs), each tail of a short-flag cluster (-f/abs, -f~, -fa/../x), and each part of a list split on "," and ";".
  */
 export function argValues(a: string): string[] {
 	const out = new Set([a]);
 	for (let i = 0; i < a.length; i++) if (a[i] === "=" || a[i] === ":" || a[i] === "@") out.add(a.slice(i + 1));
 	if (a.startsWith("-") && !a.startsWith("--")) for (let i = 1; i < a.length && /[A-Za-z0-9]/.test(a[i]); i++) if (i + 1 < a.length) out.add(a.slice(i + 1));
+	// Review P2.3 #11: a list value (--files=/a,/b; /a;/b) names each of its parts.
+	for (const v of [...out]) if (/[,;]/.test(v)) for (const part of v.split(/[,;]/)) if (part) out.add(part);
 	return [...out];
 }
 
@@ -122,6 +124,19 @@ function relativeArg(a: string, cwd: string, exists: (p: string) => boolean): bo
 }
 
 /**
+ * Review P2.3 #11: a file:// URL's path as the host tool reads it (percent-decoded, before any normalizing), or undefined
+ * when it cannot be decoded (then the argument is refused: a tool may decode what this cannot).
+ */
+function fileUrlPath(v: string): string | undefined {
+	try {
+		const raw = decodeURIComponent(v.slice(7).replace(/^[^/]*/, ""));
+		return fileURLToPath(`file://${v.slice(7)}`) && !raw.includes("\0") ? raw : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
  * Review F6, review 2 finding 5: the absolute paths one argument may name: each of its values (argValues), a file:// URL
  * in any case, each with ~ and ~/ expanded to home. Relative values are left to relativeArg: pgrep -fl tart and ps -o
  * pid=,comm= name no path.
@@ -131,11 +146,9 @@ export function argPaths(a: string, home: string): string[] {
 	for (const v of argValues(a)) {
 		let p = v;
 		if (/^file:\/\//i.test(p)) {
-			try {
-				p = fileURLToPath(`file://${p.slice(7)}`);
-			} catch {
-				continue;
-			}
+			const url = fileUrlPath(p);
+			if (url === undefined) continue;
+			p = url;
 		}
 		if (p === "~") p = home;
 		else if (p.startsWith("~/")) p = path.join(home, p.slice(2));
@@ -209,7 +222,13 @@ export function doorFacts(call: DoorCall, ctx: DoorCtx): { facts: DoorFacts; why
 			break;
 		}
 		// Review 2, findings 2 and 5: ".." anywhere in a path value, absolute or not (a link before it would be followed).
-		if (argValues(a).some((v) => DOTDOT.test(v))) {
+		// Review P2.3 #11: a file:// URL is read decoded (%2e%2e is ..), and one that cannot be decoded is refused.
+		const urls = argValues(a).filter((v) => /^file:\/\//i.test(v));
+		if (urls.some((u) => fileUrlPath(u) === undefined)) {
+			argWhy = `pi-guard: ${name}: the door cannot read the file:// URL in ${a}`;
+			break;
+		}
+		if (argValues(a).some((v) => DOTDOT.test(v)) || urls.some((u) => DOTDOT.test(fileUrlPath(u) ?? ""))) {
 			argWhy = `pi-guard: ${name}: the door takes no .. in a path (${a})`;
 			break;
 		}

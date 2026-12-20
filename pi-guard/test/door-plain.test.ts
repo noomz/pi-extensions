@@ -131,6 +131,21 @@ describe("the plain door verdict (I.door, give-up 7)", () => {
 		// A file in the session's folder still asks.
 		expect(why(["tart", path.join(root, "note.txt")])).toBe("card");
 	});
+	test("review P2.3 #11: paths split on , and ; and percent-encoded file:// URLs are read as the host would", () => {
+		const ssh = path.join(home, ".ssh", "id_ed25519");
+		for (const argv of [
+			["tart", `--files=/tmp/ok,${ssh}`],
+			["tart", `--files=${home}/.zshrc;/tmp/ok`],
+			["tart", `${root}/a,${ssh}`],
+			["tart", `file://${root}/link/%2e%2e/.zshrc`],
+			["tart", `file://${root}/link/%2E%2E/x`],
+			["tart", `file://${home}/.ssh%2fid_ed25519`],
+			["tart", "file:///%zz"],
+		]) expect([argv.join(" "), v(argv).kind]).toEqual([argv.join(" "), "refuse"]);
+		expect(why(["tart", "--files=/tmp/a,/tmp/b"])).toBe("card");
+		expect(why(["tart", "-o", "pid=,comm="])).toBe("card");
+		expect(why(["tart", `file://${root}/a%20b.txt`])).toBe("card");
+	});
 	test("6: a marked session gets a card (a plain call never runs without one)", () => {
 		expect(v(["tart", "list"], { marked: true }).kind).toBe("card");
 	});
