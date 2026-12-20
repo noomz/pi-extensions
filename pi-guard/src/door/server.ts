@@ -392,6 +392,8 @@ export class DoorServer {
 		if (at === "card" && v.kind === "run") v = { kind: "card", door: v.door, key: v.key, program: v.program, argv: v.argv, ...(v.door === "builtin" ? { offers: ["once" as const] } : {}), ...(v.cwd ? { cwd: v.cwd } : {}), ...(v.machine !== undefined ? { machine: v.machine } : {}), ...(v.where !== undefined ? { where: v.where } : {}) };
 		const card: DoorCard = { door: v.door, key: v.key, program: v.program, argv: v.argv, ...(v.kind === "card" && v.offers ? { offers: v.offers } : {}), ...(v.kind === "card" && v.note ? { note: v.note } : {}), ...(v.machine !== undefined ? { machine: v.machine } : {}), ...(v.cwd ? { cwd: v.cwd } : {}), ...(v.where !== undefined ? { where: v.where } : {}) };
 		let answer: DoorRecord["answer"] = v.kind === "run" ? (v.answer === "pin" || v.answer === "machine" ? v.answer : "session-before") : "no-ui";
+		/** No card in this request: the run rides an answer given before, so the live state is read again before it starts. */
+		const automatic = v.kind === "run";
 		if (v.kind === "card") {
 			try {
 				answer = await this.o.hooks.ask(card, req, signal);
@@ -415,6 +417,12 @@ export class DoorServer {
 			if (!again) return this.refuse(req, "pi-guard: the door is closed (the call or the session ended)", "refused", t0);
 			if (again.kind === "refuse") return this.refuse(req, again.why, "refused", t0);
 			if (again.key !== v.key || again.cwd !== v.cwd || JSON.stringify(again.argv) !== JSON.stringify(v.argv)) return this.refuse(req, "pi-guard: git: the repo changed while its card was open (its config, remotes or folder); nothing ran; run it again to ask again", "refused", t0);
+			if (automatic && again.kind !== "run") return this.refuse(req, CHANGED_LINE(name), "refused", t0);
+		}
+		// Review P2.2 F15: an automatic run reads the live state once more after every await above, right before it starts.
+		if (automatic) {
+			const now = this.o.hooks.live ? this.o.hooks.live(req) : { hasUI: true, marked: false };
+			if (!now || v.kind !== "run" || atChoke(v, now) !== "run") return this.refuse(req, CHANGED_LINE(name), "refused", t0);
 		}
 		if (signal.aborted) return this.refuse(req, `pi-guard: ${name}: the call ended; nothing ran`, "aborted", t0);
 		// Review F8c: answered, so the client stops its wait between frames; the call's end still kills the program (abortRun).
@@ -457,6 +465,9 @@ export function atChoke(v: Exclude<DoorVerdict, { kind: "refuse" }>, live: { has
 	if (!live.hasUI) return "no-ui";
 	return v.kind === "card" || live.marked ? "card" : "run";
 }
+
+/** V38: an automatic run whose session changed (a secret was read, the person left) while its checks ran. */
+const CHANGED_LINE = (name: string) => `pi-guard: ${name}: the session changed while this call was checked (a secret was read, or no person is present); nothing ran; run it again to be asked`;
 
 /** V38: a door call that needs a person when none is present. */
 const noUi = (name: string) => `pi-guard: ${name} runs outside the sandbox only after a person allows it at its door, and no person is present; it did not run`;
