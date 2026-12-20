@@ -17,6 +17,7 @@ import { describeScript, inspectScriptEntry, type ScriptDiskStatus, type ScriptE
 import type { SavedRule, Scope } from "./store.ts";
 import { type WallAsk, wallFocus, type WallTarget } from "./box/walls.ts";
 import type { Boundary } from "./boundary.ts";
+import { type Admission, admitEntryFor, type ToolIdentity } from "./admit.ts";
 
 export type Color = "accent" | "warning" | "error" | "success" | "dim" | "muted" | "text";
 export interface ThemeLike {
@@ -1142,10 +1143,65 @@ export function boundaryLines(b: Boundary): string[] {
 	out.push(`never written: ${paths(b.never.written.length)}; never read: ${paths(b.never.read.length)}`);
 	out.push(b.off ? "outside the box: everything (/guard off: on)" : b.boxOff ? `outside the box: every call (${b.boxOff})` : "outside the box: nothing");
 	const empty = REACH.filter((k) => !b[k].length);
-	for (const k of REACH) if (b[k].length) out.push(`${k}: ${b[k].join(", ")}`);
+	// V36 (T23 P2.5): an admitted tool runs in pi's process, outside the box.
+	for (const k of REACH) if (b[k].length) out.push(`${k === "tools" ? "tools outside the box" : k}: ${b[k].map(printable).join(", ")}`);
 	if (empty.length) out.push(`${empty.join(", ")}: none`);
 	return out;
 }
+
+/** What /guard admit <tool> shows (I.admit, V31, T23 P2.5). */
+export interface AdmitView {
+	name: string;
+	info: ToolIdentity | undefined;
+	/** The real path of the file pi records, when it resolves. */
+	real?: string;
+	admission: Admission;
+	agentDir: string;
+	configFile: string;
+}
+
+/** The line every /guard admit <tool> ends with until a confirm step typed input cannot pass exists (P1.4). */
+export const admitNotYet = (name: string) => `/guard admit ${printable(name)} is not available yet: needs a confirm step typed input cannot pass. Nothing was written.`;
+
+/**
+ * /guard admit <tool>: the facts pi records (every one an entry must match), the code they name, the two roles, and the
+ * settings entry it would write. Extension-supplied strings go through printable.
+ */
+export function admitLines(v: AdmitView): string[] {
+	const s = v.info?.sourceInfo ?? {};
+	const fact = (x: string | undefined) => (x === undefined ? "none" : printable(x));
+	const now = v.admission.kind === "admit" ? "admitted (plain)" : v.admission.kind === "gate" ? "admitted (gated)" : "refused";
+	const e = admitEntryFor(v.name, v.info, v.agentDir);
+	return [
+		`pi-guard admit: ${printable(v.name)}`,
+		"pi records for it (an entry must match every one):",
+		`  source: ${fact(s.source)}`,
+		`  scope: ${fact(s.scope)}`,
+		`  origin: ${fact(s.origin)}`,
+		`  path: ${fact(s.path)}`,
+		`  code: ${v.real === undefined ? "not found on disk" : printable(v.real)} (read it before you admit the tool)`,
+		`now: ${now}`,
+		"roles:",
+		"  plain: the tool runs in pi's process with no check, outside the box; for any tool but bash, edit and write",
+		"  gated: the same decide, gate, box and record path as pi's own bash, edit or write; only for those names",
+		...("entry" in e ? [`the entry it would add to the admit key of ${printable(v.configFile)}:`, `  ${printable(JSON.stringify(e.entry))}`] : [printable(e.why)]),
+		admitNotYet(v.name),
+	];
+}
+
+/** /guard admit alone: the tools admitted besides pi's own, and how many settings entries are parsed but not read. */
+export function admitListLines(tools: readonly string[], unread: number, configFile: string): string[] {
+	return [
+		"pi-guard admit: admitted tools",
+		"  pi's own: read, grep, find, ls (plain); bash, edit, write (gated)",
+		...(tools.length ? tools.map((t) => `  ${printable(t)}`) : ["  no other tool is admitted"]),
+		...(unread ? [`${unread} admit ${unread === 1 ? "entry" : "entries"} in ${printable(configFile)} ${unread === 1 ? "is" : "are"} parsed but not used: an entry changes only by /guard admit, which waits for a confirm step`] : []),
+		"/guard admit <tool> shows what pi records about a loaded tool.",
+	];
+}
+
+/** /guard admit <name> for a name pi's registry does not list. */
+export const admitUnknownLine = (name: string) => `pi-guard: no tool named ${printable(name)} is loaded`;
 
 /** One item of /guard keep's list: a folder or exact path the session's cards granted; standing: why it may not be kept, or none. */
 export interface KeepItem {

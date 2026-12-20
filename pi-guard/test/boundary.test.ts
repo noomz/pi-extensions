@@ -523,3 +523,16 @@ describe("T22: session and once answers widen the boundary from the moment given
 		expect([s.answers.size, s.refusals.size, s.takeOnce().length, s.used.length, s.refused("folder:/x")]).toEqual([0, 0, 0, 0, false]);
 	});
 });
+
+describe("V36 (T23 P2.5): the boundary carries the admitted tools it is given", () => {
+	test("tools from the input, a fresh copy; none by default", () => {
+		const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pg-boundary-tools-")));
+		const env: Env = { root: home, home, cdpath: false, worktrees: [] };
+		const tools = ["read from pi-better-sandbox (plain)"];
+		const b = buildBoundary(env, { tools });
+		expect(b.tools).toEqual(tools);
+		expect(b.tools).not.toBe(tools);
+		expect(buildBoundary(env, {}).tools).toEqual([]);
+		fs.rmSync(home, { recursive: true, force: true });
+	});
+});

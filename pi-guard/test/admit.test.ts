@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { ADMIT_READS_SETTINGS, type AdmitEntry, admitList, admittedBy, admitTool, BUILTIN_READERS, DEFAULT_ADMIT, lifetimeWhy, outlivesWhy, parseAdmitEntries, type ToolIdentity } from "../src/admit.ts";
+import { ADMIT_READS_SETTINGS, type AdmitEntry, admitEntryFor, admitList, admittedBy, admitTool, BUILTIN_READERS, DEFAULT_ADMIT, lifetimeWhy, outlivesWhy, parseAdmitEntries, type ToolIdentity } from "../src/admit.ts";
 import { prepare } from "../src/decide.ts";
 import { parseCommand } from "../src/parse.ts";
 
@@ -227,5 +227,29 @@ describe("I.admit list from settings (SPEC-decidable V31, Open question 10)", ()
 		const list = admitList(e, AGENT, true);
 		expect(admitTool("ask_user", ask(), list).kind).toBe("admit");
 		for (const source of ["npm:pi-ask-user-evil", "npm:pi-ask-user@1", "evil-npm:pi-ask-user"]) expect(admitTool("ask_user", ask({ source }), list).kind).toBe("refuse");
+	});
+});
+
+describe("/guard admit: the entry it would write (T23 P2.5)", () => {
+	const AGENT = "/home/dev/.pi/agent";
+	test.each([
+		["ask_user", { path: `${AGENT}/npm/node_modules/pi-ask-user/index.ts`, source: "npm:pi-ask-user@1.0.0+x", scope: "user", origin: "package" }, "plain"],
+		["bash", { path: "/home/dev/src/my-bash/index.ts", source: "local", scope: "temporary", origin: "top-level" }, "gated"],
+	] as const)("%s: the entry parses back and, once read, admits exactly that tool in its role", (name, sourceInfo, role) => {
+		const info = { name, sourceInfo };
+		const e = admitEntryFor(name, info, AGENT);
+		expect("entry" in e && e.entry.role).toBe(role);
+		if (!("entry" in e)) return;
+		const parsed = parseAdmitEntries([e.entry]);
+		expect(parsed.warnings).toEqual([]);
+		const list = admitList(parsed.entries, AGENT, true);
+		expect(admitTool(name, info, list).kind).toBe(role === "plain" ? "admit" : "gate");
+		expect(admitTool(name, { name, sourceInfo: { ...sourceInfo, source: `${sourceInfo.source}x` } }, list).kind).toBe("refuse");
+	});
+	test("no entry for a built-in, job_run, a project-scope tool or a tool with no recorded facts", () => {
+		expect(admitEntryFor("read", { name: "read", sourceInfo: { path: "builtin:read", source: "builtin" } }, AGENT)).toEqual({ why: expect.stringContaining("pi's built-in") });
+		expect(admitEntryFor("job_run", { name: "job_run", sourceInfo: { path: "/x/i.ts", source: "local", scope: "user", origin: "package" } }, AGENT)).toEqual({ why: expect.stringContaining("refused by name") });
+		expect(admitEntryFor("x", { name: "x", sourceInfo: { path: "/p/.pi/x.ts", source: "local", scope: "project", origin: "top-level" } }, AGENT)).toEqual({ why: expect.stringContaining("cannot be admitted") });
+		expect(admitEntryFor("x", { name: "x" }, AGENT)).toEqual({ why: expect.stringContaining("records no") });
 	});
 });

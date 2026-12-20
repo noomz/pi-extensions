@@ -1132,6 +1132,14 @@ describe("T23 (I.door, V27, V36): the door card and the doors in the view and pr
 		expect(m.command).toEqual(["pgrep -f tart | head"]);
 		expect(new FolderCardState(m).buttons.map((b) => b.label)).toEqual(["Once", "No"]);
 	});
+	test("V36 (T23 P2.5): the view lists admitted tools as tools outside the box", async () => {
+		const { boundaryLines } = await import("../src/ui.ts");
+		const base = { folders: [], exact: [], reads: "wide-minus-hidden" as const, never: { written: [], read: [] }, hosts: [], ports: [], sockets: [], machines: [], doors: [], jobs: [], off: false };
+		const text = boundaryLines({ ...base, tools: ["read from pi-better-sandbox (plain)", "bash from pi-better-sandbox (gated)"] }).join("\n");
+		expect(text).toContain("tools outside the box: read from pi-better-sandbox (plain), bash from pi-better-sandbox (gated)");
+		expect(text).toContain("hosts, ports, sockets, machines, doors, jobs: none");
+		expect(boundaryLines({ ...base, tools: [] }).join("\n")).toContain("doors, jobs, tools: none");
+	});
 	test("the view lists the doors; the prompt names guard-door only when a door is ready", async () => {
 		const { boundaryLines, boundaryPrompt } = await import("../src/ui.ts");
 		const base = { folders: [], exact: [], reads: "wide-minus-hidden" as const, never: { written: [], read: [] }, hosts: [], ports: [], sockets: [], machines: [], jobs: [], tools: [], off: false };
@@ -1140,5 +1148,44 @@ describe("T23 (I.door, V27, V36): the door card and the doors in the view and pr
 		expect(boundaryPrompt({ ...base, doors: ["process list (helper)"] })).toContain("guard-door <program> <args>");
 		for (const doors of [[], ["off (no C compiler: xcode-select --install)"], ["process list (helper): starting"]]) expect(boundaryPrompt({ ...base, doors })).not.toContain("guard-door");
 		expect(boundaryPrompt({ ...base, doors: ["process list (helper)"], boxOff: "box off" })).not.toContain("guard-door");
+	});
+});
+
+describe("/guard admit (SPEC-decidable I.admit, V31, T23 P2.5)", () => {
+	const AGENT = "/home/dev/.pi/agent";
+	const CFG = `${AGENT}/pi-guard.json`;
+	const askInfo = { name: "ask_user", sourceInfo: { path: `${AGENT}/npm/node_modules/pi-ask-user/index.ts`, source: "npm:pi-ask-user", scope: "user", origin: "package" } };
+	test("shows the facts pi records, the code path, both roles, the entry it would write, and writes nothing yet", async () => {
+		const { admitLines } = await import("../src/ui.ts");
+		const text = admitLines({ name: "ask_user", info: askInfo, real: "/home/dev/src/pi-ask-user/index.ts", admission: { kind: "refuse", reason: "x" }, agentDir: AGENT, configFile: CFG }).join("\n");
+		for (const s of ["source: npm:pi-ask-user", "scope: user", "origin: package", `path: ${AGENT}/npm/node_modules/pi-ask-user/index.ts`, "code: /home/dev/src/pi-ask-user/index.ts", "now: refused", "plain:", "gated:", CFG])
+			expect(text).toContain(s);
+		expect(text).toContain('"tool":"ask_user"');
+		expect(text).toContain('"role":"plain"');
+		expect(text).toContain('"path":"npm/node_modules/pi-ask-user/index.ts"');
+		expect(text.split("\n").at(-1)).toBe("/guard admit ask_user is not available yet: needs a confirm step typed input cannot pass. Nothing was written.");
+	});
+	test("a built-in, job_run and a project-scope tool get no entry, and still nothing is written", async () => {
+		const { admitLines } = await import("../src/ui.ts");
+		const f = (name: string, sourceInfo: Record<string, string>) => admitLines({ name, info: { name, sourceInfo }, admission: { kind: "refuse", reason: "x" }, agentDir: AGENT, configFile: CFG }).join("\n");
+		expect(f("read", { path: "builtin:read", source: "builtin" })).toContain("pi's built-in read");
+		expect(f("job_run", { path: "/x/index.ts", source: "local", scope: "user", origin: "top-level" })).toContain("refused by name");
+		const proj = f("ask_user", { path: "/home/dev/proj/.pi/x/index.ts", source: "local", scope: "project", origin: "top-level" });
+		expect(proj).toContain("cannot be admitted");
+		expect(proj).not.toContain('"tool"');
+		for (const t of [proj]) expect(t).toContain("Nothing was written.");
+	});
+	test("extension-supplied facts are printed, never raw control characters", async () => {
+		const { admitLines } = await import("../src/ui.ts");
+		const text = admitLines({ name: "ask_user", info: { name: "ask_user", sourceInfo: { ...askInfo.sourceInfo, source: "npm:pi-ask-user\x1b[2J\nfake line" } }, admission: { kind: "refuse", reason: "x" }, agentDir: AGENT, configFile: CFG });
+		for (const l of text) expect(/\p{Cc}/u.test(l)).toBe(false);
+	});
+	test("/guard admit alone lists the admitted tools and their roles, and settings entries not read", async () => {
+		const { admitListLines } = await import("../src/ui.ts");
+		const text = admitListLines(["read from pi-better-sandbox (plain)"], 2, CFG).join("\n");
+		expect(text).toContain("pi's own: read, grep, find, ls (plain); bash, edit, write (gated)");
+		expect(text).toContain("read from pi-better-sandbox (plain)");
+		expect(text).toContain(`2 admit entries in ${CFG} are parsed but not used`);
+		expect(admitListLines([], 0, CFG).join("\n")).toContain("no other tool is admitted");
 	});
 });

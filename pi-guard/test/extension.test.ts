@@ -707,6 +707,65 @@ describe("extension wiring", () => {
 				await (commands.get("guard") as { handler: (a: string, c: unknown) => Promise<void> }).handler("reload", ctx);
 			}
 		});
+		describe("/guard admit (I.admit, V31, V36; T23 P2.5)", () => {
+			const agent = path.join(home, ".pi", "agent");
+			const cfg = path.join(agent, "pi-guard.json");
+			const askFacts = { path: path.join(agent, "npm", "node_modules", "pi-ask-user", "index.ts"), source: "npm:pi-ask-user", scope: "user", origin: "package" };
+			const sandboxFacts = { path: path.join(agent, "npm", "node_modules", "pi-better-sandbox", "index.ts"), source: "npm:pi-better-sandbox", scope: "user", origin: "package" };
+			const guardCmd = () => commands.get("guard") as { handler: (a: string, c: unknown) => Promise<void>; description: string };
+			const withTools = async (extra: (t: ReturnType<typeof getAllTools>) => unknown[], body: (ctx: ReturnType<typeof mkCtx>, notes: string[]) => Promise<void>) => {
+				const real = pi.getAllTools;
+				const notes: string[] = [];
+				const base = mkCtx({ hasUI: true });
+				const ctx = { ...base, ui: { ...base.ui, notify: (m: string) => void notes.push(m) } };
+				try {
+					pi.getAllTools = (() => extra(real())) as typeof real;
+					await handlers.get("session_start")?.({}, ctx);
+					await body(ctx, notes);
+				} finally {
+					pi.getAllTools = real;
+				}
+			};
+			test("/guard admit ask_user shows the facts, the roles and the entry, and leaves the settings file byte for byte", async () => {
+				fs.mkdirSync(agent, { recursive: true });
+				const had = fs.existsSync(cfg) ? fs.readFileSync(cfg) : undefined;
+				fs.writeFileSync(cfg, JSON.stringify({ sandbox: "off", rules: [] }, null, 1));
+				const before = fs.readFileSync(cfg);
+				try {
+					await withTools((t) => [...t, { name: "ask_user", sourceInfo: askFacts }], async (ctx, notes) => {
+						await guardCmd().handler("admit ask_user", ctx);
+						const text = notes.at(-1) ?? "";
+						for (const s of ["source: npm:pi-ask-user", "scope: user", "origin: package", `path: ${askFacts.path}`, "plain:", "gated:", '"role":"plain"'])
+							expect(text).toContain(s);
+						expect(text).toEndWith("/guard admit ask_user is not available yet: needs a confirm step typed input cannot pass. Nothing was written.");
+						expect(fs.readFileSync(cfg).equals(before)).toBe(true);
+						// Still refused after the command (nothing was admitted).
+						const r = (await handlers.get("tool_call")?.({ toolName: "ask_user", toolCallId: "adm-ask-after", input: {} }, ctx)) as { block?: boolean } | undefined;
+						expect(r?.block).toBe(true);
+					});
+				} finally {
+					if (had === undefined) fs.rmSync(cfg, { force: true });
+					else fs.writeFileSync(cfg, had);
+				}
+				expect(guardCmd().description).toContain("`admit [tool]`");
+			});
+			test("/guard admit alone lists admitted tools and roles; an unknown name is not loaded", async () => {
+				await withTools((t) => t.map((x) => (["read", "bash"].includes(x.name) ? { ...x, sourceInfo: sandboxFacts } : x)), async (ctx, notes) => {
+					await guardCmd().handler("admit", ctx);
+					expect(notes.at(-1)).toContain("read from pi-better-sandbox (plain)");
+					expect(notes.at(-1)).toContain("bash from pi-better-sandbox (gated)");
+					await guardCmd().handler("admit made_up", ctx);
+					expect(notes.at(-1)).toBe("pi-guard: no tool named made_up is loaded");
+				});
+			});
+			test("V36: /guard boundary and the start notice list admitted tools as tools outside the box", async () => {
+				await withTools((t) => t.map((x) => (["read", "bash"].includes(x.name) ? { ...x, sourceInfo: sandboxFacts } : x)), async (ctx, notes) => {
+					expect(notes.find((n) => n.startsWith("pi-guard boundary"))).toContain("tools outside the box: read from pi-better-sandbox (plain), bash from pi-better-sandbox (gated)");
+					await guardCmd().handler("boundary", ctx);
+					expect(notes.at(-1)).toContain("tools outside the box: read from pi-better-sandbox (plain), bash from pi-better-sandbox (gated)");
+				});
+			});
+		});
 		test("a pi without a tool registry refuses every call (fails closed)", async () => {
 			const real = pi.getAllTools;
 			const ctx = mkCtx({ hasUI: false });
