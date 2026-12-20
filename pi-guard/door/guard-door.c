@@ -9,6 +9,9 @@
  *             {"id":N,"run":"<run>","pid":P,"cwd":"<b64>","argv":["<b64>",...]}
  *           pi-guard's frames come back on stdin as "<id> <o|e|l|s|x> <payload>" and are copied to that connection; a
  *           caller that hangs up is told as {"id":N,"gone":true}. Stdin EOF: the socket is removed and the relay exits.
+ *           Sockets are non-blocking: each caller's frames wait in its own queue, and a caller whose queue passes QCAP
+ *           (it stopped reading) is closed and told as gone. A connection without its request line after IDLE_MS is
+ *           closed; a peer pid holds at most MAX_UNASKED such connections.
  *
  *   client  guard-door <program> <args...>, or a link named after the program (first in the box PATH).
  *           Sends "<run> <b64 argv0> <b64 arg1> ...\n" to $PI_GUARD_DOOR with the run id of $PI_GUARD_RUN, then copies
@@ -34,6 +37,7 @@
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef GUARD_DOOR_HASH
@@ -48,6 +52,12 @@ extern const int SANDBOX_CHECK_NO_REPORT;
 
 #define MAX_REQ (1 << 20)
 #define MAX_CONN 64
+/* Review F8b: a connection must send its request line within IDLE_MS; a peer pid holds at most MAX_UNASKED connections
+ * that have not; a caller's queued answer above QCAP means it stopped reading. QCAP holds the base64 frames of the
+ * largest output pi-guard passes on (16 MiB, src/door/server.ts runHelper). */
+#define IDLE_MS 2000
+#define MAX_UNASKED 8
+#define QCAP ((size_t)32 << 20)
 
 /* ---------- base64 ---------- */
 static const char B64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -138,6 +148,11 @@ struct conn {
 	char *buf;
 	size_t len;
 	int asked; /* the request went to pi-guard */
+	pid_t pid; /* the peer at accept time */
+	long long deadline; /* ms: the request line must arrive by then */
+	char *out; /* frames queued for the caller: out[ooff..olen) */
+	size_t olen, ooff, ocap;
+	int closing; /* close once the queue drains (after "x" or "l", or a refusal) */
 };
 
 static struct conn conns[MAX_CONN];
@@ -145,6 +160,12 @@ static const char *sock_path;
 
 static void relay_out(const char *s) {
 	if (write_all(1, s, strlen(s)) < 0) _exit(0);
+}
+
+static long long now_ms(void) {
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
 static void conn_close(struct conn *c, int tell) {
@@ -156,22 +177,68 @@ static void conn_close(struct conn *c, int tell) {
 	}
 	close(c->fd);
 	free(c->buf);
-	c->fd = -1;
-	c->buf = NULL;
-	c->len = 0;
-	c->asked = 0;
+	free(c->out);
+	*c = (struct conn){.fd = -1};
+}
+
+/* Writes what the socket takes now (it is non-blocking); the rest waits for POLLOUT. A broken socket: closed, told. */
+static void conn_flush(struct conn *c) {
+	while (c->ooff < c->olen) {
+		ssize_t w = write(c->fd, c->out + c->ooff, c->olen - c->ooff);
+		if (w < 0) {
+			if (errno == EINTR) continue;
+			if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+			return conn_close(c, 1);
+		}
+		c->ooff += (size_t)w;
+	}
+	c->ooff = c->olen = 0;
+	if (c->closing) conn_close(c, 0);
+}
+
+/* Queues n bytes for the caller. Past QCAP the caller has stopped reading: closed, pi-guard told. -1: closed. */
+static int conn_queue(struct conn *c, const char *s, size_t n) {
+	size_t pending = c->olen - c->ooff;
+	if (pending + n > QCAP) {
+		conn_close(c, 1);
+		return -1;
+	}
+	if (c->ooff && c->ooff >= pending) {
+		memmove(c->out, c->out + c->ooff, pending);
+		c->olen = pending;
+		c->ooff = 0;
+	}
+	if (c->olen + n > c->ocap) {
+		size_t cap = c->ocap ? c->ocap : 1 << 16;
+		while (cap < c->olen + n) cap *= 2;
+		char *o = realloc(c->out, cap);
+		if (!o) {
+			conn_close(c, 1);
+			return -1;
+		}
+		c->out = o;
+		c->ocap = cap;
+	}
+	memcpy(c->out + c->olen, s, n);
+	c->olen += n;
+	return 0;
 }
 
 static void refuse(struct conn *c, const char *why) {
 	char *m = b64enc((const unsigned char *)why, strlen(why));
 	if (m) {
-		write_all(c->fd, "e ", 2);
-		write_all(c->fd, m, strlen(m));
-		write_all(c->fd, "\n", 1);
+		size_t n = strlen(m);
+		char *line = malloc(n + 10);
+		if (line) {
+			snprintf(line, n + 10, "e %s\nx 126\n", m);
+			conn_queue(c, line, strlen(line));
+			free(line);
+		}
 		free(m);
 	}
-	write_all(c->fd, "x 126\n", 6);
-	conn_close(c, 0);
+	if (c->fd < 0) return;
+	c->closing = 1;
+	conn_flush(c);
 }
 
 /* Prototype 1's predicate: sandboxed, may write its run's marker, may not write the control path. */
@@ -232,17 +299,23 @@ static void handle_request(struct conn *c, const char *markers, const char *cont
 	free(cwd64);
 }
 
+/* A read that got nothing now (non-blocking) is not a hang-up. */
+static int read_gone(ssize_t r) {
+	return r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+}
+
 static void conn_read(struct conn *c, const char *markers, const char *control) {
-	if (c->asked) {
+	if (c->asked || c->closing) {
 		/* After the request a caller sends nothing; EOF or an error means it hung up. */
 		char tmp[256];
 		ssize_t r = read(c->fd, tmp, sizeof tmp);
-		if (r <= 0) conn_close(c, 1);
+		if (read_gone(r)) conn_close(c, 1);
 		return;
 	}
 	if (!c->buf) c->buf = malloc(MAX_REQ + 1);
 	if (!c->buf) return conn_close(c, 0);
 	ssize_t r = read(c->fd, c->buf + c->len, MAX_REQ - c->len);
+	if (r < 0 && !read_gone(r)) return;
 	if (r <= 0) return conn_close(c, 0);
 	c->len += (size_t)r;
 	char *nl = memchr(c->buf, '\n', c->len);
@@ -261,12 +334,15 @@ static void frame(char *line) {
 	unsigned long id = strtoul(line, NULL, 10);
 	for (int i = 0; i < MAX_CONN; i++) {
 		struct conn *c = &conns[i];
-		if (c->fd < 0 || !c->asked || c->id != id) continue;
+		if (c->fd < 0 || !c->asked || c->closing || c->id != id) continue;
 		size_t n = strlen(sp + 1);
 		sp[1 + n] = '\n';
-		if (write_all(c->fd, sp + 1, n + 1) < 0) conn_close(c, 1);
-		else if (sp[1] == 'x' || sp[1] == 'l') conn_close(c, 0);
+		int ok = conn_queue(c, sp + 1, n + 1) == 0;
 		sp[1 + n] = 0;
+		if (!ok) return;
+		if (sp[1] == 'x' || sp[1] == 'l') c->closing = 1;
+		/* Review F8b: never blocks; a caller that stops reading only grows its own queue. */
+		conn_flush(c);
 		return;
 	}
 }
@@ -312,11 +388,24 @@ static int relay(const char *path, const char *markers, const char *control) {
 		struct pollfd p[MAX_CONN + 2];
 		int idx[MAX_CONN + 2];
 		int np = 0;
+		/* Review F8b: a connection that has not sent its request line by its deadline is closed, with no line out. */
+		long long now = now_ms();
+		int wait = -1;
+		for (int i = 0; i < MAX_CONN; i++) {
+			struct conn *c = &conns[i];
+			if (c->fd < 0 || c->asked) continue;
+			if (now >= c->deadline) {
+				conn_close(c, 0);
+				continue;
+			}
+			int left = (int)(c->deadline - now);
+			if (wait < 0 || left < wait) wait = left;
+		}
 		p[np].fd = 0, p[np].events = POLLIN, idx[np++] = -2;
 		p[np].fd = ls, p[np].events = POLLIN, idx[np++] = -1;
 		for (int i = 0; i < MAX_CONN; i++)
-			if (conns[i].fd >= 0) p[np].fd = conns[i].fd, p[np].events = POLLIN, idx[np++] = i;
-		if (poll(p, (nfds_t)np, -1) < 0) {
+			if (conns[i].fd >= 0) p[np].fd = conns[i].fd, p[np].events = (short)(POLLIN | (conns[i].olen > conns[i].ooff ? POLLOUT : 0)), idx[np++] = i;
+		if (poll(p, (nfds_t)np, wait) < 0) {
 			if (errno == EINTR) continue;
 			relay_exit(2);
 		}
@@ -338,22 +427,32 @@ static int relay(const char *path, const char *markers, const char *control) {
 			} else if (idx[k] == -1) {
 				int fd = accept(ls, NULL, NULL);
 				if (fd < 0) continue;
-				int slot = -1;
-				for (int i = 0; i < MAX_CONN; i++)
-					if (conns[i].fd < 0) {
-						slot = i;
-						break;
-					}
-				struct timeval tv = {5, 0};
-				setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-				if (slot < 0) {
-					struct conn tmp = {fd, 0, NULL, 0, 0};
-					refuse(&tmp, "pi-guard: the door is busy; try again\n");
+				fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+				pid_t pid = 0;
+				socklen_t pl = sizeof pid;
+				if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &pl) != 0 || pid <= 0) {
+					close(fd);
 					continue;
 				}
-				conns[slot] = (struct conn){fd, next++, NULL, 0, 0};
+				int slot = -1, unasked = 0;
+				for (int i = 0; i < MAX_CONN; i++) {
+					if (conns[i].fd < 0) {
+						if (slot < 0) slot = i;
+					} else if (!conns[i].asked && !conns[i].closing && conns[i].pid == pid) {
+						unasked++;
+					}
+				}
+				if (slot < 0 || unasked >= MAX_UNASKED) {
+					struct conn tmp = {.fd = fd};
+					refuse(&tmp, "pi-guard: the door is busy; try again\n");
+					if (tmp.fd >= 0) conn_close(&tmp, 0);
+					continue;
+				}
+				conns[slot] = (struct conn){.fd = fd, .id = next++, .pid = pid, .deadline = now_ms() + IDLE_MS};
 			} else {
-				conn_read(&conns[idx[k]], markers, control);
+				struct conn *c = &conns[idx[k]];
+				if (c->fd >= 0 && (p[k].revents & POLLOUT)) conn_flush(c);
+				if (c->fd >= 0 && (p[k].revents & (POLLIN | POLLHUP | POLLERR))) conn_read(c, markers, control);
 			}
 		}
 	}
