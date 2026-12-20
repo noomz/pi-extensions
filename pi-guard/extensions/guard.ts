@@ -53,8 +53,12 @@ import { CheckpointStore } from "../src/checkpoint/store.ts";
 import { randomBytes } from "node:crypto";
 import { buildDoor, type Built } from "../src/door/build.ts";
 import { doorPlaces, type DoorPlaces, SUN_PATH_MAX } from "../src/door/places.ts";
-import { type DoorAnswer, type DoorCard, type DoorRecord, type DoorRequest, DoorServer, type HelperRun, type RelayProc, resolveOnHost } from "../src/door/server.ts";
+import { type DoorAnswer, type DoorCard, type DoorOut, type DoorRecord, type DoorRequest, DoorServer, type HelperRun, type RelayProc, resolveOnHost } from "../src/door/server.ts";
 import { boxCanWrite, type DoorCtx, HELPER_PROGRAMS } from "../src/door/verdict.ts";
+import { BUILTIN_PROGRAMS, type BuiltinCtx, readGitConfig, replayableDoorAnswer } from "../src/door/builtin.ts";
+import { doorAnswerEntries, type DoorAnswerEntry, type DoorAnswerWhat } from "../src/log.ts";
+import { crossingKey } from "../src/boundary.ts";
+import { q as shellQuote } from "../src/box/seatbelt.ts";
 
 /** Session entries that change the monitor's state (clears, vouches); replayed on session_start. */
 const STATE_TYPE = "pi-guard-state";
@@ -278,7 +282,7 @@ export interface GuardOptions {
 	 * T23 (I.door): the door's parts. build: the door binary (default buildDoor); spawnRelay and helper: the relay process
 	 * and the process-list helper (tests pass fakes); off: no doors at all (the f432068 route).
 	 */
-	door?: { build?: (places: DoorPlaces) => Promise<Built>; spawnRelay?: (binary: string, args: string[]) => RelayProc; helper?: (cwd: string, signal: AbortSignal) => Promise<HelperRun>; off?: boolean };
+	door?: { build?: (places: DoorPlaces) => Promise<Built>; spawnRelay?: (binary: string, args: string[]) => RelayProc; helper?: (cwd: string, signal: AbortSignal) => Promise<HelperRun>; program?: (program: string, args: string[], cwd: string, signal: AbortSignal, out: DoorOut) => Promise<number>; off?: boolean };
 }
 
 export default function (pi: ExtensionAPI) {
@@ -350,7 +354,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	function rebuildBoundary(e: Env): void {
 		if (!sessionBoundary) return;
 		const live = sessionBoundary.folders.filter((f) => f.from === "start").map((f) => f.path);
-		sessionBoundary = buildBoundary(e, { paused, live, answers: box.folders(), exact: [...legacyExact, ...box.exact()], boxOff: boxOffWhy(), doors: doorView, tools: toolsView() });
+		sessionBoundary = buildBoundary(e, { paused, live, answers: box.folders(), exact: [...legacyExact, ...box.exact()], boxOff: boxOffWhy(), doors: doorView, tools: toolsView(), machines: machineView() });
 		if (boxDeps.backend?.name === "seatbelt") e.boundaryFolders = e.roots = folderSpellings(sessionBoundary, e);
 	}
 	/** Why no call runs in the box (V36: the view says so), or none when the box is on. */
@@ -372,7 +376,21 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	const doorRuns = new Map<string, { ctx: ExtensionContext; toolCallId: string; command: string; generation: number }>();
 	const doorsReady = () => doorServer !== undefined && boxDeps.backend?.name === "seatbelt";
 	/** SPEC-boundary V34 (T22): what bashRoute reads beyond the box state; T23: the programs a ready door serves. */
-	const routeCtx = (ctx: ExtensionContext): RouteCtx => ({ backend: boxDeps.backend?.name, hasUI: ctx.hasUI, paused, ...(doorsReady() ? { doors: HELPER_PROGRAMS } : {}) });
+	/** T23 (D5): the programs a ready door serves: the process-list helper (P2.1), ssh, scp, rsync and git (P2.2). */
+	const DOOR_SERVED: ReadonlySet<string> = new Set([...HELPER_PROGRAMS, ...BUILTIN_PROGRAMS]);
+	const routeCtx = (ctx: ExtensionContext): RouteCtx => ({ backend: boxDeps.backend?.name, hasUI: ctx.hasUI, paused, ...(doorsReady() ? { doors: DOOR_SERVED } : {}) });
+	/** T23 P2.2 (V36): the machines answered for this session, as the view lists them. */
+	const machineView = () => box.machines().map((m) => `${m} (session)`);
+	/** T23 P2.2 (V36): the boundary value with the machines answered now. */
+	function setMachineView(): void {
+		if (sessionBoundary) sessionBoundary = { ...sessionBoundary, machines: machineView() };
+	}
+	/** T23 P2.2 (I.boundary, Open question 23): a door card's session answer or refusal, written into the session. */
+	function logDoorAnswer(e: Env, entry: DoorAnswerWhat): void {
+		try {
+			pi.appendEntry(LOG_TYPE, { type: "door-answer", root: physical(e.root) ?? e.root, at: new Date().toISOString(), ...entry } as DoorAnswerEntry);
+		} catch {}
+	}
 	const boxDeps: BoxDeps = {
 		backend: undefined,
 		store: checkpoints,
@@ -399,7 +417,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	}
 
 	/** T23 (I.door, D6): what doorVerdict reads for one request, from the call's own run entry. */
-	function doorCtxOf(req: DoorRequest, generation: number): DoorCtx | undefined {
+	function doorCtxOf(req: DoorRequest, generation: number): BuiltinCtx | undefined {
 		const run = doorRuns.get(req.run);
 		const b = heldBoundary();
 		if ((run && run.generation !== generation) || box.generation !== generation || !b) return undefined;
@@ -408,7 +426,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		if (!held) return undefined;
 		const { store: st, monitor: mon, env: e } = held;
 		const inflight = new Set([...doorRuns].filter(([, r]) => r.generation === generation).map(([id]) => id));
-		const answers = new Map([...box.answers.values()].map((a) => [a.key, a.scope] as const));
+		const answers = new Map<string, "once" | "session">([...box.answers.values()].map((a) => [a.key, a.scope] as const));
+		for (const k of box.doorAnswers.keys()) answers.set(k, "session");
 		// Review 2, finding 9: what this run's own box may write (its once grants among them) counts as the box's.
 		const policy = run ? box.boxed.get(run.toolCallId)?.policy : undefined;
 		const writable = policy ? [...policy.writable, ...policy.allowExact] : [];
@@ -424,6 +443,15 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			inflight,
 			resolve: (p) => resolveOnHost(p, process.env.PATH, (dir) => boxCanWrite(dir, where)),
 			exists: (p) => fs.existsSync(p),
+			// P2.2: the built-in doors.
+			machines: new Set(box.machines()),
+			sandboxes: st.settings.sandboxes ?? [],
+			monitor: mon,
+			preflight: (argv, cwd) => gitPreflight(parseCommand(argv.map(shellQuote).join(" "), cwd, e).commands, e, { inflight: 0 }),
+			gitConfig: (cwd) => {
+				const git = resolveOnHost("git", process.env.PATH, (dir) => boxCanWrite(dir, where));
+				return git ? readGitConfig(git, cwd) : Promise.reject(new Error("no git"));
+			},
 		};
 	}
 
@@ -431,7 +459,10 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	async function askDoor(card: DoorCard, req: DoorRequest, signal: AbortSignal, generation: number): Promise<DoorAnswer> {
 		const run = doorRuns.get(req.run);
 		if (!run || run.generation !== generation) return "aborted";
-		const m = doorCardModel(card, run.command);
+		// P2.2 (V27): a push card shows today's push review.
+		const pushAt = card.key === "push" ? card.argv.indexOf("push") : -1;
+		const push = pushAt > 0 && card.cwd ? await pushSummary({ kind: "push", cwd: card.cwd, args: card.argv.slice(pushAt + 1) }).catch(() => undefined) : undefined;
+		const m = doorCardModel(card, run.command, push);
 		const both = run.ctx.signal ? AbortSignal.any([signal, run.ctx.signal]) : signal;
 		// Review 2, finding 6 (V33): a card queued behind another is not shown when that one refused its key, or when its
 		// call ended or the session changed while it waited.
@@ -449,7 +480,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		cardChain = mine.catch(() => undefined);
 		const o = await mine;
 		if (!shown) return typeof o.choice === "object" ? "no" : "aborted";
-		const answer: DoorAnswer = typeof o.choice === "object" ? (o.choice.answer === "session" ? "once" : o.choice.answer) : o.choice;
+		// The helper asks once (I.keep); a built-in card's This session is the exact call (offer 0) or the machine (offer 1).
+		const answer: DoorAnswer =
+			typeof o.choice === "object" ? (o.choice.answer === "session" ? (card.door !== "builtin" ? "once" : o.choice.offer === 1 ? "machine" : "session") : o.choice.answer) : o.choice;
 		if (box.generation === generation)
 			try {
 				pi.appendEntry(LOG_TYPE, { type: "wall-card", toolCallId: run.toolCallId, cards: [{ key: card.key, text: m.title, answer, kind: card.door === "plain" ? "door" : card.door, ...(o.askMs !== undefined ? { askMs: Math.round(o.askMs) } : {}) }] } satisfies WallCardEntry);
@@ -478,6 +511,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					places,
 					...(opts.door?.spawnRelay ? { spawnRelay: opts.door.spawnRelay } : {}),
 					...(opts.door?.helper ? { helper: opts.door.helper } : {}),
+					...(opts.door?.program ? { program: opts.door.program } : {}),
 					// Review 2, finding 7: the relay died: this session's calls go back to the f432068 route, and the view says so.
 					onExit: () => {
 						if (doorServer !== server) return;
@@ -490,8 +524,26 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 						ctx: (req) => doorCtxOf(req, generation),
 						ask: (card, req, signal) => askDoor(card, req, signal, generation),
 						answered: (card, answer) => {
-							// V33: a refused helper is not asked again this session. The helper asks once (I.keep): no session answer.
-							if (answer === "no" && box.generation === generation) box.refuse(card.key);
+							if (box.generation !== generation) return;
+							// V33: a refused key is not asked again this session. The helper asks once (I.keep): no session answer.
+							if (answer === "no") {
+								box.refuse(card.key);
+								if (card.door === "builtin") logDoorAnswer(e, { key: card.key, scope: "refused", kind: "other" });
+								return;
+							}
+							// P2.2 (I.keep, Open question 23): a built-in exact call or a machine for the session, written into the session.
+							if (card.door !== "builtin") return;
+							if (answer === "session" && card.offers?.includes("session")) {
+								box.doorAnswer({ key: card.key, kind: "builtin", argv: [...card.argv] });
+								logDoorAnswer(e, { key: card.key, scope: "session", kind: "builtin", argv: [...card.argv] });
+							}
+							if (answer === "machine" && card.machine !== undefined && card.offers?.includes("machine")) {
+								const key = crossingKey({ kind: "machine", name: card.machine });
+								box.doorAnswer({ key, kind: "machine", machine: card.machine });
+								logDoorAnswer(e, { key, scope: "session", kind: "machine", machine: card.machine });
+								setMachineView();
+								refreshStatus(ctx);
+							}
 						},
 						record: (req, rec: DoorRecord) => {
 							const run = doorRuns.get(req.run);
@@ -517,7 +569,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				}
 				doorServer = server;
 				doorAt = places;
-				setDoorView(["process list (helper)"]);
+				setDoorView(["process list (helper)", "ssh, scp, rsync, git (built-in)"]);
 				refreshStatus(ctx);
 			})
 			.catch((err) => off(`the door could not start: ${err instanceof Error ? err.message : String(err)}`));
@@ -1202,6 +1254,28 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				});
 				if (box.answers.size) rebuildBoundary(e);
 			};
+			// T23 P2.2 (Open question 23, review F14a): door answers on the branch: refusals now; session answers once the box is
+			// up, each re-checked (replayableDoorAnswer: a hand-edited entry naming -o ProxyCommand or a bad host is dropped).
+			let doorAnswers: DoorAnswerEntry[] = [];
+			try {
+				const here = physical(e.root) ?? e.root;
+				doorAnswers = doorAnswerEntries(ctx.sessionManager.getBranch()).filter((a) => a.root === here);
+			} catch {
+				doorAnswers = [];
+			}
+			for (const a of doorAnswers) if (a.scope === "refused") box.refuse(a.key);
+			if (doorAnswers.some((a) => a.scope === "session"))
+				void box.ready
+					.then((ok) => {
+						if (!ok || !box.enabled || box.generation !== generation) return;
+						for (const a of doorAnswers) {
+							if (a.scope !== "session" || a.kind === "other" || box.refused(a.key)) continue;
+							const ans = a.kind === "builtin" ? { key: a.key, kind: a.kind, argv: a.argv } : { key: a.key, kind: a.kind, machine: a.machine };
+							if (replayableDoorAnswer(ans)) box.doorAnswer(ans);
+						}
+						setMachineView();
+					})
+					.catch(() => undefined);
 			if (answers.some((a) => a.scope === "session"))
 				void box.ready
 					.then((ok) => {
@@ -2245,11 +2319,18 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			if (!x.scopes.includes(a.scope)) x.scopes.push(a.scope);
 			items.set(k, x);
 		}
+		// T23 P2.2 (I.keep, review F14d): machines and built-in calls answered for the session.
+		for (const a of box.doorAnswers.values())
+			items.set(a.key, a.kind === "machine" ? { kind: "machine", path: a.machine, scopes: ["session"] } : { kind: "door call", path: a.argv.join(" "), scopes: ["session"] });
 		// Gemini review of P1.4, finding 5: the folder holding an exact path may be one a card added, not only a start folder.
 		const folders = (heldBoundary()?.folders ?? []).map((f) => f.path);
 		for (const x of items.values()) {
 			try {
 				const folder = x.kind === "protected" ? folders.find((f) => x.path !== f && within(x.path, f)) : undefined;
+				if (x.kind === "machine" || x.kind === "door call") {
+					if (!KEEP[x.kind === "machine" ? "machine" : "builtin"].standing) x.notStanding = "I.keep never makes it standing";
+					continue;
+				}
 				x.notStanding = !KEEP[x.kind].standing
 					? "I.keep never makes it standing"
 					: (ungrantable(x.path, e) ??

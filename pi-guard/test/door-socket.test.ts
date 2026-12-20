@@ -272,6 +272,8 @@ const scratch = { mount: vol, dev: fs.statSync(vol).dev, writable: path.join(vol
 
 /** One createGuard per backend name and door option. */
 function harness(o: { name: "seatbelt" | "bwrap"; doorOff?: boolean; build?: "ok" | "fail"; readyMs?: number[]; scratchFail?: boolean; resetInWrap?: boolean }) {
+	/** P2.2: the built-in door programs the fake host ran. */
+	const ran: { program: string; args: string[]; cwd: string }[] = [];
 	const handlers = new Map<string, Handler>();
 	const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
 	const entries: { type: "custom"; customType: string; data: unknown }[] = [];
@@ -375,12 +377,17 @@ function harness(o: { name: "seatbelt" | "bwrap"; doorOff?: boolean; build?: "ok
 					return mine.proc;
 				},
 				helper: async () => ({ stdout: PS_OUT, stderr: "", code: 0, pid: 999 }),
+				program: async (program: string, args: string[], cwd: string, _s: AbortSignal, out: (t: "o" | "e", c: Buffer) => void) => {
+					ran.push({ program, args, cwd });
+					out("o", Buffer.from(`ran ${path.basename(program)}\n`));
+					return 0;
+				},
 			},
 		});
 	};
-	const start = async (ctx = mkCtx()) => {
+	const start = async (ctx = mkCtx(), keepEntries = false) => {
 		await create();
-		entries.length = 0;
+		if (!keepEntries) entries.length = 0;
 		fs.mkdirSync(path.join(home, ".pi", "agent"), { recursive: true });
 		fs.writeFileSync(path.join(home, ".pi", "agent", "pi-guard.json"), JSON.stringify({ sandbox: "on" }));
 		await handlers.get("session_start")?.({}, ctx);
@@ -391,7 +398,7 @@ function harness(o: { name: "seatbelt" | "bwrap"; doorOff?: boolean; build?: "ok
 		await commands.get("guard")?.handler("boundary", ctx);
 		return ctx.notes.join("\n");
 	};
-	return { handlers, commands, entries, wrapped, mkCtx, start, call, view, relay: () => relay, maxOpen: () => maxOpen, resetInWrap: () => void (o.resetInWrap = true), shutdown: () => handlers.get("session_shutdown")?.({}, mkCtx()) };
+	return { ran, handlers, commands, entries, wrapped, mkCtx, start, call, view, relay: () => relay, maxOpen: () => maxOpen, resetInWrap: () => void (o.resetInWrap = true), shutdown: () => handlers.get("session_shutdown")?.({}, mkCtx()) };
 }
 
 describe("the extension with doors (fake Seatbelt, fake relay)", () => {
@@ -703,3 +710,152 @@ describe("doors ready, but /guard off or the box off: the f432068 route (D5)", (
 		expect(h.wrapped.at(-1)?.door).toBeDefined();
 	});
 });
+
+describe("T23 P2.2: ssh and git through built-in doors (fake Seatbelt, fake relay, fake host program)", () => {
+	const h = harness({ name: "seatbelt" });
+	beforeAll(async () => {
+		await h.start();
+	});
+	afterAll(() => h.shutdown());
+	const ready = async () => {
+		for (let i = 0; i < 100; i++) {
+			const v = await h.view();
+			if (v.includes("ssh, scp, rsync, git (built-in)") && !v.includes("starting")) return;
+			await settle();
+		}
+		throw new Error("doors not ready");
+	};
+	/** Starts a bash call (routes box) and sends one door request for its run; resolves its frames once it exits or execs. */
+	const door = async (command: string, toolCallId: string, argv: string[], ctx: ReturnType<typeof h.mkCtx>, reqId: number) => {
+		const n = h.wrapped.length;
+		const r = await h.call(command, toolCallId, ctx);
+		expect([command, r, h.wrapped.length]).toEqual([command, undefined, n + 1]);
+		const relay = h.relay();
+		relay.request(reqId, h.wrapped.at(-1)?.runId as string, argv, root);
+		await until(() => relay.frames(reqId).some((f) => f.x !== undefined || f.l !== undefined), 3000);
+		await h.handlers.get("tool_execution_end")?.({ toolCallId, toolName: "bash" }, ctx);
+		return relay.frames(reqId);
+	};
+
+	test("1 (V20, V36): ssh omarchy-ts uname -a routes box; one card; the machine for the session; a second ssh omarchy-ts uptime asks nothing", async () => {
+		await ready();
+		const c1 = h.mkCtx(["w"]);
+		const f1 = await door("ssh omarchy-ts uname -a", "m1", ["ssh", "omarchy-ts", "uname", "-a"], c1, 101);
+		expect(f1.at(-1)).toEqual({ x: 0 });
+		expect(c1.rendered.length).toBe(1);
+		expect(c1.rendered[0].join(" ")).toContain("put omarchy-ts in the task");
+		expect(h.ran.at(-1)).toMatchObject({ program: "/usr/bin/ssh", args: ["omarchy-ts", "uname", "-a"] });
+		const c2 = h.mkCtx(["n"]);
+		const f2 = await door("ssh omarchy-ts uptime", "m2", ["ssh", "omarchy-ts", "uptime"], c2, 102);
+		expect(f2.at(-1)).toEqual({ x: 0 });
+		expect(c2.rendered.length).toBe(0);
+		expect(await h.view()).toContain("machines: omarchy-ts (session)");
+		const c3 = h.mkCtx(["n"]);
+		await door("ssh other uptime", "m3", ["ssh", "other", "uptime"], c3, 103);
+		expect(c3.rendered.length).toBe(1);
+	});
+	test("2: a built-in session answer for one exact call: the same argv runs without a card, another argv asks", async () => {
+		await ready();
+		const c1 = h.mkCtx(["s"]);
+		expect((await door("git fetch origin", "f1", ["git", "fetch", "origin"], c1, 111)).at(-1)).toEqual({ x: 0 });
+		expect(c1.rendered.length).toBe(1);
+		expect(h.ran.at(-1)).toMatchObject({ args: ["-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never", "fetch", "origin"], cwd: fs.realpathSync(root) });
+		const c2 = h.mkCtx(["n"]);
+		expect((await door("git fetch origin", "f2", ["git", "fetch", "origin"], c2, 112)).at(-1)).toEqual({ x: 0 });
+		expect(c2.rendered.length).toBe(0);
+		const c3 = h.mkCtx(["n"]);
+		await door("git fetch upstream", "f3", ["git", "fetch", "upstream"], c3, 113);
+		expect(c3.rendered.length).toBe(1);
+	});
+	test("3: git status in the box: the client gets local and execs the host git there, no card", async () => {
+		await ready();
+		const c = h.mkCtx(["n"]);
+		const n = h.ran.length;
+		const f = await door("git status", "g1", ["git", "status"], c, 121);
+		expect(f).toEqual([{ l: expect.stringMatching(/\/git$/) }]);
+		expect(c.rendered.length).toBe(0);
+		expect(h.ran.length).toBe(n);
+	});
+	test("4: a door program beside a network command (git fetch && curl) keeps the legacy route (T25)", async () => {
+		await ready();
+		const n = h.wrapped.length;
+		await h.call("git fetch && curl https://example.com", "l1", h.mkCtx(["n"]));
+		expect(h.wrapped.length).toBe(n);
+	});
+	test("6 (I.keep): /guard keep lists the machine and the exact call; /guard keep <n> on the machine is refused, nothing written", async () => {
+		await ready();
+		const ctx = h.mkCtx();
+		await h.commands.get("guard")?.handler("keep", ctx);
+		const list = ctx.notes.join("\n");
+		expect(list).toContain("machine omarchy-ts (session)");
+		expect(list).toContain("door call git fetch origin (session)");
+		const n = list.split("\n").findIndex((l) => l.includes("machine omarchy-ts"));
+		const before = fs.existsSync(path.join(home, ".pi", "agent", "pi-guard", "standing.json"));
+		const k = h.mkCtx();
+		await h.commands.get("guard")?.handler(`keep ${n}`, k);
+		expect(k.notes.join("\n")).toContain("not available yet: needs a confirm step typed input cannot pass");
+		expect(fs.existsSync(path.join(home, ".pi", "agent", "pi-guard", "standing.json"))).toBe(before);
+	});
+	test("7 (review F11d): rsync -a /abs/src/ /abs/build/ boxed is answered local, no card", async () => {
+		await ready();
+		const c = h.mkCtx(["n"]);
+		const f = await door(`rsync -a ${root}/src/ ${root}/build/`, "r1", ["rsync", "-a", `${root}/src/`, `${root}/build/`], c, 131);
+		expect(f).toEqual([{ l: expect.stringMatching(/\/rsync$/) }]);
+		expect(c.rendered.length).toBe(0);
+	});
+	test("8 (review F1, Open question 21): git pull and git submodule update keep the f432068 route, never the door", async () => {
+		await ready();
+		for (const cmd of ["git pull", "git submodule update"]) {
+			const n = h.wrapped.length;
+			await h.call(cmd, `p-${cmd.length}`, h.mkCtx(["n"]));
+			expect([cmd, h.wrapped.length]).toEqual([cmd, n]);
+		}
+	});
+	test("9 (I.boundary, review F14a): session answers are written as door-answer entries", () => {
+		const d = h.entries.map((e) => e.data as { type?: string; kind?: string; scope?: string }).filter((x) => x.type === "door-answer");
+		expect(d).toEqual(expect.arrayContaining([expect.objectContaining({ kind: "machine", machine: "omarchy-ts", scope: "session" }), expect.objectContaining({ kind: "builtin", argv: ["git", "fetch", "origin"], scope: "session" })]));
+	});
+});
+
+describe("T23 P2.2 test 9: door answers come back on resume only after replayableDoorAnswer", () => {
+	test("a machine and an exact call come back; a hand-edited -o ProxyCommand call and a bad host are dropped; refusals hold", async () => {
+		const h = harness({ name: "seatbelt" });
+		await h.start();
+		const here = fs.realpathSync(root);
+		const add = (data: Record<string, unknown>) => h.entries.push({ type: "custom", customType: "pi-guard", data: { type: "door-answer", root: here, at: "", ...data } });
+		h.entries.length = 0;
+		add({ key: 'machine:omarchy-ts', kind: "machine", machine: "omarchy-ts", scope: "session" });
+		add({ key: 'machine:-oProxyCommand=x', kind: "machine", machine: "-oProxyCommand=x", scope: "session" });
+		add({ key: crossingKeyOf(["ssh", "omarchy-ts", "uptime"]), kind: "builtin", argv: ["ssh", "omarchy-ts", "uptime"], scope: "session" });
+		add({ key: crossingKeyOf(["ssh", "-o", "ProxyCommand=sh -c x", "h", "ls"]), kind: "builtin", argv: ["ssh", "-o", "ProxyCommand=sh -c x", "h", "ls"], scope: "session" });
+		add({ key: crossingKeyOf(["git", "fetch", "evil"]), kind: "other", scope: "refused" });
+		await h.start(h.mkCtx(), true);
+		for (let i = 0; i < 100 && !(await h.view()).includes("machines: omarchy-ts"); i++) await settle();
+		const v = await h.view();
+		expect(v).toContain("machines: omarchy-ts (session)");
+		expect(v).not.toContain("ProxyCommand");
+		const k = h.mkCtx();
+		await h.commands.get("guard")?.handler("keep", k);
+		const list = k.notes.join("\n");
+		expect(list).toContain("door call ssh omarchy-ts uptime");
+		expect(list).not.toContain("ProxyCommand");
+		await h.shutdown();
+	});
+});
+
+describe("T23 P2.2 test 5: bwrap, and Seatbelt with doors off, route ssh and git push as at f432068", () => {
+	for (const o of [{ name: "bwrap" as const }, { name: "seatbelt" as const, doorOff: true }])
+		test(`${o.name}${o.doorOff ? ", doors off" : ""}`, async () => {
+			const h = harness(o);
+			await h.start();
+			await settle();
+			for (const cmd of ["ssh omarchy-ts uname -a", "git push origin main"]) {
+				const n = h.wrapped.length;
+				await h.call(cmd, `b-${cmd.length}`, h.mkCtx(["n"]));
+				expect([cmd, h.wrapped.length]).toEqual([cmd, n]);
+			}
+			await h.shutdown();
+		});
+});
+
+const crossingKeyOf = (argv: string[]) => `builtin:${JSON.stringify(argv)}`;

@@ -10,6 +10,7 @@
  * for the session (V20: ssh to that destination only); git fetch and ls-remote take once or the exact call; push asks
  * every time (V27); scp, rsync and a remote script expandRemote cannot read ask every time.
  */
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { protectedRel, gitControlPaths } from "../code-bearing.ts";
@@ -429,6 +430,48 @@ export async function builtinFacts(call: DoorCall, program: BuiltinProgram, ctx:
 	const order = BUILTIN_FACTS as readonly string[];
 	const first = whys.sort((a, b) => order.indexOf(a[0]) - order.indexOf(b[0]))[0];
 	return { facts: f, ...(first ? { why: first[1] } : {}), program, key, ...(real ? { real } : {}), ...(cwd ? { cwd } : {}), offers, ...(machine !== undefined && program === "ssh" ? { machine } : {}), ...(note ? { note } : {}) };
+}
+
+/**
+ * git config --show-origin --null --list in cwd, with fsmonitor off and no GIT_* env, read by the resolved host git.
+ * Each record is <origin>NUL<key>LF<value>NUL.
+ */
+export function readGitConfig(git: string, cwd: string): Promise<GitConfigEntry[]> {
+	return new Promise((resolve, reject) => {
+		const env = Object.fromEntries(Object.entries(process.env).filter(([k, v]) => v !== undefined && !k.startsWith("GIT_"))) as Record<string, string>;
+		execFile(git, ["--no-pager", "-c", "core.fsmonitor=false", "-C", cwd, "config", "--show-origin", "--null", "--list"], { timeout: 2000, maxBuffer: 1 << 20, env }, (err, stdout) => {
+			if (err && (err as { code?: unknown }).code !== 1) return reject(err);
+			const f = String(stdout).split("\0");
+			const out: GitConfigEntry[] = [];
+			for (let i = 0; i + 1 < f.length; i += 2) out.push({ origin: f[i], key: f[i + 1].split("\n")[0] });
+			resolve(out);
+		});
+	});
+}
+
+/** An ssh destination as typed: host or user@host, no options, ports or URLs. */
+const DESTINATION = /^[A-Za-z0-9_][\w.-]*(@[A-Za-z0-9_][\w.-]*)?$/;
+
+/**
+ * SPEC-boundary I.boundary, I.keep (T23, Open question 23, review F14a): a door session answer from the session file,
+ * re-checked before a resumed session gets it back (the file can be edited outside the box). A machine: a plain
+ * destination; a built-in call: ssh or git fetch / ls-remote whose argv passes today's option checks, keyed as its card
+ * keys it. The door judges every call again anyway.
+ */
+export function replayableDoorAnswer(a: { key: string; kind: "builtin"; argv: readonly string[] } | { key: string; kind: "machine"; machine: string }): boolean {
+	if (a.kind === "machine") return DESTINATION.test(a.machine) && a.key === crossingKey({ kind: "machine", name: a.machine });
+	const [program, ...args] = a.argv;
+	if (!Array.isArray(a.argv) || a.argv.some((x) => typeof x !== "string" || x.includes("\0"))) return false;
+	if (a.key !== crossingKey({ kind: "builtin", program, args })) return false;
+	if (program === "ssh") {
+		const s = sshSplit(args);
+		return !s.bad && s.host !== undefined && DESTINATION.test(s.host) && !readsStdin(s.command);
+	}
+	if (program !== "git" || gitIsLocal(a.argv)) return false;
+	const c = parseCommand(a.argv.map(q).join(" "), "/", { home: "/", cdpath: false }).commands[0];
+	if (!c || gitGlobals(c).some((g) => GIT_REFUSED_GLOBAL.test(g) || g === "-C")) return false;
+	const rest = gitArgs(c);
+	return (rest[0] === "fetch" || rest[0] === "ls-remote") && !rest.some((x) => GIT_REFUSED_OPT.test(x) || argValues(x).some((v) => /^(ext|fd)::/i.test(v)));
 }
 
 export async function builtinVerdict(call: DoorCall, program: BuiltinProgram, ctx: BuiltinCtx): Promise<DoorVerdict> {

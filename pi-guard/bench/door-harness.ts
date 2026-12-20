@@ -3,7 +3,8 @@
  * compiled client under the real sandbox-exec with seatbeltProfile output, drives DoorServer with a scripted card
  * answerer instead of pi, and prints one line per scenario: <name> pass|fail <detail>. Exits non-zero on any fail.
  *   bun bench/door-harness.ts [--only <name>]
- * Scenarios: helper-once, unboxed-refused, other-session-refused, other-run-refused, quiet-long-run, no-compiler, relay-eof.
+ * Scenarios: helper-once, unboxed-refused, other-session-refused, other-run-refused, quiet-long-run, no-compiler, relay-eof;
+ * P2.2: git-status-local, git-push-twice, ssh-machine, scp-upload-asks, rsync-local.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -15,6 +16,12 @@ import { buildDoor, execRunner, findCompiler, NO_COMPILER, type Runner } from ".
 import { doorPlaces, markerOf } from "../src/door/places.ts";
 import { type DoorAnswer, type DoorRecord, DoorServer, resolveOnHost } from "../src/door/server.ts";
 import type { DoorCtx } from "../src/door/verdict.ts";
+import { type BuiltinCtx, readGitConfig } from "../src/door/builtin.ts";
+import { gitPreflight } from "../src/box/git-preflight.ts";
+import { crossingKey } from "../src/boundary.ts";
+import { TraceMonitor } from "../src/monitor.ts";
+import { parseCommand } from "../src/parse.ts";
+import { q } from "../src/box/seatbelt.ts";
 
 const at = process.argv.indexOf("--only");
 const only = at > 0 ? process.argv[at + 1] : undefined;
@@ -133,6 +140,111 @@ try {
 		const route = outsideReason({ decision: "allow", stage: "rule", subjects: [], envelope: false } as never, prep, env, root, undefined);
 		const ok = !b.ok && b.why === NO_COMPILER && route === "host-only";
 		results.push(["no-compiler", ok, `build ${b.ok ? "ok" : b.why}; ps without doors: ${route}`]);
+	}
+	// ---- P2.2: the built-in doors, on their own server with a scripted answerer and the real built-in checks. ----
+	const p22 = ["git-status-local", "git-push-twice", "ssh-machine", "scp-upload-asks", "rsync-local"];
+	if (p22.some(want)) {
+		const bp = doorPlaces(env, "builtin-session");
+		const BRUN = "toolu_h4-44444444";
+		const bm = markerOf(bp, BRUN);
+		fs.mkdirSync(path.dirname(bm), { recursive: true });
+		fs.writeFileSync(bm, "");
+		// A fake ssh and scp on the host PATH that print their argv (no network); git and rsync are the real ones.
+		const fakebin = path.join(top, "fakebin");
+		fs.mkdirSync(fakebin, { recursive: true });
+		for (const n of ["ssh", "scp"]) fs.writeFileSync(path.join(fakebin, n), `#!/bin/sh\necho "fake-${n} $*"\n`, { mode: 0o755 });
+		const hostPath = `${fakebin}:${process.env.PATH}`;
+		const git = (args: string[], cwd = root) => Bun.spawnSync(["git", ...args], { cwd, env: { ...process.env, GIT_AUTHOR_NAME: "h", GIT_AUTHOR_EMAIL: "h@x", GIT_COMMITTER_NAME: "h", GIT_COMMITTER_EMAIL: "h@x" } });
+		git(["init", "-q", "-b", "main", "."]);
+		fs.writeFileSync(path.join(root, "README.md"), "hi\n");
+		git(["add", "README.md"]);
+		git(["commit", "-qm", "one"]);
+		const bare = path.join(top, "bare.git");
+		Bun.spawnSync(["git", "init", "-q", "--bare", bare]);
+		git(["remote", "add", "origin", bare]);
+		// The host's global pre-push hook (if any) allows only listed remotes: list the harness's bare remote.
+		for (const v of ["origin", bare, bare.replace(/\.git$/, "")]) git(["config", "--add", "prepush.allowRemote", v]);
+		fs.mkdirSync(path.join(root, "src"), { recursive: true });
+		fs.writeFileSync(path.join(root, "src", "a.txt"), "a\n");
+		const cards: string[][] = [];
+		const queue: DoorAnswer[] = [];
+		const machines = new Set<string>();
+		const sessionAnswers = new Map<string, "once" | "session">();
+		const bctx = (): BuiltinCtx => ({
+			...ctx(),
+			inflight: new Set([BRUN]),
+			answers: sessionAnswers,
+			resolve: (p) => resolveOnHost(p, hostPath, () => false),
+			machines,
+			sandboxes: [],
+			monitor: new TraceMonitor(env),
+			preflight: (argv, cwd) => gitPreflight(parseCommand(argv.map(q).join(" "), cwd, env).commands, env, { inflight: 0 }),
+			gitConfig: (cwd) => readGitConfig("git", cwd),
+		});
+		const bs = new DoorServer({
+			binary: built.path,
+			places: bp,
+			hooks: {
+				ctx: bctx,
+				ask: async (card): Promise<DoorAnswer> => (cards.push(card.argv), queue.shift() ?? "once"),
+				answered: (card, answer) => {
+					if (answer === "machine" && card.machine) machines.add(card.machine);
+					if (answer === "session") sessionAnswers.set(card.key, "session");
+				},
+			},
+		});
+		try {
+			if (!(await bs.start())) throw new Error("the built-in relay did not start");
+			const sb = path.join(top, "builtin.sb");
+			fs.writeFileSync(sb, seatbeltProfile({ ...buildPolicy(env, { caches: false, processEnv: {} }), door: { socket: bp.socket, marker: bm, markerRoot: path.dirname(bp.markers), shims: bp.shims, waitMs: 5000 } }, `PG-${BRUN}`));
+			const brun = async (cmd: string) => {
+				const p = Bun.spawn(["/usr/bin/sandbox-exec", "-f", sb, "/bin/bash", "-c", cmd], { cwd: root, env: { PATH: `${bp.shims}:/usr/bin:/bin`, HOME: home, PI_GUARD_DOOR: bp.socket, PI_GUARD_RUN: BRUN, PI_GUARD_DOOR_WAIT_MS: "5000" }, stdout: "pipe", stderr: "pipe" });
+				const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+				return { out, err, code };
+			};
+			if (want("git-status-local")) {
+				const n = cards.length;
+				const r = await brun("git status --short --branch");
+				results.push(["git-status-local", r.code === 0 && r.out.includes("## main") && cards.length === n, `exit ${r.code}, cards ${cards.length - n}, out ${JSON.stringify(r.out.trim().split("\n")[0])}${r.err ? `, err ${JSON.stringify(r.err.trim().slice(0, 160))}` : ""}`]);
+			}
+			if (want("git-push-twice")) {
+				const n = cards.length;
+				const a = await brun("git push origin main");
+				fs.writeFileSync(path.join(root, "README.md"), "hi again\n");
+				git(["commit", "-qam", "two"]);
+				const b = await brun("git push origin main");
+				const head = Bun.spawnSync(["git", "--git-dir", bare, "rev-parse", "main"]).stdout.toString().trim();
+				const local = git(["rev-parse", "HEAD"]).stdout.toString().trim();
+				results.push(["git-push-twice", a.code === 0 && b.code === 0 && cards.length - n === 2 && head === local, `exits ${a.code}/${b.code}, cards ${cards.length - n}, bare at HEAD ${head === local}${a.err && a.code ? `, err ${JSON.stringify(a.err.trim().slice(0, 160))}` : ""}`]);
+			}
+			if (want("ssh-machine")) {
+				const n = cards.length;
+				queue.push("machine");
+				const a = await brun("ssh omarchy-ts uname -a");
+				const b = await brun("ssh omarchy-ts uptime");
+				const sshCards = cards.length - n;
+				// V20: the machine answer never covers scp.
+				const c = await brun(`scp ${root}/README.md omarchy-ts:/tmp/`);
+				const scpCards = cards.length - n - sshCards;
+				results.push(["ssh-machine", a.code === 0 && b.code === 0 && a.out.includes("fake-ssh omarchy-ts uname -a") && b.out.includes("fake-ssh omarchy-ts uptime") && sshCards === 1 && scpCards === 1, `exits ${a.code}/${b.code}, ssh cards ${sshCards} (1 expected), out ${JSON.stringify(b.out.trim())}; ${crossingKey({ kind: "machine", name: "omarchy-ts" })}; scp after it: ${scpCards} card, exit ${c.code}`]);
+			}
+			if (want("scp-upload-asks")) {
+				const n = cards.length;
+				machines.add("omarchy-ts");
+				const a = await brun(`scp ${root}/README.md omarchy-ts:/tmp/`);
+				const b = await brun(`scp ${root}/README.md omarchy-ts:/tmp/`);
+				const rel = await brun("scp README.md omarchy-ts:/tmp/");
+				results.push(["scp-upload-asks", a.code === 0 && b.code === 0 && cards.length - n === 2 && rel.code === 126 && rel.err.includes("absolute local paths only"), `exits ${a.code}/${b.code}, cards ${cards.length - n} (2 expected, machine answered), relative: exit ${rel.code} ${JSON.stringify(rel.err.trim())}`]);
+			}
+			if (want("rsync-local")) {
+				const n = cards.length;
+				const r = await brun(`rsync -a ${root}/src/ ${root}/build/`);
+				const ok = r.code === 0 && fs.existsSync(path.join(root, "build", "a.txt")) && cards.length === n;
+				results.push(["rsync-local", ok, `exit ${r.code}, cards ${cards.length - n}, copied ${fs.existsSync(path.join(root, "build", "a.txt"))}${r.err ? `, err ${JSON.stringify(r.err.trim().slice(0, 160))}` : ""}`]);
+			}
+		} finally {
+			bs.stop();
+		}
 	}
 	if (want("relay-eof")) {
 		const t = performance.now();

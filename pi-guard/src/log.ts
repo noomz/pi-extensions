@@ -118,7 +118,7 @@ export interface WallCardRecord {
 	key: string;
 	/** The card's title. */
 	text: string;
-	answer: "no" | "once" | "session" | "waiting" | "aborted" | "no-ui" | "refused-before" | "over-cap";
+	answer: "no" | "once" | "session" | "machine" | "waiting" | "aborted" | "no-ui" | "refused-before" | "over-cap";
 	/** From the card drawn to the answer (ms); absent when no card was drawn. */
 	askMs?: number;
 	/** From the end of the run to the card drawn (ms). */
@@ -169,6 +169,30 @@ export interface AnswerEntry {
 export function answerEntry(a: { key: string; kind: "folder" | "protected"; path: string; undo: boolean; root: string }, answer: "once" | "session" | "no", at = new Date().toISOString()): AnswerEntry | undefined {
 	if (answer === "once") return undefined;
 	return { type: "answer", key: a.key, kind: a.kind, path: a.path, scope: answer === "session" ? "session" : "refused", undo: a.undo, root: a.root, at };
+}
+
+/**
+ * SPEC-boundary I.boundary, I.keep (T23 P2.2, Open question 23): a door card's session answer (a built-in exact call or a
+ * machine) or refusal, written into the session; a resumed branch gets it back only after replayableDoorAnswer re-checks
+ * it. Never standing. Has no `v`; builds before P2.2 skip its type.
+ */
+export type DoorAnswerWhat = { key: string; scope: "session" | "refused" } & ({ kind: "builtin"; argv: string[] } | { kind: "machine"; machine: string } | { kind: "other" });
+export type DoorAnswerEntry = { type: "door-answer"; root: string; at: string } & DoorAnswerWhat;
+
+/** The branch's door answer entries, in order; one with a wrong shape is skipped. */
+export function doorAnswerEntries(branch: readonly unknown[]): DoorAnswerEntry[] {
+	const out: DoorAnswerEntry[] = [];
+	for (const raw of branch) {
+		const c = raw as { type?: unknown; customType?: unknown; data?: Record<string, unknown> } | null;
+		const d = c?.type === "custom" && c.customType === LOG_TYPE ? c.data : undefined;
+		if (!d || typeof d !== "object" || d.type !== "door-answer" || typeof d.key !== "string") continue;
+		if (d.scope !== "session" && d.scope !== "refused") continue;
+		const base = { type: "door-answer" as const, key: d.key, scope: d.scope as "session" | "refused", root: typeof d.root === "string" ? d.root : "", at: typeof d.at === "string" ? d.at : "" };
+		if (d.kind === "builtin" && Array.isArray(d.argv) && d.argv.every((a) => typeof a === "string")) out.push({ ...base, kind: "builtin", argv: d.argv as string[] });
+		else if (d.kind === "machine" && typeof d.machine === "string") out.push({ ...base, kind: "machine", machine: d.machine });
+		else if (d.kind === "other" && d.scope === "refused") out.push({ ...base, kind: "other" });
+	}
+	return out;
 }
 
 /** The branch's answer entries, in order; one with a wrong shape (a hand-edited or newer session) is skipped. */

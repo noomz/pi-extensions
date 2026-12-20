@@ -146,3 +146,28 @@ describe("T23 (D5, V34): a command a ready door serves is no reason to leave the
 		expect(why("ps aux && curl https://example.com", HELPER_PROGRAMS)).toBe("net");
 	});
 });
+
+describe("T23 P2.2 (D5, V34): outsideReason with the built-in doors", () => {
+	const DOORS = new Set(["ps", "pgrep", "ssh", "scp", "rsync", "git"]);
+	const d = { decision: "ask", stage: "fallback", subjects: [], envelope: false } as unknown as Decision;
+	const why = (cmd: string, doors?: ReadonlySet<string>) => {
+		const prep = prepare({ tool: "bash", input: { command: cmd } }, { env, cwd: root });
+		return outsideReason({ ...d, subjects: prep.subjects }, prep, env, root, doors);
+	};
+	test("served by a door: ssh, scp, rsync, git fetch / push / ls-remote route box", () => {
+		for (const cmd of ["ssh omarchy-ts uname -a", "ssh h 'ls -la'", "scp /a/b h:/tmp/", "rsync -a /a/ h:/b/", "git fetch origin", "git push origin main", "git ls-remote origin", "ps aux | grep x"]) expect([cmd, why(cmd, DOORS)]).toEqual([cmd, undefined]);
+	});
+	test("not served: git pull, clone, submodule (Open question 21), an absolute-path ssh, a network command beside a door program", () => {
+		expect(why("git pull", DOORS)).toBe("net");
+		expect(why("git clone https://x/y", DOORS)).toBe("net");
+		expect(why("git submodule update", DOORS)).toBe("net");
+		expect(why("/usr/bin/ssh h ls", DOORS)).toBe("remote");
+		expect(why("git fetch && curl https://example.com", DOORS)).toBe("net");
+		expect(why("ssh h ls && docker exec c ls", DOORS)).toBe("remote");
+	});
+	test("no doors (Linux, doors off, paused, box off): the f432068 reasons", () => {
+		expect(why("ssh omarchy-ts uname -a")).toBe("remote");
+		expect(why("git push origin main")).toBe("net");
+		expect(why("scp /a/b h:/tmp/")).toBe("remote");
+	});
+});

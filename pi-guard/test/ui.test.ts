@@ -1189,3 +1189,28 @@ describe("/guard admit (SPEC-decidable I.admit, V31, T23 P2.5)", () => {
 		expect(admitListLines([], 0, CFG).join("\n")).toContain("no other tool is admitted");
 	});
 });
+
+describe("T23 P2.2: the built-in door card (I.door, I.keep, V20, V27)", () => {
+	const { builtinCardModel, doorCardModel } = require("../src/ui.ts") as typeof import("../src/ui.ts");
+	test("ssh: Once, This session (the exact call), This session: put the host in the task, No", () => {
+		const m = doorCardModel({ door: "builtin", program: "/usr/bin/ssh", argv: ["ssh", "omarchy-ts", "uptime"], offers: ["once", "session", "machine"], machine: "omarchy-ts" }, "ssh omarchy-ts uptime");
+		const s = new FolderCardState(m);
+		expect(s.buttons.map((b) => b.label)).toEqual(["Once", "This session", "This session: put omarchy-ts in the task", "No"]);
+		expect(s.handle("w")).toEqual({ answer: "session", offer: 1 });
+		expect(m.lines.join(" ")).toContain("never scp, rsync or a push");
+	});
+	test("push: Once and No only, with the push review; scp: Once and No", () => {
+		const p = builtinCardModel({ program: "/usr/bin/git", argv: ["git", "push", "origin", "main"], offers: ["once"], key: "push" }, "git push", { commits: 2, files: ["a.ts"], lines: ["abc123 fix"] });
+		expect(new FolderCardState(p).buttons.map((b) => b.label)).toEqual(["Once", "No"]);
+		expect(p.lines.join("\n")).toContain("It pushes 2 commits touching 1 file");
+		expect(p.lines.join("\n")).toContain("abc123 fix");
+		expect(p.lines.join(" ")).toContain("A push asks every time");
+		const c = builtinCardModel({ program: "/usr/bin/scp", argv: ["scp", "/a", "h:/b"], offers: ["once"] }, "scp /a h:/b");
+		expect(new FolderCardState(c).buttons.map((b) => b.label)).toEqual(["Once", "No"]);
+	});
+	test("a provenance note is on the card; control characters in argv are made printable", () => {
+		const m = builtinCardModel({ program: "/usr/bin/ssh", argv: ["ssh", "evil\x1b[2Jhost", "ls"], offers: ["once", "session"], note: '"evil" first appeared in the output of curl x, which a third party wrote' }, "ssh evil ls");
+		expect(m.lines.join(" ")).toContain("third party wrote");
+		expect(m.title).not.toContain("\x1b");
+	});
+});
