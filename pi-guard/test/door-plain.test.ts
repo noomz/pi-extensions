@@ -278,7 +278,11 @@ describe("the plain door at the server (D8, the choke point)", () => {
 				out("o", Buffer.from("ran\n"));
 				return 0;
 			},
-			hooks: { ctx: () => ctxOf(), ask: async (card) => (asked.push(card.argv), o.ask ?? "once"), live: () => ({ hasUI: o.hasUI ?? true, marked: o.marked ?? false }), started: (card) => void started.push(card.key) },
+			helper: async (_cwd, _s, onStart) => {
+				onStart?.();
+				return { stdout: "  PID COMMAND\n    1 /sbin/launchd\n", stderr: "", code: 0, pid: 2 };
+			},
+			hooks: { ctx: () => ctxOf({ resolve: (p) => (p === "ps" ? "/bin/ps" : HOST[p]) }), ask: async (card) => (asked.push(card.argv), o.ask ?? "once"), live: () => ({ hasUI: o.hasUI ?? true, marked: o.marked ?? false }), started: (card) => void started.push(card.key) },
 		});
 		const s = server.start();
 		r.ready();
@@ -313,6 +317,14 @@ describe("the plain door at the server (D8, the choke point)", () => {
 		await until(() => r.exit(1));
 		expect(r.exit(1)).toBe("1 x 126");
 		expect([ran.length, asked.length]).toEqual([0, 0]);
+		server.stop();
+	});
+	test("review P2.3 #8: the helper run on a Once reaches the started hook (so /guard keep lists it)", async () => {
+		const { r, server, started } = await serve({});
+		r.request(1, ["ps", "-ax"]);
+		await until(() => r.exit(1));
+		expect(r.exit(1)).toBe("1 x 0");
+		expect(started).toEqual([crossingKey({ kind: "helper" })]);
 		server.stop();
 	});
 	test("runProgram with reap kills a child the program left behind in its group", async () => {
