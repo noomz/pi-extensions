@@ -322,7 +322,9 @@ describe("$PATH dirs are never project roots", () => {
 
 	test("a worktree on $PATH is not the project", () => {
 		const e = envOf({ pathDirs: pathDirsOf(`/usr/bin:${SIB}/:relative/bin`, HOME) });
-		expect(judge("edit", { path: `${SIB}/a.txt`, edits: [] }, e).envelopeReason).toBe("file outside the project");
+		// T22 (I.never, V35; Gemini review of P1.3, finding 6): a $PATH dir is never written, by the box and the file
+		// tools alike, so the edit is refused before the envelope would call it outside the project.
+		expect(judge("edit", { path: `${SIB}/a.txt`, edits: [] }, e)).toMatchObject({ decision: "deny", stage: "never" });
 		expect(judge("edit", { path: `${WT}/a.txt`, edits: [] }, e).envelope).toBe(true);
 	});
 });
