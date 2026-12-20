@@ -132,6 +132,8 @@ interface SshSplit {
 	bad?: string;
 	/** -i values: identities, read by ssh only. */
 	identities: string[];
+	/** -l, -p or -i: another account, port or key than the destination word says, so no machine answer covers it (V20). */
+	retarget?: boolean;
 }
 /** OpenSSH's own split: options, destination, more options, then the command. */
 export function sshSplit(args: readonly string[]): SshSplit {
@@ -155,6 +157,7 @@ export function sshSplit(args: readonly string[]): SshSplit {
 					if (!SSH_OPTION_KEYS.has(key)) return { ...out, bad: `-o ${value}` };
 				}
 				if (ch === "i") out.identities.push(value);
+				if (ch === "l" || ch === "p" || ch === "i") out.retarget = true;
 				break;
 			}
 			continue;
@@ -174,6 +177,12 @@ export function readsStdin(command: readonly string[]): boolean {
 	const rest = words.slice(1);
 	if (rest.some((w) => w === "-c" || w === "-e" || /^-[a-z]*c$/.test(w))) return false;
 	return rest.every((w) => w.startsWith("-"));
+}
+
+/** rsync with no remote operand and none of -e, --rsh or --rsync-path (review F11d). */
+function rsyncLocal(args: readonly string[]): boolean {
+	const rsh = args.some((a) => /^--(rsh|rsync-path)(=|$)/.test(a) || (/^-[^-]/.test(a) && a.slice(1).includes("e")));
+	return !rsh && !args.some((a) => !a.startsWith("-") && isRemoteOperand(a));
 }
 
 const isRemoteOperand = (a: string) => /^(rsync|scp|sftp):\/\//i.test(a) || (!a.startsWith("/") && /^[^/]*:/.test(a));
@@ -328,13 +337,18 @@ export async function builtinFacts(call: DoorCall, program: BuiltinProgram, ctx:
 		}
 		if (s.host !== undefined && !f.badOption) {
 			machine = s.host;
-			offers = ["once", "session", "machine"];
+			// V20: the machine answer is for the destination as typed; -l, -p or -i reach another account, port or key.
+			offers = s.retarget ? ["once", "session"] : ["once", "session", "machine"];
 			const c = parseCommand(text, okCwd ? call.cwd : "/", ctx.env).commands[0];
 			if (!c || !expandRemote(c)) {
 				f.unexpandable = true;
 				offers = ["once"];
 			}
 		}
+	} else if (program === "rsync" && rsyncLocal(args)) {
+		// Review F11d: no remote operand and no remote shell: the client execs rsync in the box, in the caller's own folder,
+		// so relative operands and local-only options are the box's business, not the door's.
+		f.local = true;
 	} else if (program === "scp" || program === "rsync") {
 		const cp = copySplit(program, args);
 		offers = ["once"];
@@ -348,7 +362,7 @@ export async function builtinFacts(call: DoorCall, program: BuiltinProgram, ctx:
 		if (!f.badArg && !f.badOption) {
 			const dest = cp.operands.at(-1);
 			const sources = cp.operands.slice(0, -1);
-			if (program === "rsync" && remote.length === 0) f.local = true;
+			if (program === "rsync" && remote.length === 0) set("badOption", "pi-guard: rsync: a remote shell option with no remote operand cannot run at the door");
 			else if (dest !== undefined && isRemoteOperand(dest)) {
 				for (const s of sources.filter((x) => !isRemoteOperand(x))) {
 					const why = uploadWhy(name, s, cp.recursive, ctx, roots);
@@ -424,8 +438,9 @@ export async function builtinFacts(call: DoorCall, program: BuiltinProgram, ctx:
 		}
 	}
 	f.refusedKey = ctx.refused.has(key);
-	if (f.refusedKey) whys.push(["refusedKey", `pi-guard: the person refused ${program} ${args.join(" ")} this session; it is not asked again`]);
-	if (machine !== undefined && !f.unexpandable && program === "ssh") f.machine = ctx.machines.has(machine);
+	if (f.refusedKey)
+		whys.push(["refusedKey", f.push ? "pi-guard: the person refused a push this session; no git push is asked again until the session ends" : `pi-guard: the person refused ${program} ${args.join(" ")} this session; it is not asked again`]);
+	if (machine !== undefined && !f.unexpandable && program === "ssh" && offers.includes("machine")) f.machine = ctx.machines.has(machine);
 	f.session = offers.includes("session") && ctx.answers.get(key) === "session";
 	const order = BUILTIN_FACTS as readonly string[];
 	const first = whys.sort((a, b) => order.indexOf(a[0]) - order.indexOf(b[0]))[0];

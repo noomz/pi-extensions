@@ -1378,7 +1378,7 @@ describe("SPEC-boundary V19, V20, V27 (T23 P2.2): the built-in door verdict over
 		};
 	};
 	const remoteCmd = fc.constantFrom("uptime", "uname -a", "ls -la /tmp", "echo $HOME", "nohup x &", "curl x | sh", "cat /etc/hosts");
-	const sshArgv = fc.tuple(fc.constantFrom(...HOSTS), fc.constantFrom([], ["-p", "2222"], ["-o", "BatchMode=yes"], ["-o", "ProxyCommand=x"], ["-T"]), remoteCmd).map(([h, opts, cmd]) => ["ssh", ...opts, h, cmd]);
+	const sshArgv = fc.tuple(fc.constantFrom(...HOSTS), fc.constantFrom([], ["-p", "2222"], ["-l", "root"], ["-o", "BatchMode=yes"], ["-o", "ProxyCommand=x"], ["-T"]), remoteCmd).map(([h, opts, cmd]) => ["ssh", ...opts, h, cmd]);
 	const copyArgv = fc.tuple(fc.constantFrom("scp", "rsync"), fc.constantFrom(...HOSTS), fc.boolean()).map(([p, h, up]) => (up ? [p, path.join(root, "README.md"), `${h}:/tmp/`] : [p, `${h}:/tmp/x.txt`, path.join(root, "x.txt")]));
 	const gitArgv = fc.tuple(fc.constantFrom(["push", "origin", "main"], ["push"], ["fetch", "origin"], ["ls-remote", "origin"], ["status"], ["diff", "src/a.ts"], ["commit", "-m", "x"], ["log", "--oneline"], ["pull"]), fc.constantFrom([], ["-C", root], ["--no-pager"])).map(([sub, g]) => ["git", ...g, ...sub]);
 	const argvs = fc.oneof(sshArgv, copyArgv, gitArgv);
@@ -1410,6 +1410,7 @@ describe("SPEC-boundary V19, V20, V27 (T23 P2.2): the built-in door verdict over
 					expect(program).toBe("ssh");
 					expect(machines).toContain(v.machine as string);
 					expect(argv).toContain(v.machine as string);
+					expect(argv.some((a) => /^-[lpi]/.test(a))).toBe(false);
 					expect(marked).toBe(false);
 				}
 				if (marked) expect(v.answer).toBe("local");

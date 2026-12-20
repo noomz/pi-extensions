@@ -2,7 +2,9 @@
  * SPEC-boundary I.keep (T22, P1.4): loads one pi-guard build (argv[2]) over a fixture home and session branch, with or
  * without (argv[3]: "with" | "without") the new state of P1.4: ~/.pi/agent/pi-guard/standing.json and session "answer"
  * entries; and of T23 P2.1: a "door" entry, a wall-card entry whose card has a kind, and the door's home and marker home;
- * and of T23 P2.5: an "admit" key in ~/.pi/agent/pi-guard.json. Prints JSON: whether session_start completed, the /guard list text, that build's logEntries of the branch,
+ * and of T23 P2.5: an "admit" key in ~/.pi/agent/pi-guard.json; and of T23 P2.2: "door-answer" entries (a machine, an
+ * exact built-in call, a refusal), a wall-card answer "machine", door records answered "local" and "pin", and a door
+ * place's owner record. Prints JSON: whether session_start completed, the /guard list text, that build's logEntries of the branch,
  * and the warnings shown. Run by test/standing.test.ts with an earlier commit's tree.
  */
 import { execFileSync } from "node:child_process";
@@ -32,9 +34,17 @@ if (mode === "with") {
 		// T23 P2.1: a door call of t1 and a helper card of a call with no entry (a build that merges cards by call id ignores it).
 		{ type: "custom", customType: "pi-guard", data: { type: "door", toolCallId: "t1", door: { program: "ps", args: ["aux"], answer: "once", exit: 0, ms: 3 } } },
 		{ type: "custom", customType: "pi-guard", data: { type: "wall-card", toolCallId: "t-door", cards: [{ key: "helper", text: "door", answer: "once", kind: "helper" }] } },
+		// T23 P2.2: door answers, a machine card answer, local and pin door records.
+		{ type: "custom", customType: "pi-guard", data: { type: "door-answer", key: "machine:omarchy-ts", kind: "machine", machine: "omarchy-ts", scope: "session", root, at: "2026-12-20T00:00:00Z" } },
+		{ type: "custom", customType: "pi-guard", data: { type: "door-answer", key: 'builtin:["git","fetch","origin"]', kind: "builtin", argv: ["git", "fetch", "origin"], scope: "session", root, at: "2026-12-20T00:00:00Z" } },
+		{ type: "custom", customType: "pi-guard", data: { type: "door-answer", key: "push", kind: "other", scope: "refused", root, at: "2026-12-20T00:00:00Z" } },
+		{ type: "custom", customType: "pi-guard", data: { type: "wall-card", toolCallId: "t-door", cards: [{ key: 'builtin:["ssh","omarchy-ts","uptime"]', text: "door", answer: "machine", kind: "builtin" }] } },
+		{ type: "custom", customType: "pi-guard", data: { type: "door", toolCallId: "t1", door: { program: "git", args: ["status"], answer: "local", exit: 0, ms: 1 } } },
+		{ type: "custom", customType: "pi-guard", data: { type: "door", toolCallId: "t1", door: { program: "ssh", args: ["vm1", "uptime"], answer: "pin", exit: 0, ms: 9 } } },
 	);
 	for (const d of [".local/state/pi-guard/bin/0123456789abcdef", ".local/state/pi-guard/s", ".local/state/pi-guard/p/abcd1234", ".local/state/pi-guard-run/abcd1234/r1"]) fs.mkdirSync(path.join(home, d), { recursive: true });
 	fs.writeFileSync(path.join(home, ".local/state/pi-guard-run/control"), "");
+	fs.writeFileSync(path.join(home, ".local/state/pi-guard/s/abcd1234-00000000.owner"), JSON.stringify({ pid: 1 }));
 }
 const vol = path.join(home, "vol");
 const scratch = { mount: vol, dev: fs.statSync(home).dev, writable: path.join(vol, "w"), tmp: path.join(vol, "w/tmp"), cache: path.join(vol, "w/cache"), bin: path.join(vol, "bin") };

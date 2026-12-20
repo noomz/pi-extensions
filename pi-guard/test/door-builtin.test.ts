@@ -104,6 +104,11 @@ describe("item 3 (V20): a machine answer covers ssh to that machine only", () =>
 		expect(await verdict(["ssh", "omarchy-ts", "uptime"], { machines })).toMatchObject({ kind: "run", answer: "machine" });
 		expect(await verdict(["ssh", "other", "uptime"], { machines })).toMatchObject({ kind: "card" });
 		expect(await verdict(["ssh", "root@omarchy-ts", "uptime"], { machines })).toMatchObject({ kind: "card" });
+		// -l, -p and -i reach another account, port or key than the destination word names.
+		for (const o of [["-l", "root"], ["-lroot"], ["-p", "2222"], ["-p2222"], ["-i", path.join(root, "deploy")]]) {
+			const v = await verdict(["ssh", ...o, "omarchy-ts", "uptime"], { machines });
+			expect([o.join(" "), v.kind, v.kind === "card" && v.offers?.includes("machine")]).toEqual([o.join(" "), "card", false]);
+		}
 		expect(await verdict(["ssh", "-o", "ProxyCommand=x", "omarchy-ts", "ls"], { machines })).toMatchObject({ kind: "refuse" });
 		expect(await verdict(["scp", path.join(root, "README.md"), "omarchy-ts:/tmp/"], { machines })).toMatchObject({ kind: "card", offers: ["once"] });
 		expect(await verdict(["rsync", "-a", `${root}/dist/`, "omarchy-ts:/srv/"], { machines })).toMatchObject({ kind: "card" });
@@ -212,10 +217,13 @@ describe("item 7 (review F5): a sandbox pin lets through only what sandboxCovera
 });
 
 describe("item 8: scp and rsync operands", () => {
-	test("relative local operands refused; rsync with no remote operand runs local", async () => {
+	test("relative local operands refused; rsync with no remote operand runs local, relative paths and local-only options too", async () => {
 		expect(await verdict(["scp", "README.md", "h:/tmp/"])).toMatchObject({ kind: "refuse" });
 		expect(await verdict(["rsync", "-a", "src/", "h:/srv/"])).toMatchObject({ kind: "refuse" });
 		expect(await verdict(["rsync", "-a", `${root}/src/`, `${root}/dist/`])).toMatchObject({ kind: "run", answer: "local" });
+		expect(await verdict(["rsync", "-a", "src/", "build/"])).toMatchObject({ kind: "run", answer: "local" });
+		expect(await verdict(["rsync", "-aL", "--exclude-from=x", "./src/", "./build/"])).toMatchObject({ kind: "run", answer: "local" });
+		for (const a of [["rsync", "-e", "ssh", "a/", "b/"], ["rsync", "-avze", "ssh", "a/", "b/"], ["rsync", "--rsh=ssh", "a/", "b/"], ["rsync", "--rsync-path=x", "a/", "b/"]]) expect([a.join(" "), (await verdict(a)).kind]).toEqual([a.join(" "), "refuse"]);
 	});
 	test("upload sources: a link leaving the folders, a secret, a never entry, also inside a tree with -r or -a", async () => {
 		const tree = path.join(root, "tree");
@@ -285,6 +293,10 @@ describe("D6 (4) at the built-in door", () => {
 		expect(await verdict(["ssh", "h", "ls"], { resolve: () => undefined })).toMatchObject({ kind: "refuse", why: expect.stringContaining("not found") });
 		expect(await verdict(["ssh", "h", "ls"], { resolve: () => path.join(root, "ssh") })).toMatchObject({ kind: "refuse", why: expect.stringContaining("can write") });
 		expect(await verdict(["ssh", "h", "ls"], { inflight: new Set() })).toMatchObject({ kind: "refuse", why: expect.stringContaining("running now") });
+	});
+	test("a refused push: no push is asked again, and the line says so (not that this exact call was refused)", async () => {
+		const v = await verdict(["git", "push", "upstream", "dev"], { refused: new Set(["push"]) });
+		expect(v).toMatchObject({ kind: "refuse", why: "pi-guard: the person refused a push this session; no git push is asked again until the session ends" });
 	});
 	test("a refused key is not asked again (V33); a saved allow rule never skips the card (Open question 8)", async () => {
 		const argv = ["ssh", "h", "uptime"];
