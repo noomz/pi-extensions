@@ -14,7 +14,7 @@ import { serviceKind } from "../admit.ts";
 import { type Boundary, crossingKey } from "../boundary.ts";
 import { BUILD_CACHE_DIRS, neverListEntry } from "../box/policy.ts";
 import { q } from "../box/seatbelt.ts";
-import { type Env, foldName, isGuardPath, isSecretPath, scratchRoots, spellings, within } from "../effects.ts";
+import { type Env, foldName, isGuardPath, isSecretPath, physical, scratchRoots, spellings, within } from "../effects.ts";
 import { hardDenyBash } from "../harddeny.ts";
 import { parseCommand } from "../parse.ts";
 import { matches, type Rule } from "../rules.ts";
@@ -42,6 +42,8 @@ export interface DoorCtx {
 	inflight: ReadonlySet<string>;
 	/** The program's real path on the host PATH, every dir the box can write dropped; undefined: not found. */
 	resolve: (prog: string) => string | undefined;
+	/** Review 2, finding 9: the calling run's own writable folders and exact paths (its once grants among them). */
+	writable?: readonly string[];
 	/** A path exists (for a bare word that may name a file under the caller's cwd). */
 	exists: (p: string) => boolean;
 }
@@ -65,10 +67,17 @@ export function helperName(call: Pick<DoorCall, "argv">, ctx: Pick<DoorCtx, "res
 	return (real ? pick(path.basename(real)) : undefined) ?? pick(argv0.slice(argv0.lastIndexOf("/") + 1)) ?? "ps";
 }
 
-/** A folder the box can write: a session folder, a scratch dir or a build cache. A program there is the box's. */
-export function boxCanWrite(p: string, ctx: Pick<DoorCtx, "env" | "boundary">): boolean {
-	const caches = BUILD_CACHE_DIRS.map((d) => path.join(ctx.env.home, d));
-	return [...ctx.boundary.folders.map((f) => f.path), ...scratchRoots(ctx.env), ...caches].some((d) => within(p, d));
+/**
+ * A folder the box can write: a session folder, a scratch dir, a build cache, or (review 2, finding 9) a folder or exact
+ * path the calling run's own box was given (once grants). A program there is the box's. Caches under home as spelled and
+ * as resolved; on darwin compared folded too (APFS opens ~/.CACHE as ~/.cache).
+ */
+export function boxCanWrite(p: string, ctx: Pick<DoorCtx, "env" | "boundary" | "writable">): boolean {
+	const homes = [...new Set([ctx.env.home, physical(ctx.env.home) ?? ctx.env.home])];
+	const caches = homes.flatMap((h) => BUILD_CACHE_DIRS.map((d) => path.join(h, d)));
+	const dirs = [...ctx.boundary.folders.map((f) => f.path), ...scratchRoots(ctx.env), ...caches, ...(ctx.writable ?? [])];
+	const key = foldName(p);
+	return dirs.some((d) => within(p, d) || within(key, foldName(d)));
 }
 
 const relativeValue = (v: string) => v === "." || v === ".." || v.startsWith("./") || v.startsWith("../");
