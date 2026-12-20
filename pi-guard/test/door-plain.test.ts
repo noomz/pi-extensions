@@ -246,8 +246,8 @@ describe("9 (I.budget, review F14c): the built-in door refuses what the card can
 });
 
 describe("the plain door at the server (D8, the choke point)", () => {
-	const places = doorPlaces({ home: fs.realpathSync(fs.mkdtempSync("/private/tmp/pgpl-")) }, "plain-session");
-	afterAll(() => fs.rmSync(path.dirname(path.dirname(path.dirname(places.home))), { recursive: true, force: true }));
+	// Outside scratch (/private/tmp here), so the door's empty folder is no folder the box can write.
+	const places = doorPlaces({ home: fs.realpathSync(fs.mkdtempSync(path.join(top, "pgpl-"))) }, "plain-session");
 	function relay() {
 		const stdin = new PassThrough();
 		const stdout = new PassThrough();
@@ -335,6 +335,32 @@ describe("the plain door at the server (D8, the choke point)", () => {
 		expect(performance.now() - t0).toBeLessThan(700);
 		await new Promise((r) => setTimeout(r, 1300));
 		expect(fs.existsSync(marker)).toBe(false);
+	});
+	describe("review P2.3 #5 (D8): door programs run in an empty read-only folder outside DOOR_HOME, checked before each spawn", () => {
+		test("the folder is outside DOOR_HOME, mode 0555 and empty after start", async () => {
+			const { server } = await serve({});
+			const st = fs.lstatSync(server.workDir);
+			expect(st.isDirectory() && !st.isSymbolicLink()).toBe(true);
+			expect(st.mode & 0o777).toBe(0o555);
+			expect(fs.readdirSync(server.workDir)).toEqual([]);
+			expect(server.workDir.startsWith(places.home + path.sep)).toBe(false);
+			server.stop();
+		});
+		test("a file left in it, or a mode that lets programs write it, refuses the call; nothing runs", async () => {
+			const { r, server, ran } = await serve({});
+			fs.chmodSync(server.workDir, 0o755);
+			r.request(1, ["herdr", "pane", "list"]);
+			await until(() => r.exit(1));
+			fs.writeFileSync(path.join(server.workDir, "drop"), "x");
+			fs.chmodSync(server.workDir, 0o555);
+			r.request(2, ["herdr", "pane", "list"]);
+			await until(() => r.exit(2));
+			expect([r.exit(1), r.exit(2), ran.length]).toEqual(["1 x 126", "2 x 126", 0]);
+			fs.chmodSync(server.workDir, 0o755);
+			fs.rmSync(path.join(server.workDir, "drop"));
+			fs.chmodSync(server.workDir, 0o555);
+			server.stop();
+		});
 	});
 	describe("review P2.3 #1, Codex P2.4 #3 (V40): every door kind runs its verdict again right before spawn", () => {
 		const secret = path.join(home, ".ssh", "id_ed25519");

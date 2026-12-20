@@ -214,9 +214,29 @@ export class DoorServer {
 		},
 	) {}
 
-	/** The fixed empty folder door programs run in (D8). */
+	/**
+	 * D8, review P2.3 #5: the fixed empty folder door programs run in: outside DOOR_HOME (which the box can read and every
+	 * session shares), mode 0555 so a program cannot leave a file there by a relative name, shared by sessions and never
+	 * removed. Checked before each spawn (workDirWhy).
+	 */
 	get workDir(): string {
-		return path.join(this.o.places.home, "cwd");
+		return path.join(path.dirname(this.o.places.home), "pi-guard-cwd");
+	}
+
+	/** Review P2.3 #5: why the work folder is not an empty read-only folder of this user that the box cannot write, or undefined. */
+	private workDirWhy(ctx: DoorCtx | BuiltinCtx): string | undefined {
+		const dir = this.workDir;
+		try {
+			const st = fs.lstatSync(dir);
+			if (!st.isDirectory() || st.isSymbolicLink()) return `${dir} is not a folder`;
+			if ((st.mode & 0o777) !== 0o555) return `${dir} is not read-only (mode ${(st.mode & 0o777).toString(8)})`;
+			if (typeof process.getuid === "function" && st.uid !== process.getuid()) return `${dir} is not this user's`;
+			if (fs.readdirSync(dir).length) return `${dir} is not empty`;
+			if (boxCanWrite(dir, ctx)) return `the sandbox can write ${dir}`;
+		} catch (e) {
+			return `${dir} cannot be read (${e instanceof Error ? e.message : String(e)})`;
+		}
+		return undefined;
 	}
 
 	/** Makes the session's folders and program links, starts the relay; resolves true once it listens. */
@@ -233,7 +253,11 @@ export class DoorServer {
 		if (this.stopped) return false;
 		try {
 			for (const d of [path.dirname(p.socket), p.markers]) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
-			fs.mkdirSync(this.workDir, { recursive: true, mode: 0o755 });
+			// mkdir's mode is masked by umask: chmod after it. An existing folder is left as it is (workDirWhy checks it).
+			if (!fs.existsSync(this.workDir)) {
+				fs.mkdirSync(this.workDir, { recursive: true, mode: 0o555 });
+				fs.chmodSync(this.workDir, 0o555);
+			}
 			fs.rmSync(p.shims, { recursive: true, force: true });
 			fs.mkdirSync(p.shims, { recursive: true, mode: 0o755 });
 			for (const name of SHIM_PROGRAMS) fs.symlinkSync(this.o.binary, path.join(p.shims, name));
@@ -455,6 +479,10 @@ export class DoorServer {
 			return this.refuse(req, builtin === "git" ? "pi-guard: git: the repo changed while its card was open (its config, remotes or folder); nothing ran; run it again to ask again" : `pi-guard: ${name}: the call changed while its card was open (its program, a path it names, or the session's folders); nothing ran; run it again to ask again`, "refused", t0);
 		if (automatic && again.kind !== "run") return this.refuse(req, CHANGED_LINE(name), "refused", t0);
 		const fresh = now;
+		// Review P2.3 #5: a door program that runs in the shared work folder finds it empty and read-only.
+		const inWorkDir = v.door !== "builtin" || !v.cwd;
+		const dirWhy = inWorkDir ? this.workDirWhy(fresh) : undefined;
+		if (dirWhy) return this.refuse(req, `pi-guard: ${name}: the door's empty folder is not as it must be (${dirWhy}); nothing ran`, "refused", t0);
 		// Review P2.2 F15: an automatic run reads the live state once more after every await above, right before it starts.
 		if (automatic) {
 			const now = this.o.hooks.live ? this.o.hooks.live(req) : { hasUI: true, marked: false };
