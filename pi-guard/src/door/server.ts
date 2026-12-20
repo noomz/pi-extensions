@@ -13,7 +13,10 @@ import { ownerFile, sweepStale } from "./sweep.ts";
 import { HELPER_ARGV, helperView } from "./ps.ts";
 import { type DoorCall, type DoorCtx, type DoorKind, type DoorVerdict, doorVerdict, helperName } from "./verdict.ts";
 import { BUILTIN_PROGRAMS, type BuiltinCtx, type BuiltinOffer, type BuiltinProgram, builtinVerdict } from "./builtin.ts";
+import { doorEnv } from "./env.ts";
 import { gitHostArgs, gitHostEnv } from "./git-host.ts";
+
+export { doorEnv };
 
 export interface DoorRequest extends DoorCall {
 	id: number;
@@ -30,6 +33,8 @@ export interface DoorCard {
 	machine?: string;
 	cwd?: string;
 	note?: string;
+	/** git: the folder, repo and remotes an exact-call answer is for (review P2.2 F11). */
+	where?: string;
 }
 /** One door call as the run's log entry records it. */
 export interface DoorRecord {
@@ -73,13 +78,6 @@ export interface HelperRun {
 	pid?: number;
 }
 
-/** D8: the door process's environment, from an allowlist; SSH_AUTH_SOCK for the built-in doors only. */
-export function doorEnv(penv: NodeJS.ProcessEnv, o: { builtin?: boolean } = {}): Record<string, string> {
-	const out: Record<string, string> = { TERM: "dumb" };
-	const keep = ["HOME", "USER", "LOGNAME", "LANG", "PATH", ...(o.builtin ? ["SSH_AUTH_SOCK"] : [])];
-	for (const [k, v] of Object.entries(penv)) if (v !== undefined && (keep.includes(k) || k.startsWith("LC_"))) out[k] = v;
-	return out;
-}
 
 /** The programs that get a link to the client in the session's shim folder (D4, Open question 9). */
 export const SHIM_PROGRAMS = ["ps", "pgrep", "ssh", "scp", "rsync", "git"] as const;
@@ -392,8 +390,8 @@ export class DoorServer {
 		const live = this.o.hooks.live ? this.o.hooks.live(req) : { hasUI: true, marked: false };
 		if (!live) return this.refuse(req, "pi-guard: the door is closed (the call or the session ended)", "refused", t0);
 		if (v.kind === "run" && v.answer !== "pin" && !live.hasUI) return this.refuse(req, noUi(name), "no-ui", t0);
-		if (v.kind === "run" && v.answer !== "pin" && live.marked) v = { kind: "card", door: v.door, key: v.key, program: v.program, argv: v.argv, ...(v.door === "builtin" ? { offers: ["once" as const] } : {}), ...(v.cwd ? { cwd: v.cwd } : {}), ...(v.machine !== undefined ? { machine: v.machine } : {}) };
-		const card: DoorCard = { door: v.door, key: v.key, program: v.program, argv: v.argv, ...(v.kind === "card" && v.offers ? { offers: v.offers } : {}), ...(v.kind === "card" && v.note ? { note: v.note } : {}), ...(v.machine !== undefined ? { machine: v.machine } : {}), ...(v.cwd ? { cwd: v.cwd } : {}) };
+		if (v.kind === "run" && v.answer !== "pin" && live.marked) v = { kind: "card", door: v.door, key: v.key, program: v.program, argv: v.argv, ...(v.door === "builtin" ? { offers: ["once" as const] } : {}), ...(v.cwd ? { cwd: v.cwd } : {}), ...(v.machine !== undefined ? { machine: v.machine } : {}), ...(v.where !== undefined ? { where: v.where } : {}) };
+		const card: DoorCard = { door: v.door, key: v.key, program: v.program, argv: v.argv, ...(v.kind === "card" && v.offers ? { offers: v.offers } : {}), ...(v.kind === "card" && v.note ? { note: v.note } : {}), ...(v.machine !== undefined ? { machine: v.machine } : {}), ...(v.cwd ? { cwd: v.cwd } : {}), ...(v.where !== undefined ? { where: v.where } : {}) };
 		let answer: DoorRecord["answer"] = v.kind === "run" ? (v.answer === "pin" || v.answer === "machine" ? v.answer : "session-before") : "no-ui";
 		if (v.kind === "card") {
 			try {

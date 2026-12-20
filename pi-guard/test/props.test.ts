@@ -1374,7 +1374,7 @@ describe("SPEC-boundary V19, V20, V27 (T23 P2.2): the built-in door verdict over
 			sandboxes: [],
 			monitor: new TraceMonitor(benv),
 			preflight: async () => ({ ok: true as const }),
-			gitConfig: async () => [],
+			gitConfig: async () => ({ entries: [], commonDir: path.join(root, ".git") }),
 		};
 	};
 	const remoteCmd = fc.constantFrom("uptime", "uname -a", "ls -la /tmp", "echo $HOME", "nohup x &", "curl x | sh", "cat /etc/hosts");

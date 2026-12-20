@@ -51,6 +51,8 @@ export interface DoorCtx {
 export interface DoorWhere {
 	cwd?: string;
 	machine?: string;
+	/** git: the folder, repo and remotes its exact-call answer is for (review P2.2 F11). */
+	where?: string;
 }
 export type DoorVerdict =
 	| { kind: "refuse"; why: string }

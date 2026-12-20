@@ -82,7 +82,7 @@ export interface SessionAnswer {
  * SPEC-boundary I.keep, I.door (T23 P2.2): a door card's session answer. builtin: one exact built-in call (ssh, git
  * fetch, ls-remote); machine: ssh to that destination for the session (V20). Never standing (Override 5).
  */
-export type DoorSessionAnswer = { key: string; kind: "builtin"; argv: string[] } | { key: string; kind: "machine"; machine: string };
+export type DoorSessionAnswer = { key: string; kind: "builtin"; argv: string[]; where?: string } | { key: string; kind: "machine"; machine: string };
 
 const DAY_MS = 86_400_000;
 /** How long a waiting wrapper polls for its go-file. */

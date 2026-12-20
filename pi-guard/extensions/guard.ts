@@ -452,7 +452,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			preflight: (argv, cwd) => gitPreflight(parseCommand(argv.map(shellQuote).join(" "), cwd, e).commands, e, { inflight: 0 }),
 			gitConfig: (cwd) => {
 				const git = resolveOnHost("git", process.env.PATH, (dir) => boxCanWrite(dir, where));
-				return git ? readGitConfig(git, cwd) : Promise.reject(new Error("no git"));
+				return git && doorAt ? readGitConfig(git, cwd, doorAt.home) : Promise.reject(new Error("no git"));
 			},
 		};
 	}
@@ -546,8 +546,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 						// Review P2.2 F17 (V21): an exact call answered "session" is kept once its program started, never before.
 						started: (card, answer) => {
 							if (box.generation !== generation || card.door !== "builtin" || answer !== "session" || !card.offers?.includes("session")) return;
-							box.doorAnswer({ key: card.key, kind: "builtin", argv: [...card.argv] });
-							logDoorAnswer(e, { key: card.key, scope: "session", kind: "builtin", argv: [...card.argv] });
+							const where = card.where !== undefined ? { where: card.where } : {};
+							box.doorAnswer({ key: card.key, kind: "builtin", argv: [...card.argv], ...where });
+							logDoorAnswer(e, { key: card.key, scope: "session", kind: "builtin", argv: [...card.argv], ...where });
 						},
 						// Review P2.2 F13, F15: read at the choke point right before a door program starts.
 						live: (req) => {
@@ -1281,7 +1282,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 						if (!ok || !box.enabled || box.generation !== generation) return;
 						for (const a of doorAnswers) {
 							if (a.scope !== "session" || a.kind === "other" || box.refused(a.key)) continue;
-							const ans = a.kind === "builtin" ? { key: a.key, kind: a.kind, argv: a.argv } : { key: a.key, kind: a.kind, machine: a.machine };
+							const ans = a.kind === "builtin" ? { key: a.key, kind: a.kind, argv: a.argv, ...(a.where !== undefined ? { where: a.where } : {}) } : { key: a.key, kind: a.kind, machine: a.machine };
 							if (replayableDoorAnswer(ans)) box.doorAnswer(ans);
 						}
 						setMachineView();

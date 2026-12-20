@@ -1373,7 +1373,7 @@ export const HELPER_CARD_TEXT = "pi-guard lists every process on this machine fo
  * helper asks once, I.keep): one question about one door call, shown while the boxed process waits at the socket.
  */
 export function doorCardModel(
-	card: { door: "helper" | "builtin" | "plain"; program: string; argv: readonly string[]; offers?: readonly ("once" | "session" | "machine")[]; machine?: string; note?: string; key?: string },
+	card: { door: "helper" | "builtin" | "plain"; program: string; argv: readonly string[]; offers?: readonly ("once" | "session" | "machine")[]; machine?: string; note?: string; key?: string; cwd?: string },
 	command: string,
 	push?: { commits: number; files: string[]; lines: string[]; secretFound?: boolean; binary?: boolean },
 ): FolderCardModel {
@@ -1401,7 +1401,7 @@ export function doorCardModel(
  * call); push: Once only, with today's push review (V27); scp, rsync and an ssh script pi-guard cannot read: Once only.
  */
 export function builtinCardModel(
-	card: { program: string; argv: readonly string[]; offers?: readonly ("once" | "session" | "machine")[]; machine?: string; note?: string; key?: string },
+	card: { program: string; argv: readonly string[]; offers?: readonly ("once" | "session" | "machine")[]; machine?: string; note?: string; key?: string; cwd?: string },
 	command: string,
 	push?: { commits: number; files: string[]; lines: string[]; secretFound?: boolean; binary?: boolean },
 ): FolderCardModel {
@@ -1410,6 +1410,8 @@ export function builtinCardModel(
 	const machine = offers.includes("machine") && card.machine !== undefined;
 	const isPush = card.key === "push";
 	const lines = [printable(`It runs ${[card.program, ...card.argv.slice(1)].join(" ")} on this machine, outside the box, with your ssh agent.`)];
+	// Review P2.2 F11: git runs in its repo; the card names the folder its answer is for.
+	if (card.cwd) lines.push(printable(`In ${card.cwd}.`));
 	if (card.note) lines.push(printable(`Careful: ${card.note}.`));
 	if (isPush) {
 		lines.push(push ? printable(`It pushes ${push.commits} commit${push.commits === 1 ? "" : "s"} touching ${push.files.length} file${push.files.length === 1 ? "" : "s"}${push.secretFound ? " (a secret-looking value is in the patch)" : ""}${push.binary ? " (binary changes)" : ""}.`) : "pi-guard could not list the commits it pushes.");
