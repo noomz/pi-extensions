@@ -134,8 +134,13 @@ export class BoxState {
 	private once: SessionAnswer[] = [];
 	readonly used: SessionAnswer[] = [];
 
-	/** A card's yes: a session answer holds from now on; a once answer waits for the next boxed run (takeOnce). */
+	/**
+	 * A card's yes: a session answer holds from now on; a once answer waits for the next boxed run (takeOnce). One answer
+	 * per key: batch siblings awaiting the same card apply it once (Gemini review of P1.3, finding 11), so one "once" gives
+	 * one run.
+	 */
 	answer(a: SessionAnswer): void {
+		if (this.answers.has(a.key) || (a.scope === "once" && this.once.some((x) => x.key === a.key))) return;
 		if (a.scope === "session") this.answers.set(a.key, a);
 		else this.once.push(a);
 		this.used.push(a);
@@ -155,6 +160,11 @@ export class BoxState {
 		const out = this.once;
 		this.once = [];
 		return out;
+	}
+
+	/** The once-grants of a run that could not start, back in front of the queue: no run used them (finding 11). */
+	untakeOnce(grants: SessionAnswer[]): void {
+		this.once = [...grants, ...this.once];
 	}
 
 	/** A new agent turn: once-grants no run used are dropped (Open question 15). */

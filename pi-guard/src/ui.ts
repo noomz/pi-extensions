@@ -1267,7 +1267,7 @@ export function buildFolderCard(ask: WallAsk, command: string): FolderCardModel 
 	const lines = [
 		printable(`The box refused a write to ${ask.refused}.`),
 		folder
-			? printable(`An answer lets this session's boxed runs write the folder ${offers[0]}${offers.length > 1 ? ` (or the wider ${offers[1]})` : ""}.`)
+			? printable(`An answer lets boxed runs write the folder ${offers[0]}${offers.length > 1 ? ` (or the wider ${offers[1]})` : ""}; This session also lets the edit and write tools change files there.`)
 			: printable(`An answer lets this session's boxed runs write the exact path ${ask.path}.`),
 		ask.undo
 			? "A checkpoint was taken before the run: /guard rollback undoes changes there."
@@ -1284,7 +1284,10 @@ export function buildFolderCard(ask: WallAsk, command: string): FolderCardModel 
 	};
 }
 
-/** The folder card's buttons: Once, This session (each offer), No. Enter presses the focused one; Esc is No. */
+/**
+ * The folder card's buttons: Once, This session (each offer), No. Enter presses the focused one; Esc closes the card with
+ * no answer (V28: cancelled is not refused; Gemini review of P1.3, finding 9).
+ */
 export class FolderCardState {
 	hover?: string;
 	focus = 0;
@@ -1294,25 +1297,26 @@ export class FolderCardState {
 			{ id: "y", label: "Once", color: "accent" },
 			...(m.onceOnly ? [] : [{ id: "s", label: "This session", color: "accent" as const }]),
 			...(m.onceOnly || m.offers.length < 2 ? [] : [{ id: "w", label: `This session: ${printable(m.offers[1])}`, color: "accent" as const }]),
-			{ id: "n", cap: "n/esc", label: "No", color: "accent" },
+			{ id: "n", label: "No", color: "accent" },
 		];
 	}
 	reads(k: string): boolean {
 		return this.buttons.some((b) => b.id === k) || k === "escape" || k === "enter" || FOCUS_KEYS.has(k);
 	}
-	handle(k: string): FolderChoice | undefined {
+	handle(k: string): FolderChoice | "aborted" | undefined {
 		if (FOCUS_KEYS.has(k)) {
 			this.focus = moveFocus(this.focus, k, this.buttons.length);
 			return undefined;
 		}
 		if (k === "enter") return this.handle(this.buttons[this.focus].id);
-		if (!this.buttons.some((b) => b.id === k) && k !== "escape") return undefined;
+		if (k === "escape") return "aborted";
+		if (!this.buttons.some((b) => b.id === k)) return undefined;
 		if (k === "y") return { answer: "once", offer: 0 };
 		if (k === "s") return { answer: "session", offer: 0 };
 		if (k === "w") return { answer: "session", offer: 1 };
 		return { answer: "no", offer: 0 };
 	}
-	click(id: string): FolderChoice | undefined {
+	click(id: string): FolderChoice | "aborted" | undefined {
 		return this.handle(id);
 	}
 }

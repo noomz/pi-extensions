@@ -1231,6 +1231,13 @@ describe("extension wiring", () => {
 		const guard = () => commands.get("guard") as { handler: (a: string, c: unknown) => Promise<void> };
 		const lastTaint = () => (entries.at(-1)?.data as { taint?: string } | undefined)?.taint;
 		// A file on the never-read list is refused (T22, V37); the read never happens, so it marks nothing.
+		test("G-P1.3-16 (V35): read of a path pi-guard cannot resolve is refused, as grep, find and ls refuse one", async () => {
+			const ctx = mkCtx({ hasUI: true });
+			await handlers.get("session_start")?.({}, ctx);
+			const r = (await handlers.get("tool_call")?.({ toolName: "read", toolCallId: "nr-unres", input: { path: "file://otherhost/.ssh/id_ed25519" } }, ctx)) as { block?: boolean; reason?: string } | undefined;
+			expect(r?.block).toBe(true);
+			expect(r?.reason).toContain("could not be checked");
+		});
 		for (const input of ["@~/.aws/credentials", "~/.aws/credentials", `@${home}/.ssh/id_ed25519`, `file://${home}/.ssh/id_ed25519`]) {
 			test(`read ${input} is refused, naming the never-read list, with the guard on or off`, async () => {
 				const ctx = mkCtx({ hasUI: true, drive: (c, _t, n) => c.handleInput(n === 0 ? "y" : "n") });

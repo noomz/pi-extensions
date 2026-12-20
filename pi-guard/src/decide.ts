@@ -279,7 +279,7 @@ function neverListReason(prep: Prepared, env: Env): Decision | undefined {
 	for (const s of prep.subjects) {
 		if (s.tool === "bash") continue;
 		const hit = neverListEntry(s.path, env);
-		if (hit) return { decision: "deny", stage: "never", reason: `${s.path} is at or under ${hit.entry}, on pi-guard's ${hit.list} list: no answer opens it (use /guard off to change it yourself)`, parsed: prep.parsed, subjects: prep.subjects, envelope: false };
+		if (hit) return { decision: "deny", stage: "never", reason: `${s.path} is at or under ${hit.entry}, on pi-guard's ${hit.list} list: no answer opens it, also under /guard off (change it yourself, outside pi)`, parsed: prep.parsed, subjects: prep.subjects, envelope: false };
 	}
 	return undefined;
 }

@@ -116,7 +116,7 @@ function shown(p: string, s: Scope): string {
 }
 
 /** Gemini review G1: a reader whose path pi-guard cannot resolve (a file:// URL with a host) is refused, never read against cwd. */
-export function unresolvedRefusal(tool: ReaderTool, raw: string): string {
+export function unresolvedRefusal(tool: ReaderTool | "read", raw: string): string {
 	return `■ refused by pi-guard: ${tool} ${raw.slice(0, 200)} could not be checked against the paths pi-guard keeps hidden.`;
 }
 
