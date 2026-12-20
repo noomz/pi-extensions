@@ -222,3 +222,18 @@ Branch build at 99305da, live in a herdr pane (tunnelkeeper clone, `pi -ne -e <w
 - At once (`/guard off\ry` in one write): the confirm opened and stayed open. The `y` did not reach the card: it landed in the editor before the card was up, and was still there after Esc. (A first 300 ms run was spoiled by that leftover `y`: `y/guard off` went to the model as a prompt.)
 - 300 ms gaps (each key of `/guard off`, Enter, then `y` 300 ms later, editor empty first): **the confirm closed confirmed**, "pi-guard: off for this session".
 - Result: **fails**. No `KeyGuard` setting holds: its only barrier against input that is not a burst or a paste is a quiet window, and an injector can wait out any timer. Fallback taken: `/guard keep` lists what the session used; `/guard keep <n>` refuses with "not available yet: needs a confirm step typed input cannot pass". Open item for step 2 (`T23` needs the same confirm for `/guard admit`).
+
+## P1.4 (session answers, /guard keep), against the step 1 base
+
+Same machine and harness, branch at 0078b63.
+
+| harness | a65ce6c | P1.4 |
+|---|---|---|
+| session_start p50 / p95 | 1.6 / 1.7 ms | 2.9 / 3.3 ms |
+| session_start --standing 50 | 1.5 / 1.8 ms | 2.9 / 3.1 ms (nothing reads standing.json: Task 15 fallback) |
+| session_start --answers 5 (new flag) | | 6.0 / 7.9 ms |
+| session_start --answers 50 | 1.5 / 1.7 ms (ignores the entries) | 13.9 / 15.4 ms |
+
+- Each replayed answer is checked as its card was (`replayable`: `ungrantable` and `containsNever`, about 1.9 ms each with the real `$PATH` dirs); one path cache over the whole replay brings 50 answers from 97 ms to 14 ms. Limit base + 50 ms: within.
+- Live (tunnelkeeper clone, model openrouter `~deepseek/deepseek-flash-latest`): `mkdir -p .scratch/t69/control/.github` boxed and refused, card answered This session; the session holds one `answer` entry (scope session, undo true). `/guard keep` listed "1. exact path …/.github (session); standing: allowed"; `/guard keep 1` refused ("not available yet …"); no standing.json. Quit, resumed with `--session <id>`: `/guard boundary` lists the exact path; after removing `.github` from outside, the same mkdir ran boxed with no wall and no card. Control: a new session in the clone, same mkdir: one card (answered No, one `answer` entry scope refused). A write inside an existing `.github` (`touch .github/x`) is not walled with no answer, so it cannot show a resume.
+- Not run: the standing scenarios of Task 16 step 7 (nothing writes standing.json), a forked branch live (unit tests cover a fresh branch).
