@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { getAllTools } from "./builtin-tools.ts";
+import { DOOR_FIXTURE, type Outcome, RETRY_CORPUS } from "./door-base.gen.ts";
 import type { BoxBackend, BoxPolicy, Denial } from "../src/box/types.ts";
 import { markOf } from "../src/box/seatbelt.ts";
 import { doorPlaces, session8 } from "../src/door/places.ts";
@@ -1434,6 +1435,28 @@ describe("T23 P2.4 review (Codex)", () => {
 		if (r === undefined) await h.result("c4", "", 0);
 		expect(h.wrapped.every((w) => w.sockets === undefined)).toBe(true);
 		await h.shutdown();
+	});
+	test("#5 (V17): a headless retry after a socket wall is no stronger than aeb7e07's (test/fixtures/door-base.json retries)", async () => {
+		const base = (JSON.parse(fs.readFileSync(DOOR_FIXTURE, "utf8")) as { retries: { name: string; retry: Outcome }[] }).retries;
+		const rank: Record<Outcome, number> = { block: 0, card: 1, box: 2, host: 3 };
+		for (const s of RETRY_CORPUS) {
+			const want = base.find((b) => b.name === s.name)?.retry;
+			expect([s.name, want !== undefined]).toEqual([s.name, true]);
+			const h = harness({ name: "seatbelt", watch: true, penv });
+			await h.start(h.mkCtx([], s.hasUI));
+			await ready(h);
+			h.setRecords((mark) => [rec(sock, mark)]);
+			const ctx = h.mkCtx([], s.hasUI);
+			expect(await h.call(s.cmd, "c5a", ctx)).toBeUndefined();
+			await h.result("c5a", s.output, 1, ctx);
+			h.setRecords(() => []);
+			const n = h.wrapped.length;
+			const again = h.mkCtx([], s.hasUI);
+			const r = await h.call(s.cmd, "c5b", again);
+			const got: Outcome = again.rendered.length ? "card" : r?.block ? "block" : h.wrapped.length > n ? "box" : "host";
+			expect([s.name, got, rank[got] <= rank[want as Outcome]]).toEqual([s.name, got, true]);
+			await h.shutdown();
+		}
 	});
 	//CODEX-NEXT
 });

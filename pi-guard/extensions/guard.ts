@@ -2011,6 +2011,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		const lines: string[] = [];
 		let granted = false;
 		let asked = 0;
+		/** Codex P2.4 #5 (V17): socket keys a person settled (now or earlier this session); a card with no answer settles none. */
+		const socketSettled = new Set<string>();
 		for (const first of shown) {
 			if (first.kind === "socket") {
 				const a = first;
@@ -2021,11 +2023,13 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					lines.push(socketLine(a, answer));
 				};
 				if (box.refused(key)) {
+					socketSettled.add(key);
 					record("refused-before");
 					continue;
 				}
 				// V33: answered for the session already (a sibling's card): told, run again.
 				if (!stillAsked(a, box)) {
+					socketSettled.add(key);
 					// A door-per-call answer: the dialer was run by its full path (no link catches it); say to call it by name.
 					const door = box.answers.get(key)?.door;
 					lines.push(socketLine(door ? { ...a, door } : a, door ? "door" : "session-before"));
@@ -2075,6 +2079,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					box.answer({ key, scope: "session", kind: "socket", path: a.path, undo: false, door: a.door });
 					granted = true;
 				} else answer = "aborted";
+				if (answer !== "aborted") socketSettled.add(key);
 				try {
 					if (entry) pi.appendEntry(LOG_TYPE, entry);
 				} catch {}
@@ -2147,7 +2152,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		// T23 P2.4 (review F10b): the network wall is handled when every attributed connect record of the run was a socket card
 		// shown here; the retry then runs in the box (with the session allow), never on the aeb7e07 route.
 		const connects = (res.recorded ?? []).filter((r) => r.attributed && r.op === "network-outbound");
-		const netHandled = connects.length > 0 && connects.every((r) => shownKeys.has(socketKey(r.target)));
+		// Codex P2.4 #5 (V17): only a socket card a person answered (now or before) handles it; with no person present, a
+		// timeout or a closed card, the network wall stays, so the retry meets aeb7e07's gate (blocked without UI).
+		const netHandled = connects.length > 0 && connects.every((r) => socketSettled.has(socketKey(r.target)));
 		const handled = new Set([...each.flatMap(({ a }) => (!("told" in a) && shownKeys.has(wallKey(a)) ? [real(a.refused)] : [])), ...finals.keys(), ...nowAllowed.keys()]);
 		const rest = walls.filter((w) => {
 			if (w.kind === "network") return !netHandled;

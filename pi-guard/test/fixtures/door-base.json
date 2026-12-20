@@ -43,5 +43,8 @@
 {"cmd":"rsync -a @ROOT@/src/ @ROOT@/build/","stage":"ask fallback","ui":"card","noUi":"block"},
 {"cmd":"scp @ROOT@/README.md @ROOT@/b.md","stage":"ask fallback","ui":"card","noUi":"block"},
 {"cmd":"scp ~/.bash_history @ROOT@/x","stage":"ask fallback","ui":"card","noUi":"block"}
+],
+"retries": [
+{"name":"headless socket retry","retry":"block"}
 ]
 }

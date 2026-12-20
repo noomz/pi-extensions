@@ -29,6 +29,15 @@ export const DOOR_CORPUS = [
 	"rsync -a @ROOT@/src/ @ROOT@/build/", "scp @ROOT@/README.md @ROOT@/b.md", "scp ~/.bash_history @ROOT@/x",
 ];
 export type Outcome = "card" | "block" | "box" | "host";
+/**
+ * Codex P2.4 #5 (V17): sequences, each a first boxed call whose result names a refused connect, then the same call again;
+ * the outcome is the second call's. headless: no person present for either.
+ */
+export const RETRY_CORPUS = [{ name: "headless socket retry", cmd: "./dial", output: "connect: Operation not permitted", hasUI: false }] as const;
+export interface DoorRetryRow {
+	name: string;
+	retry: Outcome;
+}
 export interface DoorBaseRow {
 	cmd: string;
 	/** aeb7e07's analyse(): decision and stage (fallback or jev: the classifier's own ask, which give-up 1 may box). */
@@ -57,18 +66,26 @@ async function main(): Promise<void> {
 	const { getAllTools } = await import(path.join(dir, "test", "builtin-tools.ts"));
 	fs.mkdirSync(path.join(home, ".pi", "agent"), { recursive: true });
 	fs.writeFileSync(path.join(home, ".pi", "agent", "pi-guard.json"), JSON.stringify({ sandbox: "on" }));
-	const outcome = async (cmd: string, hasUI: boolean): Promise<Outcome> => {
+	const outcome = async (cmd: string, hasUI: boolean, first?: { output: string }): Promise<Outcome> => {
 		const handlers = new Map<string, (e: unknown, c: unknown) => Promise<unknown>>();
 		const entries: unknown[] = [];
 		let wrapped = 0;
 		let cards = 0;
 		const pi = { on: (n: string, h: never) => void handlers.set(n, h), registerCommand: () => {}, registerToolRenderer: () => {}, getAllTools, exec: async () => ({ code: 1, stdout: "", stderr: "" }), appendEntry: (t: string, d: unknown) => void entries.push({ type: "custom", customType: t, data: d }) };
-		const backend = { name: "seatbelt", available: () => true, wrap: (c: string) => (wrapped++, { command: "FAKEBOX " + c, cleanup: () => {}, mode: "in-place" }), walls: () => [], selfTest: async () => ({ ok: true, detail: "fake" }) };
+		const backend = { name: "seatbelt", available: () => true, wrap: (c: string) => (wrapped++, { command: "FAKEBOX " + c, cleanup: () => {}, mode: "in-place" }), walls: (out: string) => (/connect: Operation not permitted/.test(out) ? [{ kind: "network" }] : []), selfTest: async () => ({ ok: true, detail: "fake" }) };
 		const ctx = { cwd: root, hasUI, mode: hasUI ? "tui" : "rpc", isProjectTrusted: () => true, sessionManager: { getBranch: () => entries, getSessionId: () => "door-base" }, modelRegistry: { findOfType: () => undefined }, signal: undefined, ui: { theme: { fg: (_c: string, s: string) => s, bold: (s: string) => s, bg: (_c: string, s: string) => s, inverse: (s: string) => s }, notify: () => {}, setStatus: () => {}, input: async () => undefined, select: async () => (cards++, undefined), confirm: async () => (cards++, false), custom: async () => (cards++, undefined) } };
 		createGuard(pi as never, { home, box: backend, scratch: async () => scratch });
 		await handlers.get("session_start")?.({}, ctx);
 		await new Promise((r) => setTimeout(r, 50));
-		const r = (await handlers.get("tool_call")?.({ toolName: "bash", toolCallId: "t1", input: { command: cmd.replaceAll("@ROOT@", root) } }, ctx)) as { block?: boolean } | undefined;
+		const input = { command: cmd.replaceAll("@ROOT@", root) };
+		if (first) {
+			// The first run: boxed, its result names the refused connect (exit 1); only the retry's outcome counts.
+			await handlers.get("tool_call")?.({ toolName: "bash", toolCallId: "t0", input }, ctx);
+			await handlers.get("tool_result")?.({ toolName: "bash", toolCallId: "t0", input, content: [{ type: "text", text: `${first.output}\n\nCommand exited with code 1` }], structuredContent: { output: first.output, exit_code: 1 }, isError: true }, ctx);
+			wrapped = 0;
+			cards = 0;
+		}
+		const r = (await handlers.get("tool_call")?.({ toolName: "bash", toolCallId: "t1", input }, ctx)) as { block?: boolean } | undefined;
 		await handlers.get("session_shutdown")?.({}, ctx);
 		if (cards) return "card";
 		if (r?.block) return "block";
@@ -84,7 +101,9 @@ async function main(): Promise<void> {
 	};
 	const rows: DoorBaseRow[] = [];
 	for (const cmd of DOOR_CORPUS) rows.push({ cmd, stage: stageOf(cmd.replaceAll("@ROOT@", root)), ui: await outcome(cmd, true), noUi: await outcome(cmd, false) });
-	fs.writeFileSync(DOOR_FIXTURE, `{\n"base": ${JSON.stringify(base)},\n"rows": [\n${rows.map((v) => JSON.stringify(v)).join(",\n")}\n]\n}\n`);
+	const retries: DoorRetryRow[] = [];
+	for (const s of RETRY_CORPUS) retries.push({ name: s.name, retry: await outcome(s.cmd, s.hasUI, { output: s.output }) });
+	fs.writeFileSync(DOOR_FIXTURE, `{\n"base": ${JSON.stringify(base)},\n"rows": [\n${rows.map((v) => JSON.stringify(v)).join(",\n")}\n],\n"retries": [\n${retries.map((v) => JSON.stringify(v)).join(",\n")}\n]\n}\n`);
 	fs.rmSync(dir, { recursive: true, force: true });
 	console.log(`wrote ${rows.length} rows from ${base}`);
 }
