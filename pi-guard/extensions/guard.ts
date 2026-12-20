@@ -429,9 +429,22 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		if (!run || run.generation !== generation) return "aborted";
 		const m = doorCardModel(card, run.command);
 		const both = run.ctx.signal ? AbortSignal.any([signal, run.ctx.signal]) : signal;
-		const mine = cardChain.then(() => askCard(m, run.ctx, performance.now(), both));
+		// Review 2, finding 6 (V33): a card queued behind another is not shown when that one refused its key, or when its
+		// call ended or the session changed while it waited.
+		let shown = true;
+		const mine = cardChain.then((): CardOutcome | Promise<CardOutcome> => {
+			if (box.generation !== generation || !doorRuns.has(req.run)) return (shown = false), { choice: "aborted" };
+			if (box.refused(card.key)) return (shown = false), { choice: { answer: "no", offer: 0 } };
+			// The refusal is kept before the next queued card looks (the server's answered hook runs only after this chain moves on).
+			return askCard(m, run.ctx, performance.now(), both).then((o) => {
+				const a = typeof o.choice === "object" ? o.choice.answer : o.choice;
+				if (a === "no" && box.generation === generation) box.refuse(card.key);
+				return o;
+			});
+		});
 		cardChain = mine.catch(() => undefined);
 		const o = await mine;
+		if (!shown) return typeof o.choice === "object" ? "no" : "aborted";
 		const answer: DoorAnswer = typeof o.choice === "object" ? (o.choice.answer === "session" ? "once" : o.choice.answer) : o.choice;
 		if (box.generation === generation)
 			try {
