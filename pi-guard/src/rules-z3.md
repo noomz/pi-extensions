@@ -46,6 +46,16 @@ input a Bool; `outside` is `features()`'s `net` or a remote host, or the facts `
 reason and no earlier wall is `box` on Seatbelt; without Seatbelt or a working box every route is `legacy`) and
 replays each call Z3 finds inside a generated allow rule: the TS route equals the SMT route at the call's own facts.
 
+## The door verdict (SPEC-boundary I.door, V19, T23)
+
+`DOOR_SMT` in `test/z3/encode.ts` encodes `doorFromFacts()` (`src/door/verdict.ts`) on its own, apart from
+`Encoding.parts()`. Each fact `doorFacts()` computes is a Bool (the caller's run in flight, hard-deny, a saved deny rule,
+the program class by name and by real path, found on the host `PATH`, box-writable, the argument class, a service start,
+served by a door, a key refused this session, a marked session, an answer in scope) and `door` an Int (0 refuse, 1 card,
+2 run). The I.door test checks three closed formulas (a refused program, a box-writable one or a refused argument is never
+asked or run; a run has an answer and an unmarked session; a run not in flight is refused) and replays generated fact
+combinations: the TS verdict equals the SMT verdict.
+
 ## Bounds
 
 The surveys allow at most the longest `argv` + 2 positionals, 3 flags and 1 touched path. These bounds lose no counterexamples, because each flag and path condition is per element: a counterexample to "every flag (or path) passes" needs one witness, and "every element passes" over one element is the same condition. More touched variables make Z3's string solver answer `unknown`. Each query has a 20 s timeout. After several thousand queries one Z3 context starts answering `unknown` to easy queries, so on `unknown` the test replaces the context and asks again. A second `unknown` fails the test.

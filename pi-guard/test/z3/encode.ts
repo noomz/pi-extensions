@@ -387,3 +387,13 @@ export function wallOfferSmt(entries: readonly string[]): { smt: string; target:
 
 /** SPEC-boundary V33 (T22): walls.ts stillAsked over one key's session state. */
 export const STILL_SMT = "(declare-const answered Bool)(declare-const refused Bool)(declare-const once Bool)(define-fun asked () Bool (and (not answered) (not refused)))";
+
+/**
+ * SPEC-boundary I.door, V19 (T23): door/verdict.ts doorFromFacts as SMT, standalone (not in Encoding.parts()). door: 0
+ * refuse, 1 card, 2 run. The program class (refusedName, refusedReal, boxWritable), the argument class (badArg) and the
+ * answer (answered, marked) are free booleans.
+ */
+export const DOOR_VARS = ["member", "hardDenied", "denyRule", "refusedName", "found", "refusedReal", "boxWritable", "badArg", "serviceStart", "served", "refusedKey", "marked", "answered"] as const;
+export const DOOR_SMT =
+	DOOR_VARS.map((v) => `(declare-const ${v} Bool)`).join("") +
+	"(define-fun door () Int (ite (or (not member) hardDenied denyRule refusedName (not found) refusedReal boxWritable badArg serviceStart (not served) refusedKey) 0 (ite (or marked (not answered)) 1 2)))";

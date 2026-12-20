@@ -512,3 +512,17 @@ test("SPEC-boundary I.wall, V32 (T22): walls.ts askFromFacts gives the card Deci
 		{ numRuns: runs },
 	);
 }, TIMEOUT);
+
+
+test("SPEC-boundary I.door, V19 (T23): door/verdict.ts doorFromFacts gives the verdict Decide.DoorVerdictOf gives for every combination of facts", async () => {
+	const { DOOR_FACTS, doorFromFacts } = await import("../src/door/verdict.ts");
+	const facts = fc.record(Object.fromEntries(DOOR_FACTS.map((k) => [k, fc.boolean()])) as Record<(typeof DOOR_FACTS)[number], fc.Arbitrary<boolean>>);
+	fc.assert(
+		fc.property(facts, (f) => {
+			const ts = doorFromFacts(f);
+			tally("doorVerdict", ts, ts === M.doorVerdict(f));
+			if (ts !== M.doorVerdict(f)) throw new Error("ts " + ts + ", model " + M.doorVerdict(f) + "\n  facts " + JSON.stringify(f));
+		}),
+		{ numRuns: runs },
+	);
+}, TIMEOUT);

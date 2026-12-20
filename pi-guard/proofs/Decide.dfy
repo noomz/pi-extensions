@@ -561,4 +561,36 @@ module Decide {
     ensures BashRoute(Denied, monitorStage, classifierAsk, forcedAsk, hasUI, approved, outside, walled, true, false, true, true) != Legacy
   {}
 
+  // SPEC-boundary I.door, V19 (T23): door/verdict.ts doorFromFacts over its facts, each a free boolean, in its order:
+  // the caller's run in flight, hard-deny, saved deny rules, a refused door program by name, found on the host PATH, a
+  // refused program by real path, a program the box can write, a refused argument, a service start, a program a door
+  // serves, a key refused this session; then a marked session or no answer asks, an answer runs.
+  datatype DoorFacts = DoorFacts(member: bool, hardDenied: bool, denyRule: bool, refusedName: bool, found: bool, refusedReal: bool,
+                                 boxWritable: bool, badArg: bool, serviceStart: bool, served: bool, refusedKey: bool, marked: bool, answered: bool)
+  datatype DoorVerdict = DoorRefuse | DoorCard | DoorRun
+
+  function DoorVerdictOf(f: DoorFacts): DoorVerdict {
+    if !f.member || f.hardDenied || f.denyRule || f.refusedName || !f.found || f.refusedReal || f.boxWritable || f.badArg
+       || f.serviceStart || !f.served || f.refusedKey then DoorRefuse
+    else if f.marked || !f.answered then DoorCard
+    else DoorRun
+  }
+
+  // A process the relay let in whose run is not one of this session's calls in flight is refused.
+  lemma DoorNeedsMember(f: DoorFacts)
+    ensures !f.member ==> DoorVerdictOf(f) == DoorRefuse
+  {}
+
+  // A shell, interpreter, wrapper or other refused door program (by name or real path), a program the box can write, and
+  // a relative, guard or never-list argument are refused, whatever the answers.
+  lemma NoShellDoor(f: DoorFacts)
+    ensures f.refusedName || f.refusedReal || f.boxWritable || f.badArg || f.hardDenied || f.denyRule || f.serviceStart ==> DoorVerdictOf(f) == DoorRefuse
+  {}
+
+  // V19: a door call runs only with an answer in scope, and never in a session marked by a secret read.
+  lemma DoorOwed(f: DoorFacts)
+    ensures DoorVerdictOf(f) == DoorRun ==> f.answered && !f.marked
+    ensures DoorVerdictOf(f) != DoorRefuse && !f.answered ==> DoorVerdictOf(f) == DoorCard
+  {}
+
 }
