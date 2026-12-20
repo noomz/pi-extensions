@@ -1422,6 +1422,19 @@ describe("T23 P2.4 review (Codex)", () => {
 		expect(h.wrapped.slice(n).every((w) => w.sockets === undefined)).toBe(true);
 		await h.shutdown();
 	});
+	test("#4: a resumed socket answer gives no allow while the doors are off", async () => {
+		const h = harness({ name: "seatbelt", watch: true, penv, doorOff: true });
+		await h.start();
+		const here = fs.realpathSync(root);
+		h.entries.length = 0;
+		h.entries.push({ type: "custom", customType: "pi-guard", data: { type: "answer", key: `socket:${sock}`, kind: "socket", path: sock, scope: "session", undo: false, root: here, at: "" } });
+		await h.start(h.mkCtx(), true);
+		for (let i = 0; i < 20; i++) await settle();
+		const r = await h.call("cat a.txt", "c4", h.mkCtx(["n"]));
+		if (r === undefined) await h.result("c4", "", 0);
+		expect(h.wrapped.every((w) => w.sockets === undefined)).toBe(true);
+		await h.shutdown();
+	});
 	//CODEX-NEXT
 });
 
