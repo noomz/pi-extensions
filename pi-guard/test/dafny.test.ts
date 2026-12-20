@@ -526,3 +526,22 @@ test("SPEC-boundary I.door, V19 (T23): door/verdict.ts doorFromFacts gives the v
 		{ numRuns: runs },
 	);
 }, TIMEOUT);
+
+test("SPEC-decidable I.admit, V31 (T23 P2.5): admit.ts admitTool over an admit list gives the admission Decide.AdmitTool gives", async () => {
+	const { admitTool } = await import("../src/admit.ts");
+	const NAMES = ["read", "grep", "bash", "edit", "write", "ask_user", "job_run", "run_application"];
+	const FACTS = ["A", "B"];
+	// One value of the model's facts stands for four facts pi records; "builtin" is pi's own shape, which no entry has.
+	const identity = (name: string, builtin: boolean, f: string) =>
+		builtin ? { name, sourceInfo: { source: "builtin", path: `builtin:${name}` } } : { name, sourceInfo: { source: `npm:${f}`, scope: "user", origin: "package", path: `/a/npm/${f}/index.ts` } };
+	const entry = fc.record({ tool: fc.constantFrom(...NAMES), role: fc.constantFrom("plain" as const, "gated" as const), facts: fc.constantFrom(...FACTS) });
+	fc.assert(
+		fc.property(fc.constantFrom(...NAMES), fc.boolean(), fc.constantFrom(...FACTS), fc.array(entry, { maxLength: 4 }), (name, builtin, f, list) => {
+			const ts = admitTool(name, identity(name, builtin, f), list.map((e) => ({ tool: e.tool, source: new RegExp(`^npm:${e.facts}$`), scope: "user" as const, origin: "package" as const, path: `/a/npm/${e.facts}/index.ts`, role: e.role }))).kind;
+			const model = M.admitTool(name, builtin, builtin ? "builtin" : f, list);
+			tally("admitTool", ts, ts === model);
+			if (ts !== model) throw new Error("ts " + ts + ", model " + model + "\n  " + JSON.stringify({ name, builtin, f, list }));
+		}),
+		{ numRuns: runs },
+	);
+}, TIMEOUT);

@@ -284,8 +284,9 @@ module Decide {
   // ---------------------------------------------------------------------------
   // SPEC-decidable V23: every door. A job pi-guard cannot supervise is refused whatever the rules or grants say: a denial
   // owed, never a review a person could answer. A tool is admitted only by its reviewed identity (admit.ts admitTool):
-  // its name and a built-in source path for that very name (`builtin:<name>`), or (V31) every fact pi records for it
-  // matching a reviewed package (attested: source, scope user, origin package, entry path), in the built-in role of its name.
+  // its name and a built-in source path for that very name (`builtin:<name>`), or (V31, T23 P2.5) the first entry of the
+  // admit list (admitList: the built-in default, then the settings entries) whose tool is that name, whose role fits the
+  // name, and whose facts all match what pi records (source, scope, origin, path; abstracted here as one value).
 
   lemma UnsupervisedRefused(grants: map<Rule, Call>, rules: seq<Rule>, q: Req)
     requires q.outlives && !q.unresolved
@@ -293,39 +294,87 @@ module Decide {
     ensures OwedOf(rules, q) == Owed(true, false) && OwedOfN(grants, rules, q) == Owed(true, false)
   {}
 
-  datatype ToolId = ToolId(name: string, builtinPath: bool, attested: bool)
+  datatype ToolId = ToolId(name: string, builtinPath: bool, facts: string)
   datatype Admission = Admitted | Gated | Refused
+  datatype Role = Plain | GatedRole
+  datatype AdmitEntry = AdmitEntry(tool: string, role: Role, facts: string)
 
   const READERS: set<string> := {"read", "grep", "find", "ls"}
   const GATED: set<string> := {"bash", "edit", "write"}
-  // The attested table's roles (admit.ts ATTESTED): subsets of the built-in roles, never a new one.
-  const ATT_READERS: set<string> := {"read"}
-  const ATT_GATED: set<string> := {"bash", "edit", "write"}
 
-  function AdmitTool(t: ToolId): Admission {
-    if t.builtinPath && t.name in READERS then Admitted
-    else if t.builtinPath && t.name in GATED then Gated
-    else if t.attested && t.name in ATT_READERS && t.name in READERS then Admitted
-    else if t.attested && t.name in ATT_GATED && t.name in GATED then Gated
-    else Refused
+  // admit.ts roleRefusal: job_run takes no role (V23), the gated role only for bash, edit and write, the plain role for
+  // every other name, so an extension's bash never runs without the gate.
+  predicate RoleFits(name: string, role: Role) {
+    name != "job_run" && (role == GatedRole <==> name in GATED)
   }
 
-  // Only pi's own seven tools and an attested package's tools of those names get through; an extension's tool under a
-  // built-in name that is not attested is refused, never gated.
-  lemma NotReviewedRefused(t: ToolId)
-    ensures AdmitTool(t) != Refused ==> (t.builtinPath || t.attested) && t.name in READERS + GATED
-    ensures !t.builtinPath && !t.attested ==> AdmitTool(t) == Refused
-    ensures AdmitTool(t) == Admitted ==> t.name !in GATED
-  {}
+  predicate EntryAdmits(e: AdmitEntry, t: ToolId) {
+    e.tool == t.name && RoleFits(t.name, e.role) && e.facts == t.facts
+  }
 
-  // V31: an attested tool takes the built-in role of its name, and nothing outside the table: a gated name is gated (the
-  // same gate as pi's own), an unlisted name (run_application, process_list) is refused.
-  lemma AttestedOnlyInRole(t: ToolId)
-    requires t.attested && !t.builtinPath
-    ensures AdmitTool(t) == Gated <==> t.name in ATT_GATED
-    ensures AdmitTool(t) == Admitted <==> t.name in ATT_READERS
-    ensures t.name !in ATT_READERS + ATT_GATED ==> AdmitTool(t) == Refused
-  {}
+  // admit.ts admittedBy: the first entry that admits the tool gives its role.
+  function ListAdmit(t: ToolId, list: seq<AdmitEntry>): Admission
+    decreases |list|
+  {
+    if |list| == 0 then Refused
+    else if EntryAdmits(list[0], t) then (if list[0].role == GatedRole then Gated else Admitted)
+    else ListAdmit(t, list[1..])
+  }
+
+  function AdmitTool(t: ToolId, list: seq<AdmitEntry>): Admission {
+    if t.builtinPath && t.name in READERS then Admitted
+    else if t.builtinPath && t.name in GATED then Gated
+    else if t.name == "job_run" then Refused
+    else ListAdmit(t, list)
+  }
+
+  lemma ListAdmitFrom(t: ToolId, list: seq<AdmitEntry>)
+    decreases |list|
+    ensures ListAdmit(t, list) != Refused ==> exists i :: 0 <= i < |list| && EntryAdmits(list[i], t)
+    ensures ListAdmit(t, list) == Gated ==> exists i :: 0 <= i < |list| && EntryAdmits(list[i], t) && list[i].role == GatedRole
+    ensures ListAdmit(t, list) == Admitted ==> exists i :: 0 <= i < |list| && EntryAdmits(list[i], t) && list[i].role == Plain
+  {
+    if |list| > 0 && !EntryAdmits(list[0], t) {
+      ListAdmitFrom(t, list[1..]);
+      if ListAdmit(t, list[1..]) != Refused {
+        var i :| 0 <= i < |list[1..]| && EntryAdmits(list[1..][i], t) && (ListAdmit(t, list[1..]) == Gated ==> list[1..][i].role == GatedRole) && (ListAdmit(t, list[1..]) == Admitted ==> list[1..][i].role == Plain);
+        assert list[i + 1] == list[1..][i];
+      }
+    }
+  }
+
+  // Only pi's own seven tools and the tools an entry of the list admits get through; an extension's tool under a
+  // built-in name that no entry admits is refused, never gated; job_run is refused whatever the list says (V23); an
+  // admitted (ungated) tool is never bash, edit or write.
+  lemma NotReviewedRefused(t: ToolId, list: seq<AdmitEntry>)
+    ensures AdmitTool(t, list) != Refused ==> (t.builtinPath && t.name in READERS + GATED) || exists i :: 0 <= i < |list| && EntryAdmits(list[i], t)
+    ensures !t.builtinPath && (forall e :: e in list ==> !EntryAdmits(e, t)) ==> AdmitTool(t, list) == Refused
+    ensures t.name == "job_run" ==> AdmitTool(t, list) == Refused
+    ensures AdmitTool(t, list) == Admitted ==> t.name !in GATED
+  {
+    ListAdmitFrom(t, list);
+  }
+
+  // V31: a tool admitted by an entry takes the role of that entry, which fits its name: the gated role only for bash,
+  // edit and write (the same gate as pi's own), the plain role for no gated name. A list change never admits job_run.
+  lemma AttestedOnlyInRole(t: ToolId, list: seq<AdmitEntry>)
+    requires !t.builtinPath
+    ensures AdmitTool(t, list) == Gated ==> t.name in GATED
+    ensures AdmitTool(t, list) == Admitted ==> t.name !in GATED && t.name != "job_run"
+    ensures AdmitTool(t, list) == ListAdmit(t, list) || t.name == "job_run"
+  {
+    ListAdmitFrom(t, list);
+  }
+
+  // T23 P2.5: a plain-role entry never gives Gated, and the gated role is given only to a GATED name. With only plain
+  // entries for the tool, it is admitted ungated or refused, never gated (and then it is no gated name).
+  lemma PlainNeverGated(t: ToolId, list: seq<AdmitEntry>)
+    requires !t.builtinPath
+    ensures AdmitTool(t, list) == Gated ==> t.name in GATED && exists i :: 0 <= i < |list| && EntryAdmits(list[i], t) && list[i].role == GatedRole
+    ensures (forall e :: e in list && e.tool == t.name ==> e.role == Plain) ==> AdmitTool(t, list) != Gated
+  {
+    ListAdmitFrom(t, list);
+  }
 
   // A save appends one allow rule R with S1 and S2.
   lemma SaveFacts(store: seq<Rule>, cand: Rule, shown: Rule, c0: Call, confined: bool, narrowToRoot: bool, rootGlob: string)

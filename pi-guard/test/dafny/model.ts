@@ -168,6 +168,12 @@ export function loadModel() {
 			const r = D.DoorVerdictOf(Decide.DoorFacts.create_DoorFacts(f.member, f.hardDenied, f.denyRule, f.refusedName, f.found, f.refusedReal, f.boxWritable, f.badArg, f.serviceStart, f.served, f.refusedKey, f.marked, f.answered));
 			return r.is_DoorRefuse ? "refuse" : r.is_DoorCard ? "card" : "run";
 		},
+		/** SPEC-decidable I.admit, V31 (T23 P2.5): Decide.AdmitTool over an admit list, the four facts abstracted as one string. */
+		admitTool: (name: string, builtinPath: boolean, facts: string, list: { tool: string; role: "plain" | "gated"; facts: string }[]): "admit" | "gate" | "refuse" => {
+			const entries = list.map((e) => Decide.AdmitEntry.create_AdmitEntry(str(e.tool), e.role === "gated" ? Decide.Role.create_GatedRole() : Decide.Role.create_Plain(), str(e.facts)));
+			const r = D.AdmitTool(Decide.ToolId.create_ToolId(str(name), builtinPath, str(facts)), _dafny.Seq.of(...entries));
+			return r.is_Admitted ? "admit" : r.is_Gated ? "gate" : "refuse";
+		},
 		decide: (rules: Rule[], q: ModelReq): Verdict => {
 			const d = D.DecideN(_dafny.Map.Empty, _dafny.Seq.of(...rules.map(toRule)), toReq(q));
 			return d.is_Allowed ? "Allowed" : d.is_Denied ? "Denied" : "Asked";

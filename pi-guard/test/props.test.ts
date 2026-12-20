@@ -28,7 +28,7 @@ import { checkS3, hardDenyBash } from "../src/harddeny.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 import { commitKeeps, type Keep } from "../src/keep.ts";
 import { type AnswerEntry, answerEntries, answerEntry } from "../src/log.ts";
-import { admitList, admitTool } from "../src/admit.ts";
+import { admitList, admitTool, parseAdmitEntries } from "../src/admit.ts";
 import type { RunStatus } from "../src/log.ts";
 import { planOffers } from "../src/offers.ts";
 import { parseCommand, type SimpleCommand } from "../src/parse.ts";
@@ -1298,4 +1298,31 @@ describe("SPEC-boundary I.door, V19 (T23): the door verdict over generated argv"
 			{ numRuns: runs },
 		);
 	});
+});
+
+test("V31 (T23 P2.5): over generated identities and admit lists, a tool is admitted or gated only when every fact matches an entry in a role that fits its name; job_run never", () => {
+	const AGENT = "/home/dev/.pi/agent";
+	const NAMES = ["read", "bash", "edit", "write", "ask_user", "job_run", "grep"];
+	const fact = { source: ["npm:a", "npm:b", "local"], scope: ["user", "temporary", "project"], origin: ["package", "top-level"], path: [`${AGENT}/npm/a/index.ts`, "/home/dev/src/b/index.ts", "npm/a/index.ts"] };
+	const rawEntry = fc.record({ tool: fc.constantFrom(...NAMES), source: fc.constantFrom(...fact.source, "npm:("), scope: fc.constantFrom(...fact.scope), origin: fc.constantFrom(...fact.origin), path: fc.constantFrom(...fact.path), role: fc.constantFrom("plain", "gated", "root") });
+	const info = fc.record({ source: fc.constantFrom(...fact.source, "builtin"), scope: fc.constantFrom(...fact.scope), origin: fc.constantFrom(...fact.origin), path: fc.constantFrom(...fact.path.filter((p) => p.startsWith("/")), "builtin:x") });
+	fc.assert(
+		fc.property(fc.constantFrom(...NAMES), info, fc.array(rawEntry, { maxLength: 5 }), fc.boolean(), (name, s, raw, read) => {
+			const { entries } = parseAdmitEntries(raw);
+			const list = admitList(entries, AGENT, read);
+			const a = admitTool(name, { name, sourceInfo: s }, list);
+			if (name === "job_run") expect(a.kind).toBe("refuse");
+			if (a.kind === "refuse") return;
+			const builtinShape = s.source === "builtin" && s.path === `builtin:${name}`;
+			expect(builtinShape).toBe(false);
+			const by = list.filter((e) => e.tool === name && e.scope === s.scope && e.origin === s.origin && e.source.test(s.source) && e.path === s.path);
+			expect(by.length).toBeGreaterThan(0);
+			if (a.kind === "gate") expect(["bash", "edit", "write"]).toContain(name);
+			if (a.kind === "admit") expect(["bash", "edit", "write", "job_run"]).not.toContain(name);
+			expect(by[0].role).toBe(a.kind === "gate" ? "gated" : "plain");
+			// Without reading settings, only the built-in default can admit.
+			if (!read) expect(by[0].source.source).toContain("pi-better-sandbox");
+		}),
+		{ numRuns: 3000 },
+	);
 });
