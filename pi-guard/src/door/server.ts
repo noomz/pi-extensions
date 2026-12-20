@@ -11,9 +11,9 @@ import type { Readable, Writable } from "node:stream";
 import type { DoorPlaces } from "./places.ts";
 import { ownerFile, sweepStale } from "./sweep.ts";
 import { HELPER_ARGV, helperView } from "./ps.ts";
-import { type DoorCall, type DoorCtx, type DoorKind, type DoorVerdict, doorVerdict, helperName } from "./verdict.ts";
+import { boxCanWrite, type DoorCall, type DoorCtx, type DoorKind, type DoorVerdict, doorVerdict, helperName } from "./verdict.ts";
 import { BUILTIN_PROGRAMS, type BuiltinCtx, type BuiltinOffer, type BuiltinProgram, builtinVerdict } from "./builtin.ts";
-import { doorEnv } from "./env.ts";
+import { doorEnv, hostPath } from "./env.ts";
 import { gitHostArgs, gitHostEnv } from "./git-host.ts";
 
 export { doorEnv };
@@ -60,8 +60,6 @@ export interface DoorHooks {
 	 * by a secret read now (an automatic run asks instead). Undefined: the call or session is gone (refused).
 	 */
 	live?(req: DoorRequest): { hasUI: boolean; marked: boolean } | undefined;
-	/** Review P2.2 F10: git's repo checks run again right before host git starts; a V38 line refuses. */
-	recheck?(req: DoorRequest, v: Extract<DoorVerdict, { kind: "run" | "card" }>): Promise<string | undefined>;
 	/** Each finished door call. */
 	record?(req: DoorRequest, rec: DoorRecord): void;
 }
@@ -79,8 +77,8 @@ export interface HelperRun {
 }
 
 
-/** The programs that get a link to the client in the session's shim folder (D4, Open question 9). */
-export const SHIM_PROGRAMS = ["ps", "pgrep", "ssh", "scp", "rsync", "git"] as const;
+/** The programs that get a link to the client in the session's shim folder (D4, Open question 9; no scp or rsync: owner decision 2026-12-20). */
+export const SHIM_PROGRAMS = ["ps", "pgrep", "ssh", "git"] as const;
 
 /** One output chunk of a door program: o (stdout) or e (stderr). */
 export type DoorOut = (type: "o" | "e", chunk: Buffer) => void;
@@ -407,9 +405,16 @@ export class DoorServer {
 			if (answer === "no-ui") return this.refuse(req, noUi(name), "no-ui", t0);
 		}
 		if (signal.aborted) return this.refuse(req, `pi-guard: ${name}: the call ended; nothing ran`, "aborted", t0);
-		// Review P2.2 F10: git's repo checks again, right before host git starts (the card may have been open a while).
-		const again = v.door === "builtin" && this.o.hooks.recheck ? await this.o.hooks.recheck(req, v).catch((e) => `pi-guard: ${name}: the door could not check this call again (${e instanceof Error ? e.message : String(e)})`) : undefined;
-		if (again) return this.refuse(req, again, "refused", t0);
+		// Review P2.2 F10: git's checks again, right before host git starts (the card may have been open a while): the repo's
+		// config under the door's setup, its identity and the preflight are read anew. A refusal, or a key, folder or call
+		// that moved since the card, refuses. What is left: a file changed in the moment between this read and git's own.
+		if (builtin === "git" && v.door === "builtin") {
+			const now = this.o.hooks.ctx(req);
+			const again = now && "machines" in now ? await builtinVerdict(req, "git", now as BuiltinCtx).catch((e): DoorVerdict => ({ kind: "refuse", why: `pi-guard: git: the door could not check this call again (${e instanceof Error ? e.message : String(e)})` })) : undefined;
+			if (!again) return this.refuse(req, "pi-guard: the door is closed (the call or the session ended)", "refused", t0);
+			if (again.kind === "refuse") return this.refuse(req, again.why, "refused", t0);
+			if (again.key !== v.key || again.cwd !== v.cwd || JSON.stringify(again.argv) !== JSON.stringify(v.argv)) return this.refuse(req, "pi-guard: git: the repo changed while its card was open (its config, remotes or folder); nothing ran; run it again to ask again", "refused", t0);
+		}
 		if (signal.aborted) return this.refuse(req, `pi-guard: ${name}: the call ended; nothing ran`, "aborted", t0);
 		// Review F8c: answered, so the client stops its wait between frames; the call's end still kills the program (abortRun).
 		this.write(`${req.id} s\n`);
@@ -417,7 +422,9 @@ export class DoorServer {
 			// D8 (P2.2): no shell, stdin closed, SSH_AUTH_SOCK; git with its host config and flags (v.argv is the canonical call).
 			const isGit = path.basename(v.program) === "git";
 			const args = isGit ? [...gitHostArgs(this.o.places.home), ...v.argv.slice(1)] : v.argv.slice(1);
-			const env = isGit ? gitHostEnv(doorEnv(process.env, { builtin: true }), this.o.places.home) : doorEnv(process.env, { builtin: true });
+			// A program the door runs looks up others on PATH (git: ssh, its remote helpers): never in a folder the box can write.
+			const base = { ...doorEnv(process.env, { builtin: true }), PATH: hostPath(process.env.PATH, (dir) => boxCanWrite(dir, ctx)) };
+			const env = isGit ? gitHostEnv(base, this.o.places.home) : base;
 			const shown = answer;
 			const code = await (this.o.program ?? runProgram)(v.program, args, v.cwd ?? this.workDir, signal, (type, chunk) => this.send(req.id, type, chunk), () => this.o.hooks.started?.(card, shown as DoorAnswer, req), env);
 			if (signal.aborted) return this.refuse(req, `pi-guard: ${name}: the call ended; it was stopped`, "aborted", t0);

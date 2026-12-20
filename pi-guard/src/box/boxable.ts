@@ -58,7 +58,7 @@ export const OUTSIDE_ROOT_KEEPS_CARD = false;
  * network, a host program, or a push or publish (the tags followsBox reads; npm run publish sets publish without net).
  */
 export function outsideReason(d: Decision, prep: Prepared, env: Env, cwd: string, doors?: ReadonlySet<string>): Outside {
-	// T23 (D5): ssh, scp, rsync and git remote commands a ready door serves reach the host through it (P2.2).
+	// T23 (D5): ssh and git remote commands a ready door serves reach the host through it (P2.2).
 	const served = (c: SimpleCommand) => doorServed(c, doors);
 	if (remoteCall(d, prep, env, served)) return "remote";
 	const tags = commandsOf(prep).filter((c) => !served(c)).map((c) => tagsOf(c, env));

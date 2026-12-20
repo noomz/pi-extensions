@@ -1238,7 +1238,7 @@ export function boundaryPrompt(b: Boundary): string {
 			? ` No call runs in the sandbox this session (${b.boxOff}).`
 			: "";
 	// T23 (I.door): a ready door is named, with the client the box calls it through.
-	const doors = b.doors.length && !b.off && !b.boxOff && !b.doors.some((d) => d.startsWith("off") || d.endsWith(": starting")) ? ` Doors to this machine outside the sandbox: ${b.doors.join(", ")}; ps, pgrep, ssh, scp, rsync and git reach it through \`guard-door <program> <args>\` (already first on PATH), and the owner is asked (a local git or rsync runs in the sandbox).` : "";
+	const doors = b.doors.length && !b.off && !b.boxOff && !b.doors.some((d) => d.startsWith("off") || d.endsWith(": starting")) ? ` Doors to this machine outside the sandbox: ${b.doors.join(", ")}; ps, pgrep, ssh and git reach it through \`guard-door <program> <args>\` (already first on PATH), and the owner is asked (a local git runs in the sandbox; scp and rsync to another machine go as their own command).` : "";
 	return `pi-guard session boundary: ${where}${exact} Reads: everything except the hidden list.${off}${doors} When a task needs something outside the boundary, try the command anyway.${b.off ? "" : " The system enforces the boundary."} If the owner is asked, the owner's answer will be told to you.`;
 }
 
@@ -1398,7 +1398,7 @@ export function doorCardModel(
 /**
  * SPEC-boundary I.door, I.keep, V20, V27 (T23 P2.2): the built-in door card. ssh: Once, This session (the exact call), This
  * session: put the host in the task (ssh to it for the session); git fetch and ls-remote: Once, This session (the exact
- * call); push: Once only, with today's push review (V27); scp, rsync and an ssh script pi-guard cannot read: Once only.
+ * call); push: Once only, with today's push review (V27); an ssh script pi-guard cannot read: Once only.
  */
 export function builtinCardModel(
 	card: { program: string; argv: readonly string[]; offers?: readonly ("once" | "session" | "machine")[]; machine?: string; note?: string; key?: string; cwd?: string },
