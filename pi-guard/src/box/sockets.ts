@@ -36,7 +36,8 @@ export function socketDoorOnly(p: string, env: Env, penv: NodeJS.ProcessEnv = pr
 	const exact = [...named, ...named.flatMap((x) => herdrClient(x) ?? []), "/var/run/docker.sock"];
 	const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
 	const groups: [string, string[]][] = [
-		["herdr's socket", [path.join(home, ".config/herdr")]],
+		// herdr: $XDG_CONFIG_HOME/herdr, else its platform config dir (~/.config/herdr on macOS; herdr src/config/io.rs), sessions too.
+		["herdr's socket", [path.join(home, ".config/herdr"), ...(penv.XDG_CONFIG_HOME && path.isAbsolute(penv.XDG_CONFIG_HOME) ? [path.join(penv.XDG_CONFIG_HOME, "herdr")] : [])]],
 		["an IPC folder the box hides", ipcDirs(penv)],
 		["pi-guard's own door", [path.join(home, DOOR_HOME_REL), path.join(home, MARKER_HOME_REL)]],
 		["a container engine's socket", DOOR_ONLY_HOME.slice(3).map((r) => path.join(home, r))],
@@ -52,6 +53,8 @@ export function socketDoorOnly(p: string, env: Env, penv: NodeJS.ProcessEnv = pr
 	if (hit(exact)) return "a service socket only a door may reach";
 	for (const [why, dirs] of groups) if (hit(dirs)) return why;
 	if (keys.some((k) => /\/tmux-\d+(?:\/|$)/.test(k))) return "a tmux socket";
+	// herdr's server and client sockets by name, wherever a session or an override put them.
+	if (keys.some((k) => /^herdr(?:-client)?\.sock$/i.test(path.basename(k)))) return "herdr's socket";
 	const never = ps.map((x) => neverListEntry(x, env)).find((x) => x);
 	if (never) return `never list: ${never.entry}`;
 	if (personOnly(p, env) !== undefined || ps.some((x) => isSecretPath(x, env, true))) return "a path only a person may open";

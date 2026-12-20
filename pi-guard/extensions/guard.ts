@@ -45,7 +45,7 @@ import { measureBoxCost, PROBE_EVERY } from "../src/box/cost.ts";
 import { pickBackend } from "../src/box/select.ts";
 import { BoxState, sweepBox, type WallRecord } from "../src/box/state.ts";
 import { answerKinds, type CardAsk, replayable, stillAsked, ungrantable, verifiedTargets, type WallAsk, wallAsk, wallKey, type WallSocketOpts, type WallTarget } from "../src/box/walls.ts";
-import { replayableSocket, type SocketAsk, socketDialer, socketKey } from "../src/box/sockets.ts";
+import { replayableSocket, type SocketAsk, socketDialer, socketDoorOnly, socketKey } from "../src/box/sockets.ts";
 import { BUILTIN_DOOR_PROGRAMS, refusedDoorProgram } from "../src/door/programs.ts";
 import { finishPendingWalks } from "../src/box/links.ts";
 import { restoreMissing } from "../src/box/missing.ts";
@@ -1319,7 +1319,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 						if (!ok || !box.enabled || box.generation !== generation) return;
 						replay("folder");
 						replay("protected");
-						replay("socket");
+						// Review P2.2 F13: a session with no person present gets no socket answer back.
+						if (ctx.hasUI) replay("socket");
 					})
 					.catch(() => undefined);
 		}
@@ -2021,7 +2022,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				}
 				// V33: answered for the session already (a sibling's card): told, run again.
 				if (!stillAsked(a, box)) {
-					lines.push(socketLine(a, "session-before"));
+					// A door-per-call answer: the dialer was run by its full path (no link catches it); say to call it by name.
+					const door = box.answers.get(key)?.door;
+					lines.push(socketLine(door ? { ...a, door } : a, door ? "door" : "session-before"));
 					continue;
 				}
 				if (asked >= 3) {
@@ -2490,8 +2493,13 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		for (const x of items.values()) {
 			try {
 				const folder = x.kind === "protected" ? folders.find((f) => x.path !== f && within(x.path, f)) : undefined;
-				// T23 P2.4 (I.keep): a socket: session; /guard keep <n> gets the P1.4 line (no standing write yet).
-				if (x.kind === "socket") continue;
+				// T23 P2.4 (I.keep): a socket: session; /guard keep <n> gets the P1.4 line (no standing write yet). A door-per-call
+				// answer or a door-only socket is never standing.
+				if (x.kind === "socket") {
+					if (box.answers.get(socketKey(x.path))?.door !== undefined) x.notStanding = "door per call: each call asks at its door";
+					else if (socketDoorOnly(x.path, e, doorPenv()) !== undefined) x.notStanding = "only a door may reach it";
+					continue;
+				}
 				if (x.kind === "machine" || x.kind === "door call" || x.kind === "helper") {
 					if (!KEEP[x.kind === "machine" ? "machine" : x.kind === "helper" ? "helper" : x.scopes.includes("session") ? "builtin" : "door"].standing) x.notStanding = "I.keep never makes it standing";
 					continue;

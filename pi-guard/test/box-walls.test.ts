@@ -967,7 +967,7 @@ describe("T23 P2.4: socket walls (I.door, I.wall, V20, V32, Open question 15)", 
 	});
 	test("2: herdr, IPC, pi-guard's own, docker, colima, OrbStack, Docker Desktop, tmux, hidden and never-list sockets are door only, in any spelling", () => {
 		const uid = process.getuid?.() ?? 501;
-		const p = { ...penv, HERDR_SOCKET_PATH: "/private/tmp/hx/herdr.sock", HERDR_SOCKET: "/private/tmp/hy/h.sock", SSH_AUTH_SOCK: "/private/tmp/agentdir/agent.sock", TMUX_TMPDIR: "/private/tmp/tmuxd" };
+		const p = { ...penv, XDG_CONFIG_HOME: "/private/tmp/xdg", HERDR_SOCKET_PATH: "/private/tmp/hx/herdr.sock", HERDR_SOCKET: "/private/tmp/hy/h.sock", SSH_AUTH_SOCK: "/private/tmp/agentdir/agent.sock", TMUX_TMPDIR: "/private/tmp/tmuxd" };
 		const doorOnly = [
 			path.join(home, ".config/herdr/herdr.sock"),
 			path.join(home, ".CONFIG/HERDR/herdr.sock"),
@@ -990,6 +990,9 @@ describe("T23 P2.4: socket walls (I.door, I.wall, V20, V32, Open question 15)", 
 			path.join(home, ".gnupg/S.gpg-agent"),
 			path.join(home, ".pi/agent/x.sock"),
 			path.join(home, ".config/kitty/kitty.sock"),
+			"/private/tmp/xdg/herdr/sessions/w/x.sock",
+			"/private/tmp/anywhere/herdr.sock",
+			"/private/tmp/anywhere/HERDR-client.sock",
 		];
 		for (const s of doorOnly) expect([s, socketDoorOnly(s, env, p) !== undefined]).toEqual([s, true]);
 		for (const s of [sock, path.join(root, "run/app.sock"), "/private/tmp/.s.PGSQL.5432"]) expect([s, socketDoorOnly(s, env, p)]).toEqual([s, undefined]);
