@@ -27,8 +27,8 @@ export interface ToolIdentity {
 /**
  * SPEC-decidable I.admit, V31 (owner decision 2026-12-16; list in settings from T23 P2.5): one reviewed tool of a package.
  * pi itself records where a tool was loaded from (sourceInfo); neither the agent nor an extension sets it. A tool matches an
- * entry only when every recorded fact matches: its name, source (the whole string), scope "user", origin "package", and
- * the entry file. Role "plain": admitted with no gate, for any name but bash, edit and write. Role "gated": only for bash,
+ * entry only when every recorded fact matches: its name, source (the whole string), scope, origin, and the entry file.
+ * Scope "project" is never admitted: a project's package lives where the agent can write. Role "plain": admitted with no gate, for any name but bash, edit and write. Role "gated": only for bash,
  * edit and write, through the same gate as pi's own. A package already runs in pi's process, so this grants nothing beyond
  * loading it.
  */
@@ -37,8 +37,10 @@ export interface AdmitEntry {
 	/** The package's name, for the refusal text. */
 	pkg?: string;
 	source: RegExp;
-	scope: "user";
-	origin: "package";
+	/** "user": installed with pi install; "temporary": loaded for one run with pi -e. A project's package is never admitted. */
+	scope: "user" | "temporary";
+	/** "package": an installed package; "top-level": a file or folder given to pi -e. */
+	origin: "package" | "top-level";
 	/** The entry file: absolute, or relative to pi's agent dir until admitList resolves it. */
 	path: string;
 	role: "plain" | "gated";
@@ -94,7 +96,8 @@ export function parseAdmitEntries(raw: unknown): { entries: AdmitEntry[]; warnin
 		const src = str("source");
 		const file = str("path");
 		if (!tool || !src || !file) return skip(`needs tool, source and path`);
-		if (o.scope !== "user" || o.origin !== "package") return skip(`only a package installed for the user is admitted (scope "user", origin "package")`);
+		if (o.scope !== "user" && o.scope !== "temporary") return skip(`scope should be "user" or "temporary" (a project's package lives where the agent can write)`);
+		if (o.origin !== "package" && o.origin !== "top-level") return skip(`origin should be "package" or "top-level"`);
 		if (o.role !== "plain" && o.role !== "gated") return skip(`role should be "plain" or "gated"`);
 		if (o.pkg !== undefined && typeof o.pkg !== "string") return skip("pkg should be a string");
 		const why = roleRefusal(tool, o.role);
@@ -105,7 +108,7 @@ export function parseAdmitEntries(raw: unknown): { entries: AdmitEntry[]; warnin
 		} catch {
 			return skip(`source is not a valid pattern`);
 		}
-		entries.push({ tool, ...(o.pkg ? { pkg: o.pkg as string } : {}), source, scope: "user", origin: "package", path: file, role: o.role });
+		entries.push({ tool, ...(o.pkg ? { pkg: o.pkg as string } : {}), source, scope: o.scope, origin: o.origin, path: file, role: o.role });
 	});
 	return { entries, warnings };
 }

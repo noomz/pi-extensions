@@ -205,7 +205,7 @@ describe("I.admit list from settings (SPEC-decidable V31, Open question 10)", ()
 			{ ...raw, tool: "" },
 			{ ...raw, role: "admin" },
 			{ ...raw, scope: "project" },
-			{ ...raw, origin: "top-level" },
+			{ ...raw, origin: "local" },
 			"ask_user",
 			{ ...raw, tool: "other_tool" },
 		]);
@@ -213,6 +213,14 @@ describe("I.admit list from settings (SPEC-decidable V31, Open question 10)", ()
 		expect(r.warnings.length).toBe(7);
 		for (const [i, w] of r.warnings.entries()) expect(w).toStartWith(`admit entry ${i + 1}: `);
 		expect(parseAdmitEntries({ ask_user: raw }).warnings).toEqual(["admit should be a list of entries; ignored"]);
+	});
+	test("review finding 12b: an entry for a tool loaded with pi -e (scope temporary, origin top-level) matches only those facts", () => {
+		const e = parseAdmitEntries([{ ...raw, source: "local", scope: "temporary", origin: "top-level", path: "/home/dev/src/pi-ask-user/index.ts" }]);
+		expect(e.warnings).toEqual([]);
+		const list = admitList(e.entries, AGENT, true);
+		const dashE = { path: "/home/dev/src/pi-ask-user/index.ts", source: "local", scope: "temporary", origin: "top-level" };
+		expect(admitTool("ask_user", ask(dashE), list)).toEqual({ kind: "admit" });
+		for (const over of [{ scope: "user" }, { origin: "package" }, { scope: "project" }]) expect(admitTool("ask_user", ask({ ...dashE, ...over }), list).kind).toBe("refuse");
 	});
 	test("a settings source is anchored: it matches the whole recorded source", () => {
 		const e = parseAdmitEntries([{ ...raw, source: "npm:pi-ask-user" }]).entries;
