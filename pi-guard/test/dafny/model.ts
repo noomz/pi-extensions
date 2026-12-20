@@ -171,7 +171,7 @@ export function loadModel() {
 		},
 		/** SPEC-boundary I.door, V19, V20, V27 (T23 P2.2): Decide.BuiltinVerdictOf for door/builtin.ts builtinFromFacts's facts. */
 		builtinVerdict: (f: BuiltinFacts): BuiltinKind => {
-			const r = D.BuiltinVerdictOf(Decide.BuiltinFacts.create_BuiltinFacts(f.member, f.badProgram, f.denied, f.badOption, f.badArg, f.stdinScript, f.gitRefused, f.local, f.preflightRefused, f.configRefused, f.refusedKey, f.push, f.marked, f.unexpandable, f.pin, f.machine, f.session));
+			const r = D.BuiltinVerdictOf(Decide.BuiltinFacts.create_BuiltinFacts(f.member, f.badProgram, f.denied, f.badOption, f.badArg, f.stdinScript, f.gitRefused, f.local, f.preflightRefused, f.configRefused, f.refusedKey, f.push, f.marked, f.mustAsk, f.unexpandable, f.pin, f.machine, f.session));
 			return r.is_BRefuse ? "refuse" : r.is_BCard ? "card" : r.is_BRunLocal ? "run-local" : r.is_BRunPin ? "run-pin" : r.is_BRunMachine ? "run-machine" : "run-session";
 		},
 		/** SPEC-decidable I.admit, V31 (T23 P2.5): Decide.AdmitTool over an admit list, the four facts abstracted as one string. */
