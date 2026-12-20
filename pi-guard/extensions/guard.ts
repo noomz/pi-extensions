@@ -318,10 +318,13 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	let boundarySeen = new Set<string>();
 	/** SPEC-boundary I.boundary (T22): the session's boundary, built at session_start; /guard off and on replace it with a new value. */
 	let sessionBoundary: Boundary | undefined;
-	/** T22: the boundary's folders in each spelling a path may come in: real, without /private, and as the start folder spells it. */
+	/**
+	 * T22: the boundary's folders in each spelling a path may come in: real, without /private, and as the start folder spells it.
+	 * While the box is off only the start folders: a folder a card granted would otherwise be written on the host with no box (G-P1.4-3).
+	 */
 	function folderSpellings(b: Boundary, e: Env): string[] {
 		const start = physical(e.root) ?? e.root;
-		return [...new Set(b.folders.flatMap((f) => {
+		return [...new Set(b.folders.filter((f) => box.enabled || f.from === "start").flatMap((f) => {
 			const tail = within(start, f.path) ? start.slice(f.path.length) : undefined;
 			const spelled = tail !== undefined && e.root.endsWith(tail) ? e.root.slice(0, e.root.length - tail.length) : undefined;
 			return [f.path, f.path.replace(/^\/private(?=\/)/, ""), ...(spelled ? [spelled] : [])];
@@ -2077,6 +2080,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				box.note = undefined;
 				ctx.ui.notify("pi-guard: sandbox on.", "info");
 			}
+		}
+		if (arg === "off" || arg === "on") {
+			if (env) rebuildBoundary(env);
 		} else {
 			const state = !box.configured ? "not set up" : box.enabled ? `on (${boxDeps.backend?.name})` : (box.note ?? "off");
 			const walls = [...box.needsOutside].map(([c, w]) => `  needs outside: ${c.split("\n")[0]}${w.checkpointId ? ` (checkpoint ${w.checkpointId.slice(0, 12)} before it)` : ""}`);
