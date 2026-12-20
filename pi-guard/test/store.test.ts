@@ -750,3 +750,32 @@ describe("checksum-pinned scripts store (V5, V6, V7, V9, I.store)", () => {
 		expect(writeCount).toBe(writesBefore);
 	});
 });
+
+describe("I.admit: the admit key of ~/.pi/agent/pi-guard.json (SPEC-decidable V31, T23 P2.5)", () => {
+	const cfg = "/home/dev/.pi/agent/pi-guard.json";
+	const load = (o: unknown) => {
+		const store = new RuleStore({ env, globalDir: "/g", projectFile: `${ROOT}/.pi/pi-guard.json`, trusted: () => true, fs: memFs({ [cfg]: JSON.stringify(o) }), configFile: cfg });
+		store.load();
+		return store;
+	};
+	const entry = { tool: "ask_user", source: "npm:pi-ask-user", scope: "user", origin: "package", path: "npm/node_modules/pi-ask-user/index.ts", role: "plain" };
+	test("is a known key, parsed into entries, with no warning", () => {
+		const store = load({ sandbox: "on", admit: [entry] });
+		expect(store.warnings).toEqual([]);
+		expect(store.settings.admit?.map((e) => [e.tool, e.role, e.path])).toEqual([["ask_user", "plain", "npm/node_modules/pi-ask-user/index.ts"]]);
+		expect(store.settings.admit?.[0].source.test("npm:pi-ask-user")).toBe(true);
+	});
+	test("a malformed entry is skipped with a warning naming the file; the others load", () => {
+		const store = load({ admit: [{ ...entry, role: "root" }, { ...entry, tool: "ask_other" }] });
+		expect(store.settings.admit?.map((e) => e.tool)).toEqual(["ask_other"]);
+		expect(store.warnings).toEqual([expect.stringMatching(/^\/home\/dev\/\.pi\/agent\/pi-guard\.json: admit entry 1: /)]);
+	});
+	test("an admit key that is not a list is ignored with a warning", () => {
+		const store = load({ admit: { ask_user: entry } });
+		expect(store.settings.admit).toBeUndefined();
+		expect(store.warnings).toEqual([`${cfg}: admit should be a list of entries; ignored`]);
+	});
+	test("no admit key: no entries", () => {
+		expect(load({ sandbox: "on" }).settings.admit).toBeUndefined();
+	});
+});

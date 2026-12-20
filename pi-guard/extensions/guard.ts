@@ -15,7 +15,7 @@ import { hasBinaryPatch, pushSummary, readGitDiff, readGitInfo, reviewTarget } f
 import { observationOf, TraceMonitor } from "../src/monitor.ts";
 import { defaultWhat, type OfferPlan, planOffers, type Where } from "../src/offers.ts";
 import { describe, matches, parseRule, type Rule, tildePath } from "../src/rules.ts";
-import { admitTool, type ToolIdentity, toolSource } from "../src/admit.ts";
+import { type AdmitEntry, admitList, admitTool, type ToolIdentity, toolSource } from "../src/admit.ts";
 import { commitKeeps, type Keep } from "../src/keep.ts";
 import { type Boundary, type BoundaryShadow, buildBoundary, cardsFor, KEEP, fileCrossings, predictedCrossings, sessionFolders } from "../src/boundary.ts";
 import { answerEntries, answerEntry, type BoundaryEntry, type DoorEntry, type BoxCostEntry, type WallCardEntry, type WallCardRecord, LOG_TYPE, type LogEntry, logEntries, logEntry, retryId, type Route, runEndEntry, statsText, type UserChoice, userChoice } from "../src/log.ts";
@@ -700,6 +700,14 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		return `[${scope}] ${runner} ${p} [${shortHash(entry.sha256)}] · ${argsMode} · ${hits}× · ${status}`;
 	}
 
+	/** I.admit (T23 P2.5): the admit list, built again only when a load or reload replaced the settings entries. */
+	let admitCache: { from: readonly AdmitEntry[] | undefined; list: readonly AdmitEntry[] } | undefined;
+	function admitListOf(st: RuleStore): readonly AdmitEntry[] {
+		const from = st.settings.admit;
+		if (!admitCache || admitCache.from !== from) admitCache = { from, list: admitList(from, path.join(home, ".pi", "agent")) };
+		return admitCache.list;
+	}
+
 	/** Outside the TUI (RPC): a plain select with the same choices. */
 	/** pi's registry entry for a tool name, or undefined (unknown name, or a pi without getAllTools: refused, I.admit). */
 	function toolIdentity(name: string): ToolIdentity | undefined {
@@ -1368,7 +1376,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		// SPEC-decidable I.admit, V23: a call is admitted by the reviewed identity of its tool, or refused. No card, and no
 		// answer, /guard off or saved rule changes that. Looked up per call: tools register late (MCP).
 		const identity = toolIdentity(event.toolName);
-		const admission = admitTool(event.toolName, identity, path.join(home, ".pi", "agent"));
+		const admission = admitTool(event.toolName, identity, admitListOf(st));
 		if (admission.kind === "refuse") {
 			counters.blocked++;
 			refreshStatus(ctx);

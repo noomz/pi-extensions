@@ -24,42 +24,111 @@ export interface ToolIdentity {
 	sourceInfo?: { path?: string; source?: string; scope?: string; origin?: string };
 }
 
-type ReaderName = "read" | "grep" | "find" | "ls";
-type GatedName = "bash" | "edit" | "write";
-
 /**
- * SPEC-decidable I.admit, V31 (owner decision 2026-12-16): a reviewed package whose tools replace pi's built-ins. pi itself
- * records where a tool was loaded from (sourceInfo); neither the agent nor an extension sets it. A tool is attested only
- * when every recorded fact matches: source, scope "user", origin "package", and the package's entry file in the agent
- * dir. Its role is the built-in role of the same name, never a new one: a reader is admitted, a gated tool goes through
- * the same gate as pi's own. A package already runs in pi's process, so this grants nothing beyond loading it.
+ * SPEC-decidable I.admit, V31 (owner decision 2026-12-16; list in settings from T23 P2.5): one reviewed tool of a package.
+ * pi itself records where a tool was loaded from (sourceInfo); neither the agent nor an extension sets it. A tool matches an
+ * entry only when every recorded fact matches: its name, source (the whole string), scope "user", origin "package", and
+ * the entry file. Role "plain": admitted with no gate, for any name but bash, edit and write. Role "gated": only for bash,
+ * edit and write, through the same gate as pi's own. A package already runs in pi's process, so this grants nothing beyond
+ * loading it.
  */
-export interface AttestedPackage {
-	pkg: string;
+export interface AdmitEntry {
+	tool: string;
+	/** The package's name, for the refusal text. */
+	pkg?: string;
 	source: RegExp;
-	admit: readonly ReaderName[];
-	gate: readonly GatedName[];
+	scope: "user";
+	origin: "package";
+	/** The entry file: absolute, or relative to pi's agent dir until admitList resolves it. */
+	path: string;
+	role: "plain" | "gated";
 	/** Its other tools are refused; the hint names the built-in way to do the same. */
-	refuse: Readonly<Record<string, string>>;
+	refuse?: Readonly<Record<string, string>>;
 }
 
-export const ATTESTED: readonly AttestedPackage[] = [
-	{
-		// Reviewed 0.14.0 and 0.16.2 (2026-12-16): read/write/edit/bash are pi's create*ToolDefinition with only the operations
-		// swapped (shared-task-sandbox.ts); with its sandbox Off, bash is pi's createLocalBashOperations.
-		pkg: "pi-better-sandbox",
-		source: /^npm:pi-better-sandbox(@\S+)?$/,
-		admit: ["read"],
-		gate: ["bash", "edit", "write"],
-		refuse: { run_application: "use bash", process_list: "use bash ps", apply_patch: "use edit" },
-	},
+const SANDBOX = { pkg: "pi-better-sandbox", source: /^npm:pi-better-sandbox(@\S+)?$/, scope: "user", origin: "package", path: "npm/node_modules/pi-better-sandbox/index.ts" } as const;
+const SANDBOX_REFUSE = { run_application: "use bash", process_list: "use bash ps", apply_patch: "use edit" };
+
+/**
+ * Open question 11: the reviewed entries pi-guard ships, merged at read time ahead of the settings entries and never
+ * written to the file. pi-better-sandbox, reviewed 0.14.0 and 0.16.2 (2026-12-16): read/write/edit/bash are pi's
+ * create*ToolDefinition with only the operations swapped (shared-task-sandbox.ts); with its sandbox Off, bash is pi's
+ * createLocalBashOperations.
+ */
+export const DEFAULT_ADMIT: readonly AdmitEntry[] = [
+	{ ...SANDBOX, tool: "read", role: "plain", refuse: SANDBOX_REFUSE },
+	{ ...SANDBOX, tool: "bash", role: "gated", refuse: SANDBOX_REFUSE },
+	{ ...SANDBOX, tool: "edit", role: "gated", refuse: SANDBOX_REFUSE },
+	{ ...SANDBOX, tool: "write", role: "gated", refuse: SANDBOX_REFUSE },
 ];
 
-/** The attested package a tool comes from, or undefined unless every pi-recorded fact matches (V31). */
-export function attestedOf(info: ToolIdentity | undefined, agentDir: string | undefined): AttestedPackage | undefined {
+/**
+ * Open question 10: false follows V31 (entries change only by /guard admit, never by a file write), so the admit key is
+ * parsed and shown but not used; true reads hand-edited entries (owner overrule). /guard admit itself writes nothing until a
+ * confirm step typed input cannot pass exists (P1.4).
+ */
+export const ADMIT_READS_SETTINGS = false;
+
+/** Why an entry can never take its role, or undefined. Shared by the settings parser and admitTool. */
+function roleRefusal(tool: string, role: AdmitEntry["role"]): string | undefined {
+	if (tool === "job_run") return "job_run is refused by name (V23)";
+	if (role === "gated" && !BUILTIN_GATED.has(tool)) return `no gated role for ${tool}: only bash, edit and write go through the gate`;
+	if (role === "plain" && BUILTIN_GATED.has(tool)) return `${tool} only takes the gated role`;
+	return undefined;
+}
+
+/**
+ * The admit key of ~/.pi/agent/pi-guard.json: a list of { tool, pkg?, source, scope, origin, path, role }. source is a
+ * pattern matched against the whole recorded source. A malformed entry is skipped with a warning; the others load.
+ */
+export function parseAdmitEntries(raw: unknown): { entries: AdmitEntry[]; warnings: string[] } {
+	const entries: AdmitEntry[] = [];
+	const warnings: string[] = [];
+	if (!Array.isArray(raw)) return { entries, warnings: ["admit should be a list of entries; ignored"] };
+	raw.forEach((x, i) => {
+		const skip = (why: string) => void warnings.push(`admit entry ${i + 1}: ${why}; skipped`);
+		if (!x || typeof x !== "object" || Array.isArray(x)) return skip("expected an object");
+		const o = x as Record<string, unknown>;
+		const str = (k: string) => (typeof o[k] === "string" && o[k] !== "" ? (o[k] as string) : undefined);
+		const tool = str("tool");
+		const src = str("source");
+		const file = str("path");
+		if (!tool || !src || !file) return skip(`needs tool, source and path`);
+		if (o.scope !== "user" || o.origin !== "package") return skip(`only a package installed for the user is admitted (scope "user", origin "package")`);
+		if (o.role !== "plain" && o.role !== "gated") return skip(`role should be "plain" or "gated"`);
+		if (o.pkg !== undefined && typeof o.pkg !== "string") return skip("pkg should be a string");
+		const why = roleRefusal(tool, o.role);
+		if (why) return skip(why);
+		let source: RegExp;
+		try {
+			source = new RegExp(`^(?:${src})$`);
+		} catch {
+			return skip(`source is not a valid pattern`);
+		}
+		entries.push({ tool, ...(o.pkg ? { pkg: o.pkg as string } : {}), source, scope: "user", origin: "package", path: file, role: o.role });
+	});
+	return { entries, warnings };
+}
+
+/**
+ * The list admitTool reads: the built-in default, then the settings entries when readSettings is on. Each path resolved
+ * against pi's agent dir (~/.pi/agent).
+ */
+export function admitList(settings: readonly AdmitEntry[] | undefined, agentDir: string, readSettings = ADMIT_READS_SETTINGS): readonly AdmitEntry[] {
+	return [...DEFAULT_ADMIT, ...(readSettings ? (settings ?? []) : [])].map((e) => ({ ...e, path: path.resolve(agentDir, e.path) }));
+}
+
+/** Every fact pi recorded matches the entry's, the tool's name aside. */
+function factsMatch(e: AdmitEntry, info: ToolIdentity | undefined): boolean {
 	const s = info?.sourceInfo;
-	if (!s || !agentDir || s.scope !== "user" || s.origin !== "package" || !s.source || !s.path) return undefined;
-	return ATTESTED.find((p) => p.source.test(s.source as string) && s.path === path.join(agentDir, "npm", "node_modules", p.pkg, "index.ts"));
+	if (!s || typeof s.source !== "string" || typeof s.path !== "string" || !path.isAbsolute(s.path)) return false;
+	return s.scope === e.scope && s.origin === e.origin && e.source.test(s.source) && path.resolve(s.path) === e.path;
+}
+
+/** The entry that admits this tool in its role, or undefined (V31). */
+export function admittedBy(name: string, info: ToolIdentity | undefined, list: readonly AdmitEntry[]): AdmitEntry | undefined {
+	if (info?.name !== name) return undefined;
+	return list.find((e) => e.tool === name && !roleRefusal(name, e.role) && factsMatch(e, info));
 }
 
 export type Admission = { kind: "admit" } | { kind: "gate" } | { kind: "refuse"; reason: string };
@@ -69,31 +138,36 @@ export function toolSource(info: ToolIdentity | undefined): string {
 	return info?.sourceInfo?.path || "unknown";
 }
 
+/** V38: what a refused tool's reason ends with. */
+export const admitHint = (name: string) => `; to admit it after you look at it: /guard admit ${name}`;
+
 /**
- * I.admit: built-in readers are admitted, the built-in bash, edit and write are gated, an attested package's tools take the
- * built-in role of their name (V31), everything else is refused. agentDir: pi's agent dir (~/.pi/agent).
+ * I.admit: built-in readers are admitted, the built-in bash, edit and write are gated, job_run is refused whatever the list
+ * says (V23), a tool an entry of the list matches takes that entry's role (V31), everything else is refused.
  */
-export function admitTool(name: string, info: ToolIdentity | undefined, agentDir?: string): Admission {
+export function admitTool(name: string, info: ToolIdentity | undefined, list: readonly AdmitEntry[] = []): Admission {
 	const builtin = info?.name === name && info.sourceInfo?.source === "builtin" && info.sourceInfo.path === `${BUILTIN_PREFIX}${name}`;
 	if (builtin && BUILTIN_READERS.has(name)) return { kind: "admit" };
 	if (builtin && BUILTIN_GATED.has(name)) return { kind: "gate" };
-	const pkg = info?.name === name ? attestedOf(info, agentDir) : undefined;
-	if (pkg) {
-		if ((pkg.admit as readonly string[]).includes(name) && BUILTIN_READERS.has(name)) return { kind: "admit" };
-		if ((pkg.gate as readonly string[]).includes(name) && BUILTIN_GATED.has(name)) return { kind: "gate" };
-		const hint = pkg.refuse[name];
-		return { kind: "refuse", reason: `${name} (from ${pkg.pkg}) is not one of its tools pi-guard reviewed${hint ? `; ${hint}` : ""}` };
-	}
 	if (name === "job_run")
 		return {
 			kind: "refuse",
 			reason:
 				"job_run starts a job that outlives the call, and pi-guard cannot supervise one yet. Run builds and tests in the foreground with bash; a long-lived job such as a dev server is started by the person",
 		};
+	const entry = admittedBy(name, info, list);
+	if (entry) return entry.role === "gated" ? { kind: "gate" } : { kind: "admit" };
+	// No hint for a tool pi does not list: /guard admit only knows loaded tools.
+	const hint = info ? admitHint(name) : "";
+	const pkg = info?.name === name ? list.find((e) => factsMatch(e, info)) : undefined;
+	if (pkg) {
+		const instead = pkg.refuse?.[name];
+		return { kind: "refuse", reason: `${name} (from ${pkg.pkg ?? toolSource(info)}) is not one of its tools pi-guard reviewed${instead ? `; ${instead}` : ""}${hint}` };
+	}
 	const from = info ? ` (from ${toolSource(info)})` : " (not in pi's tool registry)";
 	if (BUILTIN_GATED.has(name) || BUILTIN_READERS.has(name))
-		return { kind: "refuse", reason: `${name}${from} is not pi's built-in ${name}, so pi-guard cannot check what it does` };
-	return { kind: "refuse", reason: `${name}${from} is a tool pi-guard has not reviewed, so it cannot check what it does. Use read, grep, find, ls, bash, edit or write` };
+		return { kind: "refuse", reason: `${name}${from} is not pi's built-in ${name}, so pi-guard cannot check what it does${hint}` };
+	return { kind: "refuse", reason: `${name}${from} is a tool pi-guard has not reviewed, so it cannot check what it does. Use read, grep, find, ls, bash, edit or write${hint}` };
 }
 
 /** The first word that is not an option. A value option before it (`-t service`) makes it the value, which reads as no listed verb. */

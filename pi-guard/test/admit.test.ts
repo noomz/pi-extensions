@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { admitTool, ATTESTED, attestedOf, BUILTIN_READERS, lifetimeWhy, outlivesWhy, type ToolIdentity } from "../src/admit.ts";
+import { ADMIT_READS_SETTINGS, type AdmitEntry, admitList, admittedBy, admitTool, BUILTIN_READERS, DEFAULT_ADMIT, lifetimeWhy, outlivesWhy, parseAdmitEntries, type ToolIdentity } from "../src/admit.ts";
 import { prepare } from "../src/decide.ts";
 import { parseCommand } from "../src/parse.ts";
 
@@ -31,6 +31,20 @@ describe("I.admit: a tool is admitted by its reviewed identity, name and source,
 		const a = admitTool("job_run", ext("job_run", "/home/dev/Projects/pi-bg/src/index.ts"));
 		expect(a.kind).toBe("refuse");
 		expect(a.kind === "refuse" && a.reason).toContain("Run builds and tests in the foreground");
+		// V38: no /guard admit hint, since no entry can lift this refusal (V23).
+		expect(a.kind === "refuse" && a.reason).not.toContain("/guard admit");
+	});
+	test("V23: job_run stays refused whatever the list says", () => {
+		const info = ext("job_run", "/home/dev/Projects/pi-bg/src/index.ts");
+		const list: AdmitEntry[] = [{ tool: "job_run", source: /^local$/, scope: "user", origin: "package", path: "/home/dev/Projects/pi-bg/src/index.ts", role: "plain" }];
+		expect(admitTool("job_run", { ...info, sourceInfo: { ...info.sourceInfo, scope: "user", origin: "package" } }, list).kind).toBe("refuse");
+		expect(parseAdmitEntries([{ tool: "job_run", source: "local", scope: "user", origin: "package", path: "/x/index.ts", role: "plain" }]).entries).toEqual([]);
+	});
+	test("V38: a refused tool names /guard admit <tool>", () => {
+		for (const [name, info] of [["made_up", ext("made_up")], ["bash", ext("bash")], ["powershell", builtin("powershell")]] as const) {
+			const a = admitTool(name, info);
+			expect(a.kind === "refuse" && a.reason).toEndWith(`; to admit it after you look at it: /guard admit ${name}`);
+		}
 	});
 	test("a tool not in pi's registry is refused (fails closed)", () => {
 		const a = admitTool("bash", undefined);
@@ -86,15 +100,16 @@ describe("I.admit attested packages: pi-better-sandbox takes the built-in role o
 	const AGENT = "/home/dev/.pi/agent";
 	const PATH = `${AGENT}/npm/node_modules/pi-better-sandbox/index.ts`;
 	// The shapes pi 1.10.0 reported live on 2026-12-16 (getAllTools on the Mac and oma).
+	const LIST = admitList(undefined, AGENT);
 	const sandbox = (name: string, over: Partial<NonNullable<ToolIdentity["sourceInfo"]>> = {}): ToolIdentity => ({ name, sourceInfo: { path: PATH, source: "npm:pi-better-sandbox", scope: "user", origin: "package", ...over } });
 	test("its read is admitted and its bash, edit, write are gated, unpinned (Mac) or pinned (oma)", () => {
 		for (const source of ["npm:pi-better-sandbox", "npm:pi-better-sandbox@0.14.0"]) {
-			expect(admitTool("read", sandbox("read", { source }), AGENT)).toEqual({ kind: "admit" });
-			for (const name of ["bash", "edit", "write"]) expect(admitTool(name, sandbox(name, { source }), AGENT)).toEqual({ kind: "gate" });
+			expect(admitTool("read", sandbox("read", { source }), LIST)).toEqual({ kind: "admit" });
+			for (const name of ["bash", "edit", "write"]) expect(admitTool(name, sandbox(name, { source }), LIST)).toEqual({ kind: "gate" });
 		}
 	});
 	test("its other tools are refused, with the built-in way to do the same", () => {
-		const r = (name: string) => admitTool(name, sandbox(name), AGENT);
+		const r = (name: string) => admitTool(name, sandbox(name), LIST);
 		expect(r("run_application")).toEqual({ kind: "refuse", reason: expect.stringContaining("use bash") });
 		expect(r("process_list")).toEqual({ kind: "refuse", reason: expect.stringContaining("use bash ps") });
 		expect(r("apply_patch").kind).toBe("refuse");
@@ -112,19 +127,97 @@ describe("I.admit attested packages: pi-better-sandbox takes the built-in role o
 		["top-level origin", { origin: "top-level" }],
 		["no source", { source: undefined }],
 	] as const)("a mismatch on any fact is refused as an unknown tool: %s", (_why, over) => {
-		const a = admitTool("bash", sandbox("bash", over), AGENT);
+		const a = admitTool("bash", sandbox("bash", over), LIST);
 		expect(a.kind).toBe("refuse");
 		expect(a.kind === "refuse" && a.reason).toContain("is not pi's built-in bash");
 	});
 	test("no agent dir, or an identity under another name, is never attested (fails closed)", () => {
 		expect(admitTool("bash", sandbox("bash")).kind).toBe("refuse");
-		expect(admitTool("bash", sandbox("read"), AGENT).kind).toBe("refuse");
-		expect(attestedOf(sandbox("bash"), "/home/other/.pi/agent")).toBeUndefined();
+		expect(admitTool("bash", sandbox("read"), LIST).kind).toBe("refuse");
+		expect(admitTool("bash", sandbox("bash"), admitList(undefined, "/home/other/.pi/agent")).kind).toBe("refuse");
+		expect(admittedBy("bash", sandbox("bash"), admitList(undefined, "/home/other/.pi/agent"))).toBeUndefined();
 	});
-	test("the table only gives built-in roles of the same name", () => {
-		for (const p of ATTESTED) {
-			for (const n of p.admit) expect(BUILTIN_READERS.has(n)).toBe(true);
-			for (const n of p.gate) expect(["bash", "edit", "write"]).toContain(n);
+	test("the built-in default gives built-in roles of the same name: read plain, bash, edit and write gated", () => {
+		expect(DEFAULT_ADMIT.map((e) => [e.tool, e.role])).toEqual([["read", "plain"], ["bash", "gated"], ["edit", "gated"], ["write", "gated"]]);
+		for (const e of DEFAULT_ADMIT) expect(e.role === "gated" ? ["bash", "edit", "write"] : [...BUILTIN_READERS]).toContain(e.tool);
+	});
+	test("Open question 11: the default is merged at read time, also when settings add entries, and admits the same as before", () => {
+		const extra = parseAdmitEntries([{ tool: "ask_user", source: "npm:pi-ask-user", scope: "user", origin: "package", path: "npm/node_modules/pi-ask-user/index.ts", role: "plain" }]).entries;
+		for (const list of [admitList(extra, AGENT, false), admitList(extra, AGENT, true)]) {
+			expect(admitTool("read", sandbox("read"), list)).toEqual({ kind: "admit" });
+			expect(admitTool("bash", sandbox("bash"), list)).toEqual({ kind: "gate" });
 		}
+	});
+});
+
+describe("I.admit list from settings (SPEC-decidable V31, Open question 10)", () => {
+	const AGENT = "/home/dev/.pi/agent";
+	const ASK = `${AGENT}/npm/node_modules/pi-ask-user/index.ts`;
+	const raw = { tool: "ask_user", pkg: "pi-ask-user", source: "npm:pi-ask-user(@\\S+)?", scope: "user", origin: "package", path: "npm/node_modules/pi-ask-user/index.ts", role: "plain" };
+	const ask = (over: Partial<NonNullable<ToolIdentity["sourceInfo"]>> = {}, name = "ask_user"): ToolIdentity => ({ name, sourceInfo: { path: ASK, source: "npm:pi-ask-user", scope: "user", origin: "package", ...over } });
+	const parsed = parseAdmitEntries([raw]);
+	test("a settings entry parses; the default does not read it (ADMIT_READS_SETTINGS false: V31, entries change only by /guard admit)", () => {
+		expect(parsed.warnings).toEqual([]);
+		expect(parsed.entries.length).toBe(1);
+		expect(ADMIT_READS_SETTINGS).toBe(false);
+		expect(admitTool("ask_user", ask(), admitList(parsed.entries, AGENT)).kind).toBe("refuse");
+		expect(admitTool("ask_user", ask(), admitList(parsed.entries, AGENT, false)).kind).toBe("refuse");
+	});
+	test("read (owner overrule): admitted only when every fact matches; any one fact differing is refused as unknown", () => {
+		const list = admitList(parsed.entries, AGENT, true);
+		expect(admitTool("ask_user", ask(), list)).toEqual({ kind: "admit" });
+		expect(admitTool("ask_user", ask({ source: "npm:pi-ask-user@1.2.0" }), list)).toEqual({ kind: "admit" });
+		for (const over of [{ source: "npm:pi-ask-user-evil" }, { source: "xnpm:pi-ask-user" }, { scope: "project" }, { origin: "top-level" }, { path: `${AGENT}/npm/node_modules/pi-ask-user/evil.ts` }, { path: "/home/dev/proj/node_modules/pi-ask-user/index.ts" }, { source: undefined }, { path: undefined }]) {
+			const a = admitTool("ask_user", ask(over), list);
+			expect([over, a.kind]).toEqual([over, "refuse"]);
+			expect(a.kind === "refuse" && a.reason).toContain("has not reviewed");
+		}
+		expect(admitTool("ask_other", ask({}, "ask_other"), list).kind).toBe("refuse");
+		expect(admittedBy("ask_user", ask(), list)?.tool).toBe("ask_user");
+	});
+	test("a path is absolute or relative to the agent dir, compared after path.resolve", () => {
+		const abs = parseAdmitEntries([{ ...raw, path: ASK }]).entries;
+		const dotted = parseAdmitEntries([{ ...raw, path: "npm/./node_modules/pi-ask-user/index.ts" }]).entries;
+		for (const e of [abs, dotted]) expect(admitTool("ask_user", ask(), admitList(e, AGENT, true))).toEqual({ kind: "admit" });
+		expect(admitTool("ask_user", ask({ path: `${AGENT}/npm/node_modules/x/../pi-ask-user/index.ts` }), admitList(parsed.entries, AGENT, true))).toEqual({ kind: "admit" });
+	});
+	test("role gated for bash, edit or write: the same gate as pi's own; for any other name the entry is skipped", () => {
+		const gated = parseAdmitEntries(["bash", "edit", "write"].map((tool) => ({ ...raw, tool, role: "gated" })));
+		expect(gated.warnings).toEqual([]);
+		const list = admitList(gated.entries, AGENT, true);
+		for (const tool of ["bash", "edit", "write"]) expect(admitTool(tool, ask({}, tool), list)).toEqual({ kind: "gate" });
+		const bad = parseAdmitEntries([{ ...raw, role: "gated" }]);
+		expect(bad.entries).toEqual([]);
+		expect(bad.warnings).toEqual([expect.stringContaining("no gated role for ask_user")]);
+	});
+	test("role plain for bash, edit or write is skipped: an extension's bash never runs without the gate", () => {
+		const bad = parseAdmitEntries([{ ...raw, tool: "bash", role: "plain" }]);
+		expect(bad.entries).toEqual([]);
+		expect(bad.warnings).toEqual([expect.stringContaining("bash only takes the gated role")]);
+		// Defensive: a hand-built list with that entry still never admits bash without the gate.
+		const forged: AdmitEntry[] = [{ tool: "bash", source: /^npm:pi-ask-user$/, scope: "user", origin: "package", path: ASK, role: "plain" }];
+		expect(admitTool("bash", ask({}, "bash"), forged).kind).toBe("refuse");
+	});
+	test("a malformed entry is skipped with a warning; the others load", () => {
+		const r = parseAdmitEntries([
+			{ ...raw, source: "npm:(" },
+			{ ...raw, path: undefined },
+			{ ...raw, tool: "" },
+			{ ...raw, role: "admin" },
+			{ ...raw, scope: "project" },
+			{ ...raw, origin: "top-level" },
+			"ask_user",
+			{ ...raw, tool: "other_tool" },
+		]);
+		expect(r.entries.map((e) => e.tool)).toEqual(["other_tool"]);
+		expect(r.warnings.length).toBe(7);
+		for (const [i, w] of r.warnings.entries()) expect(w).toStartWith(`admit entry ${i + 1}: `);
+		expect(parseAdmitEntries({ ask_user: raw }).warnings).toEqual(["admit should be a list of entries; ignored"]);
+	});
+	test("a settings source is anchored: it matches the whole recorded source", () => {
+		const e = parseAdmitEntries([{ ...raw, source: "npm:pi-ask-user" }]).entries;
+		const list = admitList(e, AGENT, true);
+		expect(admitTool("ask_user", ask(), list).kind).toBe("admit");
+		for (const source of ["npm:pi-ask-user-evil", "npm:pi-ask-user@1", "evil-npm:pi-ask-user"]) expect(admitTool("ask_user", ask({ source }), list).kind).toBe("refuse");
 	});
 });

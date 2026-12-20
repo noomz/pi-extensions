@@ -1,7 +1,8 @@
 /**
  * SPEC-boundary I.keep (T22, P1.4): loads one pi-guard build (argv[2]) over a fixture home and session branch, with or
  * without (argv[3]: "with" | "without") the new state of P1.4: ~/.pi/agent/pi-guard/standing.json and session "answer"
- * entries; and of T23 P2.1: a "door" entry, a wall-card entry whose card has a kind, and the door's home and marker home. Prints JSON: whether session_start completed, the /guard list text, that build's logEntries of the branch,
+ * entries; and of T23 P2.1: a "door" entry, a wall-card entry whose card has a kind, and the door's home and marker home;
+ * and of T23 P2.5: an "admit" key in ~/.pi/agent/pi-guard.json. Prints JSON: whether session_start completed, the /guard list text, that build's logEntries of the branch,
  * and the warnings shown. Run by test/standing.test.ts with an earlier commit's tree.
  */
 import { execFileSync } from "node:child_process";
@@ -22,6 +23,7 @@ fs.writeFileSync(path.join(agent, "pi-guard.json"), JSON.stringify({ sandbox: "o
 fs.writeFileSync(path.join(agent, "pi-guard", "rules.json"), JSON.stringify({ rules: [{ rule: { effect: "allow", tool: "edit", pathGlob: `${root}/docs/**` } }] }));
 const entries: unknown[] = [{ type: "custom", customType: "pi-guard", data: { v: 1, toolCallId: "t1", tool: "bash", stage: "rule", outcome: "allow", ms: 1 } }];
 if (mode === "with") {
+	fs.writeFileSync(path.join(agent, "pi-guard.json"), JSON.stringify({ sandbox: "on", rules: ["bun test"], admit: [{ tool: "ask_user", pkg: "pi-ask-user", source: "npm:pi-ask-user", scope: "user", origin: "package", path: "npm/node_modules/pi-ask-user/index.ts", role: "plain" }] }));
 	fs.writeFileSync(path.join(agent, "pi-guard", "standing.json"), JSON.stringify({ v: 1, project: { [root]: [{ kind: "folder", path: path.join(home, "kept"), at: "2026-12-20T00:00:00Z" }] } }));
 	entries.push(
 		{ type: "custom", customType: "pi-guard", data: { type: "boundary", folders: [{ path: root, undo: true, from: "start" }], off: false, at: "2026-12-20T00:00:00Z" } },
