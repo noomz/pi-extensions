@@ -1267,3 +1267,35 @@ describe("T22 P1.4 session answers (SPEC-boundary I.keep, V21, V28)", () => {
 		);
 	});
 });
+
+describe("SPEC-boundary I.door, V19 (T23): the door verdict over generated argv", () => {
+	test("no refused program, relative path or never-list argument is ever asked or run; every run carries an answer in scope", async () => {
+		const { doorVerdict } = await import("../src/door/verdict.ts");
+		const { refusedDoorProgram, REFUSED_DOOR } = await import("../src/door/programs.ts");
+		const { neverListEntry } = await import("../src/box/policy.ts");
+		const home = env.home;
+		const RUN = "toolu_p-00000000";
+		const names = fc.oneof(fc.constantFrom(...REFUSED_DOOR), fc.constantFrom("ps", "pgrep", "herdr", "ssh", "ls"), fc.stringMatching(/^[a-z][a-z0-9.-]{0,8}$/));
+		const words = fc.oneof(
+			fc.constantFrom(".", "..", "./x", "../x", "~", "~/x", "aux", "-ef", "-p", "1", "--file=/etc/hosts"),
+			fc.constantFrom(...NEVER_WRITTEN, ...HIDDEN_DIRS).map((e) => path.join(home, e)),
+			fc.stringMatching(/^\/[a-z]{1,6}(\/[a-z]{1,6}){0,2}$/),
+			fc.stringMatching(/^[a-z-]{1,8}$/),
+		);
+		const bins = new Map<string, string>([["ps", "/bin/ps"], ["pgrep", "/usr/bin/pgrep"], ["ls", "/bin/ls"], ["ssh", "/usr/bin/ssh"]]);
+		fc.assert(
+			fc.property(names, fc.array(words, { maxLength: 4 }), fc.boolean(), fc.boolean(), fc.constantFrom(undefined, "session" as const), (name, args, marked, link, answer) => {
+				// link: the name resolves to a shell, as a link to one would.
+				const real = link ? "/bin/sh" : (bins.get(name) ?? (refusedDoorProgram(name) ? "/usr/bin/" + name : undefined));
+				const ctx = { env, boundary: { folders: [{ path: env.root, undo: true, from: "start" as const }] }, rules: [], marked, answers: new Map(answer ? [["helper", answer]] : []), refused: new Set<string>(), inflight: new Set([RUN]), resolve: () => real, exists: () => false };
+				const v = doorVerdict({ run: RUN, pid: 1, cwd: env.root, argv: [name, ...args] }, ctx);
+				const relative = args.some((a) => a === "." || a === ".." || a.startsWith("./") || a.startsWith("../") || a.startsWith("~"));
+				const never = args.some((a) => path.isAbsolute(a) && neverListEntry(a, env) !== undefined);
+				if (refusedDoorProgram(name) || link || relative || never) expect(v.kind).toBe("refuse");
+				if (v.kind === "run") expect(["once", "session", "machine", "local"]).toContain(v.answer);
+				if (v.kind === "run") expect(marked).toBe(false);
+			}),
+			{ numRuns: runs },
+		);
+	});
+});

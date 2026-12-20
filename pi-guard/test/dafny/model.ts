@@ -7,6 +7,7 @@
 import { createRequire } from "node:module";
 import type { BashRoute, RouteInput } from "../../src/route.ts";
 import type { WallFacts } from "../../src/box/walls.ts";
+import type { DoorFacts } from "../../src/door/verdict.ts";
 import type { Rule } from "../../src/rules.ts";
 import type { Features } from "../z3/encode.ts";
 import { buildModel } from "./build.ts";
@@ -161,6 +162,11 @@ export function loadModel() {
 		wallAsk: (f: WallFacts): string => {
 			const r = D.WallAsk(Decide.WallRec.create_WallRec(f.attributed, f.write, f.absolute, f.ungrantable !== undefined, f.folder !== undefined, f.already, f.gitControl, f.protectedName, f.holderOk, f.widerOk));
 			return r.is_Told ? "told" : r.is_Protected ? (r.dtor_onceOnly ? "protected-once" : "protected") : `folder-${String(r.dtor_offers)}`;
+		},
+		/** SPEC-boundary I.door, V19 (T23): Decide.DoorVerdictOf for door/verdict.ts doorFromFacts's facts. */
+		doorVerdict: (f: DoorFacts): "refuse" | "card" | "run" => {
+			const r = D.DoorVerdictOf(Decide.DoorFacts.create_DoorFacts(f.member, f.hardDenied, f.denyRule, f.refusedName, f.found, f.refusedReal, f.boxWritable, f.badArg, f.serviceStart, f.served, f.refusedKey, f.marked, f.answered));
+			return r.is_DoorRefuse ? "refuse" : r.is_DoorCard ? "card" : "run";
 		},
 		decide: (rules: Rule[], q: ModelReq): Verdict => {
 			const d = D.DecideN(_dafny.Map.Empty, _dafny.Seq.of(...rules.map(toRule)), toReq(q));

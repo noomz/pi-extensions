@@ -66,44 +66,102 @@ function relativeArg(a: string, cwd: string, exists: (p: string) => boolean): bo
 	return cwd !== "" && path.isAbsolute(cwd) && exists(path.join(cwd, a));
 }
 
-export function doorVerdict(call: DoorCall, ctx: DoorCtx): DoorVerdict {
-	// (1) The relay vouched for the pid; the run must be one of this session's calls in flight.
-	if (!ctx.inflight.has(call.run)) return refuse("pi-guard: the door is only for calls of this session that are running now");
+/**
+ * The facts doorVerdict decides on, in its order. Each is computed on its own, so the order lives in doorFromFacts only
+ * (the props, Z3 and Dafny check it; Decide.DoorVerdict mirrors it).
+ */
+export interface DoorFacts {
+	member: boolean;
+	hardDenied: boolean;
+	denyRule: boolean;
+	refusedName: boolean;
+	found: boolean;
+	refusedReal: boolean;
+	boxWritable: boolean;
+	badArg: boolean;
+	serviceStart: boolean;
+	served: boolean;
+	refusedKey: boolean;
+	marked: boolean;
+	answered: boolean;
+}
+export const DOOR_FACTS = ["member", "hardDenied", "denyRule", "refusedName", "found", "refusedReal", "boxWritable", "badArg", "serviceStart", "served", "refusedKey", "marked", "answered"] as const;
+
+/** SPEC-boundary I.door, V19 (T23): the verdict's kind from its facts. */
+export function doorFromFacts(f: DoorFacts): DoorVerdict["kind"] {
+	if (!f.member || f.hardDenied || f.denyRule || f.refusedName || !f.found || f.refusedReal || f.boxWritable || f.badArg || f.serviceStart || !f.served || f.refusedKey) return "refuse";
+	return f.marked || !f.answered ? "card" : "run";
+}
+
+/** A door call's facts and, for each refusal, the V38 line that names it. */
+export function doorFacts(call: DoorCall, ctx: DoorCtx): { facts: DoorFacts; why: string | undefined; answer?: "once" | "session" } {
 	const [argv0 = "", ...args] = call.argv;
 	const name = argv0.slice(argv0.lastIndexOf("/") + 1);
-	if (!name) return refuse("pi-guard: the door got no program");
-	// (2) Hard-deny, then saved deny rules, on the argv as one command.
 	const text = call.argv.map(q).join(" ");
 	const parsed = parseCommand(text, ctx.env.root, ctx.env);
-	const hd = hardDenyBash(text, parsed, ctx.env);
-	if (hd) return refuse(`pi-guard: ${name} refused at the door (${hd})`);
 	const cmd = parsed.commands[0];
-	const deny = cmd && ctx.rules.find((r) => r.effect === "deny" && matches(r, { tool: "bash", cmd }, ctx.env));
-	if (deny) return refuse(`pi-guard: ${name} refused at the door (denied by saved rule)`);
-	// (4) The program, by name and by its real path on the host.
-	if (refusedDoorProgram(name)) return refuse(`pi-guard: ${name} cannot run at a door: it would run whatever it is told next`);
-	const real = ctx.resolve(argv0);
-	if (!real) return refuse(`pi-guard: ${name} was not found on this machine's PATH outside the sandbox's folders`);
-	const realName = path.basename(real);
-	if (refusedDoorProgram(realName)) return refuse(`pi-guard: ${name} is ${real}, which cannot run at a door`);
-	if (boxCanWrite(real, ctx)) return refuse(`pi-guard: ${real} is in a folder the sandbox can write, so it cannot run at a door`);
-	// (5) Arguments: guard paths, never-list entries and relative paths.
+	const hd = name ? hardDenyBash(text, parsed, ctx.env) : undefined;
+	const deny = !!cmd && ctx.rules.some((r) => r.effect === "deny" && matches(r, { tool: "bash", cmd }, ctx.env));
+	const real = name ? ctx.resolve(argv0) : undefined;
+	const realName = real ? path.basename(real) : "";
+	let argWhy: string | undefined;
 	for (const a of args) {
-		if (relativeArg(a, call.cwd, ctx.exists)) return refuse(`pi-guard: ${name}: the door takes absolute paths only (${a})`);
+		if (relativeArg(a, call.cwd, ctx.exists)) {
+			argWhy = `pi-guard: ${name}: the door takes absolute paths only (${a})`;
+			break;
+		}
 		const p = a.includes("=") && !path.isAbsolute(a) ? a.slice(a.indexOf("=") + 1) : a;
 		if (!path.isAbsolute(p)) continue;
-		if (isGuardPath(p, ctx.env)) return refuse(`pi-guard: ${name}: ${p} is pi-guard's own`);
+		if (isGuardPath(p, ctx.env)) {
+			argWhy = `pi-guard: ${name}: ${p} is pi-guard's own`;
+			break;
+		}
 		const never = neverListEntry(p, ctx.env);
-		if (never) return refuse(`pi-guard: ${name}: ${p} is under ${never.entry} (${never.list})`);
+		if (never) {
+			argWhy = `pi-guard: ${name}: ${p} is under ${never.entry} (${never.list})`;
+			break;
+		}
 	}
-	// (6) A service start outlives the call (V23).
-	if (cmd && serviceKind(cmd) === "start") return refuse(`pi-guard: ${name}: starting a service is refused (it would outlive the call)`);
-	// P2.1: the process-list helper only.
-	if (!HELPER_PROGRAMS.has(name) && !HELPER_PROGRAMS.has(realName)) return refuse(`pi-guard: no door for ${name} yet`);
 	const key = crossingKey({ kind: "helper" });
-	if (ctx.refused.has(key)) return refuse(`pi-guard: the process list was refused this session; ${name} is not asked again`);
+	const answer = ctx.answers.get(key);
+	const facts: DoorFacts = {
+		member: ctx.inflight.has(call.run),
+		hardDenied: hd !== undefined,
+		denyRule: deny,
+		refusedName: !name || refusedDoorProgram(name),
+		found: real !== undefined,
+		refusedReal: real !== undefined && refusedDoorProgram(realName),
+		boxWritable: real !== undefined && boxCanWrite(real, ctx),
+		badArg: argWhy !== undefined,
+		serviceStart: !!cmd && serviceKind(cmd) === "start",
+		served: HELPER_PROGRAMS.has(name) || HELPER_PROGRAMS.has(realName),
+		refusedKey: ctx.refused.has(key),
+		marked: ctx.marked,
+		answered: answer !== undefined,
+	};
+	// The first refusing fact, in doorFromFacts's order, names the refusal.
+	const whys: [boolean, string][] = [
+		[!facts.member, "pi-guard: the door is only for calls of this session that are running now"],
+		[facts.hardDenied, `pi-guard: ${name} refused at the door (${hd})`],
+		[facts.denyRule, `pi-guard: ${name} refused at the door (denied by saved rule)`],
+		[facts.refusedName, name ? `pi-guard: ${name} cannot run at a door: it would run whatever it is told next` : "pi-guard: the door got no program"],
+		[!facts.found, `pi-guard: ${name} was not found on this machine's PATH outside the sandbox's folders`],
+		[facts.refusedReal, `pi-guard: ${name} is ${real}, which cannot run at a door`],
+		[facts.boxWritable, `pi-guard: ${real} is in a folder the sandbox can write, so it cannot run at a door`],
+		[facts.badArg, argWhy ?? ""],
+		[facts.serviceStart, `pi-guard: ${name}: starting a service is refused (it would outlive the call)`],
+		[!facts.served, `pi-guard: no door for ${name} yet`],
+		[facts.refusedKey, `pi-guard: the process list was refused this session; ${name} is not asked again`],
+	];
+	return { facts, why: whys.find(([hit]) => hit)?.[1], ...(answer ? { answer } : {}) };
+}
+
+export function doorVerdict(call: DoorCall, ctx: DoorCtx): DoorVerdict {
+	const { facts, why, answer } = doorFacts(call, ctx);
+	const kind = doorFromFacts(facts);
+	if (kind === "refuse") return { kind: "refuse", why: why ?? "pi-guard: refused at the door" };
+	const key = crossingKey({ kind: "helper" });
 	const program = HELPER_ARGV[0];
 	// (3, 8) A marked session asks every time; else (9) an answer in scope runs, none asks.
-	const answer = ctx.marked ? undefined : ctx.answers.get(key);
-	return answer ? { kind: "run", door: "helper", key, program, argv: call.argv, answer } : { kind: "card", door: "helper", key, program, argv: call.argv };
+	return kind === "run" && answer ? { kind: "run", door: "helper", key, program, argv: call.argv, answer } : { kind: "card", door: "helper", key, program, argv: call.argv };
 }

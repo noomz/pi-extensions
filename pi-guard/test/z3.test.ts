@@ -24,7 +24,8 @@ import { DYN, parseCommand } from "../src/parse.ts";
 import { bashSubjects } from "../src/remote.ts";
 import { contains, matches, overlaps, type Rule, type Subject } from "../src/rules.ts";
 import { command, env, pair, ROOT_GLOBS, rooted, rootedSubjects, rule, rulesFor, runs, subjects } from "./gen.ts";
-import { Encoding, features, flagUniverse, lit, ROUTE_SMT, ROUTES, STILL_SMT, WALL_SMT, WALL_VARS, wallOfferSmt } from "./z3/encode.ts";
+import { DOOR_SMT, DOOR_VARS, Encoding, features, flagUniverse, lit, ROUTE_SMT, ROUTES, STILL_SMT, WALL_SMT, WALL_VARS, wallOfferSmt } from "./z3/encode.ts";
+import { doorFromFacts } from "../src/door/verdict.ts";
 
 const TIMEOUT = 600_000;
 type Z3 = Awaited<ReturnType<typeof init>>["Z3"];
@@ -551,4 +552,25 @@ test("V33 (SPEC-boundary, T22): an answered or refused key Z3 enumerates is neve
 	}
 	expect(models).toBe(8);
 	expect(failures).toEqual([]);
+}, TIMEOUT);
+
+test("I.door (SPEC-boundary): no door call Z3 finds runs a refused program or runs without an answer", async () => {
+	// Universal: a refused program (by name or real path), one the box can write, or a refused argument is never asked or run.
+	expect(await run("(reset)" + DOOR_SMT + "(assert (or refusedName refusedReal boxWritable badArg))(assert (not (= door 0)))(check-sat)")).toBe("unsat");
+	// V19: a door call runs only with an answer, and never in a marked session.
+	expect(await run("(reset)" + DOOR_SMT + "(assert (= door 2))(assert (or (not answered) marked))(check-sat)")).toBe("unsat");
+	// Not a member of this session's runs: refused.
+	expect(await run("(reset)" + DOOR_SMT + "(assert (not member))(assert (not (= door 0)))(check-sat)")).toBe("unsat");
+	// The TS order is the SMT order at every combination Z3 is asked about.
+	const names = ["refuse", "card", "run"] as const;
+	await fc.assert(
+		fc.asyncProperty(fc.array(fc.boolean(), { minLength: DOOR_VARS.length, maxLength: DOOR_VARS.length }), async (bits) => {
+			const f = Object.fromEntries(DOOR_VARS.map((k, i) => [k, bits[i]])) as Record<(typeof DOOR_VARS)[number], boolean>;
+			const pin = DOOR_VARS.map((k) => (f[k] ? "(assert " + k + ")" : "(assert (not " + k + "))")).join("");
+			if ((await run("(reset)" + DOOR_SMT + pin + "(check-sat)")) !== "sat") throw new Error("facts unsat");
+			const smt = names[Number((await run("(get-value (door))")).match(/door (\d)/)?.[1])];
+			if (doorFromFacts(f) !== smt) throw new Error("ts " + doorFromFacts(f) + ", smt " + smt + ": " + JSON.stringify(f));
+		}),
+		{ numRuns: Math.ceil(runs / 20) },
+	);
 }, TIMEOUT);

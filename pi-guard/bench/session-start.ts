@@ -35,7 +35,8 @@ const tool = atTool > 0 ? process.argv[atTool + 1] : undefined;
 if (tool !== undefined && tool !== "read") throw new Error("--tool takes: read");
 const RUNS = 30;
 
-const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-start-bench-")));
+// --doors: a short home, so the door socket path fits sun_path (a home under os.tmpdir() turns doors off).
+const home = fs.realpathSync(fs.mkdtempSync(doors ? "/private/tmp/pgsb-" : path.join(os.tmpdir(), "pi-guard-start-bench-")));
 const root = path.join(home, "proj");
 fs.mkdirSync(root, { recursive: true });
 fs.writeFileSync(path.join(root, "a.txt"), "a\n");

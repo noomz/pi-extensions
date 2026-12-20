@@ -6,7 +6,7 @@ The files in this directory are Dafny models of pi-guard's rule checks, with pro
 |---|---|---|
 | `Glob.dfy` | `globRe()`, `literalPrefix()` and `globContains()` in `src/rules.ts` | 13 |
 | `Rules.dfy` | `matches()`, `contains()` and `flagHits()` | 19 |
-| `Decide.dfy` | `checkS3()`, `prepareSave()` with the S2 check, the verdict order of `analyse()`, `owedOf()`, the exact-rule narrowing of `keptExactly()`, tool admission (`admitTool()`, attested packages included), and when kept answers are written (`commitKeeps()`, `finishBox()` not-run), that a never-written path is never covered (`projectFileReview()`, `neverWritten()`), the bash route of `bashRoute()` in `src/route.ts` (SPEC-boundary `V34`), and the wall card of `askFromFacts()` and `stillAsked()` in `src/box/walls.ts` (SPEC-boundary `V32`, `V33`, `V37`) | 47 |
+| `Decide.dfy` | `checkS3()`, `prepareSave()` with the S2 check, the verdict order of `analyse()`, `owedOf()`, the exact-rule narrowing of `keptExactly()`, tool admission (`admitTool()`, attested packages included), and when kept answers are written (`commitKeeps()`, `finishBox()` not-run), that a never-written path is never covered (`projectFileReview()`, `neverWritten()`), the bash route of `bashRoute()` in `src/route.ts` (SPEC-boundary `V34`), the wall card of `askFromFacts()` and `stillAsked()` in `src/box/walls.ts` (SPEC-boundary `V32`, `V33`, `V37`), and the door verdict of `doorFromFacts()` in `src/door/verdict.ts` (SPEC-boundary `I.door`, `V19`, `T23`) | 50 |
 
 ## Run the proofs
 
@@ -56,6 +56,9 @@ A call is the feature record that `features()` in `test/z3/encode.ts` builds. In
 | `GrantOnlyAttributed` | `Decide.dfy` | A wall card (`WallAsk`, from `askFromFacts()` in `src/box/walls.ts`) grants only from an attributed, absolute write record that an answer may open; a folder only outside the session folders and when offerable, an exact path only inside one (SPEC-boundary `V32`, `I.wall`). |
 | `OfferNeverContainsNever` | `Decide.dfy` | Over paths as components, no folder a card offers is `/`, the home folder or above it, a session folder's ancestor, or holds a never entry; each offer is the target's holder or one step wider (SPEC-boundary `V37`). |
 | `AnsweredNotAskedAgain` | `Decide.dfy` | After a session answer or a refusal of a key, that key is not asked again, and answers only remove questions (SPEC-boundary `V33`, `stillAsked()`). |
+| `DoorNeedsMember` | `Decide.dfy` | A door call whose run is not one of this session's calls in flight is refused (`DoorVerdictOf`, from `doorFromFacts()` in `src/door/verdict.ts`; SPEC-boundary `I.door`, `T23`). |
+| `NoShellDoor` | `Decide.dfy` | A refused door program (shell, interpreter, wrapper and the rest, by name or by real path), a program the box can write, a relative, guard or never-list argument, hard-deny, a saved deny rule and a service start are refused whatever the answers (`I.door`, `V23`). |
+| `DoorOwed` | `Decide.dfy` | A door call runs only with an answer in scope and never in a session marked by a secret read; without an answer it asks (SPEC-boundary `V19`). |
 | `S3Disjoint` | `Decide.dfy` | An allow rule that S3 accepts never matches a write to a protected path, a disk tool, or `dd`. If the rule takes extra arguments, it never matches a flag that hits a recursive or force option. The exception is `rm`, `chmod`, `chown`, `chgrp` and `find` under a confined path glob. |
 
 ## What is assumed
@@ -72,7 +75,7 @@ A proof can pass while the TS differs from the model. `Glob.dfy` let `**` match 
 
 1. `test/dafny/build.ts` runs `dafny translate js` on `Decide.dfy`. It writes `test/dafny/build/model.cjs`, which git ignores.
 2. `test/dafny/model.ts` converts TS rules and features to the Dafny datatypes.
-3. The test compares `matches()`, `contains()`, `checkS3()`, `prepareSave()`, the deterministic verdict of `analyse()` (against `DecideN`, with exact rules narrowed), `bashRoute()` and the wall card of `askFromFacts()` (against `WallAsk`) with the model on generated cases.
+3. The test compares `matches()`, `contains()`, `checkS3()`, `prepareSave()`, the deterministic verdict of `analyse()` (against `DecideN`, with exact rules narrowed), `bashRoute()`, the wall card of `askFromFacts()` (against `WallAsk`) and the door verdict of `doorFromFacts()` (against `DoorVerdictOf`) with the model on generated cases.
 
 The test builds the model when it is missing or older than a `.dfy` file. It fails if no `dafny` binary is found. Set `DAFNY` to point at one. `bun test test` runs 2000 cases. `bun run test:dafny` runs 10000.
 

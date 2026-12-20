@@ -262,3 +262,21 @@ Branch point of step 2 (T23), extracted with `git archive f432068 pi-guard`. Sam
 - `--doors [cold]` (new flag) ends each session with session_shutdown and, warm, builds the door binary once first; a build without doors (this one) ignores it.
 - `bench/latency.ts` did not run: it imports the baseline package `specpi-jev-guard` from `~/.pi/agent/npm`, which is not installed on this machine. Its pi-guard stages do not change in P2.1 (no parse, rule or decide change).
 - Tests at the branch point: 3431 pass, 33 skip, 0 fail (`bun test test`, with a fresh `test/dafny/build/model.cjs` from oma; the copy from the main checkout was stale and failed 3 Dafny differential tests). Dafny on oma: Glob 13, Rules 19, Decide 47, 0 errors.
+
+## P2.1 (door socket, client, caller check, process-list helper), against the step 2 base
+
+Same machine and harness, branch at T23 P2.1 Task 5.
+
+| harness | f432068 | P2.1 |
+|---|---|---|
+| session_start p50 / p95 | 2.6 / 2.9 ms | 2.6 / 2.9 ms |
+| session_start --doors (warm: door binary built) | 2.4 / 3.7 ms (no doors) | 2.5 / 3.2 ms |
+| session_start --doors cold (empty bin/) | | 3.1 / 3.3 ms (the build is not awaited) |
+| tool_call, admitted built-in read | 0.8 / 0.8 ms | 0.8 / 0.8 ms |
+| boxed /usr/bin/true (door-rtt base) | median 11.35 ms (Task 0) | median 9.48 ms (this run) |
+| door round trip (door-rtt: boxed client, real relay, DoorServer, card answered once) | | median 10.46 ms; door minus base 0.98 ms (gate < 10 ms) |
+
+- The door build itself, off the critical path: cold (compile) 108-114 ms, warm (hash and lookup: clang --version, uname, xcrun) 15-16 ms, n=5.
+- Warm session_start: limit base + 20 ms p50 (proposed): within.
+- `bun bench/door-harness.ts`: helper-once, unboxed-refused, other-session-refused, other-run-refused, no-compiler, relay-eof all pass (the evidence of record while pi is not run: the live check is Task 6).
+- The two base rows of boxed /usr/bin/true differ by 1.9 ms between runs on the same machine: the door's own cost is measured against the base in the same run.
