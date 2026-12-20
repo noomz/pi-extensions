@@ -44,6 +44,8 @@ export const REFUSED_DOOR: ReadonlySet<string> = new Set([
 /** Versioned names count as their family: python3.12, pip3, node22, ruby3.3. */
 const family = (name: string) => name.replace(/[\d.]+$/, "");
 
+/** Review 2, finding 3: by name in any case (APFS opens BASH as bash; the Framework's Python is python). */
 export function refusedDoorProgram(name: string): boolean {
-	return REFUSED_DOOR.has(name) || REFUSED_DOOR.has(family(name));
+	const n = name.toLowerCase();
+	return REFUSED_DOOR.has(n) || REFUSED_DOOR.has(family(n));
 }
