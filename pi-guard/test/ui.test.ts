@@ -1119,3 +1119,26 @@ describe("T22 folder card (I.wall)", () => {
 		expect(st.handle("s")).toBeUndefined();
 	});
 });
+
+
+describe("T23 (I.door, V27, V36): the door card and the doors in the view and prompt", () => {
+	test("the helper card says what it lists, the fixed command, and offers Once and No only", async () => {
+		const { doorCardModel, FolderCardState, HELPER_CARD_TEXT } = await import("../src/ui.ts");
+		const m = doorCardModel({ door: "helper", program: "/bin/ps", argv: ["pgrep", "-f", "tart"] }, "pgrep -f tart | head");
+		expect(m.lines[0]).toBe(`${HELPER_CARD_TEXT}.`);
+		expect(HELPER_CARD_TEXT).toBe("pi-guard lists every process on this machine for the box; the output shows other programs' arguments");
+		expect(m.lines.join(" ")).toContain("/bin/ps -axww");
+		expect(m.lines.join(" ")).toContain("-f tart");
+		expect(m.command).toEqual(["pgrep -f tart | head"]);
+		expect(new FolderCardState(m).buttons.map((b) => b.label)).toEqual(["Once", "No"]);
+	});
+	test("the view lists the doors; the prompt names guard-door only when a door is ready", async () => {
+		const { boundaryLines, boundaryPrompt } = await import("../src/ui.ts");
+		const base = { folders: [], exact: [], reads: "wide-minus-hidden" as const, never: { written: [], read: [] }, hosts: [], ports: [], sockets: [], machines: [], jobs: [], tools: [], off: false };
+		expect(boundaryLines({ ...base, doors: ["process list (helper)"] })).toContain("doors: process list (helper)");
+		expect(boundaryLines({ ...base, doors: ["off (no C compiler: xcode-select --install)"] })).toContain("doors: off (no C compiler: xcode-select --install)");
+		expect(boundaryPrompt({ ...base, doors: ["process list (helper)"] })).toContain("guard-door <program> <args>");
+		for (const doors of [[], ["off (no C compiler: xcode-select --install)"], ["process list (helper): starting"]]) expect(boundaryPrompt({ ...base, doors })).not.toContain("guard-door");
+		expect(boundaryPrompt({ ...base, doors: ["process list (helper)"], boxOff: "box off" })).not.toContain("guard-door");
+	});
+});

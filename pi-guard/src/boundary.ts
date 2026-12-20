@@ -144,6 +144,8 @@ export interface BoundaryInput {
 	answers?: readonly BoundaryFolder[];
 	exact?: readonly string[];
 	boxOff?: string;
+	/** T23 (V36): the session's doors as the view lists them ("process list (helper)", or "off (<why>)"). */
+	doors?: readonly string[];
 }
 
 /**
@@ -173,7 +175,7 @@ export function buildBoundary(env: Env, i: BoundaryInput): Boundary {
 		ports: [],
 		sockets: [],
 		machines: [],
-		doors: [],
+		doors: [...(i.doors ?? [])],
 		jobs: [],
 		tools: [],
 		off: i.paused === true,

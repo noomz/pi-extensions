@@ -125,3 +125,24 @@ describe("outsideReason (T22, V34)", () => {
 		expect(outsideReason((a.final ?? a.pending) as Decision, prepare(call, deps), env, "/")).toBeUndefined();
 	});
 });
+
+
+describe("T23 (D5, V34): a command a ready door serves is no reason to leave the box", () => {
+	test("ps and pgrep are host-only without doors and served with them; herdr stays host-only", async () => {
+		const { outsideReason } = await import("../src/box/boxable.ts");
+		const { prepare } = await import("../src/decide.ts");
+		const { HELPER_PROGRAMS } = await import("../src/door/verdict.ts");
+		const env = { root: "/home/dev/proj", home: "/home/dev", cdpath: false };
+		const why = (command: string, doors?: ReadonlySet<string>) => {
+			const prep = prepare({ tool: "bash", input: { command } }, { env, cwd: env.root });
+			return outsideReason({ decision: "allow", stage: "rule", subjects: [], envelope: false } as never, prep, env, env.root, doors);
+		};
+		for (const c of ["ps aux | grep tart", "pgrep -f tart"]) {
+			expect([c, why(c)]).toEqual([c, "host-only"]);
+			expect([c, why(c, HELPER_PROGRAMS)]).toEqual([c, undefined]);
+		}
+		expect(why("herdr pane list", HELPER_PROGRAMS)).toBe("host-only");
+		expect(why("ps aux; herdr pane list", HELPER_PROGRAMS)).toBe("host-only");
+		expect(why("ps aux && curl https://example.com", HELPER_PROGRAMS)).toBe("net");
+	});
+});

@@ -90,6 +90,8 @@ export interface LogEntry {
 	status?: RunStatus;
 	/** SPEC-boundary I.wall (T22): merged from the call's wall-card entry by logEntries. */
 	cards?: WallCardRecord[];
+	/** T23 (I.door): the run's door calls, merged from its door entries by logEntries. */
+	door?: DoorEntry["door"][];
 	/** A box checkpoint that failed after the call was allowed (deferred, same batch): the command did not run. */
 	checkpointFailed?: string;
 	/** SPEC-decidable I.shadow (T13): what the proposed pipeline would have done; absent when it could not be computed. */
@@ -121,6 +123,15 @@ export interface WallCardRecord {
 	askMs?: number;
 	/** From the end of the run to the card drawn (ms). */
 	wallCardMs?: number;
+	/** T23 (I.door): a door card's kind; absent for a wall card about a folder or protected path. */
+	kind?: "door" | "helper" | "builtin" | "socket" | "machine";
+}
+
+/** T23 (I.door): one door call of a boxed run, logged when it ends, under the run's toolCallId; logEntries merges it into door. Has no `v`. */
+export interface DoorEntry {
+	type: "door";
+	toolCallId: string;
+	door: { program: string; args: string[]; answer: string; exit: number; ms: number; why?: string };
 }
 
 /** Logged after a boxed run's wall cards, under the same toolCallId; logEntries merges cards into the LogEntry. Has no `v`. */
@@ -355,18 +366,22 @@ export function logEntries(branch: readonly unknown[]): LogEntry[] {
 	const ends = new Map<string, RunEndEntry>();
 	const observed = new Map<string, BoundaryShadow>();
 	const cards = new Map<string, WallCardRecord[]>();
+	const doors = new Map<string, DoorEntry["door"][]>();
 	for (const e of branch) {
-		const c = e as { type?: string; customType?: string; data?: LogEntry | RunEndEntry | BoxResultEntry | WallCardEntry };
+		const c = e as { type?: string; customType?: string; data?: LogEntry | RunEndEntry | BoxResultEntry | WallCardEntry | DoorEntry };
 		if (c.type !== "custom" || c.customType !== LOG_TYPE || !c.data) continue;
 		if ("v" in c.data && c.data.v === 1) out.push(c.data);
 		else if ("type" in c.data && c.data.type === "run-end") ends.set(c.data.toolCallId, c.data);
 		else if ("type" in c.data && c.data.type === "box-result" && c.data.boundary) observed.set(c.data.toolCallId, c.data.boundary);
-		else if ("type" in c.data && c.data.type === "wall-card" && Array.isArray(c.data.cards)) cards.set(c.data.toolCallId, c.data.cards);
+		// T23: a run's door cards and its wall cards are separate entries: both are kept.
+		else if ("type" in c.data && c.data.type === "wall-card" && Array.isArray(c.data.cards)) cards.set(c.data.toolCallId, [...(cards.get(c.data.toolCallId) ?? []), ...c.data.cards]);
+		else if ("type" in c.data && c.data.type === "door" && c.data.door) doors.set(c.data.toolCallId, [...(doors.get(c.data.toolCallId) ?? []), c.data.door]);
 	}
 	return out.map((x) => {
 		const boundary = x.toolCallId ? observed.get(x.toolCallId) : undefined;
 		const carded = x.toolCallId ? cards.get(x.toolCallId) : undefined;
-		const e = { ...x, ...(boundary ? { boundary } : {}), ...(carded ? { cards: carded } : {}) };
+		const door = x.toolCallId ? doors.get(x.toolCallId) : undefined;
+		const e = { ...x, ...(boundary ? { boundary } : {}), ...(carded ? { cards: carded } : {}), ...(door ? { door } : {}) };
 		const end = e.toolCallId ? ends.get(e.toolCallId) : undefined;
 		if (!end) return e;
 		return {

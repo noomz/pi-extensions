@@ -181,3 +181,21 @@ describe("boundary entry (I.boundary, T22)", () => {
 		expect(statsText(logEntries(branch))).toStartWith("pi-guard: 1 gated calls");
 	});
 });
+
+
+describe("T23 (I.door): door cards and door calls in the log", () => {
+	test("a run's door cards and wall cards are both kept; its door calls merge into door", async () => {
+		const { logEntries, LOG_TYPE } = await import("../src/log.ts");
+		const c = (data: unknown) => ({ type: "custom", customType: LOG_TYPE, data });
+		const entry = { v: 1, at: "", tool: "bash", toolCallId: "t1", label: "ps", decision: "allow", stage: "box", reason: "", ms: 0, outcome: "allow" };
+		const out = logEntries([
+			c(entry),
+			c({ type: "wall-card", toolCallId: "t1", cards: [{ key: "helper", text: "door", answer: "once", kind: "helper" }] }),
+			c({ type: "door", toolCallId: "t1", door: { program: "ps", args: ["aux"], answer: "once", exit: 0, ms: 3 } }),
+			c({ type: "wall-card", toolCallId: "t1", cards: [{ key: "folder:/x", text: "wall", answer: "no" }] }),
+		]);
+		expect(out.length).toBe(1);
+		expect(out[0].cards?.map((x) => x.key)).toEqual(["helper", "folder:/x"]);
+		expect(out[0].door).toEqual([{ program: "ps", args: ["aux"], answer: "once", exit: 0, ms: 3 }]);
+	});
+});
