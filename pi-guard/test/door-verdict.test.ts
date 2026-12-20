@@ -62,6 +62,33 @@ describe("doorVerdict refuses (I.door)", () => {
 		expect(helperName({ argv: ["PGREP", "tart"] }, fold)).toBe("pgrep");
 		expect(helperName({ argv: ["/bin/PS"] }, fold)).toBe("ps");
 	});
+	test("review 2, finding 5: .. inside values, @/abs, every =, FILE://, ~user and a NUL byte are refused", () => {
+		const cases = [
+			"--file=a/../../../../.zshrc",
+			"-fa/../../../../.zshrc",
+			`@${home}/.ssh/id_ed25519`,
+			`--data=@${root}/.env`,
+			`--opt=k=v=${home}/.ssh/id_ed25519`,
+			`FILE://${home}/.ssh/id_ed25519`,
+			"--file=~user/.ssh/id_ed25519",
+			`${home}/.zshrc\0.txt`,
+			`${root}/.env\0.txt`,
+		];
+		for (const a of cases) expect([a, why(["ps", a])]).not.toEqual([a, "card"]);
+		// Real ps and pgrep arguments still get the card.
+		for (const args of [["-o", "pid=,comm="], ["-fl", "tart"], ["-p", "1"], ["aux"], ["-o", "user:20,pid"], ["-ef"], ["-x", "a.b"]]) expect([args, why(["ps", ...args])]).toEqual([args, "card"]);
+	});
+	test("review 2, finding 2: an absolute path with .., a case-changed guard path and a link to one are refused", () => {
+		fs.mkdirSync(path.join(root, ".pi"), { recursive: true });
+		fs.writeFileSync(path.join(root, ".pi", "pi-guard.json"), "{}");
+		fs.symlinkSync(path.join(root, ".pi", "pi-guard.json"), path.join(root, "g"));
+		fs.symlinkSync(home, path.join(root, "up"));
+		expect(why(["ps", `${root}/sub/../.zshrc`])).toContain("no .. in a path");
+		expect(why(["ps", `${root}/up/../.zshrc`])).toContain("no .. in a path");
+		expect(why(["ps", path.join(root, "g")])).toContain("pi-guard's own");
+		expect(why(["ps", `--config=${path.join(root, "g")}`])).toContain("pi-guard's own");
+		if (process.platform === "darwin") expect(why(["ps", path.join(root, ".PI", "pi-guard.json")])).toContain("pi-guard's own");
+	});
 	test("review 2, finding 11b: a call whose cwd is not an absolute path (unread) is refused", () => {
 		expect(why(["ps", "aux"], {}, { cwd: "" })).toContain("could not read the caller's folder");
 		expect(why(["ps"], {}, { cwd: "proj" })).toContain("could not read the caller's folder");
