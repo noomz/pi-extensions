@@ -786,7 +786,11 @@ describe("T23 P2.2: ssh and git through built-in doors (fake Seatbelt, fake rela
 		const c1 = h.mkCtx(["s"]);
 		expect((await door("git fetch origin", "f1", ["git", "fetch", "origin"], c1, 111)).at(-1)).toEqual({ x: 0 });
 		expect(c1.rendered.length).toBe(1);
-		expect(h.ran.at(-1)).toMatchObject({ args: ["-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never", "fetch", "origin"], cwd: fs.realpathSync(root) });
+		// Review P2.2 F1, F2: host git runs with the door's pins (an empty guard-owned hooks folder among them), in its repo.
+		const ran = h.ran.at(-1);
+		expect(ran?.cwd).toBe(fs.realpathSync(root));
+		expect(ran?.args.slice(-2)).toEqual(["fetch", "origin"]);
+		expect(ran?.args).toEqual(expect.arrayContaining(["core.fsmonitor=false", "protocol.ext.allow=never", "credential.helper=", expect.stringMatching(/^core\.hooksPath=.*\/pi-guard\/git\/hooks$/)]));
 		const c2 = h.mkCtx(["n"]);
 		expect((await door("git fetch origin", "f2", ["git", "fetch", "origin"], c2, 112)).at(-1)).toEqual({ x: 0 });
 		expect(c2.rendered.length).toBe(0);
