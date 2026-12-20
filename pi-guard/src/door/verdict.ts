@@ -52,6 +52,8 @@ export interface DoorCtx {
 	exists: (p: string) => boolean;
 	/** P2.3 (review F9): pi's own herdr pane ($HERDR_PANE_ID of pi's process), if pi runs in herdr. */
 	ownPane?: string;
+	/** Review P2.3 #7 (SPEC-boundary §C): the monitor's provenance trace; a plain card notes an argument from third-party text. */
+	monitor?: { cameFrom(args: string[]): { arg: string; source: string } | undefined };
 }
 /** Where a built-in door call runs (git: the repo) and which machine an ssh call names (P2.2). */
 export interface DoorWhere {
@@ -297,7 +299,12 @@ export function doorVerdict(call: DoorCall, ctx: DoorCtx): DoorVerdict {
 	const kind = doorFromFacts(facts);
 	if (kind === "refuse") return { kind: "refuse", why: why ?? "pi-guard: refused at the door" };
 	// P2.3 (I.door, give-up 7): a plain door call is a card showing the exact argv and the program as resolved, every time.
-	if (plain) return { kind: "card", door: "plain", key, program: real ?? call.argv[0], argv: call.argv };
+	if (plain) {
+		// Review P2.3 #7 (§C): the door sees the expanded argv the static gate never saw; a word from third-party text is noted.
+		const hit = ctx.monitor?.cameFrom(call.argv.slice(1));
+		const note = hit ? `"${hit.arg.slice(0, 80)}" first appeared in the output of ${hit.source}, which a third party wrote` : undefined;
+		return { kind: "card", door: "plain", key, program: real ?? call.argv[0], argv: call.argv, ...(note ? { note } : {}) };
+	}
 	const program = HELPER_ARGV[0];
 	// (3, 8) A marked session asks every time; else (9) an answer in scope runs, none asks.
 	return kind === "run" && answer ? { kind: "run", door: "helper", key, program, argv: call.argv, answer } : { kind: "card", door: "helper", key, program, argv: call.argv };
