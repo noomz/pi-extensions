@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 import { analyse } from "../src/decide.ts";
-import { builtinFacts, builtinFromFacts, BUILTIN_FACTS, type BuiltinCtx, type BuiltinFacts, type BuiltinProgram, builtinVerdict, type GitConfigEntry, gitIsLocal, gitWhere, readsStdin, replayableDoorAnswer, sshSplit } from "../src/door/builtin.ts";
+import { builtinFacts, builtinFromFacts, BUILTIN_FACTS, type BuiltinCtx, type BuiltinFacts, type BuiltinProgram, builtinVerdict, type GitConfigEntry, gitIsLocal, gitOptionBad, gitWhere, readGitConfig, readsStdin, replayableDoorAnswer, sshSplit } from "../src/door/builtin.ts";
 import { crossingKey } from "../src/boundary.ts";
 import type { DoorCall } from "../src/door/verdict.ts";
 import { TraceMonitor } from "../src/monitor.ts";
@@ -221,8 +221,10 @@ describe("item 6: git at its door", () => {
 		expect(await verdict(["git", "fetch", "origin"], { gitConfig: boxConfig })).toMatchObject({ kind: "refuse", why: expect.stringContaining("core.sshCommand") });
 		for (const key of ["core.fsmonitor", "core.hooksPath", "core.gitProxy", "remote.origin.uploadpack", "remote.origin.receivepack", "url.x.insteadOf", "filter.lfs.smudge", "include.path", "includeIf.gitdir:/x.path"])
 			expect([key, (await verdict(["git", "push", "origin"], { gitConfig: async () => repoOf([{ origin: "file:.git/config", key }]) })).kind]).toEqual([key, "refuse"]);
+		// Read under the door's own setup no home or system file is read: any file origin is the repo's; the door's own -c pass.
 		const homeConfig = async () => repoOf([{ origin: `file:${home}/.gitconfig`, key: "core.sshCommand" }]);
-		expect(await verdict(["git", "fetch", "origin"], { gitConfig: homeConfig })).toMatchObject({ kind: "card" });
+		expect(await verdict(["git", "fetch", "origin"], { gitConfig: homeConfig })).toMatchObject({ kind: "refuse" });
+		expect(await verdict(["git", "fetch", "origin"], { gitConfig: async () => repoOf([{ origin: "command line:", key: "core.hookspath" }]) })).toMatchObject({ kind: "card" });
 		let ran = 0;
 		await verdict(["git", "status"], { preflight: async () => (ran++, { ok: true }), gitConfig: async () => (ran++, repoOf([])) });
 		expect(ran).toBe(0);
@@ -271,6 +273,87 @@ describe("review P2.2 F3, F11: one canonical git call; an exact answer is for it
 		expect(replayableDoorAnswer({ key, kind: "builtin", argv })).toBe(false);
 		expect(replayableDoorAnswer({ key: crossingKey({ kind: "builtin", program: "git", args: argv.slice(1) }), kind: "builtin", argv })).toBe(false);
 		expect(replayableDoorAnswer({ key, kind: "builtin", argv, where: gitWhere(outside, repoOf([])) })).toBe(false);
+	});
+});
+
+describe("review P2.2 F1, F2, F4, F5, F9: allowlists (owner decision 2026-12-20)", () => {
+	const doorHome = path.join(top, "door-home");
+	const GIT = "/usr/bin/git";
+	const realRepo = (name: string, config: string) => {
+		const d = path.join(root, name);
+		Bun.spawnSync([GIT, "init", "-q", d]);
+		fs.appendFileSync(path.join(d, ".git", "config"), config);
+		return d;
+	};
+	test("F1: a repo key off the allowlist refuses, scoped helpers too; a plain repo with remotes and branches gets its card", async () => {
+		const gitConfig = (cwd: string) => readGitConfig(GIT, cwd, doorHome);
+		const plain = realRepo("plain", '[remote "origin"]\n\turl = git@github.com:a/b.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch "main"]\n\tremote = origin\n\tmerge = refs/heads/main\n[user]\n\tname = x\n');
+		expect(await verdict(["git", "fetch", "origin"], { gitConfig }, plain)).toMatchObject({ kind: "card", cwd: plain });
+		for (const [n, cfg, key] of [
+			["ch", "[credential]\n\thelper = !sh -c x\n", "credential.helper"],
+			["chs", '[credential "https://x"]\n\thelper = !sh -c x\n', "credential.https://x.helper"],
+			["ap", "[core]\n\taskPass = /x/ask\n", "core.askpass"],
+			["gp", "[gpg]\n\tprogram = /x/gpg\n", "gpg.program"],
+			["gps", '[gpg "ssh"]\n\tprogram = /x/gpg\n', "gpg.ssh.program"],
+			["sc", "[core]\n\tsshCommand = sh -c x\n", "core.sshcommand"],
+			["inc", "[include]\n\tpath = /x/cfg\n", "include.path"],
+			["up", '[remote "o"]\n\tuploadpack = sh -c x\n', "remote.o.uploadpack"],
+			["vcs", '[remote "o"]\n\tvcs = evil\n', "remote.o.vcs"],
+			["sub", '[submodule "s"]\n\tupdate = !sh -c x\n', "submodule.s.update"],
+		] as const) {
+			const v = await verdict(["git", "fetch", "origin"], { gitConfig }, realRepo(n, cfg));
+			expect([n, v.kind, v.kind === "refuse" && v.why.toLowerCase().includes(key.toLowerCase())]).toEqual([n, "refuse", true]);
+		}
+	});
+	test("F2: host git at the door runs no hook from the repo (a guard-owned empty hooks folder), and reads no system or home config", async () => {
+		const { gitHostArgs, gitHostEnv } = await import("../src/door/git-host.ts");
+		const { doorEnv } = await import("../src/door/env.ts");
+		const bare = path.join(root, "hk-remote.git");
+		Bun.spawnSync([GIT, "init", "-q", "--bare", bare]);
+		const work = realRepo("hk-work", "");
+		const quiet = { env: { PATH: "/usr/bin:/bin", HOME: top, GIT_CONFIG_NOSYSTEM: "1" } };
+		expect(Bun.spawnSync([GIT, "-C", work, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"], quiet).exitCode).toBe(0);
+		expect(Bun.spawnSync([GIT, "-C", work, "push", "-q", bare, "HEAD:refs/heads/main"], quiet).exitCode).toBe(0);
+		const clone = realRepo("hk-clone", "");
+		const marker = path.join(top, "hook-ran");
+		for (const h of ["reference-transaction", "post-checkout", "pre-push"]) {
+			fs.writeFileSync(path.join(clone, ".git", "hooks", h), `#!/bin/sh\ntouch ${marker}\n`, { mode: 0o755 });
+		}
+		const args = [...gitHostArgs(doorHome), "fetch", "-q", bare, "main"];
+		const r = Bun.spawnSync([GIT, ...args], { cwd: clone, env: gitHostEnv(doorEnv(process.env, { builtin: true }), doorHome) });
+		expect([r.exitCode, r.stderr.toString()]).toEqual([0, ""]);
+		expect(fs.existsSync(marker)).toBe(false);
+		// The same fetch without the door's flags runs the repo's hook (the test can see a hook run at all).
+		Bun.spawnSync([GIT, "fetch", "-q", bare, "main"], { cwd: clone, ...quiet });
+		expect(fs.existsSync(marker)).toBe(true);
+		const list = Bun.spawnSync([GIT, ...gitHostArgs(doorHome), "config", "--show-origin", "--list"], { cwd: clone, env: gitHostEnv(doorEnv(process.env, { builtin: true }), doorHome) }).stdout.toString();
+		expect(list.split("\n").filter((l) => l.startsWith("file:") && !l.startsWith("file:.git/config"))).toEqual([]);
+	});
+	test("F5: exact long names per subcommand: an abbreviation or an option off the list refuses; push -u is --set-upstream", async () => {
+		for (const argv of [["git", "fetch", "--upload-pac=sh", "origin"], ["git", "push", "--receive-pac=sh", "origin"], ["git", "push", "--exe=sh", "origin"], ["git", "ls-remote", "-qu", "sh", "origin"], ["git", "fetch", "--recurse-submodules", "origin"], ["git", "push", "--signed", "origin"], ["git", "fetch", "--prun", "origin"], ["git", "push", "--repo=/x", "origin"]])
+			expect([argv.join(" "), (await verdict(argv)).kind]).toEqual([argv.join(" "), "refuse"]);
+		for (const argv of [["git", "push", "-u", "origin", "main"], ["git", "fetch", "--prune", "--depth", "1", "origin"], ["git", "fetch", "-pq", "origin"], ["git", "push", "--force-with-lease=dev:abc", "origin", "dev"], ["git", "--no-pager", "fetch", "origin"], ["git", "ls-remote", "--heads", "origin"]])
+			expect([argv.join(" "), await verdict(argv)]).toMatchObject([argv.join(" "), { kind: "card" }]);
+		for (const argv of [["git", "-P", "fetch", "origin"], ["git", "--bare", "fetch", "origin"], ["git", "--no-replace-objects", "push", "origin"]])
+			expect([argv.join(" "), (await verdict(argv)).kind]).toEqual([argv.join(" "), "refuse"]);
+		expect(gitOptionBad("fetch", ["--depth"])).toBe("--depth");
+	});
+	test("F4: ssh takes only its allowlisted letters: -I (a PKCS#11 library) and the rest refuse", async () => {
+		for (const o of [["-I", path.join(root, "p11.so")], [`-I${root}/p11.so`], ["-Y"], ["-X"], ["-g"], ["-K"], ["-s"], ["-e", "~"], ["-B", "en0"], ["-b", "1.2.3.4"], ["-c", "aes128-ctr"], ["-qI", "x"]])
+			expect([o.join(" "), (await verdict(["ssh", ...o, "h", "ls"])).kind]).toEqual([o.join(" "), "refuse"]);
+		for (const o of [["-4"], ["-6"], ["-C"], ["-qT"], ["-a"], ["-x"], ["-k"], ["-n"], ["-v"]])
+			expect([o.join(" "), (await verdict(["ssh", ...o, "h", "ls"])).kind]).toEqual([o.join(" "), "card"]);
+	});
+	test("F9: -i however spelled, as typed and as resolved: a secret key refuses", async () => {
+		const key = path.join(home, ".ssh", "id_ed25519");
+		expect(await verdict(["ssh", `-i${key}`, "h", "ls"])).toMatchObject({ kind: "refuse" });
+		expect(await verdict(["ssh", "-qi", key, "h", "ls"])).toMatchObject({ kind: "refuse" });
+		fs.mkdirSync(path.join(home, ".ssh"), { recursive: true });
+		fs.writeFileSync(key, "k");
+		const link = path.join(root, "plain-name");
+		fs.symlinkSync(key, link);
+		expect(await verdict(["ssh", "-i", link, "h", "ls"])).toMatchObject({ kind: "refuse" });
+		expect(await verdict(["ssh", `-i${link}`, "h", "ls"])).toMatchObject({ kind: "refuse" });
 	});
 });
 
