@@ -1321,6 +1321,11 @@ describe("T23 P2.4: a refused connect to a unix socket is a socket card at tool_
 		await ready(h);
 		const { text } = await walled(h, "s4", [herdrSock], ["d"]);
 		expect(text).toContain("chose a door for nc");
+		// Dialed again by full path (no link catches it): no card; told to call it by name, not "run it again".
+		const again = await walled(h, "s4a", [herdrSock], ["d"]);
+		expect(again.ctx.rendered.length).toBe(0);
+		expect(again.text).toContain("calling nc by name");
+		expect(await h.command("keep")).toContain("standing: no, door per call");
 		const shim = path.join(h.wrapped.at(-1)?.door?.shims as string, "nc");
 		expect(fs.readlinkSync(shim)).toBe("/bin/echo");
 		expect(cardsOf(h, "s4")).toEqual([expect.objectContaining({ answer: "door", kind: "socket" })]);
@@ -1369,6 +1374,11 @@ describe("T23 P2.4: a refused connect to a unix socket is a socket card at tool_
 		await h.call("cat a.txt", "s7", h.mkCtx(["n"]));
 		expect(h.wrapped.at(-1)?.sockets).toEqual([sock]);
 		await h.result("s7", "", 0);
+		// Review P2.2 F13: a headless resume gets no socket answer back.
+		await h.start(h.mkCtx([], false), true);
+		await settle();
+		await h.call("cat a.txt", "s7h", h.mkCtx([], false));
+		expect(h.wrapped.at(-1)?.sockets).toBeUndefined();
 		await h.shutdown();
 	});
 });
