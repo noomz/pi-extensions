@@ -10,7 +10,7 @@ import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import type { DoorPlaces } from "./places.ts";
 import { HELPER_ARGV, helperView } from "./ps.ts";
-import { type DoorCall, type DoorCtx, type DoorKind, type DoorVerdict, doorVerdict } from "./verdict.ts";
+import { type DoorCall, type DoorCtx, type DoorKind, type DoorVerdict, doorVerdict, helperName } from "./verdict.ts";
 
 export interface DoorRequest extends DoorCall {
 	id: number;
@@ -323,7 +323,8 @@ export class DoorServer {
 		const r = await (this.o.helper ?? runHelper)(this.workDir, signal);
 		// After "s" the client waits for "x" with no timeout of its own: an ended call still sends one.
 		if (signal.aborted) return this.refuse(req, `pi-guard: ${name}: the call ended; the process list was stopped`, "aborted", t0);
-		const view = r.code === 0 ? helperView(name === "pgrep" ? "pgrep" : "ps", req.argv.slice(1), r.stdout, r.pid) : { out: "", err: r.stderr || `pi-guard: the process list failed (exit ${r.code})\n`, code: r.code };
+		// Review 2, finding 3: the view follows the program the host resolves (PGREP is pgrep), not the name as typed.
+		const view = r.code === 0 ? helperView(helperName(req, ctx), req.argv.slice(1), r.stdout, r.pid) : { out: "", err: r.stderr || `pi-guard: the process list failed (exit ${r.code})\n`, code: r.code };
 		this.send(req.id, "o", view.out);
 		this.send(req.id, "e", view.err);
 		this.exit(req.id, view.code);

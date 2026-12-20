@@ -54,6 +54,16 @@ export type DoorVerdict =
 export const HELPER_PROGRAMS: ReadonlySet<string> = new Set(["ps", "pgrep"]);
 
 const refuse = (why: string): DoorVerdict => ({ kind: "refuse", why });
+/** A program name as APFS opens it (case folded). */
+const fold = (s: string) => s.toLowerCase();
+
+/** Review 2, finding 3: which helper view a served call gets, from the program the host resolves it to first. */
+export function helperName(call: Pick<DoorCall, "argv">, ctx: Pick<DoorCtx, "resolve">): "ps" | "pgrep" {
+	const argv0 = call.argv[0] ?? "";
+	const real = ctx.resolve(argv0);
+	const pick = (s: string) => (HELPER_PROGRAMS.has(fold(s)) ? (fold(s) as "ps" | "pgrep") : undefined);
+	return (real ? pick(path.basename(real)) : undefined) ?? pick(argv0.slice(argv0.lastIndexOf("/") + 1)) ?? "ps";
+}
 
 /** A folder the box can write: a session folder, a scratch dir or a build cache. A program there is the box's. */
 export function boxCanWrite(p: string, ctx: Pick<DoorCtx, "env" | "boundary">): boolean {
@@ -135,13 +145,18 @@ export function doorFromFacts(f: DoorFacts): DoorVerdict["kind"] {
 export function doorFacts(call: DoorCall, ctx: DoorCtx): { facts: DoorFacts; why: string | undefined; answer?: "once" | "session" } {
 	const [argv0 = "", ...args] = call.argv;
 	const name = argv0.slice(argv0.lastIndexOf("/") + 1);
-	const text = call.argv.map(q).join(" ");
-	const parsed = parseCommand(text, ctx.env.root, ctx.env);
-	const cmd = parsed.commands[0];
-	const hd = name ? hardDenyBash(text, parsed, ctx.env) : undefined;
-	const deny = !!cmd && ctx.rules.some((r) => r.effect === "deny" && matches(r, { tool: "bash", cmd }, ctx.env));
 	const real = name ? ctx.resolve(argv0) : undefined;
 	const realName = real ? path.basename(real) : "";
+	// Review 2, finding 3: APFS opens PS as ps and a link as its target, so hard-deny, saved deny rules and the service
+	// check read the call under each name it may run as: as typed, as resolved, and both in lower case.
+	const names = name ? [...new Set([argv0, ...(real ? [real] : []), fold(name), ...(realName ? [fold(realName)] : [])])] : [argv0];
+	const parses = names.map((n) => {
+		const text = [n, ...args].map(q).join(" ");
+		return { text, parsed: parseCommand(text, ctx.env.root, ctx.env) };
+	});
+	const cmds = parses.flatMap((p) => (p.parsed.commands[0] ? [p.parsed.commands[0]] : []));
+	const hd = name ? parses.map((p) => hardDenyBash(p.text, p.parsed, ctx.env)).find((x) => x !== undefined) : undefined;
+	const deny = cmds.some((cmd) => ctx.rules.some((r) => r.effect === "deny" && matches(r, { tool: "bash", cmd }, ctx.env)));
 	// Review 2, finding 11b: a bare word is read under the caller's cwd; a call whose cwd is not known is refused.
 	let argWhy: string | undefined = path.isAbsolute(call.cwd) ? undefined : `pi-guard: ${name}: the door could not read the caller's folder`;
 	for (const a of argWhy ? [] : args) {
@@ -169,8 +184,8 @@ export function doorFacts(call: DoorCall, ctx: DoorCtx): { facts: DoorFacts; why
 		refusedReal: real !== undefined && refusedDoorProgram(realName),
 		boxWritable: real !== undefined && boxCanWrite(real, ctx),
 		badArg: argWhy !== undefined,
-		serviceStart: !!cmd && serviceKind(cmd) === "start",
-		served: HELPER_PROGRAMS.has(name) || HELPER_PROGRAMS.has(realName),
+		serviceStart: cmds.some((cmd) => serviceKind(cmd) === "start"),
+		served: HELPER_PROGRAMS.has(fold(name)) || HELPER_PROGRAMS.has(fold(realName)),
 		refusedKey: ctx.refused.has(key),
 		marked: ctx.marked,
 		answered: answer !== undefined,

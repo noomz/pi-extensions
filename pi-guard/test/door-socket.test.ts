@@ -105,6 +105,13 @@ describe("DoorServer with a fake relay", () => {
 		expect(records[0]).toMatchObject({ program: "pgrep", args: ["-l", "tart"], answer: "once", exit: 0 });
 		server.stop();
 	});
+	test("review 2, finding 3: PGREP (resolved to pgrep) gets the pgrep view, not the ps table", async () => {
+		const { relay, server } = await serve({ ask: async () => "once" }, { ctx: { resolve: (p) => ({ PGREP: "/usr/bin/pgrep", ps: "/bin/ps" })[p] } });
+		relay.request(1, RUN, ["PGREP", "-l", "tart"]);
+		await until(() => relay.frames(1).some((f) => f.x !== undefined));
+		expect(relay.frames(1)).toEqual([{ s: true }, { o: "501 tart\n" }, { x: 0 }]);
+		server.stop();
+	});
 	test("review F8c: the started frame goes out once the call is answered (or answered before), before the program starts; never on a refusal or a wait", async () => {
 		const cases: { ask?: DoorAnswer; answers?: Map<string, "once" | "session"> }[] = [{ ask: "once" }, { ask: "session" }, { answers: new Map([["helper", "session"]]) }];
 		for (const o of cases) {

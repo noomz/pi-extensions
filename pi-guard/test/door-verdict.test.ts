@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { crossingKey, KEEP } from "../src/boundary.ts";
-import { type DoorCall, type DoorCtx, doorVerdict } from "../src/door/verdict.ts";
+import { type DoorCall, type DoorCtx, doorFacts, doorVerdict, helperName } from "../src/door/verdict.ts";
 import { REFUSED_DOOR, refusedDoorProgram } from "../src/door/programs.ts";
 import { HELPER_ARGV } from "../src/door/ps.ts";
 import type { Env } from "../src/effects.ts";
@@ -49,6 +49,19 @@ const why = (argv: string[], o: Partial<DoorCtx> = {}, c: Partial<DoorCall> = {}
 };
 
 describe("doorVerdict refuses (I.door)", () => {
+	test("review 2, finding 3: hard-deny, saved deny rules and refused names read the call in any case and as resolved", () => {
+		const fold = { resolve: (p: string) => ({ PS: "/bin/ps", ps: "/bin/ps", PGREP: "/usr/bin/pgrep", RM: "/bin/rm", BASH: "/bin/bash", "/bin/PS": "/bin/ps" })[p] };
+		expect(why(["PS", "aux"], { ...fold, rules: [rule("deny ps *")] })).toContain("denied by saved rule");
+		expect(why(["/bin/PS", "aux"], { ...fold, rules: [rule("deny ps *")] })).toContain("denied by saved rule");
+		expect(why(["PGREP", "tart"], { ...fold, rules: [rule("deny pgrep *")] })).toContain("denied by saved rule");
+		expect(doorFacts(call(["RM", "-rf", "/"]), ctxOf(fold)).facts.hardDenied).toBe(true);
+		expect(why(["BASH", "-c", "x"], fold)).toContain("cannot run at a door");
+		expect(refusedDoorProgram("Python")).toBe(true);
+		expect(refusedDoorProgram("PYTHON3.12")).toBe(true);
+		expect(why(["PS", "aux"], fold)).toBe("card");
+		expect(helperName({ argv: ["PGREP", "tart"] }, fold)).toBe("pgrep");
+		expect(helperName({ argv: ["/bin/PS"] }, fold)).toBe("ps");
+	});
 	test("review 2, finding 11b: a call whose cwd is not an absolute path (unread) is refused", () => {
 		expect(why(["ps", "aux"], {}, { cwd: "" })).toContain("could not read the caller's folder");
 		expect(why(["ps"], {}, { cwd: "proj" })).toContain("could not read the caller's folder");
