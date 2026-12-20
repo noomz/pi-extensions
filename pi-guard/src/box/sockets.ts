@@ -20,8 +20,62 @@ export function ipcDirs(penv: NodeJS.ProcessEnv): string[] {
 /** Folders under home whose sockets are door only (Open question 15; review F10c). */
 const DOOR_ONLY_HOME = [".config/herdr", DOOR_HOME_REL, MARKER_HOME_REL, ".docker", ".colima", ".orbstack", "Library/Containers/com.docker.docker"];
 
-/** herdr's client socket beside its server socket (herdr src/server/socket_paths.rs: herdr.sock -> herdr-client.sock). */
-const herdrClient = (p: string) => (p.endsWith(".sock") ? `${p.slice(0, -5)}-client.sock` : undefined);
+/**
+ * herdr's client socket beside its API socket (herdr src/server/socket_paths.rs derive_client_socket_from_api_socket:
+ * the file stem, then -client.sock: herdr.sock -> herdr-client.sock, custom-api -> custom-api-client.sock).
+ */
+const herdrClient = (p: string) => path.join(path.dirname(p), `${path.parse(p).name || "herdr"}-client.sock`);
+
+const abs = (x: string | undefined): x is string => !!x && path.isAbsolute(x) && !x.includes("\0");
+
+/**
+ * T23 P2.4 review (Gemini P2.3 brief, Codex P2.4 #1): the sockets of the terminal and multiplexer that host pi, read from
+ * pi's own environment (never a list of file names): each socket a variable names, by that program's own naming rule.
+ * exact: these paths; dirs: everything under them; names: a socket of this name in any folder; siblings: a path in the
+ * same folder whose name differs only in a trailing instance number (another kitty, wezterm or alacritty of the same
+ * user). TMUX (socket,pid,index), KITTY_LISTEN_ON (unix:path, kitty appends -pid), WEZTERM_UNIX_SOCKET (its wezterm
+ * folder), ALACRITTY_SOCKET, NVIM, STY (screen's socket name; SCREENDIR its folder), HERDR_SOCKET_PATH, HERDR_SOCKET and
+ * HERDR_CLIENT_SOCKET_PATH (with herdr's client socket), ZELLIJ (zellij-<uid> under $TMPDIR).
+ */
+export function terminalSockets(penv: NodeJS.ProcessEnv): { exact: string[]; dirs: string[]; names: string[]; siblings: string[] } {
+	const exact: string[] = [];
+	const dirs: string[] = [];
+	const names: string[] = [];
+	const siblings: string[] = [];
+	const herdrApi = [penv.HERDR_SOCKET_PATH, penv.HERDR_SOCKET].filter(abs);
+	exact.push(...herdrApi, ...herdrApi.map(herdrClient));
+	if (abs(penv.HERDR_CLIENT_SOCKET_PATH)) exact.push(penv.HERDR_CLIENT_SOCKET_PATH);
+	const tmux = penv.TMUX?.split(",")[0];
+	if (abs(tmux)) exact.push(tmux);
+	const kitty = penv.KITTY_LISTEN_ON?.startsWith("unix:") ? penv.KITTY_LISTEN_ON.slice(5) : undefined;
+	if (abs(kitty)) {
+		exact.push(kitty);
+		siblings.push(kitty);
+		const base = kitty.replace(/-\d+$/, "");
+		if (base !== kitty) exact.push(base);
+	}
+	if (abs(penv.WEZTERM_UNIX_SOCKET)) {
+		exact.push(penv.WEZTERM_UNIX_SOCKET);
+		siblings.push(penv.WEZTERM_UNIX_SOCKET);
+		const dir = path.dirname(penv.WEZTERM_UNIX_SOCKET);
+		if (path.basename(dir) === "wezterm") dirs.push(dir);
+	}
+	for (const x of [penv.ALACRITTY_SOCKET, penv.NVIM].filter(abs)) exact.push(x), siblings.push(x);
+	if (penv.STY && /^[^/\0]+$/.test(penv.STY)) names.push(penv.STY);
+	if (abs(penv.SCREENDIR) && penv.STY) dirs.push(penv.SCREENDIR);
+	const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+	if (penv.ZELLIJ !== undefined && uid !== undefined) for (const t of new Set([penv.TMPDIR, "/tmp", "/private/tmp"].filter(abs))) dirs.push(path.join(t, `zellij-${uid}`));
+	return { exact, dirs, names, siblings };
+}
+
+/** Another instance of the same program: same folder, the name up to a trailing number equal (kitty-123, kitty-999). */
+function siblingOf(k: string, s: string): boolean {
+	if (path.dirname(k) !== path.dirname(s)) return false;
+	const stem = (n: string) => n.replace(/\d+(\.sock)?$/, "");
+	const a = path.basename(k);
+	const b = path.basename(s);
+	return /\d+(\.sock)?$/.test(a) && /\d+(\.sock)?$/.test(b) && stem(a) === stem(b) && stem(b) !== "";
+}
 
 /**
  * Why the socket at p gets no session answer (the card offers only a door per call, or No), or undefined. herdr's socket
@@ -32,8 +86,8 @@ const herdrClient = (p: string) => (p.endsWith(".sock") ? `${p.slice(0, -5)}-cli
 export function socketDoorOnly(p: string, env: Env, penv: NodeJS.ProcessEnv = process.env): string | undefined {
 	if (!path.isAbsolute(p)) return "no socket path";
 	const home = physical(env.home) ?? env.home;
-	const named = [penv.HERDR_SOCKET_PATH, penv.HERDR_SOCKET].filter((x): x is string => !!x && path.isAbsolute(x));
-	const exact = [...named, ...named.flatMap((x) => herdrClient(x) ?? []), "/var/run/docker.sock"];
+	const term = terminalSockets(penv);
+	const exact = [...term.exact, "/var/run/docker.sock"];
 	const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
 	const groups: [string, string[]][] = [
 		// herdr: $XDG_CONFIG_HOME/herdr, else its platform config dir (~/.config/herdr on macOS; herdr src/config/io.rs), sessions too.
@@ -42,6 +96,7 @@ export function socketDoorOnly(p: string, env: Env, penv: NodeJS.ProcessEnv = pr
 		["pi-guard's own door", [path.join(home, DOOR_HOME_REL), path.join(home, MARKER_HOME_REL)]],
 		["a container engine's socket", DOOR_ONLY_HOME.slice(3).map((r) => path.join(home, r))],
 		["a tmux socket", [...(penv.TMUX_TMPDIR && path.isAbsolute(penv.TMUX_TMPDIR) ? [penv.TMUX_TMPDIR] : []), ...(uid === undefined ? [] : [`/tmp/tmux-${uid}`, `/private/tmp/tmux-${uid}`])]],
+		["a socket of the terminal that hosts pi", term.dirs],
 		["a hidden path", [...fixedHidden({ ...env, home }), ...configuredHidden(env, penv)]],
 	];
 	const ps = spellings(p);
@@ -51,6 +106,9 @@ export function socketDoorOnly(p: string, env: Env, penv: NodeJS.ProcessEnv = pr
 		return keys.some((k) => ds.some((d) => within(k, d)));
 	};
 	if (hit(exact)) return "a service socket only a door may reach";
+	if (keys.some((k) => term.names.includes(path.basename(k)))) return "a socket of the terminal that hosts pi";
+	const sib = term.siblings.flatMap((s) => [s, physical(s) ?? s]);
+	if (keys.some((k) => sib.some((s) => siblingOf(k, s)))) return "a socket of the terminal that hosts pi";
 	for (const [why, dirs] of groups) if (hit(dirs)) return why;
 	if (keys.some((k) => /\/tmux-\d+(?:\/|$)/.test(k))) return "a tmux socket";
 	// herdr's server and client sockets by name, wherever a session or an override put them.
