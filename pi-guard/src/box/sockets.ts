@@ -26,6 +26,9 @@ const DOOR_ONLY_HOME = [".config/herdr", DOOR_HOME_REL, MARKER_HOME_REL, ".docke
  */
 const herdrClient = (p: string) => path.join(path.dirname(p), `${path.parse(p).name || "herdr"}-client.sock`);
 
+/** Codex P2.4 #8: a socket path a profile cannot carry as one literal: relative, or holding a quote, a backslash, or a control, format or separator character. */
+export const socketPathUnusable = (p: string) => !path.isAbsolute(p) || /["\\\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(p);
+
 const abs = (x: string | undefined): x is string => !!x && path.isAbsolute(x) && !x.includes("\0");
 
 /**
@@ -85,6 +88,8 @@ function siblingOf(k: string, s: string): boolean {
  */
 export function socketDoorOnly(p: string, env: Env, penv: NodeJS.ProcessEnv = process.env): string | undefined {
 	if (!path.isAbsolute(p)) return "no socket path";
+	// Codex P2.4 #8: one eligibility for the card, the replay and the profile: a path the profile cannot name is door only.
+	if (socketPathUnusable(p)) return "a path the sandbox profile cannot name";
 	const home = physical(env.home) ?? env.home;
 	const term = terminalSockets(penv);
 	const exact = [...term.exact, "/var/run/docker.sock"];
@@ -196,6 +201,5 @@ export function replayableSocket(a: { key: string; path: string }, env: Env, pen
 
 /** V20: the socket allows a profile may carry: the answered paths, absolute, deduplicated, never a door-only one. */
 export function socketAllows(answered: readonly string[], env: Env, penv: NodeJS.ProcessEnv = process.env): string[] {
-	const unusable = (p: string) => !path.isAbsolute(p) || p.includes("\n") || p.includes('"');
-	return [...new Set(answered)].filter((p) => socketAllowFromFacts({ answered: true, doorAnswer: false, doorOnly: unusable(p) || socketDoorOnly(p, env, penv) !== undefined }));
+	return [...new Set(answered)].filter((p) => socketAllowFromFacts({ answered: true, doorAnswer: false, doorOnly: socketDoorOnly(p, env, penv) !== undefined }));
 }
