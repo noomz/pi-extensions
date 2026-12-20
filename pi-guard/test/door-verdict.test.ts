@@ -49,6 +49,11 @@ const why = (argv: string[], o: Partial<DoorCtx> = {}, c: Partial<DoorCall> = {}
 };
 
 describe("doorVerdict refuses (I.door)", () => {
+	test("review 2, finding 11b: a call whose cwd is not an absolute path (unread) is refused", () => {
+		expect(why(["ps", "aux"], {}, { cwd: "" })).toContain("could not read the caller's folder");
+		expect(why(["ps"], {}, { cwd: "proj" })).toContain("could not read the caller's folder");
+		expect(why(["ps", "aux"])).toBe("card");
+	});
 	test("an unknown run, and one not in flight", () => {
 		expect(why(["ps"], {}, { run: "other-run" })).toContain("only for calls of this session");
 		expect(why(["ps"], { inflight: new Set() })).toContain("only for calls of this session");
