@@ -282,7 +282,7 @@ export interface GuardOptions {
 	 * T23 (I.door): the door's parts. build: the door binary (default buildDoor); spawnRelay and helper: the relay process
 	 * and the process-list helper (tests pass fakes); off: no doors at all (the f432068 route).
 	 */
-	door?: { build?: (places: DoorPlaces) => Promise<Built>; spawnRelay?: (binary: string, args: string[]) => RelayProc; helper?: (cwd: string, signal: AbortSignal) => Promise<HelperRun>; program?: (program: string, args: string[], cwd: string, signal: AbortSignal, out: DoorOut) => Promise<number>; off?: boolean };
+	door?: { build?: (places: DoorPlaces) => Promise<Built>; spawnRelay?: (binary: string, args: string[]) => RelayProc; helper?: (cwd: string, signal: AbortSignal) => Promise<HelperRun>; program?: (program: string, args: string[], cwd: string, signal: AbortSignal, out: DoorOut, onStart: () => void, env?: Record<string, string>) => Promise<number>; off?: boolean };
 }
 
 export default function (pi: ExtensionAPI) {
@@ -378,7 +378,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	/** SPEC-boundary V34 (T22): what bashRoute reads beyond the box state; T23: the programs a ready door serves. */
 	/** T23 (D5): the programs a ready door serves: the process-list helper (P2.1), ssh, scp, rsync and git (P2.2). */
 	const DOOR_SERVED: ReadonlySet<string> = new Set([...HELPER_PROGRAMS, ...BUILTIN_PROGRAMS]);
-	const routeCtx = (ctx: ExtensionContext): RouteCtx => ({ backend: boxDeps.backend?.name, hasUI: ctx.hasUI, paused, ...(doorsReady() ? { doors: DOOR_SERVED } : {}) });
+	// Review P2.2 F13 (V17): with no person present a door can only refuse, so a call keeps the f432068 route and blocks
+	// where aeb7e07 blocked, instead of running its other commands in the box first.
+	const routeCtx = (ctx: ExtensionContext): RouteCtx => ({ backend: boxDeps.backend?.name, hasUI: ctx.hasUI, paused, ...(doorsReady() && ctx.hasUI ? { doors: DOOR_SERVED } : {}) });
 	/** T23 P2.2 (V36): the machines answered for this session, as the view lists them. */
 	const machineView = () => box.machines().map((m) => `${m} (session)`);
 	/** T23 P2.2 (V36): the boundary value with the machines answered now. */
@@ -531,12 +533,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 								if (card.door === "builtin") logDoorAnswer(e, { key: card.key, scope: "refused", kind: "other" });
 								return;
 							}
-							// P2.2 (I.keep, Open question 23): a built-in exact call or a machine for the session, written into the session.
+							// P2.2 (I.keep, Open question 23): a machine for the session, written into the session at once.
 							if (card.door !== "builtin") return;
-							if (answer === "session" && card.offers?.includes("session")) {
-								box.doorAnswer({ key: card.key, kind: "builtin", argv: [...card.argv] });
-								logDoorAnswer(e, { key: card.key, scope: "session", kind: "builtin", argv: [...card.argv] });
-							}
 							if (answer === "machine" && card.machine !== undefined && card.offers?.includes("machine")) {
 								const key = crossingKey({ kind: "machine", name: card.machine });
 								box.doorAnswer({ key, kind: "machine", machine: card.machine });
@@ -544,6 +542,18 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 								setMachineView();
 								refreshStatus(ctx);
 							}
+						},
+						// Review P2.2 F17 (V21): an exact call answered "session" is kept once its program started, never before.
+						started: (card, answer) => {
+							if (box.generation !== generation || card.door !== "builtin" || answer !== "session" || !card.offers?.includes("session")) return;
+							box.doorAnswer({ key: card.key, kind: "builtin", argv: [...card.argv] });
+							logDoorAnswer(e, { key: card.key, scope: "session", kind: "builtin", argv: [...card.argv] });
+						},
+						// Review P2.2 F13, F15: read at the choke point right before a door program starts.
+						live: (req) => {
+							const run = doorRuns.get(req.run);
+							if (!run || run.generation !== generation || box.generation !== generation) return undefined;
+							return { hasUI: run.ctx.hasUI, marked: setup(run.ctx).monitor.taint !== null };
 						},
 						record: (req, rec: DoorRecord) => {
 							const run = doorRuns.get(req.run);
@@ -1264,7 +1274,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				doorAnswers = [];
 			}
 			for (const a of doorAnswers) if (a.scope === "refused") box.refuse(a.key);
-			if (doorAnswers.some((a) => a.scope === "session"))
+			// Review P2.2 F13: a session with no person present gets no door answer back (none could run without one anyway).
+			if (ctx.hasUI && doorAnswers.some((a) => a.scope === "session"))
 				void box.ready
 					.then((ok) => {
 						if (!ok || !box.enabled || box.generation !== generation) return;

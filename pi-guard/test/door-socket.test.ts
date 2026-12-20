@@ -94,6 +94,28 @@ describe("DoorServer with a fake relay", () => {
 		server.stop();
 		expect(fs.existsSync(places.shims)).toBe(false);
 	});
+	test("review P2.2 F13, F15: the choke point reads live: no person present refuses an answer given before; a mark since the verdict asks", async () => {
+		const answers = new Map([["helper", "session" as const]]);
+		const asked: string[] = [];
+		const a = await serve({ ask: async (card) => (asked.push(card.door), "once"), live: () => ({ hasUI: true, marked: true }) }, { ctx: { answers, marked: false } });
+		a.relay.request(1, RUN, ["ps"]);
+		await until(() => a.relay.frames(1).some((f) => f.x !== undefined));
+		expect(asked).toEqual(["helper"]);
+		a.server.stop();
+		const b = await serve({ ask: async () => (asked.push("b"), "once"), live: () => ({ hasUI: false, marked: false }) }, { ctx: { answers } });
+		b.relay.request(1, RUN, ["ps"]);
+		await until(() => b.relay.frames(1).some((f) => f.x !== undefined));
+		expect(b.relay.frames(1).at(-1)).toEqual({ x: REFUSED_EXIT });
+		expect(b.relay.frames(1)[0].e).toContain("no person is present");
+		expect(b.helperCalls.length).toBe(0);
+		const c = await serve({ live: () => undefined }, { ctx: { answers } });
+		c.relay.request(1, RUN, ["ps"]);
+		await until(() => c.relay.frames(1).some((f) => f.x !== undefined));
+		expect(c.relay.frames(1).at(-1)).toEqual({ x: REFUSED_EXIT });
+		expect(asked).toEqual(["helper"]);
+		b.server.stop();
+		c.server.stop();
+	});
 	test("a helper card: Once runs the fixed command and the filtered rows reach the client (V19)", async () => {
 		const asked: string[][] = [];
 		const { relay, server, helperCalls, records } = await serve({ ask: async (card) => (asked.push([card.door, card.program, ...card.argv]), "once") });
@@ -271,7 +293,7 @@ fs.mkdirSync(path.join(vol, "bin"), { recursive: true });
 const scratch = { mount: vol, dev: fs.statSync(vol).dev, writable: path.join(vol, "w"), tmp: path.join(vol, "w/tmp"), cache: path.join(vol, "w/cache"), bin: path.join(vol, "bin") };
 
 /** One createGuard per backend name and door option. */
-function harness(o: { name: "seatbelt" | "bwrap"; doorOff?: boolean; build?: "ok" | "fail"; readyMs?: number[]; scratchFail?: boolean; resetInWrap?: boolean }) {
+function harness(o: { name: "seatbelt" | "bwrap"; spawnFails?: boolean; doorOff?: boolean; build?: "ok" | "fail"; readyMs?: number[]; scratchFail?: boolean; resetInWrap?: boolean }) {
 	/** P2.2: the built-in door programs the fake host ran. */
 	const ran: { program: string; args: string[]; cwd: string }[] = [];
 	const handlers = new Map<string, Handler>();
@@ -377,7 +399,12 @@ function harness(o: { name: "seatbelt" | "bwrap"; doorOff?: boolean; build?: "ok
 					return mine.proc;
 				},
 				helper: async () => ({ stdout: PS_OUT, stderr: "", code: 0, pid: 999 }),
-				program: async (program: string, args: string[], cwd: string, _s: AbortSignal, out: (t: "o" | "e", c: Buffer) => void) => {
+				program: async (program: string, args: string[], cwd: string, _s: AbortSignal, out: (t: "o" | "e", c: Buffer) => void, onStart: () => void) => {
+					if (o.spawnFails) {
+						out("e", Buffer.from("spawn failed\n"));
+						return 126;
+					}
+					onStart();
 					ran.push({ program, args, cwd });
 					out("o", Buffer.from(`ran ${path.basename(program)}\n`));
 					return 0;
@@ -856,6 +883,68 @@ describe("T23 P2.2 test 5: bwrap, and Seatbelt with doors off, route ssh and git
 			}
 			await h.shutdown();
 		});
+});
+
+describe("review P2.2 F13 (V17): no UI blocks where aeb7e07 blocked; a resumed answer never grants headless reach", () => {
+	test("headless resume: ssh to a resumed machine is blocked at the gate, and a door call from a boxed run is refused, never run", async () => {
+		const h = harness({ name: "seatbelt" });
+		await h.start();
+		const here = fs.realpathSync(root);
+		h.entries.length = 0;
+		h.entries.push({ type: "custom", customType: "pi-guard", data: { type: "door-answer", root: here, at: "", key: "machine:omarchy-ts", kind: "machine", machine: "omarchy-ts", scope: "session" } });
+		h.entries.push({ type: "custom", customType: "pi-guard", data: { type: "door-answer", root: here, at: "", key: crossingKeyOf(["ssh", "omarchy-ts", "uptime"]), kind: "builtin", argv: ["ssh", "omarchy-ts", "uptime"], scope: "session" } });
+		const headless = h.mkCtx(["y"], false);
+		await h.start(headless, true);
+		for (let i = 0; i < 100 && !(await h.view()).includes("git (built-in)"); i++) await settle();
+		await settle();
+		// aeb7e07: "pi-guard: needs approval and no UI is available"; nothing wrapped.
+		for (const cmd of ["ssh omarchy-ts uptime", "ssh omarchy-ts uname -a", "rm -rf build && ssh omarchy-ts uptime"]) {
+			const n = h.wrapped.length;
+			const r = await h.call(cmd, `hl-${cmd.length}`, h.mkCtx(["y"], false));
+			expect([cmd, r?.block, h.wrapped.length]).toEqual([cmd, true, n]);
+		}
+		// A boxed run's door call to that machine (a script the gate never saw): refused, nothing ran on the host.
+		const ran = h.ran.length;
+		const r = await h.call("ls", "hl-ls", h.mkCtx(["y"], false));
+		expect(r).toBeUndefined();
+		const relay = h.relay();
+		for (const [i, argv] of [["ssh", "omarchy-ts", "uptime"], ["ssh", "omarchy-ts", "uname", "-a"]].entries()) {
+			relay.request(301 + i, h.wrapped.at(-1)?.runId as string, argv, root);
+			await until(() => relay.frames(301 + i).some((f) => f.x !== undefined), 3000);
+			expect(relay.frames(301 + i).at(-1)).toEqual({ x: REFUSED_EXIT });
+			expect(relay.frames(301 + i).map((f) => f.e ?? "").join("")).toContain("no person is present");
+		}
+		expect(h.ran.length).toBe(ran);
+		await h.handlers.get("tool_execution_end")?.({ toolCallId: "hl-ls", toolName: "bash" }, h.mkCtx(["y"], false));
+		await h.shutdown();
+	});
+});
+
+describe("review P2.2 F17 (V21): an exact-call grant only after a verified start", () => {
+	const ready = async (h: ReturnType<typeof harness>) => {
+		for (let i = 0; i < 100 && !(await h.view()).includes("git (built-in)"); i++) await settle();
+	};
+	const door = async (h: ReturnType<typeof harness>, command: string, id: string, argv: string[], ctx: ReturnType<ReturnType<typeof harness>["mkCtx"]>, reqId: number) => {
+		await h.call(command, id, ctx);
+		const relay = h.relay();
+		relay.request(reqId, h.wrapped.at(-1)?.runId as string, argv, root);
+		await until(() => relay.frames(reqId).some((f) => f.x !== undefined || f.l !== undefined), 3000);
+		await h.handlers.get("tool_execution_end")?.({ toolCallId: id, toolName: "bash" }, ctx);
+		return relay.frames(reqId);
+	};
+	test("F17: a session answer whose program never started keeps no grant; the same call asks again", async () => {
+		const h = harness({ name: "seatbelt", spawnFails: true });
+		await h.start();
+		await ready(h);
+		const c1 = h.mkCtx(["s"]);
+		expect((await door(h, "git fetch origin", "sf1", ["git", "fetch", "origin"], c1, 401)).at(-1)).toEqual({ x: 126 });
+		expect(c1.rendered.length).toBe(1);
+		expect(h.entries.some((e) => (e.data as { type?: string }).type === "door-answer")).toBe(false);
+		const c2 = h.mkCtx(["n"]);
+		await door(h, "git fetch origin", "sf2", ["git", "fetch", "origin"], c2, 402);
+		expect(c2.rendered.length).toBe(1);
+		await h.shutdown();
+	});
 });
 
 const crossingKeyOf = (argv: string[]) => `builtin:${JSON.stringify(argv)}`;

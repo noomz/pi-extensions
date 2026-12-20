@@ -12,7 +12,8 @@ import type { DoorPlaces } from "./places.ts";
 import { ownerFile, sweepStale } from "./sweep.ts";
 import { HELPER_ARGV, helperView } from "./ps.ts";
 import { type DoorCall, type DoorCtx, type DoorKind, type DoorVerdict, doorVerdict, helperName } from "./verdict.ts";
-import { BUILTIN_PROGRAMS, type BuiltinCtx, type BuiltinOffer, type BuiltinProgram, builtinVerdict, GIT_HOST_FLAGS } from "./builtin.ts";
+import { BUILTIN_PROGRAMS, type BuiltinCtx, type BuiltinOffer, type BuiltinProgram, builtinVerdict } from "./builtin.ts";
+import { gitHostArgs, gitHostEnv } from "./git-host.ts";
 
 export interface DoorRequest extends DoorCall {
 	id: number;
@@ -44,8 +45,18 @@ export interface DoorHooks {
 	ctx(req: DoorRequest): DoorCtx | BuiltinCtx | undefined;
 	/** Shows the door card for the call's run; signal aborts when the caller hangs up. */
 	ask(card: DoorCard, req: DoorRequest, signal: AbortSignal): Promise<DoorAnswer>;
-	/** A card's answer, to keep (session) or refuse (no) in the session. */
+	/** A card's answer, kept at once: a refusal (no) or a machine for the session. An exact call waits for started (V21). */
 	answered?(card: DoorCard, answer: DoorAnswer, req: DoorRequest): void;
+	/** Review P2.2 F17 (V21): the door program started; an exact call answered "session" is kept only now. */
+	started?(card: DoorCard, answer: DoorAnswer, req: DoorRequest): void;
+	/**
+	 * Review P2.2 F13, F15: the pre-start choke point every door kind passes, read live right before a program starts:
+	 * is a person present for this call (no UI: no answer given before runs anything, V17), and is the session marked
+	 * by a secret read now (an automatic run asks instead). Undefined: the call or session is gone (refused).
+	 */
+	live?(req: DoorRequest): { hasUI: boolean; marked: boolean } | undefined;
+	/** Review P2.2 F10: git's repo checks run again right before host git starts; a V38 line refuses. */
+	recheck?(req: DoorRequest, v: Extract<DoorVerdict, { kind: "run" | "card" }>): Promise<string | undefined>;
 	/** Each finished door call. */
 	record?(req: DoorRequest, rec: DoorRecord): void;
 }
@@ -80,11 +91,11 @@ export type DoorOut = (type: "o" | "e", chunk: Buffer) => void;
  * D8 (P2.2): runs a built-in door program on the host, no shell, stdin closed, env from the allowlist with SSH_AUTH_SOCK,
  * in cwd; its output streams as it comes; killed with its process group on abort. Resolves the exit code.
  */
-export function runProgram(program: string, args: string[], cwd: string, signal: AbortSignal, out: DoorOut, penv: NodeJS.ProcessEnv = process.env): Promise<number> {
+export function runProgram(program: string, args: string[], cwd: string, signal: AbortSignal, out: DoorOut, onStart: () => void = () => {}, env: Record<string, string> = doorEnv(process.env, { builtin: true })): Promise<number> {
 	return new Promise((resolve) => {
 		let child: ChildProcess;
 		try {
-			child = spawn(program, args, { cwd, env: doorEnv(penv, { builtin: true }), stdio: ["ignore", "pipe", "pipe"], detached: true });
+			child = spawn(program, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"], detached: true });
 		} catch (e) {
 			out("e", Buffer.from(`${String(e)}\n`));
 			resolve(126);
@@ -96,6 +107,8 @@ export function runProgram(program: string, args: string[], cwd: string, signal:
 			} catch {}
 		};
 		signal.addEventListener("abort", kill, { once: true });
+		// Review P2.2 F17: "spawn" fires only once the program runs; a failed exec gives "error" and no start.
+		child.once("spawn", onStart);
 		child.stdout?.on("data", (d: Buffer) => out("o", d));
 		child.stderr?.on("data", (d: Buffer) => out("e", d));
 		child.on("error", (e) => out("e", Buffer.from(`${String(e)}\n`)));
@@ -188,7 +201,7 @@ export class DoorServer {
 			spawnRelay?: (binary: string, args: string[]) => RelayProc;
 			helper?: (cwd: string, signal: AbortSignal) => Promise<HelperRun>;
 			/** P2.2: runs a built-in door program on the host (tests pass a fake). */
-			program?: (program: string, args: string[], cwd: string, signal: AbortSignal, out: DoorOut) => Promise<number>;
+			program?: (program: string, args: string[], cwd: string, signal: AbortSignal, out: DoorOut, onStart: () => void, env?: Record<string, string>) => Promise<number>;
 			readyMs?: number;
 			/** Review 2, finding 7: the relay exited on its own (not by stop): the server has stopped itself. */
 			onExit?: () => void;
@@ -368,12 +381,18 @@ export class DoorServer {
 		}
 		if (v.kind === "refuse") return this.refuse(req, v.why, "refused", t0);
 		if (signal.aborted) return this.refuse(req, `pi-guard: ${name}: the call ended; nothing ran`, "aborted", t0);
-		// P2.2: a local git or rsync execs in the box: the client runs the host program's absolute path, never through PATH.
+		// P2.2: a local git execs in the box: the client runs the host program's absolute path, never through PATH.
 		if (v.kind === "run" && v.answer === "local") {
 			this.send(req.id, "l", v.program);
 			this.o.hooks.record?.(req, { program: req.argv[0], args: req.argv.slice(1), answer: "local", exit: 0, ms: Math.round(performance.now() - t0) });
 			return;
 		}
+		// Review P2.2 F13, F15: the choke point, read live. With no person present, nothing answered before (a machine, an
+		// exact call, a resumed answer) runs: aeb7e07 refused these without UI. A session marked since the verdict asks.
+		const live = this.o.hooks.live ? this.o.hooks.live(req) : { hasUI: true, marked: false };
+		if (!live) return this.refuse(req, "pi-guard: the door is closed (the call or the session ended)", "refused", t0);
+		if (v.kind === "run" && v.answer !== "pin" && !live.hasUI) return this.refuse(req, noUi(name), "no-ui", t0);
+		if (v.kind === "run" && v.answer !== "pin" && live.marked) v = { kind: "card", door: v.door, key: v.key, program: v.program, argv: v.argv, ...(v.door === "builtin" ? { offers: ["once" as const] } : {}), ...(v.cwd ? { cwd: v.cwd } : {}), ...(v.machine !== undefined ? { machine: v.machine } : {}) };
 		const card: DoorCard = { door: v.door, key: v.key, program: v.program, argv: v.argv, ...(v.kind === "card" && v.offers ? { offers: v.offers } : {}), ...(v.kind === "card" && v.note ? { note: v.note } : {}), ...(v.machine !== undefined ? { machine: v.machine } : {}), ...(v.cwd ? { cwd: v.cwd } : {}) };
 		let answer: DoorRecord["answer"] = v.kind === "run" ? (v.answer === "pin" || v.answer === "machine" ? v.answer : "session-before") : "no-ui";
 		if (v.kind === "card") {
@@ -387,15 +406,22 @@ export class DoorServer {
 			if (answer === "no") return this.refuse(req, `pi-guard: the person refused ${what(card)}; ${name} did not run and is not asked again this session`, "no", t0);
 			if (answer === "waiting") return this.refuse(req, WAITING_LINE, "waiting", t0, WAITING_EXIT);
 			if (answer === "aborted") return this.refuse(req, `pi-guard: the card about ${what(card)} was closed (stopped); ${name} did not run`, "aborted", t0);
-			if (answer === "no-ui") return this.refuse(req, `pi-guard: ${name} runs outside the sandbox only after a person allows it at its door, and no person is present; it did not run`, "no-ui", t0);
+			if (answer === "no-ui") return this.refuse(req, noUi(name), "no-ui", t0);
 		}
+		if (signal.aborted) return this.refuse(req, `pi-guard: ${name}: the call ended; nothing ran`, "aborted", t0);
+		// Review P2.2 F10: git's repo checks again, right before host git starts (the card may have been open a while).
+		const again = v.door === "builtin" && this.o.hooks.recheck ? await this.o.hooks.recheck(req, v).catch((e) => `pi-guard: ${name}: the door could not check this call again (${e instanceof Error ? e.message : String(e)})`) : undefined;
+		if (again) return this.refuse(req, again, "refused", t0);
 		if (signal.aborted) return this.refuse(req, `pi-guard: ${name}: the call ended; nothing ran`, "aborted", t0);
 		// Review F8c: answered, so the client stops its wait between frames; the call's end still kills the program (abortRun).
 		this.write(`${req.id} s\n`);
 		if (v.door === "builtin") {
-			// D8 (P2.2): no shell, stdin closed, SSH_AUTH_SOCK; git in its repo with fsmonitor off and ext:: never (review F1).
-			const args = path.basename(v.program) === "git" ? [...GIT_HOST_FLAGS, ...v.argv.slice(1)] : v.argv.slice(1);
-			const code = await (this.o.program ?? runProgram)(v.program, args, v.cwd ?? this.workDir, signal, (type, chunk) => this.send(req.id, type, chunk));
+			// D8 (P2.2): no shell, stdin closed, SSH_AUTH_SOCK; git with its host config and flags (v.argv is the canonical call).
+			const isGit = path.basename(v.program) === "git";
+			const args = isGit ? [...gitHostArgs(this.o.places.home), ...v.argv.slice(1)] : v.argv.slice(1);
+			const env = isGit ? gitHostEnv(doorEnv(process.env, { builtin: true }), this.o.places.home) : doorEnv(process.env, { builtin: true });
+			const shown = answer;
+			const code = await (this.o.program ?? runProgram)(v.program, args, v.cwd ?? this.workDir, signal, (type, chunk) => this.send(req.id, type, chunk), () => this.o.hooks.started?.(card, shown as DoorAnswer, req), env);
 			if (signal.aborted) return this.refuse(req, `pi-guard: ${name}: the call ended; it was stopped`, "aborted", t0);
 			this.exit(req.id, code);
 			this.o.hooks.record?.(req, { program: req.argv[0], args: req.argv.slice(1), answer, exit: code, ms: Math.round(performance.now() - t0) });
@@ -413,6 +439,9 @@ export class DoorServer {
 		this.o.hooks.record?.(req, { program: req.argv[0], args: req.argv.slice(1), answer, exit: view.code, ms: Math.round(performance.now() - t0) });
 	}
 }
+
+/** V38: a door call that needs a person when none is present. */
+const noUi = (name: string) => `pi-guard: ${name} runs outside the sandbox only after a person allows it at its door, and no person is present; it did not run`;
 
 /** What a door card asks about, in the agent's words (V38). */
 export function what(card: Pick<DoorCard, "door" | "program" | "argv">): string {
