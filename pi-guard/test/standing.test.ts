@@ -110,7 +110,7 @@ describe("previous builds load with standing.json and answer entries present (I.
 	const repo = path.resolve(import.meta.dir, "../..");
 	const script = path.join(import.meta.dir, "fixtures", "old-build-load.ts");
 	const modules = path.resolve(import.meta.dir, "../node_modules");
-	for (const sha of ["922df9d", "6bd95f5"]) {
+	for (const sha of ["922df9d", "6bd95f5", "f1c75b5"]) {
 		test(`${sha}: session_start completes, logEntries and /guard list are the same as without them`, () => {
 			const dir = path.join(top, sha);
 			fs.mkdirSync(dir, { recursive: true });

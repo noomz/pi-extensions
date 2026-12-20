@@ -1,7 +1,7 @@
 /**
  * SPEC-boundary I.keep (T22, P1.4): loads one pi-guard build (argv[2]) over a fixture home and session branch, with or
  * without (argv[3]: "with" | "without") the new state of P1.4: ~/.pi/agent/pi-guard/standing.json and session "answer"
- * entries. Prints JSON: whether session_start completed, the /guard list text, that build's logEntries of the branch,
+ * entries; and of T23 P2.1: a "door" entry, a wall-card entry whose card has a kind, and the door's home and marker home. Prints JSON: whether session_start completed, the /guard list text, that build's logEntries of the branch,
  * and the warnings shown. Run by test/standing.test.ts with an earlier commit's tree.
  */
 import { execFileSync } from "node:child_process";
@@ -27,7 +27,12 @@ if (mode === "with") {
 		{ type: "custom", customType: "pi-guard", data: { type: "boundary", folders: [{ path: root, undo: true, from: "start" }], off: false, at: "2026-12-20T00:00:00Z" } },
 		{ type: "custom", customType: "pi-guard", data: { type: "answer", key: `protected:${root}/.github`, kind: "protected", path: `${root}/.github`, scope: "session", undo: true, at: "2026-12-20T00:00:00Z" } },
 		{ type: "custom", customType: "pi-guard", data: { type: "answer", key: `folder:${home}/vms/a`, kind: "folder", path: `${home}/vms/a`, scope: "refused", undo: false, at: "2026-12-20T00:00:00Z" } },
+		// T23 P2.1: a door call of t1 and a helper card of a call with no entry (a build that merges cards by call id ignores it).
+		{ type: "custom", customType: "pi-guard", data: { type: "door", toolCallId: "t1", door: { program: "ps", args: ["aux"], answer: "once", exit: 0, ms: 3 } } },
+		{ type: "custom", customType: "pi-guard", data: { type: "wall-card", toolCallId: "t-door", cards: [{ key: "helper", text: "door", answer: "once", kind: "helper" }] } },
 	);
+	for (const d of [".local/state/pi-guard/bin/0123456789abcdef", ".local/state/pi-guard/s", ".local/state/pi-guard/p/abcd1234", ".local/state/pi-guard-run/abcd1234/r1"]) fs.mkdirSync(path.join(home, d), { recursive: true });
+	fs.writeFileSync(path.join(home, ".local/state/pi-guard-run/control"), "");
 }
 const vol = path.join(home, "vol");
 const scratch = { mount: vol, dev: fs.statSync(home).dev, writable: path.join(vol, "w"), tmp: path.join(vol, "w/tmp"), cache: path.join(vol, "w/cache"), bin: path.join(vol, "bin") };
