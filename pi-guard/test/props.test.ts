@@ -1287,7 +1287,10 @@ describe("SPEC-boundary I.door, V19 (T23): the door verdict over generated argv"
 			fc.constantFrom(...NEVER_WRITTEN, ...HIDDEN_DIRS, ".pi/agent/pi-guard/rules.json").map((e) => ({ abs: path.join(home, e), tilde: `~/${e}` })),
 			fc.constantFrom(".env", "prod.pem", ".env.local", "id_rsa").map((e) => ({ abs: path.join(env.root, e), tilde: undefined })),
 		);
-		const hiding = fc.tuple(hiddenPath, fc.constantFrom("flag", "short", "url", "url-flag", "tilde-flag", "tilde-short", "plain")).map(([p, form]) => {
+		const hiding = fc.tuple(hiddenPath, fc.constantFrom("flag", "short", "url", "url-flag", "tilde-flag", "tilde-short", "rel-flag", "rel-short", "plain")).map(([p, form]) => {
+			// Relative to the door's fixed folder, four levels under home.
+			if (form === "rel-flag") return `--file=../../../../${path.relative(home, p.abs)}`;
+			if (form === "rel-short") return `-f../../../../${path.relative(home, p.abs)}`;
 			if (form === "flag") return `--file=${p.abs}`;
 			if (form === "short") return `-f${p.abs}`;
 			if (form === "url") return `file://${p.abs}`;

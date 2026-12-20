@@ -61,9 +61,17 @@ export function boxCanWrite(p: string, ctx: Pick<DoorCtx, "env" | "boundary">): 
 	return [...ctx.boundary.folders.map((f) => f.path), ...scratchRoots(ctx.env), ...caches].some((d) => within(p, d));
 }
 
-/** A relative path argument: the door runs in a fixed folder, so a relative path would name something else there. */
+const relativeValue = (v: string) => v === "." || v === ".." || v.startsWith("./") || v.startsWith("../");
+
+/**
+ * A relative path argument: the door runs in a fixed folder, so a relative path would name something else there. Also a
+ * relative value after "=" (--key=../x, if=../x) or in a short-flag tail (-f../x, -f.).
+ */
 function relativeArg(a: string, cwd: string, exists: (p: string) => boolean): boolean {
-	if (a === "." || a === ".." || a.startsWith("./") || a.startsWith("../") || a.startsWith("~")) return true;
+	if (relativeValue(a) || a.startsWith("~")) return true;
+	const eq = a.indexOf("=");
+	if (eq > 0 && relativeValue(a.slice(eq + 1))) return true;
+	if (/^-[A-Za-z0-9]+?\.\.?(\/.*)?$/.test(a) && !a.startsWith("--")) return true;
 	if (a.startsWith("-") || path.isAbsolute(a) || !a) return false;
 	return cwd !== "" && path.isAbsolute(cwd) && exists(path.join(cwd, a));
 }
