@@ -1986,8 +1986,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		// T23 P2.4: a refused connect to a unix socket is its own card when a door is ready (socketOpts).
 		const sockets = socketOpts(run.policy, e);
 		const each = b ? (res.recorded ?? []).map((r) => ({ r, a: wallAsk(r, b, e, sockets) })) : [];
-		// A socket card only for a run that failed or whose walls name the network (herdr's refused socket under a pipe).
-		const socketNamed = res.failed === true || walls.some((w) => w.kind === "network");
+		// Codex P2.4 #9 (V32, V38): a socket card for every attributed socket record, whatever the exit code or the output
+		// (a program that handles the refused connect quietly and exits 0 still met a wall the person and the agent hear of).
 		for (const { a } of each) if ("told" in a && a.final === true && named(a.refused) && !finals.has(real(a.refused))) finals.set(real(a.refused), `pi-guard: the box refused a write to ${a.refused}: ${a.told}. No answer opens it.`);
 		// Finding 5: a write the person allowed for the session after this run's profile was written (a batch sibling's card).
 		const nowAllowed = new Map<string, string>();
@@ -2005,7 +2005,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			const key = "told" in a ? `told:${a.told}\0${a.refused}` : wallKey(a);
 			if (seen.has(key)) continue;
 			seen.add(key);
-			if (!("told" in a) && (a.kind === "socket" ? socketNamed : named(a.refused))) shown.push(a);
+			if (!("told" in a) && (a.kind === "socket" || named(a.refused))) shown.push(a);
 		}
 		if (!shown.length && !finals.size && !nowAllowed.size) {
 			if (res.wall) recordWall(box, res.wall);
