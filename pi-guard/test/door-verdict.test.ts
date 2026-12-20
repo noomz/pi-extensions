@@ -103,6 +103,20 @@ describe("doorVerdict refuses (I.door)", () => {
 		expect(why(["ps", path.join(home, ".zshrc")])).toContain("never written");
 		expect(why(["ps", `--file=${path.join(home, ".ssh")}`])).toContain("never read");
 	});
+	test("review F6: flag values, short-flag tails, file:// URLs and ~/ values are read; a secret name is refused", () => {
+		const ssh = path.join(home, ".ssh/id_ed25519");
+		expect(why(["ps", `-f${ssh}`])).toContain("never read");
+		expect(why(["ps", "-xf~/.ssh/id_ed25519"])).toContain("never read");
+		expect(why(["ps", "--file=~/.zshrc"])).toContain("never written");
+		expect(why(["ps", `file://${ssh}`])).toContain("never read");
+		expect(why(["ps", `--in=file://${home}/.zshrc`])).toContain("never written");
+		expect(why(["ps", `-Ffile://${home}/.pi/agent/pi-guard/rules.json`])).toContain("pi-guard's own");
+		expect(why(["ps", path.join(root, ".env")])).toContain("secret");
+		expect(why(["ps", `--env-file=${path.join(root, ".env")}`])).toContain("secret");
+		expect(why(["ps", `-e${path.join(root, "prod.pem")}`])).toContain("secret");
+		// Not paths: the helper's own forms stay a card.
+		for (const args of [["-fl", "tart"], ["-o", "pid=,comm="], ["-p", "1"], ["aux"], ["-ef"], ["-u", "me", "-x", "tart"]]) expect([args, why(["pgrep", ...args])]).toEqual([args, "card"]);
+	});
 	test("a service start (V23)", () => {
 		expect(why(["git", "maintenance", "start"])).toContain("starting a service");
 	});
