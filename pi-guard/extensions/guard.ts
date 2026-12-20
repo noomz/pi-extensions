@@ -409,10 +409,14 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		const { store: st, monitor: mon, env: e } = held;
 		const inflight = new Set([...doorRuns].filter(([, r]) => r.generation === generation).map(([id]) => id));
 		const answers = new Map([...box.answers.values()].map((a) => [a.key, a.scope] as const));
-		const where = { env: e, boundary: b };
+		// Review 2, finding 9: what this run's own box may write (its once grants among them) counts as the box's.
+		const policy = run ? box.boxed.get(run.toolCallId)?.policy : undefined;
+		const writable = policy ? [...policy.writable, ...policy.allowExact] : [];
+		const where = { env: e, boundary: b, writable };
 		return {
 			env: e,
 			boundary: b,
+			writable,
 			rules: st.all().map((r) => r.rule),
 			marked: mon.taint !== null,
 			answers,

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { crossingKey, KEEP } from "../src/boundary.ts";
-import { type DoorCall, type DoorCtx, doorFacts, doorVerdict, helperName } from "../src/door/verdict.ts";
+import { boxCanWrite, type DoorCall, type DoorCtx, doorFacts, doorVerdict, helperName } from "../src/door/verdict.ts";
 import { REFUSED_DOOR, refusedDoorProgram } from "../src/door/programs.ts";
 import { HELPER_ARGV } from "../src/door/ps.ts";
 import type { Env } from "../src/effects.ts";
@@ -88,6 +88,16 @@ describe("doorVerdict refuses (I.door)", () => {
 		expect(why(["ps", path.join(root, "g")])).toContain("pi-guard's own");
 		expect(why(["ps", `--config=${path.join(root, "g")}`])).toContain("pi-guard's own");
 		if (process.platform === "darwin") expect(why(["ps", path.join(root, ".PI", "pi-guard.json")])).toContain("pi-guard's own");
+	});
+	test("review 2, finding 9: the run's own once grants, a linked home's caches and a case-changed cache count as box-writable", () => {
+		const once = path.join(top, "once-folder");
+		expect(boxCanWrite(path.join(once, "tool"), { ...ctxOf(), writable: [once] })).toBe(true);
+		expect(why(["x"], { resolve: () => path.join(once, "tool"), writable: [once] })).toContain("folder the sandbox can write");
+		const linkHome = path.join(top, "home-link");
+		fs.symlinkSync(home, linkHome);
+		expect(boxCanWrite(path.join(home, ".cache", "x"), { ...ctxOf(), env: { ...env, home: linkHome } })).toBe(true);
+		if (process.platform === "darwin") expect(boxCanWrite(path.join(home, ".CACHE", "x"), ctxOf())).toBe(true);
+		expect(boxCanWrite("/bin/ps", ctxOf())).toBe(false);
 	});
 	test("review 2, finding 11b: a call whose cwd is not an absolute path (unread) is refused", () => {
 		expect(why(["ps", "aux"], {}, { cwd: "" })).toContain("could not read the caller's folder");
