@@ -10,6 +10,7 @@
  *      drops deny rules, so the new allow set ⊆ old allow set ∪ G.
  */
 import fs from "node:fs";
+import { type AdmitEntry, parseAdmitEntries } from "./admit.ts";
 import { isSandbox, type Sandbox } from "./sandbox.ts";
 import type { ProvenanceConfig } from "./provenance.ts";
 import path from "node:path";
@@ -61,6 +62,8 @@ export interface GuardConfig {
 	suggestScripts?: boolean;
 	/** Hand-written read-only checksum-pinned script entries. */
 	scripts?: unknown[];
+	/** SPEC-decidable I.admit, V31 (T23 P2.5): the admit key, parsed; read by admitList only when ADMIT_READS_SETTINGS is on. */
+	admit?: AdmitEntry[];
 }
 
 export interface FsLike {
@@ -448,7 +451,12 @@ export class RuleStore {
 			return { rules: [], scripts: [] };
 		}
 		const o = data as Record<string, unknown>;
-		for (const k of Object.keys(o)) if (!["rules", "scripts", "suggestScripts", "model", "thresholds", "version", "provenance", "sandboxes", "sandbox"].includes(k)) this.warnings.push(`${file}: unknown key "${k}" ignored`);
+		for (const k of Object.keys(o)) if (!["rules", "scripts", "suggestScripts", "model", "thresholds", "version", "provenance", "sandboxes", "sandbox", "admit"].includes(k)) this.warnings.push(`${file}: unknown key "${k}" ignored`);
+		if (o.admit !== undefined) {
+			const admit = parseAdmitEntries(o.admit);
+			for (const w of admit.warnings) this.warnings.push(`${file}: ${w}`);
+			if (Array.isArray(o.admit)) this.settings.admit = admit.entries;
+		}
 		if (o.sandboxes !== undefined) {
 			if (Array.isArray(o.sandboxes) && o.sandboxes.every(isSandbox)) this.settings.sandboxes = o.sandboxes;
 			else this.warnings.push(`${file}: sandboxes should be a list of name, user, IP host and numeric port entries; ignored`);

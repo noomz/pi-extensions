@@ -28,7 +28,7 @@ import { checkS3, hardDenyBash } from "../src/harddeny.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 import { commitKeeps, type Keep } from "../src/keep.ts";
 import { type AnswerEntry, answerEntries, answerEntry } from "../src/log.ts";
-import { admitTool } from "../src/admit.ts";
+import { admitList, admitTool } from "../src/admit.ts";
 import type { RunStatus } from "../src/log.ts";
 import { planOffers } from "../src/offers.ts";
 import { parseCommand, type SimpleCommand } from "../src/parse.ts";
@@ -800,7 +800,7 @@ test("V31: a tool not built-in is admitted only when every pi-recorded fact matc
 			field(GOOD.scope, ["project", "temporary"]),
 			field(GOOD.origin, ["top-level"]),
 			(name, p, s, sc, o) => {
-				const a = admitTool(name, { name, sourceInfo: { path: p.v, source: s.v, scope: sc.v, origin: o.v } }, AGENT);
+				const a = admitTool(name, { name, sourceInfo: { path: p.v, source: s.v, scope: sc.v, origin: o.v } }, admitList(undefined, AGENT));
 				const builtinShape = s.v === "builtin" && p.v === `builtin:${name}`;
 				const attested = p.ok && s.ok && sc.ok && o.ok;
 				if (!attested && !builtinShape) expect(a.kind).toBe("refuse");

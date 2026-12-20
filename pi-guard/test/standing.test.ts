@@ -125,8 +125,15 @@ describe("previous builds load with standing.json and answer entries present (I.
 			expect(withNew.started).toBe(true);
 			expect(withNew.logEntries).toEqual(without.logEntries);
 			expect(withNew.logEntries.length).toBe(1);
-			expect(withNew.list).toEqual(without.list);
-			expect(withNew.list.join("\n")).toContain("docs/**");			expect(withNew.warnings).toEqual(without.warnings);
+			expect(withNew.list.join("\n")).toContain("docs/**");
+			// T23 P2.5: the admit key in pi-guard.json is new to these builds. They ignore it with their unknown-key warning
+			// and nothing else changes (I.admit, additive state).
+			const admitWarn = (w: string) => /pi-guard\.json: unknown key "admit" ignored$/.test(w);
+			expect(withNew.warnings.filter(admitWarn).length).toBe(1);
+			expect(withNew.warnings.filter((w: string) => !admitWarn(w))).toEqual(without.warnings);
+			const strip = (notes: string[]) => notes.map((n) => n.split("\n").filter((l) => !admitWarn(l)).join("\n"));
+			expect(withNew.list.join("\n").split("\n").filter(admitWarn).length).toBe(1);
+			expect(strip(withNew.list)).toEqual(without.list);
 		}, 60_000);
 	}
 });

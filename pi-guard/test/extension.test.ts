@@ -670,6 +670,43 @@ describe("extension wiring", () => {
 				pi.getAllTools = real;
 			}
 		});
+		test("V38: a refused tool names /guard admit <tool>", async () => {
+			const ctx = mkCtx({ hasUI: false });
+			await handlers.get("session_start")?.({}, ctx);
+			const real = pi.getAllTools;
+			try {
+				pi.getAllTools = () => [...real(), { name: "made_up", sourceInfo: { path: "/tmp/x/index.ts", source: "local", scope: "user", origin: "top-level" } }];
+				const { r } = await refused("made_up", {}, ctx);
+				expect(r?.reason).toEndWith("; to admit it after you look at it: /guard admit made_up.");
+			} finally {
+				pi.getAllTools = real;
+			}
+		});
+		test("V31, Open question 10: a hand-edited admit entry in pi-guard.json is parsed but not used; ask_user stays refused", async () => {
+			const cfg = path.join(home, ".pi", "agent", "pi-guard.json");
+			const before = fs.existsSync(cfg) ? fs.readFileSync(cfg, "utf8") : undefined;
+			const agent = path.join(home, ".pi", "agent");
+			const facts = { path: path.join(agent, "npm", "node_modules", "pi-ask-user", "index.ts"), source: "npm:pi-ask-user", scope: "user", origin: "package" };
+			const real = pi.getAllTools;
+			const ctx = mkCtx({ hasUI: false });
+			await handlers.get("session_start")?.({}, ctx);
+			try {
+				fs.mkdirSync(agent, { recursive: true });
+				fs.writeFileSync(cfg, JSON.stringify({ admit: [{ tool: "ask_user", source: "npm:pi-ask-user", scope: "user", origin: "package", path: "npm/node_modules/pi-ask-user/index.ts", role: "plain" }] }));
+				await (commands.get("guard") as { handler: (a: string, c: unknown) => Promise<void> }).handler("reload", ctx);
+				pi.getAllTools = () => [...real(), { name: "ask_user", sourceInfo: facts }];
+				const { r, logged } = await refused("ask_user", { question: "which?" }, ctx);
+				expect(r?.block).toBe(true);
+				expect(r?.reason).toContain("refused by pi-guard (tool not admitted)");
+				expect(r?.reason).toContain("/guard admit ask_user");
+				expect(logged).toEqual([expect.objectContaining({ tool: "ask_user", stage: "not-admitted" })]);
+			} finally {
+				pi.getAllTools = real;
+				if (before === undefined) fs.rmSync(cfg, { force: true });
+				else fs.writeFileSync(cfg, before);
+				await (commands.get("guard") as { handler: (a: string, c: unknown) => Promise<void> }).handler("reload", ctx);
+			}
+		});
 		test("a pi without a tool registry refuses every call (fails closed)", async () => {
 			const real = pi.getAllTools;
 			const ctx = mkCtx({ hasUI: false });

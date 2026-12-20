@@ -178,6 +178,22 @@ describe("buildPolicy", () => {
 		expect(replayable({ key: `folder:${path.join(dir, "x")}`, kind: "folder", path: dir }, b, f.env)).toBeUndefined();
 		expect(replayable({ key: `protected:${file}`, kind: "protected", path: file }, b, f.env)).toBeUndefined();
 	});
+	test("T23 P2.5 (V31): the box can neither read nor write ~/.pi/agent/pi-guard.json, which holds the admit list; edit and write refuse it", () => {
+		const file = path.join(f.home, ".pi/agent/pi-guard.json");
+		expect(p.hidden.filter((h) => within(file, h))).toContain(path.join(f.home, ".pi"));
+		const sb = seatbeltProfile(p);
+		const deny = (op: string) => sb.split("\n(").some((b) => b.startsWith(`deny ${op}`) && b.includes(`(subpath "${path.join(f.home, ".pi")}")`));
+		expect(deny("file-read*")).toBe(true);
+		expect(deny("file-write*")).toBe(true);
+		expect(isGuardPath(file, f.env)).toBe(true);
+		for (const tool of ["edit", "write"]) {
+			const a = analyse({ tool, input: { path: file, content: "{}" } }, { env: { ...f.env }, cwd: f.root, rules: [], monitor: new TraceMonitor(f.env) });
+			expect([tool, a.final?.decision]).toEqual([tool, "deny"]);
+		}
+		const wide = seatbeltProfile({ ...p, allowExact: [file] });
+		expect(wide.slice(wide.lastIndexOf("(deny file-write*"))).toContain(`(subpath "${path.join(f.home, ".pi")}")`);
+		expect(wide.lastIndexOf("(deny file-write*")).toBeGreaterThan(wide.lastIndexOf("(allow file-write*"));
+	});
 	test("hidden follows credential env vars", () => {
 		const q = buildPolicy(f.env, { caches: false, processEnv: { AWS_SHARED_CREDENTIALS_FILE: "~/creds/aws", DOCKER_CONFIG: path.join(f.home, "dk") } });
 		expect(q.hidden).toContain(path.join(f.home, "creds/aws"));
