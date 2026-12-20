@@ -9,7 +9,7 @@ import net from "node:net";
 import path from "node:path";
 import { buildPolicy } from "../src/box/policy.ts";
 import { seatbeltProfile } from "../src/box/seatbelt.ts";
-import { buildDoor, execRunner, findCompiler } from "../src/door/build.ts";
+import { buildDoor, DOOR_SOURCE, execRunner, findCompiler } from "../src/door/build.ts";
 import { doorPlaces, markerOf } from "../src/door/places.ts";
 
 const compiler = process.platform === "darwin" ? await findCompiler(execRunner) : undefined;
@@ -254,4 +254,121 @@ describe.if(!!compiler)("peer identity at the relay (review F8d; real build, rea
 			expect(lines.length).toBe(3);
 		}, 30_000);
 	}
+});
+
+describe.if(!!compiler)("review 2, finding 1: request lines of any shape fit the relay's JSON line (real relay, ASan when clang has it)", () => {
+	const top = fs.realpathSync(fs.mkdtempSync("/private/tmp/pgdz-"));
+	const home = path.join(top, "h");
+	const root = path.join(home, "proj");
+	fs.mkdirSync(root, { recursive: true });
+	const env = { root, home, cdpath: false, scratch: [] as string[] };
+	const places = doorPlaces(env, "size-session");
+	const RUN = "toolu_06-ffff6666";
+	const sb = path.join(top, "p.sb");
+	let relay: ReturnType<typeof Bun.spawn> | undefined;
+	let relayErr = "";
+	const lines: string[] = [];
+	afterAll(() => {
+		(relay?.stdin as { end?(): void } | undefined)?.end?.();
+		fs.rmSync(top, { recursive: true, force: true });
+	});
+	/**
+	 * A boxed nc sends the request line from a file (it may be near MAX_REQ, past what argv holds) and prints the frames.
+	 * Its stdin stays open (nc stops at stdin's end) until the relay closes the connection after the exit frame.
+	 */
+	const send = async (line: string) => {
+		const f = path.join(root, "req.txt");
+		fs.writeFileSync(f, `${line}\n`);
+		const p = Bun.spawn(["/usr/bin/sandbox-exec", "-f", sb, "/bin/bash", "-c", `(cat ${f}; sleep 10) | /usr/bin/nc -U ${places.socket}`], { cwd: root, env: { PATH: "/usr/bin:/bin" }, stdout: "pipe", stderr: "ignore" });
+		const reader = (p.stdout as ReadableStream<Uint8Array>).getReader();
+		let out = "";
+		for (;;) {
+			const { value, done } = await reader.read();
+			if (done) break;
+			out += new TextDecoder().decode(value);
+			if (/(^|\n)x \d+\n/.test(out)) break;
+		}
+		p.kill("SIGKILL");
+		await p.exited;
+		return { out };
+	};
+	const lastReq = () => JSON.parse(lines.at(-1) as string) as { id?: number; argv?: string[] };
+
+	test("setup: an ASan build of the relay (else the normal build) listens", async () => {
+		const clang = compiler as string;
+		const sdk = Bun.spawnSync(["/usr/bin/xcrun", "--show-sdk-path"]).stdout.toString().trim();
+		const dir = path.join(top, "asan");
+		fs.mkdirSync(dir);
+		let bin = path.join(dir, "guard-door");
+		const asan = Bun.spawnSync([clang, "-isysroot", sdk, "-fsanitize=address", "-fno-omit-frame-pointer", "-g", "-O1", "-o", bin, DOOR_SOURCE]);
+		if (asan.exitCode !== 0) {
+			console.log("note: no ASan build here; the normal build runs the request-size tests");
+			const built = await buildDoor(places);
+			expect(built.ok).toBe(true);
+			if (!built.ok) return;
+			bin = built.path;
+		}
+		const m = markerOf(places, RUN);
+		fs.mkdirSync(path.dirname(m), { recursive: true });
+		fs.writeFileSync(m, "");
+		fs.mkdirSync(path.dirname(places.socket), { recursive: true, mode: 0o700 });
+		fs.writeFileSync(places.control, "");
+		fs.writeFileSync(sb, seatbeltProfile({ ...buildPolicy(env, { caches: false, processEnv: {} }), door: { socket: places.socket, marker: m, markerRoot: path.dirname(places.markers), shims: places.shims, waitMs: 10_000 } }, `PG-${RUN}`));
+		relay = Bun.spawn([bin, "--relay", places.socket, places.markers, places.control], { stdin: "pipe", stdout: "pipe", stderr: "pipe", env: { ...process.env, ASAN_OPTIONS: "detect_leaks=0:abort_on_error=1" } });
+		void new Response(relay.stderr as ReadableStream).text().then((t) => void (relayErr = t));
+		const sink = relay.stdin as { write(s: string): void; flush?(): void };
+		const reader = (relay.stdout as ReadableStream<Uint8Array>).getReader();
+		void (async () => {
+			let buf = "";
+			const dec = new TextDecoder();
+			for (;;) {
+				const { value, done } = await reader.read();
+				if (done) return;
+				buf += dec.decode(value, { stream: true });
+				let i: number;
+				while ((i = buf.indexOf("\n")) >= 0) {
+					const line = buf.slice(0, i);
+					buf = buf.slice(i + 1);
+					lines.push(line);
+					try {
+						const r = JSON.parse(line) as { id?: number; argv?: string[] };
+						if (r.id && r.argv) sink.write(`${r.id} x 3\n`), sink.flush?.();
+					} catch {}
+				}
+			}
+		})();
+		const until = Date.now() + 5000;
+		while (!lines.includes('{"ready":true}') && Date.now() < until) await Bun.sleep(10);
+		expect(lines).toContain('{"ready":true}');
+	}, 60_000);
+
+	const cases: [string, string[]][] = [
+		["2000 empty words", ["ps", ...Array<string>(2000).fill("")]],
+		["one long word (700 KiB of base64)", ["ps", "x".repeat(525 << 10)]],
+		["empty and short words mixed, near the 1 MiB request cap", ["ps", ...Array.from({ length: 60_000 }, (_, i) => (i % 2 ? "" : "abcdefghijkl"))]],
+		["one empty word only", [""]],
+	];
+	for (const [name, argv] of cases) {
+		test(`${name}: one JSON line with every word intact; the relay lives on`, async () => {
+			const before = lines.length;
+			const line = `${RUN} ${argv.map((a) => Buffer.from(a).toString("base64")).join(" ")}`;
+			expect(line.length).toBeLessThan(1 << 20);
+			const r = await send(line);
+			expect(relay?.exitCode ?? null).toBe(null);
+			expect(relayErr).not.toContain("AddressSanitizer");
+			expect(r.out).toContain("x 3");
+			expect(lines.length).toBe(before + 1);
+			const req = lastReq();
+			expect(req.argv?.length).toBe(argv.length);
+			expect(req.argv?.map((a) => Buffer.from(a, "base64").toString())).toEqual(argv);
+		}, 30_000);
+	}
+	test("a request of nothing but spaces up to the cap (about a million empty words): served or refused, never past the buffer", async () => {
+		const before = lines.length;
+		const r = await send(`${RUN} ${Buffer.from("ps").toString("base64")}${" ".repeat((1 << 20) - 64)}`);
+		expect(relay?.exitCode ?? null).toBe(null);
+		expect(relayErr).not.toContain("AddressSanitizer");
+		expect(r.out.length).toBeGreaterThan(0);
+		if (lines.length > before) expect(lastReq().argv?.length).toBe((1 << 20) - 64 + 1);
+	}, 30_000);
 });

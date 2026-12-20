@@ -31,6 +31,7 @@
 #include <mach/message.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -135,6 +136,18 @@ static int is_b64_word(const char *s, size_t n) {
 }
 
 /* ---------- shared ---------- */
+/* Review 2, finding 1: appends to out[*k..cap). 0 when it did not fit: nothing is written past cap, and *k never passes it. */
+static int putf(char *out, size_t cap, size_t *k, const char *fmt, ...) {
+	if (*k >= cap) return 0;
+	va_list ap;
+	va_start(ap, fmt);
+	int w = vsnprintf(out + *k, cap - *k, fmt, ap);
+	va_end(ap);
+	if (w < 0 || (size_t)w >= cap - *k) return 0;
+	*k += (size_t)w;
+	return 1;
+}
+
 static int write_all(int fd, const char *s, size_t n) {
 	while (n) {
 		ssize_t w = write(fd, s, n);
@@ -306,27 +319,38 @@ static void handle_request(struct conn *c, const char *markers, const char *cont
 	/* The cwd was read by pid: the same process still holds it. */
 	if (start_of(pid) != c->start) return refuse(c, "pi-guard: the door could not tell who called\n");
 	char *cwd64 = b64enc((const unsigned char *)cwd, strlen(cwd));
-	size_t cap = n * 2 + strlen(cwd64 ? cwd64 : "") + 256;
+	if (!cwd64) return refuse(c, "pi-guard: out of memory\n");
+	/*
+	 * Review 2, finding 1: sized from what is written, not from n. The n - runlen bytes after the run id are argc words, each
+	 * with its leading space; a word goes out as ,"<word>": its bytes plus 3, so the words take (n - runlen) + 2 * argc. An
+	 * empty word is 1 byte in and 3 out. 128 holds the fixed text, the id (20 digits), the pid (11) and "]}\n\0". n is at
+	 * most MAX_REQ and the cwd at most PATH_MAX, so the sum cannot overflow. Every write is checked anyway (putf).
+	 */
+	size_t cap = 128 + runlen + strlen(cwd64) + (n - runlen) + 2 * argc;
 	char *out = malloc(cap);
-	if (!out || !cwd64) {
-		free(out);
+	if (!out) {
 		free(cwd64);
 		return refuse(c, "pi-guard: out of memory\n");
 	}
-	size_t k = (size_t)snprintf(out, cap, "{\"id\":%lu,\"run\":\"%.*s\",\"pid\":%d,\"cwd\":\"%s\",\"argv\":[", c->id, (int)runlen, line, (int)pid, cwd64);
+	size_t k = 0;
+	int ok = putf(out, cap, &k, "{\"id\":%lu,\"run\":\"%.*s\",\"pid\":%d,\"cwd\":\"%s\",\"argv\":[", c->id, (int)runlen, line, (int)pid, cwd64);
 	int first = 1;
-	for (size_t i = runlen; i < n;) {
+	for (size_t i = runlen; ok && i < n;) {
 		size_t j = i + 1;
 		while (j < n && line[j] != ' ') j++;
-		k += (size_t)snprintf(out + k, cap - k, "%s\"%.*s\"", first ? "" : ",", (int)(j - i - 1), line + i + 1);
+		ok = putf(out, cap, &k, "%s\"%.*s\"", first ? "" : ",", (int)(j - i - 1), line + i + 1);
 		first = 0;
 		i = j;
 	}
-	snprintf(out + k, cap - k, "]}\n");
+	ok = ok && putf(out, cap, &k, "]}\n");
+	free(cwd64);
+	if (!ok) {
+		free(out);
+		return refuse(c, "pi-guard: door request too long\n");
+	}
 	c->asked = 1;
 	relay_out(out);
 	free(out);
-	free(cwd64);
 }
 
 /* A read that got nothing now (non-blocking) is not a hang-up. */
@@ -514,13 +538,15 @@ static int client(const char *prog, int argc, char **argv) {
 	for (int i = 0; i < argc; i++) cap += (strlen(i ? argv[i] : prog) + 2) / 3 * 4 + 2;
 	char *req = malloc(cap + 4);
 	if (!req) return 126;
-	len = (size_t)snprintf(req, cap, "%s", run);
+	len = 0;
+	if (!putf(req, cap + 4, &len, "%s", run)) return 126;
 	for (int i = 0; i < argc; i++) {
 		const char *s = i ? argv[i] : prog;
 		char *e = b64enc((const unsigned char *)s, strlen(s));
 		if (!e) return 126;
-		len += (size_t)snprintf(req + len, cap + 4 - len, " %s", e);
+		int fit = putf(req, cap + 4, &len, " %s", e);
 		free(e);
+		if (!fit) return 126;
 	}
 	req[len++] = '\n';
 	if (write_all(fd, req, len) < 0) {
