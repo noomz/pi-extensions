@@ -78,9 +78,12 @@ const boxed = (p: typeof places, runId: string, cmd: string) => ["/usr/bin/sandb
 
 try {
 	if (want("helper-once")) {
-		const r = await run(boxed(places, RUN, "ps -p 1 -o pid=,comm="), RUN);
-		const ok = r.code === 0 && /^1 \S*launchd/.test(r.out.trim()) && asked.length === 1;
-		results.push(["helper-once", ok, `exit ${r.code}, out ${JSON.stringify(r.out.trim())}, cards ${asked.length}`]);
+		const r = await run(boxed(places, RUN, "ps aux"), RUN);
+		const rows = r.out.trimEnd().split("\n").length - 1;
+		const host = Bun.spawnSync(["/bin/ps", "-ax"]).stdout.toString().trimEnd().split("\n").length - 1;
+		const p1 = await run(boxed(places, RUN, "ps -p 1 -o pid=,comm="), RUN);
+		const ok = r.code === 0 && Math.abs(rows - host) <= Math.max(20, host / 20) && p1.code === 0 && /^1 \S*launchd/.test(p1.out.trim()) && asked.length === 2;
+		results.push(["helper-once", ok, `ps aux: exit ${r.code}, ${rows} rows (host ps -ax: ${host}); ps -p 1: ${JSON.stringify(p1.out.trim())}; cards ${asked.length}`]);
 	}
 	if (want("unboxed-refused")) {
 		const before = records.length + asked.length;

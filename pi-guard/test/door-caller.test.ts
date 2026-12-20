@@ -10,6 +10,8 @@ import { buildPolicy } from "../src/box/policy.ts";
 import { seatbeltProfile } from "../src/box/seatbelt.ts";
 import { buildDoor, execRunner, findCompiler } from "../src/door/build.ts";
 import { doorPlaces, markerOf } from "../src/door/places.ts";
+import { DoorServer } from "../src/door/server.ts";
+import type { DoorCtx } from "../src/door/verdict.ts";
 
 const compiler = process.platform === "darwin" ? await findCompiler(execRunner) : undefined;
 if (!compiler) console.log(`note: door caller tests skipped (${process.platform !== "darwin" ? "not macOS" : "no C compiler"})`);
@@ -117,4 +119,60 @@ describe.if(!!compiler)("the relay's caller check (real build, real sandbox-exec
 		expect(performance.now() - t).toBeLessThan(1000);
 		expect(fs.existsSync(places.socket)).toBe(false);
 	});
+});
+
+describe.if(!!compiler)("the control file and big outputs (real build, real sandbox-exec)", () => {
+	const top = fs.realpathSync(fs.mkdtempSync("/private/tmp/pgdc-"));
+	afterAll(() => fs.rmSync(top, { recursive: true, force: true }));
+	const home = path.join(top, "h");
+	const root = path.join(home, "proj");
+	fs.mkdirSync(root, { recursive: true });
+	const env = { root, home, cdpath: false, scratch: [] as string[] };
+	const places = doorPlaces(env, "big-session");
+	const RUN = "toolu_03-cccc3333";
+	const BIG = Array.from({ length: 40_000 }, (_, i) => `${String(10_000 + i).padStart(5)}     1 ${String(10_000 + i).padStart(5)} me       S       01:02:03 /usr/bin/some-program --with a long argument list ${"x".repeat(60)} ${i}`).join("\n");
+	let server: DoorServer | undefined;
+	const profile = (extra = "") => {
+		const file = path.join(top, `p${extra ? "-wide" : ""}.sb`);
+		const policy = { ...buildPolicy(env, { caches: false, processEnv: {} }), door: { socket: places.socket, marker: markerOf(places, RUN), shims: places.shims, waitMs: 10_000 } };
+		fs.writeFileSync(file, seatbeltProfile(policy, `PG-${RUN}`) + extra);
+		return file;
+	};
+	const boxed = async (sb: string, argv: string[]) => {
+		const p = Bun.spawn(["/usr/bin/sandbox-exec", "-f", sb, ...argv], { cwd: root, env: { PATH: "/usr/bin:/bin", PI_GUARD_DOOR: places.socket, PI_GUARD_RUN: RUN, PI_GUARD_DOOR_WAIT_MS: "10000" }, stdout: "pipe", stderr: "pipe" });
+		const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+		return { out, err, code };
+	};
+	const records: string[] = [];
+	test("setup: DoorServer on the real relay, the helper answering 40000 rows", async () => {
+		const built = await buildDoor(places);
+		expect(built.ok).toBe(true);
+		if (!built.ok) return;
+		const m = markerOf(places, RUN);
+		fs.mkdirSync(path.dirname(m), { recursive: true });
+		fs.writeFileSync(m, "");
+		const ctx = (): DoorCtx => ({ env, boundary: { folders: [] }, rules: [], marked: false, answers: new Map(), refused: new Set(), inflight: new Set([RUN]), resolve: () => "/bin/ps", exists: () => false });
+		server = new DoorServer({ binary: built.path, places, hooks: { ctx, ask: async () => "once", record: (r) => void records.push(r.run) }, helper: async () => ({ stdout: BIG, stderr: "", code: 0 }) });
+		expect(await server.start()).toBe(true);
+		expect(BIG.length).toBeGreaterThan(5 << 20);
+	}, 30_000);
+	test("a helper output over 5 MiB reaches the boxed client whole, in many frames", async () => {
+		const r = await boxed(profile(), [path.join(places.shims, "ps"), "aux"]);
+		expect(r.code).toBe(0);
+		// The aux table: a header and one line per row.
+		expect(r.out.trimEnd().split("\n").length).toBe(40_001);
+		expect(r.out).toContain("--with a long argument list");
+	}, 60_000);
+	test("a boxed caller whose sandbox may also write the control file: refused (prototype 1: the control test is needed)", async () => {
+		const before = records.length;
+		const wide = profile(`(allow file-write* (literal ${JSON.stringify(places.control)}))\n`);
+		const r = await boxed(wide, [path.join(places.shims, "ps")]);
+		expect(r.code).toBe(126);
+		expect(r.err).toContain("only for calls pi-guard runs in its sandbox");
+		expect(records.length).toBe(before);
+		// The same caller without that allow is let in.
+		const ok = await boxed(profile(), [path.join(places.shims, "ps"), "-p", "10000", "-o", "pid="]);
+		expect([ok.code, ok.out.trim()]).toEqual([0, "10000"]);
+		server?.stop();
+	}, 30_000);
 });

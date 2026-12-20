@@ -117,7 +117,8 @@ export function resolveOnHost(prog: string, pathVar: string | undefined, drop: (
 	return undefined;
 }
 
-const b64 = (s: string) => Buffer.from(s, "utf8").toString("base64");
+/** Raw bytes per frame line (the client writes bytes, so a cut through a multibyte character is safe). */
+export const FRAME_BYTES = 48 << 10;
 const unb64 = (s: unknown) => (typeof s === "string" && /^[A-Za-z0-9+/=]*$/.test(s) ? Buffer.from(s, "base64").toString("utf8") : undefined);
 
 /** Exit codes the client ends with: 126 refused (as a shell's "cannot run"), 75 waiting for the person (EX_TEMPFAIL). */
@@ -260,9 +261,10 @@ export class DoorServer {
 		this.pending.add(job);
 	}
 
+	/** One frame line per FRAME_BYTES slice: the relay reads lines of at most 4 MiB, so a big output goes in many. */
 	private send(id: number, type: "o" | "e" | "l", text: string): void {
-		if (!text) return;
-		this.write(`${id} ${type} ${b64(text)}\n`);
+		const bytes = Buffer.from(text, "utf8");
+		for (let at = 0; at < bytes.length; at += FRAME_BYTES) this.write(`${id} ${type} ${bytes.subarray(at, at + FRAME_BYTES).toString("base64")}\n`);
 	}
 
 	private exit(id: number, code: number): void {

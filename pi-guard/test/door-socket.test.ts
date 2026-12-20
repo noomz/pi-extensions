@@ -456,3 +456,38 @@ describe("the call ends while its door card is open (D7)", () => {
 		server.stop();
 	});
 });
+
+describe("doors ready, but /guard off or the box off: the f432068 route (D5)", () => {
+	const h = harness({ name: "seatbelt" });
+	afterAll(() => h.shutdown());
+	const ready = async () => {
+		for (let i = 0; i < 100; i++) {
+			const v = await h.view();
+			if (v.includes("doors: process list (helper)") && !v.includes("starting")) return;
+			await settle();
+		}
+		throw new Error("doors not ready");
+	};
+	test("/guard off: ps is not boxed", async () => {
+		await h.start();
+		await ready();
+		await h.commands.get("guard")?.handler("off", h.mkCtx());
+		const n = h.wrapped.length;
+		await h.call("ps aux | grep tart", "q1", h.mkCtx(["n"]));
+		expect(h.wrapped.length).toBe(n);
+	});
+	test("/guard box off: ps is not boxed", async () => {
+		await h.start();
+		await ready();
+		await h.commands.get("guard")?.handler("box off", h.mkCtx());
+		const n = h.wrapped.length;
+		await h.call("ps aux | grep tart", "q2", h.mkCtx(["n"]));
+		expect(h.wrapped.length).toBe(n);
+		// The control: with the box on, the same call is boxed with the door.
+		await h.start();
+		await ready();
+		await h.call("ps aux | grep tart", "q3", h.mkCtx(["n"]));
+		expect(h.wrapped.length).toBe(n + 1);
+		expect(h.wrapped.at(-1)?.door).toBeDefined();
+	});
+});
