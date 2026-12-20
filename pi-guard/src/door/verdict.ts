@@ -5,7 +5,7 @@
  * secret read asks at every door call whatever answer exists, (4) the program, resolved on the host PATH: refused when
  * not found, when the box could write it, or when it is a refused door program, (5) an argument naming a guard path, a
  * never-list entry or a secret-named file (also in a flag value, a short-flag tail, a file:// URL or after ~/), or a
- * relative path: refused, (6) a service start: refused (V23), (9) an answer in scope, else a card.
+ * folder that is home, above it or holds a never-list entry (review P2.3 #2), or a relative path: refused, (6) a service start: refused (V23), (9) an answer in scope, else a card.
  * A saved allow rule never skips a door card (Open question 8). P2.1 serves the process-list helper (ps, pgrep); P2.3
  * adds plain doors: any other program not refused, within the budget (I.budget), never a built-in door program, and for
  * herdr never into pi's own pane (plain.ts); a plain call is a card every time (once, I.keep; give-up 7).
@@ -14,7 +14,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { serviceKind } from "../admit.ts";
 import { type Boundary, crossingKey } from "../boundary.ts";
-import { BUILD_CACHE_DIRS, neverListEntry } from "../box/policy.ts";
+import { BUILD_CACHE_DIRS, containsNever, neverListEntry } from "../box/policy.ts";
 import { q } from "../box/seatbelt.ts";
 import { type Env, foldName, isGuardPath, isSecretPath, physical, scratchRoots, spellings, within } from "../effects.ts";
 import { hardDenyBash } from "../harddeny.ts";
@@ -219,6 +219,8 @@ export function doorFacts(call: DoorCall, ctx: DoorCtx): { facts: DoorFacts; why
 			if (ps.some((x) => isGuardPath(x, ctx.env)) || ps.map(foldName).some((k) => isGuardPath(k, foldedEnv))) argWhy = `pi-guard: ${name}: ${p} is pi-guard's own`;
 			const never = argWhy ? undefined : ps.map((x) => neverListEntry(x, ctx.env)).find((x) => x);
 			if (never) argWhy = `pi-guard: ${name}: ${p} is under ${never.entry} (${never.list})`;
+			// Review P2.3 #2 (I.never): home, a folder above it, or one holding a never-list entry, over every spelling.
+			if (!argWhy && ps.some((x) => containsNever(x, ctx.env))) argWhy = `pi-guard: ${name}: ${p} is home, above it, or holds a folder pi-guard never lets a program outside the sandbox see`;
 			if (!argWhy && spellings(p).some((x) => isSecretPath(x, ctx.env, true))) argWhy = `pi-guard: ${name}: ${p} is a secret-named file`;
 			if (argWhy) break;
 		}

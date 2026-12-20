@@ -115,6 +115,22 @@ describe("the plain door verdict (I.door, give-up 7)", () => {
 		const cases = [["bash", "-c", "x"], ["/usr/bin/env", "x"], ["npm", "publish"], ["make"], ["python3", "/x.py"], ["vite"], ["awk", "BEGIN{system(\"x\")}"], ["sqlite3"], ["arch", "-arm64", "/bin/sh"], ["security", "dump-keychain"], ["pkill", "pi"], ["vim"], ["brew", "install", "x"], [path.join(root, "node_modules", ".bin", "vite")]];
 		for (const c of cases) expect([c.join(" "), v(c).kind]).toEqual([c.join(" "), "refuse"]);
 	});
+	test("review P2.3 #2 (I.never): an argument naming home, a folder above it or one holding a never-list entry is refused", () => {
+		fs.mkdirSync(path.join(home, ".local", "state"), { recursive: true });
+		for (const argv of [
+			["tar", "-cf", path.join(root, "out.tar"), home],
+			["tart", "list", "/"],
+			["tart", path.join(home, ".local", "state")],
+			["tart", path.join(home, ".local")],
+			["tart", `--dir=${home}`],
+			["tart", "~"],
+		]) {
+			const x = v(argv, { resolve: (p) => (p === "tar" ? "/usr/bin/tar" : HOST[p]) });
+			expect([argv.join(" "), x.kind]).toEqual([argv.join(" "), "refuse"]);
+		}
+		// A file in the session's folder still asks.
+		expect(why(["tart", path.join(root, "note.txt")])).toBe("card");
+	});
 	test("6: a marked session gets a card (a plain call never runs without one)", () => {
 		expect(v(["tart", "list"], { marked: true }).kind).toBe("card");
 	});
