@@ -6,7 +6,7 @@ The files in this directory are Dafny models of pi-guard's rule checks, with pro
 |---|---|---|
 | `Glob.dfy` | `globRe()`, `literalPrefix()` and `globContains()` in `src/rules.ts` | 13 |
 | `Rules.dfy` | `matches()`, `contains()` and `flagHits()` | 19 |
-| `Decide.dfy` | `checkS3()`, `prepareSave()` with the S2 check, the verdict order of `analyse()`, `owedOf()`, the exact-rule narrowing of `keptExactly()`, tool admission (`admitTool()` over the admit list of `admitList()`, SPEC-decidable `V31`, `T23`), and when kept answers are written (`commitKeeps()`, `finishBox()` not-run), that a never-written path is never covered (`projectFileReview()`, `neverWritten()`), the bash route of `bashRoute()` in `src/route.ts` (SPEC-boundary `V34`), the wall card of `askFromFacts()` and `stillAsked()` in `src/box/walls.ts` (SPEC-boundary `V32`, `V33`, `V37`), and the door verdict of `doorFromFacts()` in `src/door/verdict.ts` (SPEC-boundary `I.door`, `V19`, `T23`) | 56 |
+| `Decide.dfy` | `checkS3()`, `prepareSave()` with the S2 check, the verdict order of `analyse()`, `owedOf()`, the exact-rule narrowing of `keptExactly()`, tool admission (`admitTool()` over the admit list of `admitList()`, SPEC-decidable `V31`, `T23`), and when kept answers are written (`commitKeeps()`, `finishBox()` not-run), that a never-written path is never covered (`projectFileReview()`, `neverWritten()`), the bash route of `bashRoute()` in `src/route.ts` (SPEC-boundary `V34`), the wall card of `askFromFacts()` and `stillAsked()` in `src/box/walls.ts` (SPEC-boundary `V32`, `V33`, `V37`), the door verdict of `doorFromFacts()` in `src/door/verdict.ts` (SPEC-boundary `I.door`, `V19`, `T23`), and the built-in door verdict of `builtinFromFacts()` in `src/door/builtin.ts` (SPEC-boundary `V19`, `V20`, `V27`, `T23` P2.2) | 59 |
 
 ## Run the proofs
 
@@ -60,6 +60,9 @@ A call is the feature record that `features()` in `test/z3/encode.ts` builds. In
 | `DoorNeedsMember` | `Decide.dfy` | A door call whose run is not one of this session's calls in flight is refused (`DoorVerdictOf`, from `doorFromFacts()` in `src/door/verdict.ts`; SPEC-boundary `I.door`, `T23`). |
 | `NoShellDoor` | `Decide.dfy` | A refused door program (shell, interpreter, wrapper and the rest, by name or by real path), a program the box can write, a relative, guard or never-list argument, hard-deny, a saved deny rule and a service start are refused whatever the answers (`I.door`, `V23`). |
 | `DoorOwed` | `Decide.dfy` | A door call runs only with an answer in scope and never in a session marked by a secret read; without an answer it asks (SPEC-boundary `V19`). |
+| `PushAlwaysAsks` | `Decide.dfy` | A git push that reaches the host is asked or refused, whatever session, machine or pin answer exists (`BuiltinVerdictOf`, from `builtinFromFacts()` in `src/door/builtin.ts`; SPEC-boundary `V27`, `T23`). |
+| `MarkedAsksAtDoor` | `Decide.dfy` | In a session marked by a secret read, a built-in door call runs without a card only as a local exec, which stays in the box (`I.door`). |
+| `MachineOnlyThatMachine` | `Decide.dfy` | A machine answer runs a call only when the machine fact holds (ssh to that destination, a remote script pi-guard can read), never a push, a marked session or an unreadable script; every built-in run names its answer in scope (SPEC-boundary `V20`, `V19`). |
 | `S3Disjoint` | `Decide.dfy` | An allow rule that S3 accepts never matches a write to a protected path, a disk tool, or `dd`. If the rule takes extra arguments, it never matches a flag that hits a recursive or force option. The exception is `rm`, `chmod`, `chown`, `chgrp` and `find` under a confined path glob. |
 
 ## What is assumed
@@ -76,7 +79,7 @@ A proof can pass while the TS differs from the model. `Glob.dfy` let `**` match 
 
 1. `test/dafny/build.ts` runs `dafny translate js` on `Decide.dfy`. It writes `test/dafny/build/model.cjs`, which git ignores.
 2. `test/dafny/model.ts` converts TS rules and features to the Dafny datatypes.
-3. The test compares `matches()`, `contains()`, `checkS3()`, `prepareSave()`, the deterministic verdict of `analyse()` (against `DecideN`, with exact rules narrowed), `bashRoute()`, the wall card of `askFromFacts()` (against `WallAsk`) and the door verdict of `doorFromFacts()` (against `DoorVerdictOf`) with the model on generated cases.
+3. The test compares `matches()`, `contains()`, `checkS3()`, `prepareSave()`, the deterministic verdict of `analyse()` (against `DecideN`, with exact rules narrowed), `bashRoute()`, the wall card of `askFromFacts()` (against `WallAsk`), the door verdict of `doorFromFacts()` (against `DoorVerdictOf`) and the built-in door verdict of `builtinFromFacts()` (against `BuiltinVerdictOf`) with the model on generated cases.
 
 The test builds the model when it is missing or older than a `.dfy` file. It fails if no `dafny` binary is found. Set `DAFNY` to point at one. `bun test test` runs 2000 cases. `bun run test:dafny` runs 10000.
 

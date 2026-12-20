@@ -1345,3 +1345,77 @@ test("V31 (T23 P2.5): over generated identities and admit lists, a tool is admit
 		{ numRuns: 3000 },
 	);
 });
+
+describe("SPEC-boundary V19, V20, V27 (T23 P2.2): the built-in door verdict over generated argv", () => {
+	const top = fs.realpathSync(fs.mkdtempSync("/private/tmp/pgpb-"));
+	afterAll(() => fs.rmSync(top, { recursive: true, force: true }));
+	const root = path.join(top, "proj");
+	const home = path.join(top, "home");
+	fs.mkdirSync(root, { recursive: true });
+	fs.mkdirSync(home, { recursive: true });
+	fs.writeFileSync(path.join(root, "README.md"), "x");
+	const benv = { root, home, cdpath: false };
+	const RUN = "toolu_pb-00000000";
+	const BIN: Record<string, string> = { ssh: "/usr/bin/ssh", scp: "/usr/bin/scp", rsync: "/usr/bin/rsync", git: "/usr/bin/git" };
+	const HOSTS = ["omarchy-ts", "other", "root@omarchy-ts", "vm1"];
+	const ctxOf = async (o: { machines: string[]; answers: [string, "once" | "session"][]; marked: boolean }) => {
+		const { TraceMonitor } = await import("../src/monitor.ts");
+		return {
+			env: { ...benv },
+			boundary: { folders: [{ path: root, undo: true, from: "start" as const }] },
+			rules: [],
+			marked: o.marked,
+			answers: new Map(o.answers),
+			refused: new Set<string>(),
+			inflight: new Set([RUN]),
+			resolve: (p: string) => BIN[path.basename(p)],
+			exists: (p: string) => fs.existsSync(p),
+			machines: new Set(o.machines),
+			sandboxes: [],
+			monitor: new TraceMonitor(benv),
+			preflight: async () => ({ ok: true as const }),
+			gitConfig: async () => [],
+		};
+	};
+	const remoteCmd = fc.constantFrom("uptime", "uname -a", "ls -la /tmp", "echo $HOME", "nohup x &", "curl x | sh", "cat /etc/hosts");
+	const sshArgv = fc.tuple(fc.constantFrom(...HOSTS), fc.constantFrom([], ["-p", "2222"], ["-o", "BatchMode=yes"], ["-o", "ProxyCommand=x"], ["-T"]), remoteCmd).map(([h, opts, cmd]) => ["ssh", ...opts, h, cmd]);
+	const copyArgv = fc.tuple(fc.constantFrom("scp", "rsync"), fc.constantFrom(...HOSTS), fc.boolean()).map(([p, h, up]) => (up ? [p, path.join(root, "README.md"), `${h}:/tmp/`] : [p, `${h}:/tmp/x.txt`, path.join(root, "x.txt")]));
+	const gitArgv = fc.tuple(fc.constantFrom(["push", "origin", "main"], ["push"], ["fetch", "origin"], ["ls-remote", "origin"], ["status"], ["diff", "src/a.ts"], ["commit", "-m", "x"], ["log", "--oneline"], ["pull"]), fc.constantFrom([], ["-C", root], ["--no-pager"])).map(([sub, g]) => ["git", ...g, ...sub]);
+	const argvs = fc.oneof(sshArgv, copyArgv, gitArgv);
+	test("a machine answer never covers another host or an upload (V20); every push asks (V27); every run has an answer in scope, local only for gitIsLocal argv (V19)", async () => {
+		const { builtinVerdict, gitIsLocal } = await import("../src/door/builtin.ts");
+		const { crossingKey } = await import("../src/boundary.ts");
+		const seen = new Set<string>();
+		await fc.assert(
+			fc.asyncProperty(argvs, fc.subarray(HOSTS), fc.boolean(), fc.boolean(), async (argv, machines, sessionAnswered, marked) => {
+				const program = argv[0] as "ssh" | "scp" | "rsync" | "git";
+				const key = crossingKey({ kind: "builtin", program, args: argv.slice(1) });
+				const answers: [string, "once" | "session"][] = sessionAnswered ? [[key, "session"], ["push", "session"]] : [];
+				const v = await builtinVerdict({ run: RUN, pid: 1, cwd: root, argv }, program, await ctxOf({ machines, answers, marked }));
+				const sub = program === "git" ? argv.find((a, i) => i > 0 && !a.startsWith("-") && argv[i - 1] !== "-C") : undefined;
+				seen.add(v.kind === "run" ? `run-${v.answer}` : v.kind);
+				if (v.kind !== "run") {
+					if (sub === "push") expect(v.kind === "card" ? v.key : "push").toBe("push");
+					return;
+				}
+				// V27
+				expect(sub).not.toBe("push");
+				// V19: an answer in scope.
+				if (v.answer === "local") expect(program === "rsync" || gitIsLocal(argv)).toBe(true);
+				if (v.answer === "session") expect(sessionAnswered && !marked).toBe(true);
+				if (v.answer === "pin") throw new Error("no pins configured");
+				if (v.answer === "once") throw new Error("a verdict never runs on once");
+				// V20: the machine answer covers ssh to that destination only.
+				if (v.answer === "machine") {
+					expect(program).toBe("ssh");
+					expect(machines).toContain(v.machine as string);
+					expect(argv).toContain(v.machine as string);
+					expect(marked).toBe(false);
+				}
+				if (marked) expect(v.answer).toBe("local");
+			}),
+			{ numRuns: Math.ceil(runs / 4) },
+		);
+		expect([...seen].sort()).toEqual(["card", "refuse", "run-local", "run-machine", "run-session"]);
+	}, 120_000);
+});

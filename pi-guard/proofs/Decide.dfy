@@ -642,4 +642,46 @@ module Decide {
     ensures DoorVerdictOf(f) != DoorRefuse && !f.answered ==> DoorVerdictOf(f) == DoorCard
   {}
 
+  // SPEC-boundary I.door, V19, V20, V27 (T23 P2.2): door/builtin.ts builtinFromFacts over its facts, each a free boolean,
+  // in its order: the caller's run in flight, a bad program (not found, not its family, box-writable), analyse refused the
+  // argv text, an option off the allowlist, a bad argument, an ssh script on stdin, a refused git form; then a local exec
+  // runs in the box; then a failed git preflight, code-bearing config the box can write, a refused key refuse; push, a
+  // marked session and an unreadable remote script ask; a sandbox pin, a machine answer, a session answer run; else a card.
+  datatype BuiltinFacts = BuiltinFacts(member: bool, badProgram: bool, denied: bool, badOption: bool, badArg: bool, stdinScript: bool,
+                                       gitRefused: bool, local: bool, preflightRefused: bool, configRefused: bool, refusedKey: bool,
+                                       push: bool, marked: bool, unexpandable: bool, pin: bool, machine: bool, session: bool)
+  datatype BuiltinKind = BRefuse | BCard | BRunLocal | BRunPin | BRunMachine | BRunSession
+
+  function BuiltinVerdictOf(f: BuiltinFacts): BuiltinKind {
+    if !f.member || f.badProgram || f.denied || f.badOption || f.badArg || f.stdinScript || f.gitRefused then BRefuse
+    else if f.local then BRunLocal
+    else if f.preflightRefused || f.configRefused || f.refusedKey then BRefuse
+    else if f.push || f.marked || f.unexpandable then BCard
+    else if f.pin then BRunPin
+    else if f.machine then BRunMachine
+    else if f.session then BRunSession
+    else BCard
+  }
+
+  // V27: a push that reaches the host asks every time, whatever answer (session, machine, pin) exists.
+  lemma PushAlwaysAsks(f: BuiltinFacts)
+    ensures f.push && !f.local ==> BuiltinVerdictOf(f) == BRefuse || BuiltinVerdictOf(f) == BCard
+  {}
+
+  // A session marked by a secret read asks at every built-in door call that reaches the host; only a local exec, which
+  // stays in the box, runs without a card.
+  lemma MarkedAsksAtDoor(f: BuiltinFacts)
+    ensures f.marked ==> BuiltinVerdictOf(f) in {BRefuse, BCard, BRunLocal}
+    ensures BuiltinVerdictOf(f) == BRunLocal ==> f.local
+  {}
+
+  // V20, V19: a machine answer runs a call only when the machine fact holds (ssh to that destination, a remote script
+  // pi-guard can read), never a push or an unreadable script; every run names an answer in scope.
+  lemma MachineOnlyThatMachine(f: BuiltinFacts)
+    ensures BuiltinVerdictOf(f) == BRunMachine ==> f.machine && !f.push && !f.marked && !f.unexpandable && !f.local
+    ensures BuiltinVerdictOf(f) == BRunPin ==> f.pin && !f.push && !f.marked
+    ensures BuiltinVerdictOf(f) == BRunSession ==> f.session && !f.push && !f.marked && !f.unexpandable
+    ensures !f.member ==> BuiltinVerdictOf(f) == BRefuse
+  {}
+
 }

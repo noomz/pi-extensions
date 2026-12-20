@@ -530,6 +530,24 @@ test("SPEC-boundary I.door, V19 (T23): door/verdict.ts doorFromFacts gives the v
 	expect([...seen].sort()).toEqual(["card", "refuse", "run"]);
 }, TIMEOUT);
 
+test("SPEC-boundary I.door, V19, V20, V27 (T23 P2.2): door/builtin.ts builtinFromFacts gives the kind Decide.BuiltinVerdictOf gives for every combination of facts", async () => {
+	const { BUILTIN_FACTS, builtinFromFacts } = await import("../src/door/builtin.ts");
+	// Every combination (2^17): drawn at random, a call passes all ten refusing facts once in 1024 draws.
+	const seen = new Set<string>();
+	for (let bits = 0; bits < 1 << BUILTIN_FACTS.length; bits++) {
+		const f = Object.fromEntries(BUILTIN_FACTS.map((k, i) => [k, ((bits >> i) & 1) === 1])) as Record<(typeof BUILTIN_FACTS)[number], boolean>;
+		const ts = builtinFromFacts(f);
+		const model = M.builtinVerdict(f);
+		seen.add(ts);
+		if (ts !== model) {
+			tally("builtinVerdict", ts, false);
+			throw new Error("ts " + ts + ", model " + model + "\n  facts " + JSON.stringify(f));
+		}
+	}
+	tally("builtinVerdict", "all", true);
+	expect([...seen].sort()).toEqual(["card", "refuse", "run-local", "run-machine", "run-pin", "run-session"]);
+}, TIMEOUT);
+
 test("SPEC-decidable I.admit, V31 (T23 P2.5): admit.ts admitTool over an admit list gives the admission Decide.AdmitTool gives", async () => {
 	const { admitTool } = await import("../src/admit.ts");
 	const NAMES = ["read", "grep", "bash", "edit", "write", "ask_user", "job_run", "run_application"];
