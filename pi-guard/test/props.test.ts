@@ -27,6 +27,7 @@ import { commandGroups } from "../src/parse.ts";
 import { checkS3, hardDenyBash } from "../src/harddeny.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 import { commitKeeps, type Keep } from "../src/keep.ts";
+import { type AnswerEntry, answerEntries, answerEntry } from "../src/log.ts";
 import { admitTool } from "../src/admit.ts";
 import type { RunStatus } from "../src/log.ts";
 import { planOffers } from "../src/offers.ts";
@@ -1183,6 +1184,47 @@ describe("T22 walls (SPEC-boundary I.wall, V32, V37, V33)", () => {
 				}
 			}),
 			{ numRuns: runs },
+		);
+	});
+});
+
+describe("T22 P1.4 session answers (SPEC-boundary I.keep, V21, V28)", () => {
+	const KEYS = ["/w/a", "/w/b", "/w/a/c", "/v/x"];
+	const step = fc.record({ dir: fc.constantFrom(...KEYS), answer: fc.constantFrom("once" as const, "session" as const, "no" as const), kind: fc.constantFrom("folder" as const, "protected" as const) });
+	test("for any card answers, the session holds an entry only for a session answer or a refusal, never a standing one, and replaying the entries gives back the same answers and refusals", () => {
+		fc.assert(
+			fc.property(fc.array(step, { maxLength: 12 }), (steps) => {
+				const box = new BoxState();
+				const branch: unknown[] = [];
+				// As wallCardsAt: no refuses; once or session answers a key not yet answered for the session.
+				for (const s of steps) {
+					const key = `${s.kind}:${s.dir}`;
+					const a = { key, kind: s.kind, path: s.dir, undo: false };
+					let entry: AnswerEntry | undefined;
+					if (s.answer === "no") {
+						box.refuse(key);
+						entry = answerEntry(a, "no");
+					} else if (!box.answers.has(key)) {
+						box.answer({ ...a, scope: s.answer });
+						entry = answerEntry(a, s.answer);
+					}
+					if (entry) branch.push({ type: "custom", customType: "pi-guard", data: entry });
+				}
+				const read = answerEntries(branch);
+				expect(read.length).toBe(branch.length);
+				expect(read.every((e) => e.scope === "session" || e.scope === "refused")).toBe(true);
+				const sessionKeys = new Set(steps.filter((s) => s.answer === "session").map((s) => `${s.kind}:${s.dir}`));
+				expect(new Set(read.filter((e) => e.scope === "session").map((e) => e.key))).toEqual(new Set([...box.answers.keys()].filter((k) => sessionKeys.has(k))));
+				// session_start: refusals first, then the session answers not refused.
+				const again = new BoxState();
+				for (const e of read) if (e.scope === "refused") again.refuse(e.key);
+				for (const e of read) if (e.scope === "session" && !again.refused(e.key)) again.answer({ key: e.key, kind: e.kind, path: e.path, undo: e.undo, scope: "session" });
+				expect(again.refusals).toEqual(box.refusals);
+				for (const [k, v] of again.answers) expect(box.answers.get(k)).toEqual(v);
+				// Every session answer not refused comes back after a resume; nothing comes back that the session did not answer.
+				for (const k of box.answers.keys()) if (!box.refused(k)) expect(again.answers.has(k)).toBe(true);
+			}),
+			opts,
 		);
 	});
 });

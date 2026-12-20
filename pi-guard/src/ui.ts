@@ -1147,6 +1147,24 @@ export function boundaryLines(b: Boundary): string[] {
 	return out;
 }
 
+/** One item of /guard keep's list: a folder or exact path the session's cards granted; standing: why it may not be kept, or none. */
+export interface KeepItem {
+	kind: "folder" | "protected";
+	path: string;
+	scopes: ("once" | "session")[];
+	notStanding?: string;
+}
+
+/** SPEC-boundary I.keep (T22, P1.4): /guard keep alone. What the session's cards granted, numbered; start folders are not listed. */
+export function keepLines(items: readonly KeepItem[]): string[] {
+	if (!items.length) return ["pi-guard keep: no card granted anything this session (the folders it started in are in the boundary already)."];
+	return [
+		"pi-guard keep: what cards granted this session",
+		...items.map((x, i) => `  ${i + 1}. ${x.kind === "folder" ? "folder" : "exact path"} ${printable(x.path)} (${x.scopes.join(", ")}); standing: ${x.notStanding ? `no, ${x.notStanding}` : "allowed"}`),
+		"/guard keep <n> is not available yet: needs a confirm step typed input cannot pass.",
+	];
+}
+
 /**
  * SPEC-boundary I.boundary: the boundary as system-prompt text. Built from the Boundary only (V36). Paths go through
  * printable, so a newline or control in a folder name cannot add lines to the prompt.
