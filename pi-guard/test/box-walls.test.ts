@@ -14,6 +14,8 @@ import type { BoxBackend, BoxPolicy, Denial, Wall } from "../src/box/types.ts";
 import { denialEvidence, logWalls, networkDenied, pathKind, recordedOf, verifyWall, wallAsk, wallAsks, wallFocus, wallKey } from "../src/box/walls.ts";
 import { buildBoundary, KEEP } from "../src/boundary.ts";
 import { containsNever } from "../src/box/policy.ts";
+import { replayableSocket, socketAllows, socketAsk, socketDialer, socketDoorOnly } from "../src/box/sockets.ts";
+import { DOOR_HOME_REL, MARKER_HOME_REL } from "../src/door/places.ts";
 import { relatedKeys } from "../src/box/related.ts";
 import { parseCommand } from "../src/parse.ts";
 import { CheckpointStore } from "../src/checkpoint/store.ts";
@@ -944,5 +946,78 @@ describe("Gemini review G9 (T21): the record log is bounded and deduped, walls u
 		const small = new KeptLog({ lines: 10, bytes: 1 << 20 });
 		small.add(line("Sandbox: cc(1) deny(1) mach-lookup com.apple.lsd\nPG-r1"));
 		expect(small.truncated).toBe(false);
+	});
+});
+
+describe("T23 P2.4: socket walls (I.door, I.wall, V20, V32, Open question 15)", () => {
+	const sock = "/private/tmp/pg-live/s.sock";
+	const rec = (target: string, attributed = true, process = "nc") => ({ op: "network-outbound", target, process, attributed });
+	const b = buildBoundary(env, {});
+	const penv = { PATH: "/usr/bin:/bin" };
+	test("1, 3: an attributed connect record names one socket: a card with the session offer; unattributed: told; an IP target is no socket card", () => {
+		expect(socketAsk(rec(sock), env, penv, () => "nc")).toEqual({ kind: "socket", path: sock, refused: sock, session: true, door: "nc" });
+		expect(socketAsk(rec(sock, false), env, penv)).toEqual({ told: "not attributed to this run", refused: sock });
+		expect(socketAsk(rec("remote:*:443"), env, penv)).toBeUndefined();
+		expect(socketAsk({ op: "file-write-create", target: sock, process: "nc", attributed: true }, env, penv)).toBeUndefined();
+		// Without socket cards (bwrap, doors off) the record is told as before.
+		expect(wallAsk(rec(sock), b, env)).toEqual({ told: "refused network-outbound", refused: sock });
+		const a = wallAsk(rec(sock), b, env, { penv });
+		expect("told" in a ? undefined : wallKey(a)).toBe(`socket:${sock}`);
+		expect(wallAsks([rec(sock), rec(sock)], b, env, { penv }).length).toBe(1);
+	});
+	test("2: herdr, IPC, pi-guard's own, docker, colima, OrbStack, Docker Desktop, tmux, hidden and never-list sockets are door only, in any spelling", () => {
+		const uid = process.getuid?.() ?? 501;
+		const p = { ...penv, HERDR_SOCKET_PATH: "/private/tmp/hx/herdr.sock", HERDR_SOCKET: "/private/tmp/hy/h.sock", SSH_AUTH_SOCK: "/private/tmp/agentdir/agent.sock", TMUX_TMPDIR: "/private/tmp/tmuxd" };
+		const doorOnly = [
+			path.join(home, ".config/herdr/herdr.sock"),
+			path.join(home, ".CONFIG/HERDR/herdr.sock"),
+			path.join(home, ".config/herdr/sessions/work/herdr.sock"),
+			"/private/tmp/hx/herdr.sock",
+			"/private/tmp/hx/herdr-client.sock",
+			"/private/tmp/hy/h.sock",
+			"/var/run/docker.sock",
+			"/private/var/run/mDNSResponder",
+			"/private/tmp/agentdir/agent.sock",
+			path.join(home, DOOR_HOME_REL, "s/abcd1234.sock"),
+			path.join(home, MARKER_HOME_REL, "x.sock"),
+			path.join(home, ".docker/run/docker.sock"),
+			path.join(home, ".colima/default/docker.sock"),
+			path.join(home, ".orbstack/run/docker.sock"),
+			path.join(home, "Library/Containers/com.docker.docker/Data/backend.sock"),
+			`/private/tmp/tmux-${uid}/default`,
+			"/private/tmp/tmuxd/tmux-1/default",
+			path.join(home, ".ssh/cm-host.sock"),
+			path.join(home, ".gnupg/S.gpg-agent"),
+			path.join(home, ".pi/agent/x.sock"),
+			path.join(home, ".config/kitty/kitty.sock"),
+		];
+		for (const s of doorOnly) expect([s, socketDoorOnly(s, env, p) !== undefined]).toEqual([s, true]);
+		for (const s of [sock, path.join(root, "run/app.sock"), "/private/tmp/.s.PGSQL.5432"]) expect([s, socketDoorOnly(s, env, p)]).toEqual([s, undefined]);
+		// A link to herdr's folder is matched by its target.
+		fs.mkdirSync(path.join(home, ".config/herdr"), { recursive: true });
+		const link = path.join(home, "herdr-link");
+		fs.symlinkSync(path.join(home, ".config/herdr"), link);
+		expect(socketDoorOnly(path.join(link, "herdr.sock"), env, p)).toBe("herdr's socket");
+		const ask = socketAsk(rec(path.join(home, ".config/herdr/herdr.sock")), env, p, () => "nc");
+		expect(ask).toEqual(expect.objectContaining({ session: false, door: "nc", doorOnly: "herdr's socket" }));
+	});
+	test("2 (review F10d): door per call only for a dialer found outside the box, not truncated, not refused, not a built-in door program", () => {
+		const o = (real: string | undefined, writable = false) => ({ resolve: () => real, boxWritable: () => writable, refused: (n: string) => ["bash", "python3"].includes(n), noPlain: new Set(["ssh", "rsync", "git", "herdr"]) });
+		expect(socketDialer("nc", o("/usr/bin/nc"))).toBe("nc");
+		expect(socketDialer("fifteen-chars-x", o("/usr/bin/x"))).toBeUndefined();
+		expect(socketDialer("nc", o(undefined))).toBeUndefined();
+		expect(socketDialer("nc", o("/usr/bin/nc", true))).toBeUndefined();
+		expect(socketDialer("bash", o("/bin/bash"))).toBeUndefined();
+		expect(socketDialer("py", o("/usr/bin/python3"))).toBeUndefined();
+		for (const n of ["ssh", "rsync", "herdr"]) expect(socketDialer(n, o(`/usr/bin/${n}`))).toBeUndefined();
+		for (const n of ["../x", ".hidden", "a b"]) expect(socketDialer(n, o("/usr/bin/x"))).toBeUndefined();
+	});
+	test("8, V20: a replayed answer and a profile's allows hold only answered paths the card would offer for the session", () => {
+		expect(replayableSocket({ key: `socket:${sock}`, path: sock }, env, penv)).toBe(true);
+		expect(replayableSocket({ key: `socket:${sock}x`, path: sock }, env, penv)).toBe(false);
+		expect(replayableSocket({ key: "socket:rel.sock", path: "rel.sock" }, env, penv)).toBe(false);
+		const herdr = path.join(home, ".config/herdr/herdr.sock");
+		expect(replayableSocket({ key: `socket:${herdr}`, path: herdr }, env, penv)).toBe(false);
+		expect(socketAllows([sock, sock, herdr, "/var/run/docker.sock", "rel.sock", '/tmp/a"b.sock'], env, penv)).toEqual([sock]);
 	});
 });

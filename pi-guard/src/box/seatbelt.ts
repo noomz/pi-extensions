@@ -229,6 +229,8 @@ export function seatbeltProfile(policy: BoxPolicy, mark?: string): string {
 		// SPEC-boundary I.door (T23): the session's door socket only, after both network denies. Its folder is never written,
 		// so the box can neither unlink it nor bind its own there.
 		...(policy.door ? [`(allow network-outbound (remote unix-socket (path-literal ${str(policy.door.socket)})))`] : []),
+		// T23 P2.4 (V20, V21): each socket the person allowed for this session, by its real path, also after both denies.
+		...(policy.sockets ?? []).map((s) => `(allow network-outbound (remote unix-socket (path-literal ${str(s)})))`),
 		deny("file-write*"),
 		...rule("allow file-write*", [...sub(policy.writable), ...DEVICES]),
 		"; Code-bearing names and settings dirs under a root or a shared dir (/tmp), in any case.",

@@ -280,3 +280,18 @@ Same machine and harness, branch at T23 P2.1 Task 5.
 - Warm session_start: limit base + 20 ms p50 (proposed): within.
 - `bun bench/door-harness.ts`: helper-once, unboxed-refused, other-session-refused, other-run-refused, no-compiler, relay-eof all pass (the evidence of record while pi is not run: the live check is Task 6).
 - The two base rows of boxed /usr/bin/true differ by 1.9 ms between runs on the same machine: the door's own cost is measured against the base in the same run.
+
+## P2.4 (socket card), Step 0 probe and perf
+
+Same machine, branch at T23 P2.4 Task 18, macOS 27.3.
+
+**Step 0: what the kernel record names for a refused unix-socket connect.** Real `seatbeltProfile` output with a run mark, `log stream` watch (`watchSandboxLog`), boxed `nc -U` against `nc -lkU /private/tmp/pg-probe/s.sock`:
+
+- Dialed as `/private/tmp/pg-probe/s.sock`: one kernel record `nc(<pid>) deny(1) network-outbound /private/tmp/pg-probe/s.sock`, message `PG-toolu_probe-12345678` (the run's mark), `kernel: true`. The target is the socket path.
+- Dialed as `/tmp/pg-probe/s.sock`: the record names `/private/tmp/pg-probe/s.sock`: the kernel resolves the link, so the record names the real path.
+- With `(allow network-outbound (remote unix-socket (path-literal "/private/tmp/pg-probe/s.sock")))` after both denies, the same `/tmp`-spelled dial connects (the server got the line) and no record is written.
+- So the plan's fallback does not apply: a socket card keyed `socket:<real path>`, one allow per answered path.
+
+**Harness** (`bun bench/door-harness.ts --only socket-session`): pass. `bench/fixtures/unix-dial.c` built; boxed dial without the allow exit 1; one attributed `network-outbound` record for the real path; `socketAsk` offers the session for that path; with that one allow two dials exit 0 and the server heard both lines; herdr's socket gets no session offer.
+
+**Perf** (`bun bench/route-cost.ts . /tmp/pg-live/tunnelkeeper --socket`, sandbox-exec start `startMs`, n = 40 per arm, arms alternated, gate: socket median <= base + 1 ms): run 1 base 25 ms, one socket allow 24 ms; run 2 base 25 ms, one socket allow 25 ms. Pass. `startMs` is rounded to whole ms, so the gate resolves 1 ms.

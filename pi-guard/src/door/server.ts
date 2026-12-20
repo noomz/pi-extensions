@@ -272,6 +272,22 @@ export class DoorServer {
 		});
 	}
 
+	/**
+	 * T23 P2.4 (I.door): a link to the client for one more program, so its next call from the box asks at its plain door.
+	 * Only a plain name (no path, no dot first); false when the server is not running or the link cannot be made.
+	 */
+	addShim(name: string): boolean {
+		if (this.stopped || !this.relay || !/^[A-Za-z0-9_+-][A-Za-z0-9._+-]{0,63}$/.test(name)) return false;
+		const link = path.join(this.o.places.shims, name);
+		try {
+			if (fs.lstatSync(link, { throwIfNoEntry: false })) return fs.readlinkSync(link) === this.o.binary;
+			fs.symlinkSync(this.o.binary, link);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
 	/** Closes the relay's stdin (it removes the socket and exits), aborts every open door call, and removes the links. */
 	stop(): void {
 		if (this.stopped) return;

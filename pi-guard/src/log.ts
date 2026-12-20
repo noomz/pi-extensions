@@ -118,7 +118,8 @@ export interface WallCardRecord {
 	key: string;
 	/** The card's title. */
 	text: string;
-	answer: "no" | "once" | "session" | "machine" | "waiting" | "aborted" | "no-ui" | "refused-before" | "over-cap";
+	/** door (T23 P2.4): a socket card's door per call. */
+	answer: "no" | "once" | "session" | "machine" | "door" | "waiting" | "aborted" | "no-ui" | "refused-before" | "over-cap";
 	/** From the card drawn to the answer (ms); absent when no card was drawn. */
 	askMs?: number;
 	/** From the end of the run to the card drawn (ms). */
@@ -156,7 +157,8 @@ export interface BoundaryEntry {
 export interface AnswerEntry {
 	type: "answer";
 	key: string;
-	kind: "folder" | "protected";
+	/** T23 P2.4: socket: a unix socket answered for the session (builds before P2.4 skip the kind). */
+	kind: "folder" | "protected" | "socket";
 	path: string;
 	scope: "session" | "refused";
 	undo: boolean;
@@ -166,7 +168,7 @@ export interface AnswerEntry {
 }
 
 /** The entry a card answer leaves in the session: session and no only. */
-export function answerEntry(a: { key: string; kind: "folder" | "protected"; path: string; undo: boolean; root: string }, answer: "once" | "session" | "no", at = new Date().toISOString()): AnswerEntry | undefined {
+export function answerEntry(a: { key: string; kind: "folder" | "protected" | "socket"; path: string; undo: boolean; root: string }, answer: "once" | "session" | "no", at = new Date().toISOString()): AnswerEntry | undefined {
 	if (answer === "once") return undefined;
 	return { type: "answer", key: a.key, kind: a.kind, path: a.path, scope: answer === "session" ? "session" : "refused", undo: a.undo, root: a.root, at };
 }
@@ -202,7 +204,7 @@ export function answerEntries(branch: readonly unknown[]): AnswerEntry[] {
 		const c = raw as { type?: unknown; customType?: unknown; data?: Partial<AnswerEntry> } | null;
 		const d = c?.type === "custom" && c.customType === LOG_TYPE ? c.data : undefined;
 		if (!d || typeof d !== "object" || d.type !== "answer") continue;
-		if (d.kind !== "folder" && d.kind !== "protected") continue;
+		if (d.kind !== "folder" && d.kind !== "protected" && d.kind !== "socket") continue;
 		if (typeof d.key !== "string" || !d.key.startsWith(`${d.kind}:`) || typeof d.path !== "string" || !d.path.startsWith("/")) continue;
 		if (d.scope !== "session" && d.scope !== "refused") continue;
 		out.push({ type: "answer", key: d.key, kind: d.kind, path: d.path, scope: d.scope, undo: d.undo === true, root: typeof d.root === "string" ? d.root : "", at: typeof d.at === "string" ? d.at : "" });

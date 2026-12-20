@@ -11,6 +11,7 @@ import { TraceMonitor } from "../src/monitor.ts";
 import { defaultWhat, planOffers } from "../src/offers.ts";
 import { hashScript, type ScriptEntry, shortHash } from "../src/scripts.ts";
 import type { Boundary } from "../src/boundary.ts";
+import { buildSocketCard, SocketCardState, socketCardScreen } from "../src/ui.ts";
 import { AskState, allowTag, askScreen, boundaryLines, boundaryPrompt, buildAskModel, buildFolderCard, buildWallModel, FolderCardState, folderCardScreen, KEY_GUARD_MS, KEY_SETTLE_MS, KeyGuard, OffState, offScreen, PASTE_GUARD_MS, keyName, renderAsk, renderRules, renderTranscript, scriptPickerRows, statusText, WallState, wallScreen, withTag } from "../src/ui.ts";
 
 const strip = (lines: string[]) => lines.map((l) => l.replace(/\x1b\[[0-9;]*m/g, ""));
@@ -1212,5 +1213,27 @@ describe("T23 P2.2: the built-in door card (I.door, I.keep, V20, V27)", () => {
 		const m = builtinCardModel({ program: "/usr/bin/ssh", argv: ["ssh", "evil\x1b[2Jhost", "ls"], offers: ["once", "session"], note: '"evil" first appeared in the output of curl x, which a third party wrote' }, "ssh evil ls");
 		expect(m.lines.join(" ")).toContain("third party wrote");
 		expect(m.title).not.toContain("\x1b");
+	});
+});
+
+describe("T23 P2.4: the socket card (I.door, I.wall, V20, V21, V28)", () => {
+	test("This session, Door per call and No; no Once; the session line says it trusts the whole service", () => {
+		const m = buildSocketCard({ path: "/tmp/s.sock", session: true, door: "nc" }, "nc -U /tmp/s.sock");
+		const st = new SocketCardState(m);
+		expect(st.buttons.map((b) => b.label)).toEqual(["This session", "Door per call: nc", "No"]);
+		expect(m.lines.join(" ")).toContain("the box may talk to /tmp/s.sock for this session: this trusts the whole service behind it");
+		expect(m.lines.join(" ")).toContain("run nc at a door, asked each call");
+		expect([st.handle("s"), st.handle("d"), st.handle("n"), st.handle("y"), st.handle("escape")]).toEqual(["session", "door", "no", undefined, "aborted"]);
+		const screen = socketCardScreen(m, st, 80, t).lines.join("\n");
+		expect(screen).toContain("Door per call: nc");
+		expect(screen).not.toContain("Once");
+	});
+	test("a door-only socket: no This session; no dialer either: No only", () => {
+		const d = new SocketCardState(buildSocketCard({ path: "/x/herdr.sock", session: false, doorOnly: "herdr's socket", door: "nc" }, "x"));
+		expect(d.buttons.map((b) => b.id)).toEqual(["d", "n"]);
+		expect(d.handle("s")).toBeUndefined();
+		const m = buildSocketCard({ path: "/x/herdr.sock", session: false, doorOnly: "herdr's socket" }, "x");
+		expect(new SocketCardState(m).buttons.map((b) => b.id)).toEqual(["n"]);
+		expect(m.lines.join(" ")).toContain("herdr's socket: the box never talks to it directly");
 	});
 });

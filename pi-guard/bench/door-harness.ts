@@ -6,6 +6,7 @@
  * Scenarios: helper-once, unboxed-refused, other-session-refused, other-run-refused, quiet-long-run, no-compiler, relay-eof;
  * P2.2: git-status-local, git-push-twice, ssh-machine, scp-no-door, rsync-local (owner decision 2026-12-20: scp and rsync have no door).
  * P2.3: herdr-plain, own-pane-refused, over-budget, builtin-budget (a fake herdr and ssh on the harness host PATH).
+ * P2.4: socket-session (bench/fixtures/unix-dial.c built here, boxed with a mark under the real kernel watch).
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -23,7 +24,9 @@ import { gitPreflight } from "../src/box/git-preflight.ts";
 import { crossingKey } from "../src/boundary.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 import { parseCommand } from "../src/parse.ts";
-import { q } from "../src/box/seatbelt.ts";
+import { q, watchSandboxLog } from "../src/box/seatbelt.ts";
+import { recordedOf } from "../src/box/walls.ts";
+import { socketAsk } from "../src/box/sockets.ts";
 
 const at = process.argv.indexOf("--only");
 const only = at > 0 ? process.argv[at + 1] : undefined;
@@ -313,6 +316,48 @@ try {
 			}
 		} finally {
 			ps.stop();
+		}
+	}
+	if (want("socket-session")) {
+		// T23 P2.4: a boxed dialer meets the socket wall; the kernel record names the socket's real path and carries the run's
+		// mark, so the card offers the session; with that one allow the same dialer connects twice; herdr's socket is door only.
+		const cc = (await findCompiler(execRunner)) as string;
+		const dial = path.join(top, "unix-dial");
+		const sdk = Bun.spawnSync(["/usr/bin/xcrun", "--show-sdk-path"]).stdout.toString().trim();
+		const built = Bun.spawnSync([cc, "-isysroot", sdk, "-O2", "-Wall", "-o", dial, path.join(import.meta.dir, "fixtures/unix-dial.c")]);
+		const sock = path.join(top, "s.sock");
+		const srv = Bun.spawn(["/usr/bin/nc", "-lkU", sock], { stdout: "pipe", stderr: "ignore" });
+		const heard = new Response(srv.stdout).text();
+		try {
+			for (let i = 0; i < 50 && !fs.existsSync(sock); i++) await Bun.sleep(20);
+			const SRUN = "toolu_h9-99999999";
+			const mark = `PG-${SRUN}`;
+			const prof = (sockets?: string[]) => {
+				const f = path.join(top, `sock-${sockets ? "allow" : "base"}.sb`);
+				fs.writeFileSync(f, seatbeltProfile(buildPolicy(env, { caches: false, processEnv: {}, ...(sockets ? { sockets } : {}) }), mark));
+				return f;
+			};
+			// Dialed through /tmp: the kernel names /private/tmp (bench/RESULTS.md, P2.4 Step 0).
+			const spelled = sock.replace(/^\/private/, "");
+			const boxedDial = (f: string, line: string) => Bun.spawnSync(["/usr/bin/sandbox-exec", "-f", f, dial, spelled, line], { cwd: root }).exitCode;
+			const watch = await watchSandboxLog();
+			const t0 = Date.now();
+			const refused = boxedDial(prof(), "refused");
+			const recs = watch ? recordedOf(await watch.collect(800), t0, Date.now(), mark) : [];
+			watch?.stop();
+			const asks = recs.filter((r) => r.op === "network-outbound").map((r) => socketAsk(r, env, {}, () => undefined));
+			const card = asks.find((a) => a && !("told" in a));
+			const allowed = card && "path" in card ? prof([card.path]) : undefined;
+			const ok1 = allowed ? boxedDial(allowed, "one") : -1;
+			const ok2 = allowed ? boxedDial(allowed, "two") : -1;
+			await Bun.sleep(200);
+			srv.kill();
+			const got = await heard;
+			const herdr = socketAsk({ op: "network-outbound", target: path.join(home, ".config/herdr/herdr.sock"), process: "unix-dial", attributed: true }, env, {}, () => undefined);
+			const ok = built.exitCode === 0 && refused !== 0 && card !== undefined && "path" in card && card.path === sock && card.session && ok1 === 0 && ok2 === 0 && got === "one\ntwo\n" && !!herdr && !("told" in herdr) && !herdr.session;
+			results.push(["socket-session", ok, `build ${built.exitCode}; boxed dial without allow exit ${refused}; records ${JSON.stringify(recs.filter((r) => r.op === "network-outbound").map((r) => [r.target, r.attributed]))}; card ${JSON.stringify(card)}; with the allow exits ${ok1}/${ok2}, server heard ${JSON.stringify(got)}; herdr socket session offered: ${herdr && !("told" in herdr) ? herdr.session : "n/a"}`]);
+		} finally {
+			srv.kill();
 		}
 	}
 	if (want("relay-eof")) {

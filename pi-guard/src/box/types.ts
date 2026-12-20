@@ -63,6 +63,11 @@ export interface BoxPolicy {
 	 * profile is as before T23.
 	 */
 	door?: { socket: string; marker: string; markerRoot: string; shims: string; waitMs: number };
+	/**
+	 * SPEC-boundary I.door, V20 (T23 P2.4, Seatbelt only): unix sockets the person let the box talk to for the session, one
+	 * path-literal allow each after both network denies. Never a door-only socket (socketAllows, src/box/sockets.ts).
+	 */
+	sockets?: string[];
 }
 
 /** A wall a boxed run may have hit, read from its output. Candidates only: a grant needs verification first (spec §14). */
