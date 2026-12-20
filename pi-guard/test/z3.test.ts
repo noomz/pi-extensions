@@ -26,7 +26,8 @@ import { DYN, parseCommand } from "../src/parse.ts";
 import { bashSubjects } from "../src/remote.ts";
 import { contains, matches, overlaps, type Rule, type Subject } from "../src/rules.ts";
 import { command, env, pair, ROOT_GLOBS, rooted, rootedSubjects, rule, rulesFor, runs, subjects } from "./gen.ts";
-import { BUILTIN_SMT, BUILTIN_VARS, DOOR_SMT, DOOR_VARS, Encoding, features, flagUniverse, lit, ROUTE_SMT, ROUTES, STILL_SMT, WALL_SMT, WALL_VARS, wallOfferSmt } from "./z3/encode.ts";
+import { BUDGET_ARGS, BUDGET_BYTES } from "../src/budget.ts";
+import { BUILTIN_SMT, BUILTIN_VARS, budgetSmt, DOOR_SMT, DOOR_VARS, Encoding, features, flagUniverse, lit, ROUTE_SMT, ROUTES, STILL_SMT, WALL_SMT, WALL_VARS, wallOfferSmt } from "./z3/encode.ts";
 import { doorFromFacts } from "../src/door/verdict.ts";
 import { builtinFromFacts } from "../src/door/builtin.ts";
 
@@ -569,8 +570,8 @@ test("I.door (SPEC-boundary): no door call Z3 finds runs a refused program or ru
 	type F = Record<(typeof DOOR_VARS)[number], boolean>;
 	// Drawn uniformly, a call passes all thirteen refusing facts once in 8192 draws: the generator also draws calls that pass
 	// them all (card or run by marked and answered) and calls that fail exactly one, so every verdict is reached.
-	const PASS: F = { member: true, hardDenied: false, denyRule: false, refusedName: false, found: true, refusedReal: false, boxWritable: false, badArg: false, serviceStart: false, overBudget: false, ownPane: false, served: true, refusedKey: false, marked: false, answered: false };
-	const gates = DOOR_VARS.filter((k) => k !== "marked" && k !== "answered");
+	const PASS: F = { member: true, hardDenied: false, denyRule: false, refusedName: false, found: true, refusedReal: false, boxWritable: false, badArg: false, serviceStart: false, overBudget: false, ownPane: false, served: true, refusedKey: false, plain: false, marked: false, answered: false };
+	const gates = DOOR_VARS.filter((k) => k !== "marked" && k !== "answered" && k !== "plain");
 	const free = fc.array(fc.boolean(), { minLength: DOOR_VARS.length, maxLength: DOOR_VARS.length }).map((bits) => Object.fromEntries(DOOR_VARS.map((k, i) => [k, bits[i]])) as F);
 	const passing = fc.record({ marked: fc.boolean(), answered: fc.boolean() }).map((o) => ({ ...PASS, ...o }));
 	const oneOff = fc.tuple(fc.constantFrom(...gates), fc.boolean(), fc.boolean()).map(([k, marked, answered]) => ({ ...PASS, marked, answered, [k]: !PASS[k] }));
@@ -635,6 +636,23 @@ test("review P2.2 F20: production facts (builtinFacts) give the kind Z3 gives wi
 	} finally {
 		fs.rmSync(top, { recursive: true, force: true });
 	}
+}, TIMEOUT);
+
+test("I.budget (SPEC-decidable): no door call Z3 finds over BUDGET_BYTES or BUDGET_ARGS is carded; no plain door call runs without its card", async () => {
+	const B = budgetSmt(BUDGET_BYTES, BUDGET_ARGS);
+	// Universal: over either limit, the call is refused (door 0), whatever the other facts and answers.
+	expect(await run("(reset)" + DOOR_SMT + B + `(assert (or (> bytes ${BUDGET_BYTES}) (> nargs ${BUDGET_ARGS})))(assert (not (= door 0)))(check-sat)`)).toBe("unsat");
+	// Not vacuous: at the limits a card is reachable.
+	expect(await run("(reset)" + DOOR_SMT + B + `(assert (= bytes ${BUDGET_BYTES}))(assert (= nargs ${BUDGET_ARGS}))(assert (= door 1))(check-sat)`)).toBe("sat");
+	// One byte or one word over: refused.
+	expect(await run("(reset)" + DOOR_SMT + B + `(assert (= bytes ${BUDGET_BYTES + 1}))(assert (= door 1))(check-sat)`)).toBe("unsat");
+	expect(await run("(reset)" + DOOR_SMT + B + `(assert (= nargs ${BUDGET_ARGS + 1}))(assert (= door 1))(check-sat)`)).toBe("unsat");
+	// I.keep (KEEP.door once): a plain door call never runs on an answer; it is a card or refused.
+	expect(await run("(reset)" + DOOR_SMT + "(assert plain)(assert (= door 2))(check-sat)")).toBe("unsat");
+	// herdr into pi's own pane: refused, whatever the answers.
+	expect(await run("(reset)" + DOOR_SMT + "(assert ownPane)(assert (not (= door 0)))(check-sat)")).toBe("unsat");
+	// Built-in door: over budget and not a local exec is refused.
+	expect(await run("(reset)" + BUILTIN_SMT + "(assert overBudget)(assert (not local))(assert (not (= kind 0)))(check-sat)")).toBe("unsat");
 }, TIMEOUT);
 
 test("V20 (SPEC-boundary): a machine answer Z3 finds covers only ssh to that machine", async () => {

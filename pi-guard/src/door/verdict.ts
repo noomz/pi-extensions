@@ -165,16 +165,18 @@ export interface DoorFacts {
 	/** The helper serves it, or a plain door may (not a built-in door program by name or real path). */
 	served: boolean;
 	refusedKey: boolean;
+	/** P2.3 (I.keep, KEEP.door once): a plain door call; it asks every time, whatever answer its key has. */
+	plain: boolean;
 	marked: boolean;
-	/** An answer in scope: the helper's only; a plain door call is never answered before (once, I.keep). */
+	/** An answer in scope under the call's key. */
 	answered: boolean;
 }
-export const DOOR_FACTS = ["member", "hardDenied", "denyRule", "refusedName", "found", "refusedReal", "boxWritable", "badArg", "serviceStart", "overBudget", "ownPane", "served", "refusedKey", "marked", "answered"] as const;
+export const DOOR_FACTS = ["member", "hardDenied", "denyRule", "refusedName", "found", "refusedReal", "boxWritable", "badArg", "serviceStart", "overBudget", "ownPane", "served", "refusedKey", "plain", "marked", "answered"] as const;
 
 /** SPEC-boundary I.door, V19 (T23): the verdict's kind from its facts. */
 export function doorFromFacts(f: DoorFacts): DoorVerdict["kind"] {
 	if (!f.member || f.hardDenied || f.denyRule || f.refusedName || !f.found || f.refusedReal || f.boxWritable || f.badArg || f.serviceStart || f.overBudget || f.ownPane || !f.served || f.refusedKey) return "refuse";
-	return f.marked || !f.answered ? "card" : "run";
+	return f.marked || f.plain || !f.answered ? "card" : "run";
 }
 
 /** A door call's facts and, for each refusal, the V38 line that names it. */
@@ -226,8 +228,7 @@ export function doorFacts(call: DoorCall, ctx: DoorCtx): { facts: DoorFacts; why
 	const helper = HELPER_PROGRAMS.has(fold(name)) || HELPER_PROGRAMS.has(fold(realName));
 	const builtinFamily = [fold(name), fold(realName)].find((n) => BUILTIN_DOOR_PROGRAMS.has(n));
 	const key = helper ? crossingKey({ kind: "helper" }) : crossingKey({ kind: "door", program: real ?? argv0, args });
-	// A plain door call asks every time (KEEP.door: once); only the helper reads an answer.
-	const answer = helper ? ctx.answers.get(key) : undefined;
+	const answer = ctx.answers.get(key);
 	const budget = fitsBudget(call.argv);
 	const paneWhy = [fold(name), fold(realName)].includes("herdr") ? herdrOwnPane(args, ctx.ownPane) : undefined;
 	const facts: DoorFacts = {
@@ -244,6 +245,8 @@ export function doorFacts(call: DoorCall, ctx: DoorCtx): { facts: DoorFacts; why
 		ownPane: paneWhy !== undefined,
 		served: helper || builtinFamily === undefined,
 		refusedKey: ctx.refused.has(key),
+		// A plain door call asks every time (KEEP.door: once): the plain fact, not a missing answer, makes it a card.
+		plain: !helper,
 		marked: ctx.marked,
 		answered: answer !== undefined,
 	};
