@@ -41,6 +41,9 @@ if (mode === "with") {
 		{ type: "custom", customType: "pi-guard", data: { type: "wall-card", toolCallId: "t-door", cards: [{ key: 'builtin:["ssh","omarchy-ts","uptime"]', text: "door", answer: "machine", kind: "builtin" }] } },
 		{ type: "custom", customType: "pi-guard", data: { type: "door", toolCallId: "t1", door: { program: "git", args: ["status"], answer: "local", exit: 0, ms: 1 } } },
 		{ type: "custom", customType: "pi-guard", data: { type: "door", toolCallId: "t1", door: { program: "ssh", args: ["vm1", "uptime"], answer: "pin", exit: 0, ms: 9 } } },
+		// T23 P2.4: a socket answer entry and a socket card's door-per-call answer.
+		{ type: "custom", customType: "pi-guard", data: { type: "answer", key: "socket:/private/tmp/pg-live/s.sock", kind: "socket", path: "/private/tmp/pg-live/s.sock", scope: "session", undo: false, root, at: "2026-12-20T00:00:00Z" } },
+		{ type: "custom", customType: "pi-guard", data: { type: "wall-card", toolCallId: "t-door", cards: [{ key: "socket:/private/tmp/x.sock", text: "socket", answer: "door", kind: "socket" }] } },
 	);
 	for (const d of [".local/state/pi-guard/bin/0123456789abcdef", ".local/state/pi-guard/s", ".local/state/pi-guard/p/abcd1234", ".local/state/pi-guard-run/abcd1234/r1"]) fs.mkdirSync(path.join(home, d), { recursive: true });
 	fs.writeFileSync(path.join(home, ".local/state/pi-guard-run/control"), "");

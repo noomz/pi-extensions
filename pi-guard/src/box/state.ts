@@ -73,9 +73,12 @@ export interface WallRecord {
 export interface SessionAnswer {
 	key: string;
 	scope: "once" | "session";
-	kind: "folder" | "protected";
+	/** T23 P2.4: socket: one unix socket path (session only). */
+	kind: "folder" | "protected" | "socket";
 	path: string;
 	undo: boolean;
+	/** T23 P2.4: a socket answered "door per call": no allow; this program asks at its plain door each call. */
+	door?: string;
 }
 
 /**
@@ -195,6 +198,11 @@ export class BoxState {
 	/** The session-answered folders, for buildBoundary. */
 	folders(): { path: string; undo: boolean; from: "session" }[] {
 		return [...this.answers.values()].filter((a) => a.kind === "folder").map((a) => ({ path: a.path, undo: a.undo, from: "session" as const }));
+	}
+
+	/** T23 P2.4 (V20): the sockets answered "session" (a door-per-call answer adds no allow). */
+	sockets(): string[] {
+		return [...this.answers.values()].filter((a) => a.kind === "socket" && a.door === undefined).map((a) => a.path);
 	}
 
 	/** The session-answered exact protected paths. */

@@ -4,7 +4,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { getAllTools } from "./builtin-tools.ts";
-import type { BoxBackend, BoxPolicy } from "../src/box/types.ts";
+import type { BoxBackend, BoxPolicy, Denial } from "../src/box/types.ts";
+import { markOf } from "../src/box/seatbelt.ts";
 import { doorPlaces, session8 } from "../src/door/places.ts";
 import { type DoorAnswer, type DoorHooks, type DoorRecord, DoorServer, type HelperRun, REFUSED_EXIT, type RelayProc, SHIM_PROGRAMS, WAITING_EXIT, WAITING_LINE } from "../src/door/server.ts";
 import type { DoorCtx } from "../src/door/verdict.ts";
@@ -293,7 +294,11 @@ fs.mkdirSync(path.join(vol, "bin"), { recursive: true });
 const scratch = { mount: vol, dev: fs.statSync(vol).dev, writable: path.join(vol, "w"), tmp: path.join(vol, "w/tmp"), cache: path.join(vol, "w/cache"), bin: path.join(vol, "bin") };
 
 /** One createGuard per backend name and door option. */
-function harness(o: { name: "seatbelt" | "bwrap"; spawnFails?: boolean; doorOff?: boolean; build?: "ok" | "fail"; readyMs?: number[]; scratchFail?: boolean; resetInWrap?: boolean; penv?: NodeJS.ProcessEnv }) {
+function harness(o: { name: "seatbelt" | "bwrap"; spawnFails?: boolean; doorOff?: boolean; build?: "ok" | "fail"; readyMs?: number[]; scratchFail?: boolean; resetInWrap?: boolean; penv?: NodeJS.ProcessEnv; watch?: boolean }) {
+	/** P2.4: the kernel records the fake watch returns for a run, by the run's mark. */
+	let records: (mark: string) => Denial[] = () => [];
+	let lastRunId = "";
+	const inputs = new Map<string, { command: string }>();
 	/** P2.3: the env each door program got. */
 	const envs: (Record<string, string> | undefined)[] = [];
 	/** P2.2: the built-in door programs the fake host ran. */
@@ -302,7 +307,7 @@ function harness(o: { name: "seatbelt" | "bwrap"; spawnFails?: boolean; doorOff?
 	const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
 	const entries: { type: "custom"; customType: string; data: unknown }[] = [];
 	let relay = fakeRelay();
-	const wrapped: { runId: string; door?: BoxPolicy["door"] }[] = [];
+	const wrapped: { runId: string; door?: BoxPolicy["door"]; sockets?: string[] }[] = [];
 	let clock = 0;
 	const held = new Set<() => void>();
 	const defer = (fn: () => void) => {
@@ -314,7 +319,8 @@ function harness(o: { name: "seatbelt" | "bwrap"; spawnFails?: boolean; doorOff?
 		name: o.name,
 		available: () => true,
 		wrap: (command, _cwd, policy, w) => {
-			wrapped.push({ runId: w.runId, door: policy.door });
+			wrapped.push({ runId: w.runId, door: policy.door, sockets: policy.sockets });
+			lastRunId = w.runId;
 			// A session that starts again while this run's box is being set up (finding 12c).
 			if (o.resetInWrap) {
 				o.resetInWrap = false;
@@ -324,6 +330,14 @@ function harness(o: { name: "seatbelt" | "bwrap"; spawnFails?: boolean; doorOff?
 		},
 		walls: () => [],
 		selfTest: async () => ({ ok: true, detail: "fake" }),
+		...(o.watch
+			? {
+					watch: async () => {
+						const mark = markOf(lastRunId);
+						return { stop() {}, collect: async () => records(mark) };
+					},
+				}
+			: {}),
 	};
 	const pi = {
 		on: (name: string, h: Handler) => void handlers.set(name, h),
@@ -424,12 +438,26 @@ function harness(o: { name: "seatbelt" | "bwrap"; spawnFails?: boolean; doorOff?
 		await handlers.get("session_start")?.({}, ctx);
 		return ctx;
 	};
-	const call = (command: string, id: string, ctx = mkCtx()) => handlers.get("tool_call")?.({ toolName: "bash", toolCallId: id, input: { command } }, ctx) as Promise<{ block?: boolean; reason?: string } | undefined>;
+	const call = (command: string, id: string, ctx = mkCtx()) => {
+		const input = { command };
+		inputs.set(id, input);
+		return handlers.get("tool_call")?.({ toolName: "bash", toolCallId: id, input }, ctx) as Promise<{ block?: boolean; reason?: string } | undefined>;
+	};
+	/** P2.4: the call's tool_result with output text and exit code; the text the agent reads. */
+	const result = async (id: string, text: string, exit: number, ctx = mkCtx()) => {
+		const input = inputs.get(id) ?? { command: "" };
+		const r = (await handlers.get("tool_result")?.({ toolName: "bash", toolCallId: id, input, content: [{ type: "text", text: exit ? `${text}\n\nCommand exited with code ${exit}` : text }], structuredContent: { output: text, exit_code: exit }, isError: exit !== 0 }, ctx)) as { content?: { text: string }[] } | undefined;
+		return r?.content?.map((b) => b.text).join("") ?? "";
+	};
 	const view = async (ctx = mkCtx()) => {
 		await commands.get("guard")?.handler("boundary", ctx);
 		return ctx.notes.join("\n");
 	};
-	return { ran, envs, handlers, commands, entries, wrapped, mkCtx, start, call, view, relay: () => relay, maxOpen: () => maxOpen, resetInWrap: () => void (o.resetInWrap = true), shutdown: () => handlers.get("session_shutdown")?.({}, mkCtx()) };
+	const command = async (args: string, ctx = mkCtx()) => {
+		await commands.get("guard")?.handler(args, ctx);
+		return ctx.notes.join("\n");
+	};
+	return { setRecords: (f: (mark: string) => Denial[]) => void (records = f), result, command, ran, envs, handlers, commands, entries, wrapped, mkCtx, start, call, view, relay: () => relay, maxOpen: () => maxOpen, resetInWrap: () => void (o.resetInWrap = true), shutdown: () => handlers.get("session_shutdown")?.({}, mkCtx()) };
 }
 
 describe("the extension with doors (fake Seatbelt, fake relay)", () => {
@@ -1195,6 +1223,173 @@ describe("T23 P2.3 test 2: bwrap, and Seatbelt with doors off, route herdr as at
 				await h.call(cmd, `hb-${cmd.length}`, h.mkCtx(["n"]));
 				expect([cmd, h.wrapped.length]).toEqual([cmd, n]);
 			}
+			await h.shutdown();
+		});
+});
+
+// ---- T23 P2.4: the socket card (fake Seatbelt with a kernel watch, fake relay). ----
+
+describe("T23 P2.4: a refused connect to a unix socket is a socket card at tool_result (I.door, I.wall, V20, V21, V32, V33, V36)", () => {
+	const sock = path.join(top, "s.sock");
+	const herdrSock = path.join(home, ".config/herdr/herdr.sock");
+	const dockerSock = path.join(home, ".docker/run/docker.sock");
+	const rec = (target: string, mark: string, process = "nc"): Denial => ({ process, pid: 7, op: "network-outbound", path: target, time: Date.now(), mark, kernel: true });
+	const cardsOf = (h: ReturnType<typeof harness>, id: string) =>
+		h.entries.map((e) => e.data as { type?: string; toolCallId?: string; cards?: { key: string; kind?: string; answer: string }[] }).filter((d) => d.type === "wall-card" && d.toolCallId === id).flatMap((d) => d.cards ?? []);
+	const ready = async (h: ReturnType<typeof harness>) => {
+		for (let i = 0; i < 100; i++) {
+			const v = await h.view();
+			if (v.includes("doors: process list (helper)") && !v.includes("starting")) return;
+			await settle();
+		}
+		throw new Error("doors not ready");
+	};
+	/** One boxed run of cat a.txt whose connects the kernel refused (records), answered with keys at its result. */
+	async function walled(h: ReturnType<typeof harness>, id: string, targets: string[], keys: string[], o: { process?: string; mark?: string; hasUI?: boolean } = {}) {
+		h.setRecords((mark) => targets.map((t) => rec(t, o.mark ?? mark, o.process)));
+		expect(await h.call("cat a.txt", id)).toBeUndefined();
+		const ctx = h.mkCtx(keys, o.hasUI ?? true);
+		const text = await h.result(id, "connect: Operation not permitted", 1, ctx);
+		h.setRecords(() => []);
+		return { text, ctx };
+	}
+	const penv = { PATH: "/usr/bin:/bin", HOME: home };
+
+	test("1, 6, 7: one card; This session: the next boxed run's profile allows that one socket, the retry is boxed with no card; the view lists it", async () => {
+		const h = harness({ name: "seatbelt", watch: true, penv });
+		await h.start();
+		await ready(h);
+		const { text, ctx } = await walled(h, "s1", [sock], ["s"]);
+		expect(ctx.rendered.length).toBe(1);
+		const card = ctx.rendered[0].join(" ");
+		for (const b of ["This session", "Door per call: nc", "No"]) expect(card).toContain(b);
+		expect(card).not.toContain("Once");
+		expect(card).toContain("this trusts the whole service behind it");
+		expect(text).toContain(`refused a connect to the unix socket ${sock}`);
+		expect(text).toContain("for this session");
+		expect(cardsOf(h, "s1")).toEqual([expect.objectContaining({ key: `socket:${sock}`, kind: "socket", answer: "session" })]);
+		// 7 (review F10b): the network wall was the socket card's: the retry runs in the box with the allow, never the host route.
+		const n = h.wrapped.length;
+		const retry = h.mkCtx(["n"]);
+		expect(await h.call("cat a.txt", "s1b", retry)).toBeUndefined();
+		expect(h.wrapped.length).toBe(n + 1);
+		expect(h.wrapped.at(-1)?.sockets).toEqual([sock]);
+		expect(retry.rendered.length).toBe(0);
+		await h.result("s1b", "", 0);
+		expect(await h.view()).toContain(`sockets: ${sock} (session)`);
+		// 8: written as a session answer entry, never standing.
+		expect(h.entries.map((e) => e.data as { type?: string; kind?: string; key?: string; scope?: string }).filter((d) => d.type === "answer" && d.kind === "socket")).toEqual([expect.objectContaining({ key: `socket:${sock}`, scope: "session" })]);
+		expect(fs.existsSync(path.join(home, ".pi/agent/pi-guard/standing.json"))).toBe(false);
+		await h.shutdown();
+	});
+
+	test("V33: No holds for the session: a later wall on the same socket shows no card and is told it stays refused; the retry is boxed again", async () => {
+		const h = harness({ name: "seatbelt", watch: true, penv });
+		await h.start();
+		await ready(h);
+		const first = await walled(h, "s2", [sock], ["n"]);
+		expect(first.text).toContain("The person refused it");
+		const again = await walled(h, "s2b", [sock], ["s"]);
+		expect(again.ctx.rendered.length).toBe(0);
+		expect(again.text).toContain("refused it earlier in this session");
+		expect(cardsOf(h, "s2b")).toEqual([expect.objectContaining({ answer: "refused-before" })]);
+		expect(h.wrapped.at(-1)?.sockets).toBeUndefined();
+		await h.shutdown();
+	});
+
+	test("2: herdr's socket, a docker socket, an ssh-agent folder socket: door per call and No only; a truncated or unresolvable dialer: No only", async () => {
+		const agentDir = path.join(top, "agent");
+		const h = harness({ name: "seatbelt", watch: true, penv: { ...penv, SSH_AUTH_SOCK: path.join(agentDir, "agent.sock") } });
+		await h.start();
+		await ready(h);
+		for (const [i, target] of [herdrSock, dockerSock, path.join(agentDir, "agent.sock")].entries()) {
+			const { ctx } = await walled(h, `s3-${i}`, [target], ["n"]);
+			const card = ctx.rendered[0].join(" ");
+			expect([target, card.includes("This session"), card.includes("Door per call: nc"), card.includes("No")]).toEqual([target, false, true, true]);
+		}
+		for (const [i, proc] of ["a-long-dialer-name", "no-such-dialer-x"].entries()) {
+			const { ctx } = await walled(h, `s3n-${i}`, [herdrSock.replace("herdr.sock", `h${i}.sock`)], ["n"], { process: proc });
+			const card = ctx.rendered[0].join(" ");
+			expect([proc, card.includes("This session"), card.includes("Door per call"), card.includes("No")]).toEqual([proc, false, false, true]);
+		}
+		await h.shutdown();
+	});
+
+	test("door per call: no allow; the dialer gets a link to the client, so its next call by name asks at its plain door", async () => {
+		const h = harness({ name: "seatbelt", watch: true, penv });
+		await h.start();
+		await ready(h);
+		const { text } = await walled(h, "s4", [herdrSock], ["d"]);
+		expect(text).toContain("chose a door for nc");
+		const shim = path.join(h.wrapped.at(-1)?.door?.shims as string, "nc");
+		expect(fs.readlinkSync(shim)).toBe("/bin/echo");
+		expect(cardsOf(h, "s4")).toEqual([expect.objectContaining({ answer: "door", kind: "socket" })]);
+		await h.call("cat a.txt", "s4b", h.mkCtx(["n"]));
+		expect(h.wrapped.at(-1)?.sockets).toBeUndefined();
+		await h.result("s4b", "", 0);
+		expect(await h.view()).toContain(`sockets: ${herdrSock} (door: nc, asked each call)`);
+		await h.shutdown();
+	});
+
+	test("3 (V32): a record without this run's mark is told, never a card or an allow; the retry keeps the f432068 route", async () => {
+		const h = harness({ name: "seatbelt", watch: true, penv });
+		await h.start();
+		await ready(h);
+		const { ctx } = await walled(h, "s5", [sock], ["s"], { mark: "PG-other-run" });
+		expect(ctx.rendered.length).toBe(0);
+		expect(cardsOf(h, "s5")).toEqual([]);
+		const n = h.wrapped.length;
+		await h.call("cat a.txt", "s5b", h.mkCtx(["n"]));
+		expect(h.wrapped.length).toBe(n);
+		await h.shutdown();
+	});
+
+	test("5: /guard keep lists a socket answered for the session; /guard keep <n> is refused with the P1.4 line", async () => {
+		const h = harness({ name: "seatbelt", watch: true, penv });
+		await h.start();
+		await ready(h);
+		await walled(h, "s6", [sock], ["s"]);
+		const list = await h.command("keep");
+		expect(list).toContain(`socket ${sock} (session)`);
+		expect(await h.command("keep 1")).toContain("not available yet: needs a confirm step typed input cannot pass");
+		expect(fs.existsSync(path.join(home, ".pi/agent/pi-guard/standing.json"))).toBe(false);
+		await h.shutdown();
+	});
+
+	test("8 (review F14a): on resume a socket answer comes back only after it is re-checked; a hand-edited herdr or docker socket answer grants nothing", async () => {
+		const h = harness({ name: "seatbelt", watch: true, penv });
+		await h.start();
+		const here = fs.realpathSync(root);
+		h.entries.length = 0;
+		for (const p of [sock, herdrSock, dockerSock]) h.entries.push({ type: "custom", customType: "pi-guard", data: { type: "answer", key: `socket:${p}`, kind: "socket", path: p, scope: "session", undo: false, root: here, at: "" } });
+		h.entries.push({ type: "custom", customType: "pi-guard", data: { type: "answer", key: `socket:${sock}x`, kind: "socket", path: path.join(top, "other.sock"), scope: "session", undo: false, root: here, at: "" } });
+		await h.start(h.mkCtx(), true);
+		await ready(h);
+		for (let i = 0; i < 50 && !(await h.view()).includes("sockets:"); i++) await settle();
+		await h.call("cat a.txt", "s7", h.mkCtx(["n"]));
+		expect(h.wrapped.at(-1)?.sockets).toEqual([sock]);
+		await h.result("s7", "", 0);
+		await h.shutdown();
+	});
+});
+
+describe("T23 P2.4 test 4: bwrap, and Seatbelt with doors off, keep the f432068 route for a socket wall", () => {
+	for (const o of [{ name: "bwrap" as const }, { name: "seatbelt" as const, doorOff: true }])
+		test(`${o.name}${o.doorOff ? ", doors off" : ""}: no socket card, no allow`, async () => {
+			const h = harness({ ...o, watch: true });
+			await h.start();
+			await settle();
+			const sock = path.join(top, "s4.sock");
+			h.setRecords((mark) => [{ process: "nc", pid: 7, op: "network-outbound", path: sock, time: Date.now(), mark, kernel: true }]);
+			const r = await h.call("cat a.txt", "f1", h.mkCtx(["n"]));
+			if (r === undefined) {
+				const ctx = h.mkCtx(["s"]);
+				await h.result("f1", "connect: Operation not permitted", 1, ctx);
+				expect(ctx.rendered.length).toBe(0);
+			}
+			h.setRecords(() => []);
+			expect(h.wrapped.every((w) => w.sockets === undefined)).toBe(true);
+			expect(h.entries.some((e) => (e.data as { kind?: string }).kind === "socket")).toBe(false);
 			await h.shutdown();
 		});
 });

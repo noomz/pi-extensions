@@ -282,7 +282,9 @@ export async function startBox(
 	if (backend.name === "seatbelt" && !s) return fail("the sandbox's scratch volume is not attached");
 	if (s && fs.statSync(s.writable, { throwIfNoEntry: false })?.dev !== s.dev) return fail(`the sandbox's scratch volume is gone (${s.mount})`);
 	const p0 = performance.now();
-	const policy = buildPolicy(a.env, { caches: BOX_CACHES, allowExact: [...new Set(a.allowExact ?? [])], processEnv: process.env, roots: a.roots, ...(a.checkpointRoots ? { checkpointRoots: a.checkpointRoots } : {}), scratch: s });
+	// T23 P2.4 (V20): on Seatbelt the sockets answered for the session; buildPolicy re-checks each.
+	const sockets = backend.name === "seatbelt" ? state.sockets() : [];
+	const policy = buildPolicy(a.env, { caches: BOX_CACHES, allowExact: [...new Set(a.allowExact ?? [])], processEnv: process.env, roots: a.roots, ...(a.checkpointRoots ? { checkpointRoots: a.checkpointRoots } : {}), scratch: s, ...(sockets.length ? { sockets } : {}) });
 	// SPEC-boundary T21: the policy's cost is measured here, where a boxed call pays it anyway; never by the probe.
 	const policyMs = Math.round(performance.now() - p0);
 	// Without a shell that uses TMPDIR, a heredoc's temp file goes in the cwd (macOS bash 3.2): a card where that is not writable.

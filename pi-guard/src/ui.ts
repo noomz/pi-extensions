@@ -1206,7 +1206,7 @@ export const admitUnknownLine = (name: string) => `pi-guard: no tool named ${pri
 /** One item of /guard keep's list: a folder or exact path the session's cards granted; standing: why it may not be kept, or none. */
 export interface KeepItem {
 	/** T23 P2.2: machine (ssh to it for the session) and door call (one exact built-in call) too; P2.3: a plain door call and the helper, once. */
-	kind: "folder" | "protected" | "machine" | "door call" | "helper";
+	kind: "folder" | "protected" | "machine" | "door call" | "helper" | "socket";
 	path: string;
 	scopes: ("once" | "session")[];
 	notStanding?: string;
@@ -1482,7 +1482,7 @@ export class FolderCardState {
 /** The door card's screen: the folder card's (Once, No). */
 export const doorCardScreen = (m: FolderCardModel, st: FolderCardState, width: number, t: ThemeLike): Screen => folderCardScreen(m, st, width, t);
 
-export function folderCardScreen(m: FolderCardModel, st: FolderCardState, width: number, t: ThemeLike): Screen {
+export function folderCardScreen(m: Pick<FolderCardModel, "title" | "command" | "lines">, st: Pick<FolderCardState, "buttons" | "focus" | "hover">, width: number, t: ThemeLike): Screen {
 	const regions: Region[] = [];
 	const out = [rule(width, t, "warning")];
 	out.push(...wrap(`${t.bold(t.fg("warning", "◆ pi-guard"))}  ${t.fg("text", m.title)}`, width));
@@ -1498,6 +1498,76 @@ export function folderCardScreen(m: FolderCardModel, st: FolderCardState, width:
 	out.push(rule(width, t, "warning"));
 	return { lines: out.map((l) => truncateToWidth(l, width)), regions };
 }
+
+// ---------------------------------------------------------------------------
+// Socket card (SPEC-boundary I.door, I.wall, V20, V21, T23 P2.4): a refused connect to a unix socket, at the run's tool_result
+// ---------------------------------------------------------------------------
+
+/** session: the box may talk to the socket for the session; door: the dialing program asks at a plain door each call. */
+export type SocketChoice = "session" | "door" | "no";
+
+export interface SocketCardModel {
+	title: string;
+	command: string[];
+	lines: string[];
+	/** This session is offered (not a door-only socket). */
+	session: boolean;
+	/** The program "door per call" would run, when offered. */
+	door?: string;
+}
+
+/** SPEC-boundary I.door, I.wall (T23 P2.4): the socket card: This session (one socket path), Door per call, No. No Once. */
+export function buildSocketCard(ask: { path: string; session: boolean; doorOnly?: string; door?: string }, command: string): SocketCardModel {
+	const lines = [
+		printable(`The box refused a connect to the unix socket ${ask.path}.`),
+		...(ask.session
+			? [printable(`This session: the box may talk to ${ask.path} for this session: this trusts the whole service behind it.`)]
+			: [printable(`${ask.path} is ${ask.doorOnly ?? "a socket only a door may reach"}: the box never talks to it directly.`)]),
+		...(ask.door
+			? [printable(`Door per call: run ${ask.door} at a door, asked each call (called by name; run by its full path it stays in the box).`)]
+			: []),
+		"No: refused for this session. A card never saves an answer for good.",
+	];
+	return {
+		title: printable(`The sandboxed run tried to talk to a unix socket: ${ask.path}`),
+		command: command.split("\n").map((l) => printable(l.replace(/\t/g, "  "))),
+		lines,
+		session: ask.session,
+		...(ask.door ? { door: ask.door } : {}),
+	};
+}
+
+/** The socket card's buttons: This session (when offered), Door per call (when offered), No. Esc closes it with no answer (V28). */
+export class SocketCardState {
+	hover?: string;
+	focus = 0;
+	readonly buttons: { id: string; cap?: string; label: string; color: "accent" }[];
+	constructor(m: SocketCardModel) {
+		this.buttons = [
+			...(m.session ? [{ id: "s", label: "This session", color: "accent" as const }] : []),
+			...(m.door ? [{ id: "d", label: `Door per call: ${printable(m.door)}`, color: "accent" as const }] : []),
+			{ id: "n", label: "No", color: "accent" },
+		];
+	}
+	reads(k: string): boolean {
+		return this.buttons.some((b) => b.id === k) || k === "escape" || k === "enter" || FOCUS_KEYS.has(k);
+	}
+	handle(k: string): SocketChoice | "aborted" | undefined {
+		if (FOCUS_KEYS.has(k)) {
+			this.focus = moveFocus(this.focus, k, this.buttons.length);
+			return undefined;
+		}
+		if (k === "enter") return this.handle(this.buttons[this.focus].id);
+		if (k === "escape") return "aborted";
+		if (!this.buttons.some((b) => b.id === k)) return undefined;
+		return k === "s" ? "session" : k === "d" ? "door" : "no";
+	}
+	click(id: string): SocketChoice | "aborted" | undefined {
+		return this.handle(id);
+	}
+}
+
+export const socketCardScreen = (m: SocketCardModel, st: SocketCardState, width: number, t: ThemeLike): Screen => folderCardScreen(m, st, width, t);
 
 export interface Counters {
 	auto: number;

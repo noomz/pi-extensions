@@ -8,6 +8,7 @@ import { gitControlPaths, gitPaths, protectedRel } from "../code-bearing.ts";
 import type { Boundary } from "../boundary.ts";
 import { type Env, foldName, isGuardPath, isSecretPath, isSystemPath, physical, spellings, within } from "../effects.ts";
 import { configuredHidden, containsNever, EXEC_DIRS, neverListEntry, personOnly } from "./policy.ts";
+import { type SocketAsk, socketAsk, socketKey } from "./sockets.ts";
 import type { WallRecord } from "./state.ts";
 import type { BoxPolicy, Denial, DenialRecord, Wall } from "./types.ts";
 
@@ -148,11 +149,13 @@ export type WallAsk =
 	| { kind: "folder"; offers: string[]; undo: boolean; refused: string }
 	/** onceOnly: a git hook or config path; the card offers No and Once only, as at a65ce6c (NEVER_ALWAYS, G5). */
 	| { kind: "protected"; path: string; undo: boolean; refused: string; onceOnly?: true };
+/** T23 P2.4: what one record's card may be: a wall card, or a refused connect to a unix socket (src/box/sockets.ts). */
+export type CardAsk = WallAsk | SocketAsk;
 /** A wall the agent is told about, never a card or a grant. final: no answer opens it (never lists, secrets, guard, exec, system, home). */
 export type WallTold = { told: string; refused: string; final?: true };
 
 /** One card per key: the folder first offered, or the exact path. */
-export const wallKey = (a: WallAsk) => (a.kind === "folder" ? `folder:${a.offers[0]}` : `protected:${a.path}`);
+export const wallKey = (a: CardAsk) => (a.kind === "folder" ? `folder:${a.offers[0]}` : a.kind === "socket" ? socketKey(a.path) : `protected:${a.path}`);
 
 /** A system dir outside scratch (folders in os.tmpdir and /tmp stay offerable, as offLimitsRoot keeps them). */
 const systemDir = (p: string) => isSystemPath(p) && !["/private/tmp", "/private/var/folders"].some((r) => within(p, r));
@@ -195,8 +198,17 @@ function offerable(dir: string, b: Boundary, env: Env): boolean {
  * path (a git hook or config path once only). Outside: the folder holding the path (even when missing: Seatbelt's
  * subpath works on missing paths) and its parent, each only when offerable; none offerable: told.
  */
-export function wallAsk(rec: DenialRecord, b: Boundary, env: Env): WallAsk | WallTold {
-	return askFromFacts(wallFacts(rec, b, env));
+export function wallAsk(rec: DenialRecord, b: Boundary, env: Env): WallAsk | WallTold;
+export function wallAsk(rec: DenialRecord, b: Boundary, env: Env, socket: WallSocketOpts | undefined): CardAsk | WallTold;
+export function wallAsk(rec: DenialRecord, b: Boundary, env: Env, socket?: WallSocketOpts): CardAsk | WallTold {
+	const s = socket ? socketAsk(rec, env, socket.penv, socket.dialer) : undefined;
+	return s ?? askFromFacts(wallFacts(rec, b, env));
+}
+
+/** T23 P2.4: socket cards are on (Seatbelt, doors ready): the env socketDoorOnly reads and the door-per-call dialer. */
+export interface WallSocketOpts {
+	penv: NodeJS.ProcessEnv;
+	dialer?: (processName: string) => string | undefined;
 }
 
 /**
@@ -299,14 +311,16 @@ export function replayable(a: { key: string; kind: "folder" | "protected"; path:
 }
 
 /** SPEC-boundary V33: a card is shown for a key the session has neither answered (session scope) nor refused. */
-export const stillAsked = (a: WallAsk, s: { refused(key: string): boolean; answers: ReadonlyMap<string, unknown> }) => !s.refused(wallKey(a)) && !s.answers.has(wallKey(a));
+export const stillAsked = (a: CardAsk, s: { refused(key: string): boolean; answers: ReadonlyMap<string, unknown> }) => !s.refused(wallKey(a)) && !s.answers.has(wallKey(a));
 
 /** wallAsk for each record of a run, one per refused thing: deduplicated by wallKey, a told wall by its text and path. */
-export function wallAsks(recs: readonly DenialRecord[], b: Boundary, env: Env): (WallAsk | WallTold)[] {
+export function wallAsks(recs: readonly DenialRecord[], b: Boundary, env: Env): (WallAsk | WallTold)[];
+export function wallAsks(recs: readonly DenialRecord[], b: Boundary, env: Env, socket: WallSocketOpts | undefined): (CardAsk | WallTold)[];
+export function wallAsks(recs: readonly DenialRecord[], b: Boundary, env: Env, socket?: WallSocketOpts): (CardAsk | WallTold)[] {
 	const seen = new Set<string>();
-	const out: (WallAsk | WallTold)[] = [];
+	const out: (CardAsk | WallTold)[] = [];
 	for (const r of recs) {
-		const a = wallAsk(r, b, env);
+		const a = wallAsk(r, b, env, socket);
 		const key = "told" in a ? `told:${a.told}\0${a.refused}` : wallKey(a);
 		if (seen.has(key)) continue;
 		seen.add(key);

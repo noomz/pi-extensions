@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { gitControlPaths, gitPaths } from "../code-bearing.ts";
 import { configuredCredentials, credentialDirs, credentialFiles, CREDENTIAL_PATHS, credentialPath, type Env, foldName, inventory, isSecretPath, liveRoots, physical, scratchRoots, SECRET_BASENAME, SECRET_DIRS, spellings, statOf, within } from "../effects.ts";
 import { MARKER_HOME_REL } from "../door/places.ts";
+import { socketAllows } from "./sockets.ts";
 import type { Scratch } from "./scratch.ts";
 import type { BoxPolicy } from "./types.ts";
 
@@ -309,7 +310,7 @@ function rootGitEntry(root: string): string[] {
 }
 
 /** Spec §8, §12, §14: what a boxed command may touch, from the guard's view of the session. */
-export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: string[]; processEnv?: NodeJS.ProcessEnv; roots?: string[]; checkpointRoots?: string[]; scratch?: Scratch }): BoxPolicy {
+export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: string[]; processEnv?: NodeJS.ProcessEnv; roots?: string[]; checkpointRoots?: string[]; scratch?: Scratch; sockets?: string[] }): BoxPolicy {
 	const penv = opts.processEnv ?? process.env;
 	const home = real(env.home);
 	// A run's own roots (runRoots), or the session's folders: its Boundary's on Seatbelt (T22, none outside a repo), else
@@ -375,6 +376,8 @@ export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: stri
 		hidden,
 		hiddenPatterns: SECRET_BASENAME,
 		ipcHidden,
+		// T23 P2.4 (V20): the session's answered sockets, each re-checked here: a door-only or hidden one never reaches a profile.
+		...(opts.sockets?.length ? { sockets: socketAllows(opts.sockets, env, penv).filter((s) => !hidden.some((h) => within(s, h))) } : {}),
 		stripEnv: Object.keys(penv).filter((k) => SECRET_ENV.test(k) || CREDENTIAL_ENV.includes(k)),
 		network: "none",
 	};

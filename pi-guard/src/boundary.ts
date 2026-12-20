@@ -151,6 +151,8 @@ export interface BoundaryInput {
 	tools?: readonly string[];
 	/** T23 P2.2 (V36): the machines answered for this session, as the view lists them ("omarchy-ts (session)"). */
 	machines?: readonly string[];
+	/** T23 P2.4 (V36): the sockets answered for this session, as the view lists them ("/tmp/s.sock (session)"). */
+	sockets?: readonly string[];
 }
 
 /**
@@ -178,7 +180,7 @@ export function buildBoundary(env: Env, i: BoundaryInput): Boundary {
 		never: { written: neverWrittenPaths({ ...env, home }), read: [...new Set([...fixedHidden({ ...env, home }), ...configuredHidden(env).map((p) => physical(p) ?? p)])] },
 		hosts: [],
 		ports: [],
-		sockets: [],
+		sockets: [...new Set(i.sockets ?? [])],
 		machines: [...new Set(i.machines ?? [])],
 		doors: [...(i.doors ?? [])],
 		jobs: [],

@@ -1263,3 +1263,38 @@ describe.if(process.platform === "darwin")("T23 (I.door): real sandbox-exec reac
 		fs.rmSync(short, { recursive: true, force: true });
 	}, 30_000);
 });
+
+describe("T23 P2.4: socket allows in the profile (I.door, V20, Open question 4)", () => {
+	const env: Env = { root: path.join(top, "p24"), home: path.join(top, "h24"), cdpath: false };
+	test("one path-literal allow per answered socket, after both network-outbound denies; buildPolicy drops door-only ones", () => {
+		const herdr = path.join(env.home, ".config/herdr/herdr.sock");
+		const pol = buildPolicy(env, { caches: false, processEnv: {}, sockets: ["/private/tmp/a.sock", herdr, "/var/run/docker.sock", "/private/tmp/a.sock"] });
+		expect(pol.sockets).toEqual(["/private/tmp/a.sock"]);
+		const lines = seatbeltProfile(pol, "PG-x").split("\n");
+		const ip = lines.findIndex((l) => l.startsWith("(deny network-outbound (remote ip)"));
+		const unix = lines.findIndex((l) => l.startsWith("(deny network-outbound (remote unix-socket)"));
+		const allows = lines.flatMap((l, i) => (l.startsWith("(allow network-outbound") ? [i] : []));
+		expect(allows.length).toBe(1);
+		expect(lines[allows[0]]).toBe('(allow network-outbound (remote unix-socket (path-literal "/private/tmp/a.sock")))');
+		expect(allows[0]).toBeGreaterThan(Math.max(ip, unix));
+		expect(seatbeltProfile(buildPolicy(env, { caches: false, processEnv: {} })).includes("(allow network-outbound")).toBe(false);
+	});
+	test.if(process.platform === "darwin")("real sandbox-exec: a boxed connect to a socket fails without its allow and connects with it (spelled through /tmp)", async () => {
+		const dir = fs.mkdtempSync("/private/tmp/pg24-");
+		const sock = path.join(dir, "s.sock");
+		const srv = Bun.spawn(["/usr/bin/nc", "-lkU", sock], { stdout: "pipe", stderr: "ignore" });
+		try {
+			for (let i = 0; i < 50 && !fs.existsSync(sock); i++) await Bun.sleep(20);
+			const run = (sockets: string[] | undefined) => {
+				const f = path.join(dir, `${sockets ? "allow" : "base"}.sb`);
+				fs.writeFileSync(f, seatbeltProfile(buildPolicy({ root: dir, home: dir, cdpath: false }, { caches: false, processEnv: {}, ...(sockets ? { sockets } : {}) })));
+				return Bun.spawnSync(["/usr/bin/sandbox-exec", "-f", f, "/bin/bash", "-c", `echo hi | /usr/bin/nc -w 1 -U ${sock.replace(/^\/private/, "")}`]).exitCode;
+			};
+			expect(run(undefined)).not.toBe(0);
+			expect(run([sock])).toBe(0);
+		} finally {
+			srv.kill();
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});

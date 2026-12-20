@@ -44,7 +44,9 @@ import { blockedLine, type BoxDeps, describeWalls, finishBox, type PendingWall, 
 import { measureBoxCost, PROBE_EVERY } from "../src/box/cost.ts";
 import { pickBackend } from "../src/box/select.ts";
 import { BoxState, sweepBox, type WallRecord } from "../src/box/state.ts";
-import { answerKinds, replayable, stillAsked, ungrantable, verifiedTargets, type WallAsk, wallAsk, wallKey, type WallTarget } from "../src/box/walls.ts";
+import { answerKinds, type CardAsk, replayable, stillAsked, ungrantable, verifiedTargets, type WallAsk, wallAsk, wallKey, type WallSocketOpts, type WallTarget } from "../src/box/walls.ts";
+import { replayableSocket, type SocketAsk, socketDialer, socketKey } from "../src/box/sockets.ts";
+import { BUILTIN_DOOR_PROGRAMS, refusedDoorProgram } from "../src/door/programs.ts";
 import { finishPendingWalks } from "../src/box/links.ts";
 import { restoreMissing } from "../src/box/missing.ts";
 import { ensureScratch, type Scratch } from "../src/box/scratch.ts";
@@ -53,7 +55,7 @@ import { CheckpointStore } from "../src/checkpoint/store.ts";
 import { randomBytes } from "node:crypto";
 import { buildDoor, type Built } from "../src/door/build.ts";
 import { doorPlaces, type DoorPlaces, SUN_PATH_MAX } from "../src/door/places.ts";
-import { type DoorAnswer, type DoorCard, type DoorOut, type DoorRecord, type DoorRequest, DoorServer, type HelperRun, type RelayProc, resolveOnHost } from "../src/door/server.ts";
+import { type DoorAnswer, type DoorCard, type DoorOut, type DoorRecord, type DoorRequest, DoorServer, type HelperRun, type RelayProc, resolveOnHost, SHIM_PROGRAMS } from "../src/door/server.ts";
 import { boxCanWrite, type DoorCtx, HELPER_PROGRAMS } from "../src/door/verdict.ts";
 import { type BuiltinCtx, readGitConfig, replayableDoorAnswer } from "../src/door/builtin.ts";
 import { doorAnswerEntries, type DoorAnswerEntry, type DoorAnswerWhat } from "../src/log.ts";
@@ -102,7 +104,7 @@ import {
 	wallScreen,
 	withTag,
 } from "../src/ui.ts";
-import { admitLines, admitListLines, admitUnknownLine, buildFolderCard, type FolderCardModel, FolderCardState, type FolderChoice, folderCardScreen, type KeepItem, keepLines } from "../src/ui.ts";
+import { admitLines, admitListLines, admitUnknownLine, buildFolderCard, buildSocketCard, type FolderCardModel, FolderCardState, type FolderChoice, folderCardScreen, type KeepItem, keepLines, SocketCardState, type SocketCardModel, type SocketChoice, socketCardScreen } from "../src/ui.ts";
 
 const DEFAULT_MODEL = process.env.PI_GUARD_MODEL ?? "openrouter/~typesafe/jev-latest";
 
@@ -354,7 +356,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	function rebuildBoundary(e: Env): void {
 		if (!sessionBoundary) return;
 		const live = sessionBoundary.folders.filter((f) => f.from === "start").map((f) => f.path);
-		sessionBoundary = buildBoundary(e, { paused, live, answers: box.folders(), exact: [...legacyExact, ...box.exact()], boxOff: boxOffWhy(), doors: doorView, tools: toolsView(), machines: machineView() });
+		sessionBoundary = buildBoundary(e, { paused, live, answers: box.folders(), exact: [...legacyExact, ...box.exact()], boxOff: boxOffWhy(), doors: doorView, tools: toolsView(), machines: machineView(), sockets: socketView() });
 		if (boxDeps.backend?.name === "seatbelt") e.boundaryFolders = e.roots = folderSpellings(sessionBoundary, e);
 	}
 	/** Why no call runs in the box (V36: the view says so), or none when the box is on. */
@@ -383,6 +385,16 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	// Review P2.2 F13 (V17): with no person present a door can only refuse, so a call keeps the f432068 route and blocks
 	// where aeb7e07 blocked, instead of running its other commands in the box first.
 	const routeCtx = (ctx: ExtensionContext): RouteCtx => ({ backend: boxDeps.backend?.name, hasUI: ctx.hasUI, paused, ...(doorsReady() && ctx.hasUI ? { doors: DOOR_SERVED } : {}) });
+	/** T23 P2.4 (V36): the sockets answered for this session, as the view lists them. */
+	const socketView = () => [...box.answers.values()].flatMap((a) => (a.kind !== "socket" ? [] : [`${a.path} (${a.door === undefined ? "session" : `door: ${a.door}, asked each call`})`]));
+	/** T23 P2.4 (I.door, I.wall): socket cards need a ready door (Global Constraints: Seatbelt and doors ready); else the f432068 route. */
+	const socketOpts = (policy: BoxPolicy, e: Env): WallSocketOpts | undefined => {
+		if (!doorsReady()) return undefined;
+		const where = { env: e, boundary: heldBoundary() ?? { folders: [] }, writable: [...policy.writable, ...policy.allowExact] };
+		const noPlain = new Set<string>([...BUILTIN_DOOR_PROGRAMS, ...SHIM_PROGRAMS]);
+		const resolve = (p: string) => resolveOnHost(p, doorPenv().PATH, (dir) => boxCanWrite(dir, where));
+		return { penv: doorPenv(), dialer: (proc) => socketDialer(proc, { resolve, boxWritable: (p) => boxCanWrite(p, where), refused: refusedDoorProgram, noPlain }) };
+	};
 	/** T23 P2.2 (V36): the machines answered for this session, as the view lists them. */
 	const machineView = () => box.machines().map((m) => `${m} (session)`);
 	/** T23 P2.2 (V36): the boundary value with the machines answered now. */
@@ -1258,13 +1270,18 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			// exact paths against the boundary holding them (finding 7).
 			const gitPathsOf = new Map<string, string[]>();
 			const control = (root: string, env: Env) => gitPathsOf.get(root) ?? (gitPathsOf.set(root, gitControlPaths(root, env)).get(root) as string[]);
-			const replay = (kind: "folder" | "protected") => {
+			const replay = (kind: "folder" | "protected" | "socket") => {
 				const refusals = [...box.refusals];
 				withPathCache(() => {
 					for (const a of answers) {
 						if (a.kind !== kind || a.scope !== "session" || box.refused(a.key) || box.answers.has(a.key)) continue;
 						try {
-							const grant = replayable(a, sessionBoundary as Boundary, e, refusals, control);
+							// T23 P2.4 (review F14a): a socket answer only when its card would offer the session answer now.
+							if (a.kind === "socket") {
+								if (replayableSocket(a, e, doorPenv())) box.answer({ key: a.key, scope: "session", kind: "socket", path: a.path, undo: false });
+								continue;
+							}
+							const grant = replayable({ key: a.key, kind: a.kind, path: a.path }, sessionBoundary as Boundary, e, refusals, control);
 							if (grant) box.answer({ key: a.key, scope: "session", kind: a.kind, path: a.path, undo: grant.undo });
 						} catch {
 							/* a check that throws grants nothing (review F7) */
@@ -1302,6 +1319,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 						if (!ok || !box.enabled || box.generation !== generation) return;
 						replay("folder");
 						replay("protected");
+						replay("socket");
 					})
 					.catch(() => undefined);
 		}
@@ -1832,6 +1850,60 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		}
 	}
 
+	const pendingSockets = new Map<string, Promise<SocketOutcome>>();
+	type SocketOutcome = { choice: SocketChoice | "waiting" | "aborted" | "no-ui"; askMs?: number; wallCardMs?: number };
+
+	/** T23 P2.4: one socket card: TUI through show() with a timeout and ctx.signal, else ctx.ui.select with both. */
+	async function askSocketCard(m: SocketCardModel, ctx: ExtensionContext, endedAt: number): Promise<SocketOutcome> {
+		if (!ctx.hasUI) return { choice: "no-ui" };
+		const signal = ctx.signal ?? undefined;
+		if (signal?.aborted) return { choice: "aborted" };
+		counters.asking++;
+		refreshStatus(ctx);
+		const drawn = performance.now();
+		try {
+			let choice: SocketOutcome["choice"];
+			if (ctx.mode === "tui") {
+				const state = new SocketCardState(m);
+				choice = await show<SocketChoice | "waiting" | "aborted">(ctx, (w, t) => socketCardScreen(m, state, w, t), (k) => state.handle(k), state, { ...keyClock, reads: (k) => state.reads(k) }, { timeoutMs: cardTimeoutMs, signal, onTimeout: "waiting", onAbort: "aborted" });
+			} else {
+				const labels: [string, SocketChoice][] = [...(m.session ? [["This session", "session"] as [string, SocketChoice]] : []), ...(m.door ? [[`Door per call: ${m.door}`, "door"] as [string, SocketChoice]] : []), ["No", "no"]];
+				const pick = await ctx.ui.select(`pi-guard: ${[m.title, ...m.lines].join("\n")}`, labels.map(([l]) => l), { timeout: cardTimeoutMs, signal });
+				choice = labels.find(([l]) => l === pick)?.[1] ?? (signal?.aborted ? "aborted" : "waiting");
+			}
+			return { choice, askMs: performance.now() - drawn, wallCardMs: drawn - endedAt };
+		} finally {
+			counters.asking--;
+			refreshStatus(ctx);
+		}
+	}
+
+	/** T23 P2.4 (V38): what the agent reads about one socket card. */
+	function socketLine(a: SocketAsk, o: WallCardRecord["answer"] | "session-before"): string {
+		const head = `pi-guard: the box refused a connect to the unix socket ${a.path}.`;
+		const door = a.door ? ` Or the person may run ${a.door} at a door, asked each call.` : "";
+		switch (o) {
+			case "session":
+				return `${head} The person let the box talk to it for this session: run the command again; it runs in the box with that allowed.`;
+			case "session-before":
+				return `${head} It was answered for this session already: run the command again.`;
+			case "door":
+				return `${head} The person chose a door for ${a.door}: run the command again, calling ${a.door} by name (not by its full path); each call asks the person at its door.`;
+			case "no":
+				return `${head} The person refused it; it stays refused for this session.`;
+			case "refused-before":
+				return `${head} The person refused it earlier in this session; it stays refused.`;
+			case "waiting":
+				return `${head} A card asked the person and got no answer yet: waiting for the person, not a refusal. Run the command again to ask again.`;
+			case "aborted":
+				return `${head} The card was closed (stopped); nothing was allowed. Run the command again to ask again.`;
+			case "no-ui":
+				return `${head} Allowing it needs a person and none is present; nothing was allowed.`;
+			default:
+				return `${head} More than 3 refused things in one run: run the command again to be asked about it.${door}`;
+		}
+	}
+
 	/** What the agent reads about one card (V38): what was refused, the answer and its scope, and what to do next. */
 	function cardLine(a: WallAsk, o: WallCardRecord["answer"] | "session-before", picked?: string): string {
 		const what = a.kind === "folder" ? `the folder ${picked ?? a.offers[0]}` : `the protected path ${a.path}`;
@@ -1901,7 +1973,11 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			const f = finalWall(w, e);
 			if (f && !finals.has(real(f.path))) finals.set(real(f.path), f.line);
 		}
-		const each = b ? (res.recorded ?? []).map((r) => ({ r, a: wallAsk(r, b, e) })) : [];
+		// T23 P2.4: a refused connect to a unix socket is its own card when a door is ready (socketOpts).
+		const sockets = socketOpts(run.policy, e);
+		const each = b ? (res.recorded ?? []).map((r) => ({ r, a: wallAsk(r, b, e, sockets) })) : [];
+		// A socket card only for a run that failed or whose walls name the network (herdr's refused socket under a pipe).
+		const socketNamed = res.failed === true || walls.some((w) => w.kind === "network");
 		for (const { a } of each) if ("told" in a && a.final === true && named(a.refused) && !finals.has(real(a.refused))) finals.set(real(a.refused), `pi-guard: the box refused a write to ${a.refused}: ${a.told}. No answer opens it.`);
 		// Finding 5: a write the person allowed for the session after this run's profile was written (a batch sibling's card).
 		const nowAllowed = new Map<string, string>();
@@ -1914,12 +1990,12 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		}
 		// One per refused thing (wallAsks): deduplicated by wallKey, a told wall by its text and path.
 		const seen = new Set<string>();
-		const shown: WallAsk[] = [];
+		const shown: CardAsk[] = [];
 		for (const { a } of each) {
 			const key = "told" in a ? `told:${a.told}\0${a.refused}` : wallKey(a);
 			if (seen.has(key)) continue;
 			seen.add(key);
-			if (!("told" in a) && named(a.refused)) shown.push(a);
+			if (!("told" in a) && (a.kind === "socket" ? socketNamed : named(a.refused))) shown.push(a);
 		}
 		if (!shown.length && !finals.size && !nowAllowed.size) {
 			if (res.wall) recordWall(box, res.wall);
@@ -1931,6 +2007,66 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		let granted = false;
 		let asked = 0;
 		for (const first of shown) {
+			if (first.kind === "socket") {
+				const a = first;
+				const key = wallKey(a);
+				const m = buildSocketCard(a, run.original);
+				const record = (answer: WallCardRecord["answer"], o: { askMs?: number; wallCardMs?: number } = {}) => {
+					cards.push({ key, text: m.title, answer, kind: "socket", ...(o.askMs !== undefined ? { askMs: Math.round(o.askMs) } : {}), ...(o.wallCardMs !== undefined ? { wallCardMs: Math.round(o.wallCardMs) } : {}) });
+					lines.push(socketLine(a, answer));
+				};
+				if (box.refused(key)) {
+					record("refused-before");
+					continue;
+				}
+				// V33: answered for the session already (a sibling's card): told, run again.
+				if (!stillAsked(a, box)) {
+					lines.push(socketLine(a, "session-before"));
+					continue;
+				}
+				if (asked >= 3) {
+					record("over-cap");
+					continue;
+				}
+				asked++;
+				let job = pendingSockets.get(key);
+				if (!job) {
+					const mine = cardChain.then(() => askSocketCard(m, ctx, endedAt));
+					cardChain = mine.catch(() => undefined);
+					pendingSockets.set(key, mine);
+					mine.finally(() => pendingSockets.get(key) === mine && pendingSockets.delete(key)).catch(() => undefined);
+					job = mine;
+				}
+				const o = await job;
+				if (stale()) return { cards };
+				const choice = o.choice;
+				// A button the card did not offer (a hand-made answer) counts as no answer.
+				if (choice !== "no" && !(choice === "session" && a.session) && !(choice === "door" && a.door)) {
+					record(choice === "session" || choice === "door" ? "aborted" : choice, o);
+					continue;
+				}
+				const answered = { key, kind: "socket" as const, path: a.path, undo: false, root: physical(e.root) ?? e.root };
+				let entry: ReturnType<typeof answerEntry>;
+				let answer: WallCardRecord["answer"] = choice;
+				if (choice === "no") {
+					if (!box.refused(key)) entry = answerEntry(answered, "no");
+					box.refuse(key);
+				} else if (choice === "session") {
+					// I.keep, V21: a session answer, written into the session (resume re-checks it), never standing.
+					box.answer({ key, scope: "session", kind: "socket", path: a.path, undo: false });
+					granted = true;
+					entry = answerEntry(answered, "session");
+				} else if (a.door && doorServer?.addShim(a.door)) {
+					// No allow: the program's next call from the box asks at its plain door; not written (a resume asks again).
+					box.answer({ key, scope: "session", kind: "socket", path: a.path, undo: false, door: a.door });
+					granted = true;
+				} else answer = "aborted";
+				try {
+					if (entry) pi.appendEntry(LOG_TYPE, entry);
+				} catch {}
+				record(answer, o);
+				continue;
+			}
 			// Finding 15: a wider offer holding a folder the person refused this session is not offered.
 			const a: WallAsk = first.kind === "folder" && first.offers.length > 1 && [...box.refusals].some((k) => k.startsWith("folder:") && within(k.slice("folder:".length), first.offers[1])) ? { ...first, offers: [first.offers[0]] } : first;
 			const key = wallKey(a);
@@ -1994,8 +2130,13 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		if (granted) rebuildBoundary(e);
 		// Finding 4: every record of a key shown here is handled, not only the one its card names.
 		const shownKeys = new Set(shown.map(wallKey));
+		// T23 P2.4 (review F10b): the network wall is handled when every attributed connect record of the run was a socket card
+		// shown here; the retry then runs in the box (with the session allow), never on the aeb7e07 route.
+		const connects = (res.recorded ?? []).filter((r) => r.attributed && r.op === "network-outbound");
+		const netHandled = connects.length > 0 && connects.every((r) => shownKeys.has(socketKey(r.target)));
 		const handled = new Set([...each.flatMap(({ a }) => (!("told" in a) && shownKeys.has(wallKey(a)) ? [real(a.refused)] : [])), ...finals.keys(), ...nowAllowed.keys()]);
 		const rest = walls.filter((w) => {
+			if (w.kind === "network") return !netHandled;
 			const p = wallPath(w);
 			return p === undefined || !handled.has(real(p));
 		});
@@ -2349,6 +2490,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		for (const x of items.values()) {
 			try {
 				const folder = x.kind === "protected" ? folders.find((f) => x.path !== f && within(x.path, f)) : undefined;
+				// T23 P2.4 (I.keep): a socket: session; /guard keep <n> gets the P1.4 line (no standing write yet).
+				if (x.kind === "socket") continue;
 				if (x.kind === "machine" || x.kind === "door call" || x.kind === "helper") {
 					if (!KEEP[x.kind === "machine" ? "machine" : x.kind === "helper" ? "helper" : x.scopes.includes("session") ? "builtin" : "door"].standing) x.notStanding = "I.keep never makes it standing";
 					continue;
