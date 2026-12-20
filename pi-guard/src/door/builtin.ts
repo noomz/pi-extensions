@@ -24,6 +24,8 @@ import type { TraceMonitor } from "../monitor.ts";
 import { INTERPRETERS, parseCommand, SHELLS } from "../parse.ts";
 import { expandRemote, REMOTE_ENV } from "../remote.ts";
 import type { Sandbox, SshConfig } from "../sandbox.ts";
+import { doorEnv } from "./env.ts";
+import { gitHostArgs, gitHostEnv } from "./git-host.ts";
 import { argPaths, argValues, boxCanWrite, type DoorCall, type DoorCtx, type DoorVerdict } from "./verdict.ts";
 
 export type BuiltinProgram = "ssh" | "scp" | "rsync" | "git";
@@ -34,6 +36,13 @@ export interface GitConfigEntry {
 	/** As git config --show-origin prints it: file:<path>, command line:, blob:... */
 	origin: string;
 	key: string;
+	value?: string;
+}
+/** What host git reads in the repo a door call runs in: its config and its common git dir (review P2.2 F11). */
+export interface GitRepo {
+	entries: GitConfigEntry[];
+	/** The repo's common git dir, by real path. */
+	commonDir: string;
 }
 export interface BuiltinCtx extends DoorCtx {
 	/** Machines answered for this session (ssh destinations as typed: host or user@host). */
@@ -44,8 +53,8 @@ export interface BuiltinCtx extends DoorCtx {
 	sshConfig?: SshConfig;
 	/** gitPreflight on the call, before a git door call runs on the host. */
 	preflight: (argv: string[], cwd: string) => Promise<Preflight>;
-	/** git config --show-origin --list in the repo the call runs in. */
-	gitConfig: (cwd: string) => Promise<GitConfigEntry[]>;
+	/** git config --show-origin --list and the common git dir, read in the repo the call runs in as the door runs git. */
+	gitConfig: (cwd: string) => Promise<GitRepo>;
 }
 
 /** The facts builtinFromFacts decides on, in its order. */
@@ -105,8 +114,6 @@ const GIT_REFUSED_GLOBAL = /^(-c|--config-env|--exec-path|--git-dir|--work-tree)
 const GIT_REFUSED_OPT = /^(-u|--upload-pack|--receive-pack|--exec)(=|$)|^-u./;
 /** Config keys that bear code, refused when a file the box can write sets them. */
 const CODE_KEY = /^(core\.sshcommand|core\.fsmonitor|core\.hookspath|core\.gitproxy|remote\..+\.(uploadpack|receivepack)|url\..+\.insteadof|filter\..+|include\.path|includeif\..+)$/i;
-/** Host git at the door runs with these (review F1). */
-export const GIT_HOST_FLAGS = ["-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never"];
 
 /** ssh options that take a value. */
 const SSH_VALUE = new Set("BbcDEeFIiJLlmOoPpQRSWw");
@@ -291,9 +298,12 @@ export interface BuiltinGathered {
 	real?: string;
 	/** Where host git runs (the repo), for git only. */
 	cwd?: string;
+	/** The argv the door runs: git's -C consumed into cwd (review P2.2 F3); the call's own argv otherwise. */
+	argv: string[];
 	offers: BuiltinOffer[];
 	machine?: string;
 	note?: string;
+	where?: string;
 }
 
 /** A built-in door call's facts and, for the first refusal, its V38 line. */
@@ -324,6 +334,8 @@ export async function builtinFacts(call: DoorCall, program: BuiltinProgram, ctx:
 	let cwd: string | undefined;
 	let decided: Decision | undefined;
 	let gitSub: string | undefined;
+	let canonical: string[] = call.argv;
+	let where: string | undefined;
 	const decide = () => {
 		const a = analyse({ tool: "bash", input: { command: text } }, { env: { ...ctx.env }, cwd: okCwd ? call.cwd : ctx.env.root, rules: [...ctx.rules], monitor: ctx.monitor, sandboxes: ctx.sandboxes, ...(ctx.sshConfig ? { sshConfig: ctx.sshConfig } : {}) });
 		return a.final ?? a.pending;
@@ -392,11 +404,29 @@ export async function builtinFacts(call: DoorCall, program: BuiltinProgram, ctx:
 		const refusedGlobal = globals.find((g) => GIT_REFUSED_GLOBAL.test(g));
 		const refusedOpt = rest.slice(1).find((x) => GIT_REFUSED_OPT.test(x));
 		const ext = call.argv.find((x) => argValues(x).some((v) => /^(ext|fd)::/i.test(v)));
-		// -C applied in order from the caller's real folder; the result must be inside a boundary folder (review F1).
+		// Review P2.2 F3: -C resolved once, in order, each step from the real folder before it (so a link is followed before
+		// the next step, as git's chdir does; no ".." in a -C value); the -C words are consumed, so preflight, the config
+		// check, the card and the run all see one call: canonical argv in realDir.
 		let dir = okCwd ? call.cwd : "";
-		for (let i = 0; i < globals.length; i++) if (globals[i] === "-C" && globals[i + 1] !== undefined) dir = path.resolve(dir, globals[++i]);
-		const realDir = dir ? physical(dir) : null;
+		let badC: string | undefined;
+		const kept: string[] = [];
+		for (let i = 0; i < globals.length; i++) {
+			if (globals[i] !== "-C") {
+				kept.push(globals[i]);
+				continue;
+			}
+			const v = globals[++i];
+			if (v === undefined || v === "" || DOTDOT.test(v)) {
+				badC = v ?? "";
+				break;
+			}
+			const base = dir ? physical(dir) : null;
+			dir = base ? path.resolve(base, v) : "";
+		}
+		const realDir = dir && badC === undefined ? physical(dir) : null;
+		canonical = ["git", ...kept, ...rest];
 		if (!c) set("gitRefused", "pi-guard: git: the door could not read this call");
+		else if (badC !== undefined) set("gitRefused", `pi-guard: git: the door takes a -C folder with no .. and not empty (${JSON.stringify(badC)})`);
 		else if (refusedGlobal) set("gitRefused", `pi-guard: git: ${refusedGlobal.split("=")[0]} is refused at the git door (it can run a program on this machine)`);
 		else if (refusedOpt) set("gitRefused", `pi-guard: git: ${refusedOpt.split("=")[0]} is refused at the git door (it names a program to run)`);
 		else if (ext) set("gitRefused", `pi-guard: git: an ext:: or fd:: URL is refused at the git door (${ext})`);
@@ -439,17 +469,20 @@ export async function builtinFacts(call: DoorCall, program: BuiltinProgram, ctx:
 	if (decided?.forcedAsk === true || decided?.stage === "provenance" || note !== undefined) f.mustAsk = true;
 	if (decided?.decision === "allow" && /^covered by sandbox /.test(decided.reason)) f.pin = true;
 
-	// Before a host git runs: the preflight, then code-bearing config from a file the box can write.
+	// Before a host git runs: the preflight, then code-bearing config from a file the box can write, on the canonical call.
 	if (program === "git" && !f.local && cwd && builtinFromFacts(f) !== "refuse") {
-		const pf = await ctx.preflight(call.argv, cwd).catch((e): Preflight => ({ ok: false, why: String(e) }));
+		const pf = await ctx.preflight(canonical, cwd).catch((e): Preflight => ({ ok: false, why: String(e) }));
 		if (!pf.ok) set("preflightRefused", `pi-guard: git: ${pf.why}`);
-		const entries = await ctx.gitConfig(cwd).catch(() => undefined);
-		if (!entries) set("configRefused", "pi-guard: git: the door could not read this repo's config");
+		const repo = await ctx.gitConfig(cwd).catch(() => undefined);
+		if (!repo) set("configRefused", "pi-guard: git: the door could not read this repo's config");
 		else {
-			const hit = entries.find((e) => CODE_KEY.test(e.key) && e.origin.startsWith("file:") && boxCanWrite(path.resolve(cwd as string, e.origin.slice(5)), ctx));
+			const hit = repo.entries.find((e) => CODE_KEY.test(e.key) && e.origin.startsWith("file:") && boxCanWrite(path.resolve(cwd as string, e.origin.slice(5)), ctx));
 			if (hit) set("configRefused", `pi-guard: git: ${hit.key} is set in ${hit.origin.slice(5)}, a file the sandbox can write, so git cannot run at its door`);
+			// Review P2.2 F11: an exact-call answer is for this folder, this repo and the remotes it names now.
+			where = gitWhere(cwd, repo);
 		}
 	}
+	if (program === "git" && !f.push && !f.local) key = crossingKey({ kind: "builtin", program, args: canonical.slice(1), ...(where !== undefined ? { where } : {}) });
 	f.refusedKey = ctx.refused.has(key);
 	if (f.refusedKey)
 		whys.push(["refusedKey", f.push ? "pi-guard: the person refused a push this session; no git push is asked again until the session ends" : `pi-guard: the person refused ${program} ${args.join(" ")} this session; it is not asked again`]);
@@ -457,24 +490,40 @@ export async function builtinFacts(call: DoorCall, program: BuiltinProgram, ctx:
 	f.session = offers.includes("session") && ctx.answers.get(key) === "session";
 	const order = BUILTIN_FACTS as readonly string[];
 	const first = whys.sort((a, b) => order.indexOf(a[0]) - order.indexOf(b[0]))[0];
-	return { facts: f, ...(first ? { why: first[1] } : {}), program, key, ...(real ? { real } : {}), ...(cwd ? { cwd } : {}), offers, ...(machine !== undefined && program === "ssh" ? { machine } : {}), ...(note ? { note } : {}) };
+	return { facts: f, ...(first ? { why: first[1] } : {}), program, key, argv: program === "git" ? canonical : call.argv, ...(real ? { real } : {}), ...(cwd ? { cwd } : {}), offers, ...(machine !== undefined && program === "ssh" ? { machine } : {}), ...(note ? { note } : {}), ...(where !== undefined ? { where } : {}) };
+}
+
+/** Review P2.2 F11: the folder, the repo (common git dir) and every remote URL an exact git answer is for. */
+export function gitWhere(cwd: string, repo: GitRepo): string {
+	const urls = repo.entries.filter((e) => /^remote\..+\.(url|pushurl)$/i.test(e.key)).map((e) => `${e.key}=${e.value ?? ""}`).sort();
+	return JSON.stringify([cwd, repo.commonDir, ...urls]);
+}
+
+function hostGit(git: string, cwd: string, args: string[], doorHome: string): Promise<string> {
+	return new Promise((resolve, reject) => {
+		execFile(git, ["--no-pager", ...gitHostArgs(doorHome), ...args], { cwd, timeout: 2000, maxBuffer: 1 << 20, env: gitHostEnv(doorEnv(process.env, { builtin: true }), doorHome) }, (err, stdout) => {
+			if (err && (err as { code?: unknown }).code !== 1) return reject(err);
+			resolve(String(stdout));
+		});
+	});
 }
 
 /**
- * git config --show-origin --null --list in cwd, with fsmonitor off and no GIT_* env, read by the resolved host git.
- * Each record is <origin>NUL<key>LF<value>NUL.
+ * git config --show-origin --null --list and rev-parse --git-common-dir in cwd, read by the resolved host git with the
+ * door's own flags and environment (one canonical invocation, review P2.2 F3). Each config record is
+ * <origin>NUL<key>LF<value>NUL.
  */
-export function readGitConfig(git: string, cwd: string): Promise<GitConfigEntry[]> {
-	return new Promise((resolve, reject) => {
-		const env = Object.fromEntries(Object.entries(process.env).filter(([k, v]) => v !== undefined && !k.startsWith("GIT_"))) as Record<string, string>;
-		execFile(git, ["--no-pager", "-c", "core.fsmonitor=false", "-C", cwd, "config", "--show-origin", "--null", "--list"], { timeout: 2000, maxBuffer: 1 << 20, env }, (err, stdout) => {
-			if (err && (err as { code?: unknown }).code !== 1) return reject(err);
-			const f = String(stdout).split("\0");
-			const out: GitConfigEntry[] = [];
-			for (let i = 0; i + 1 < f.length; i += 2) out.push({ origin: f[i], key: f[i + 1].split("\n")[0] });
-			resolve(out);
-		});
-	});
+export async function readGitConfig(git: string, cwd: string, doorHome: string): Promise<GitRepo> {
+	const [list, common] = await Promise.all([hostGit(git, cwd, ["config", "--show-origin", "--null", "--list"], doorHome), hostGit(git, cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"], doorHome)]);
+	const f = list.split("\0");
+	const entries: GitConfigEntry[] = [];
+	for (let i = 0; i + 1 < f.length; i += 2) {
+		const nl = f[i + 1].indexOf("\n");
+		entries.push({ origin: f[i], key: nl < 0 ? f[i + 1] : f[i + 1].slice(0, nl), ...(nl < 0 ? {} : { value: f[i + 1].slice(nl + 1) }) });
+	}
+	const dir = common.trim();
+	if (!path.isAbsolute(dir)) throw new Error("no common git dir");
+	return { entries, commonDir: physical(dir) ?? dir };
 }
 
 /** An ssh destination as typed: host or user@host, no options, ports or URLs. */
@@ -486,11 +535,13 @@ const DESTINATION = /^[A-Za-z0-9_][\w.-]*(@[A-Za-z0-9_][\w.-]*)?$/;
  * destination; a built-in call: ssh or git fetch / ls-remote whose argv passes today's option checks, keyed as its card
  * keys it. The door judges every call again anyway.
  */
-export function replayableDoorAnswer(a: { key: string; kind: "builtin"; argv: readonly string[] } | { key: string; kind: "machine"; machine: string }): boolean {
+export function replayableDoorAnswer(a: { key: string; kind: "builtin"; argv: readonly string[]; where?: string } | { key: string; kind: "machine"; machine: string }): boolean {
 	if (a.kind === "machine") return DESTINATION.test(a.machine) && a.key === crossingKey({ kind: "machine", name: a.machine });
 	const [program, ...args] = a.argv;
 	if (!Array.isArray(a.argv) || a.argv.some((x) => typeof x !== "string" || x.includes("\0"))) return false;
-	if (a.key !== crossingKey({ kind: "builtin", program, args })) return false;
+	// Review P2.2 F11: a git answer names its folder, repo and remotes; it matches only a call where they are the same now.
+	if (program === "git" && typeof a.where !== "string") return false;
+	if (a.key !== crossingKey({ kind: "builtin", program, args, ...(program === "git" ? { where: a.where } : {}) })) return false;
 	if (program === "ssh") {
 		const s = sshSplit(args);
 		return !s.bad && s.host !== undefined && DESTINATION.test(s.host) && !readsStdin(s.command);
@@ -506,9 +557,9 @@ export async function builtinVerdict(call: DoorCall, program: BuiltinProgram, ct
 	const g = await builtinFacts(call, program, ctx);
 	const kind = builtinFromFacts(g.facts);
 	const real = g.real ?? program;
-	const extra = { ...(g.cwd ? { cwd: g.cwd } : {}), ...(g.machine !== undefined ? { machine: g.machine } : {}) };
+	const extra = { ...(g.cwd ? { cwd: g.cwd } : {}), ...(g.machine !== undefined ? { machine: g.machine } : {}), ...(g.where !== undefined ? { where: g.where } : {}) };
 	if (kind === "refuse") return { kind: "refuse", why: g.why ?? `pi-guard: ${program} refused at the door` };
-	if (kind === "card") return { kind: "card", door: "builtin", key: g.key, program: real, argv: call.argv, offers: g.offers, ...extra, ...(g.note ? { note: g.note } : {}) };
+	if (kind === "card") return { kind: "card", door: "builtin", key: g.key, program: real, argv: g.argv, offers: g.offers, ...extra, ...(g.note ? { note: g.note } : {}) };
 	const answer = kind === "run-local" ? "local" : kind === "run-pin" ? "pin" : kind === "run-machine" ? "machine" : "session";
-	return { kind: "run", door: "builtin", key: g.key, program: real, argv: call.argv, answer, ...extra };
+	return { kind: "run", door: "builtin", key: g.key, program: real, argv: g.argv, answer, ...extra };
 }

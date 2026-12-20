@@ -176,7 +176,7 @@ export function answerEntry(a: { key: string; kind: "folder" | "protected"; path
  * machine) or refusal, written into the session; a resumed branch gets it back only after replayableDoorAnswer re-checks
  * it. Never standing. Has no `v`; builds before P2.2 skip its type.
  */
-export type DoorAnswerWhat = { key: string; scope: "session" | "refused" } & ({ kind: "builtin"; argv: string[] } | { kind: "machine"; machine: string } | { kind: "other" });
+export type DoorAnswerWhat = { key: string; scope: "session" | "refused" } & ({ kind: "builtin"; argv: string[]; where?: string } | { kind: "machine"; machine: string } | { kind: "other" });
 export type DoorAnswerEntry = { type: "door-answer"; root: string; at: string } & DoorAnswerWhat;
 
 /** The branch's door answer entries, in order; one with a wrong shape is skipped. */
@@ -188,7 +188,7 @@ export function doorAnswerEntries(branch: readonly unknown[]): DoorAnswerEntry[]
 		if (!d || typeof d !== "object" || d.type !== "door-answer" || typeof d.key !== "string") continue;
 		if (d.scope !== "session" && d.scope !== "refused") continue;
 		const base = { type: "door-answer" as const, key: d.key, scope: d.scope as "session" | "refused", root: typeof d.root === "string" ? d.root : "", at: typeof d.at === "string" ? d.at : "" };
-		if (d.kind === "builtin" && Array.isArray(d.argv) && d.argv.every((a) => typeof a === "string")) out.push({ ...base, kind: "builtin", argv: d.argv as string[] });
+		if (d.kind === "builtin" && Array.isArray(d.argv) && d.argv.every((a) => typeof a === "string")) out.push({ ...base, kind: "builtin", argv: d.argv as string[], ...(typeof d.where === "string" ? { where: d.where } : {}) });
 		else if (d.kind === "machine" && typeof d.machine === "string") out.push({ ...base, kind: "machine", machine: d.machine });
 		else if (d.kind === "other" && d.scope === "refused") out.push({ ...base, kind: "other" });
 	}

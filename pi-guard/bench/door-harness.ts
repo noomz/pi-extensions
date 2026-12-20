@@ -179,7 +179,7 @@ try {
 			sandboxes: [],
 			monitor: new TraceMonitor(env),
 			preflight: (argv, cwd) => gitPreflight(parseCommand(argv.map(q).join(" "), cwd, env).commands, env, { inflight: 0 }),
-			gitConfig: (cwd) => readGitConfig("git", cwd),
+			gitConfig: (cwd) => readGitConfig("git", cwd, bp.home),
 		});
 		const bs = new DoorServer({
 			binary: built.path,

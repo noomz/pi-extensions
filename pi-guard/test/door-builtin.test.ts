@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 import { analyse } from "../src/decide.ts";
-import { builtinFacts, builtinFromFacts, BUILTIN_FACTS, type BuiltinCtx, type BuiltinFacts, type BuiltinProgram, builtinVerdict, gitIsLocal, readsStdin, sshSplit } from "../src/door/builtin.ts";
+import { builtinFacts, builtinFromFacts, BUILTIN_FACTS, type BuiltinCtx, type BuiltinFacts, type BuiltinProgram, builtinVerdict, type GitConfigEntry, gitIsLocal, gitWhere, readsStdin, replayableDoorAnswer, sshSplit } from "../src/door/builtin.ts";
 import { crossingKey } from "../src/boundary.ts";
 import type { DoorCall } from "../src/door/verdict.ts";
 import { TraceMonitor } from "../src/monitor.ts";
@@ -38,10 +38,11 @@ function ctxOf(o: Partial<BuiltinCtx> = {}): BuiltinCtx {
 		sandboxes: [],
 		monitor: new TraceMonitor(env),
 		preflight: async () => ({ ok: true }),
-		gitConfig: async () => [],
+		gitConfig: async () => repoOf([]),
 		...o,
 	};
 }
+const repoOf = (entries: GitConfigEntry[]) => ({ entries, commonDir: path.join(root, ".git") });
 const call = (argv: string[], cwd = root): DoorCall => ({ run: RUN, pid: 4242, cwd, argv });
 const verdict = (argv: string[], o: Partial<BuiltinCtx> = {}, cwd = root) => builtinVerdict(call(argv, cwd), path.basename(argv[0]) as BuiltinProgram, ctxOf(o));
 /** The argv a box shell would hand the shim for a command text. */
@@ -216,21 +217,60 @@ describe("item 6: git at its door", () => {
 	});
 	test("host git: preflight refusal and code-bearing config from a box-writable file refuse; from home config they do not", async () => {
 		expect(await verdict(["git", "fetch", "origin"], { preflight: async () => ({ ok: false, why: "nope" }) })).toMatchObject({ kind: "refuse", why: "pi-guard: git: nope" });
-		const boxConfig = async () => [{ origin: `file:${root}/.git/config`, key: "core.sshCommand" }];
+		const boxConfig = async () => repoOf([{ origin: `file:${root}/.git/config`, key: "core.sshCommand" }]);
 		expect(await verdict(["git", "fetch", "origin"], { gitConfig: boxConfig })).toMatchObject({ kind: "refuse", why: expect.stringContaining("core.sshCommand") });
 		for (const key of ["core.fsmonitor", "core.hooksPath", "core.gitProxy", "remote.origin.uploadpack", "remote.origin.receivepack", "url.x.insteadOf", "filter.lfs.smudge", "include.path", "includeIf.gitdir:/x.path"])
-			expect([key, (await verdict(["git", "push", "origin"], { gitConfig: async () => [{ origin: "file:.git/config", key }] })).kind]).toEqual([key, "refuse"]);
-		const homeConfig = async () => [{ origin: `file:${home}/.gitconfig`, key: "core.sshCommand" }];
+			expect([key, (await verdict(["git", "push", "origin"], { gitConfig: async () => repoOf([{ origin: "file:.git/config", key }]) })).kind]).toEqual([key, "refuse"]);
+		const homeConfig = async () => repoOf([{ origin: `file:${home}/.gitconfig`, key: "core.sshCommand" }]);
 		expect(await verdict(["git", "fetch", "origin"], { gitConfig: homeConfig })).toMatchObject({ kind: "card" });
 		let ran = 0;
-		await verdict(["git", "status"], { preflight: async () => (ran++, { ok: true }), gitConfig: async () => (ran++, []) });
+		await verdict(["git", "status"], { preflight: async () => (ran++, { ok: true }), gitConfig: async () => (ran++, repoOf([])) });
 		expect(ran).toBe(0);
 	});
 	test("a session answer for one exact fetch covers that argv only", async () => {
 		const argv = ["git", "fetch", "origin"];
-		const answers = new Map([[crossingKey({ kind: "builtin", program: "git", args: argv.slice(1) }), "session" as const]]);
+		const answers = new Map([[crossingKey({ kind: "builtin", program: "git", args: argv.slice(1), where: gitWhere(root, repoOf([])) }), "session" as const]]);
 		expect(await verdict(argv, { answers })).toMatchObject({ kind: "run", answer: "session" });
 		expect(await verdict(["git", "fetch", "upstream"], { answers })).toMatchObject({ kind: "card" });
+	});
+});
+
+describe("review P2.2 F3, F11: one canonical git call; an exact answer is for its folder, repo and remotes", () => {
+	const sub = path.join(root, "sub");
+	fs.mkdirSync(sub, { recursive: true });
+	test("F3: -C is consumed once into the folder; preflight, the config check, the card and the run see the same call", async () => {
+		const seen: { pre?: [string[], string]; cfg?: string } = {};
+		const v = await verdict(["git", "-C", "sub", "fetch", "origin"], { preflight: async (argv, cwd) => ((seen.pre = [argv, cwd]), { ok: true }), gitConfig: async (cwd) => ((seen.cfg = cwd), repoOf([])) });
+		expect(v).toMatchObject({ kind: "card", argv: ["git", "fetch", "origin"], cwd: sub });
+		expect(seen).toEqual({ pre: [["git", "fetch", "origin"], sub], cfg: sub });
+		// Two -C words in order, an absolute one too; never applied twice.
+		expect(await verdict(["git", "-C", root, "-C", "sub", "fetch", "origin"])).toMatchObject({ kind: "card", argv: ["git", "fetch", "origin"], cwd: sub });
+	});
+	test("F3: a -C value with .. or empty is refused; a -C link is followed before the next step (outside: refused)", async () => {
+		for (const c of ["..", "sub/..", "../proj", ""]) expect([c, (await verdict(["git", "-C", c, "fetch", "origin"])).kind]).toEqual([c, "refuse"]);
+		fs.symlinkSync(outside, path.join(root, "out-link"));
+		expect(await verdict(["git", "-C", "out-link", "fetch", "origin"])).toMatchObject({ kind: "refuse", why: expect.stringContaining("outside the session's folders") });
+	});
+	test("F11: the same argv in another folder, repo or with another remote URL does not reuse the answer", async () => {
+		const argv = ["git", "fetch", "origin"];
+		const url = [{ origin: "file:.git/config", key: "remote.origin.url", value: "git@github.com:a/b.git" }];
+		const g = await verdict(argv, { gitConfig: async () => repoOf(url) });
+		expect(g).toMatchObject({ kind: "card", cwd: root });
+		const key = g.kind === "card" ? g.key : "";
+		const answers = new Map([[key, "session" as const]]);
+		expect(await verdict(argv, { answers, gitConfig: async () => repoOf(url) })).toMatchObject({ kind: "run", answer: "session" });
+		expect(await verdict(argv, { answers, gitConfig: async () => repoOf(url) }, sub)).toMatchObject({ kind: "card", cwd: sub });
+		expect(await verdict(argv, { answers, gitConfig: async () => repoOf([{ ...url[0], value: "git@evil:a/b.git" }]) })).toMatchObject({ kind: "card" });
+		expect(await verdict(argv, { answers, gitConfig: async () => ({ entries: url, commonDir: path.join(outside, ".git") }) })).toMatchObject({ kind: "card" });
+	});
+	test("F11: a resumed git answer needs its where, and its key must be the one where gives", () => {
+		const argv = ["git", "fetch", "origin"];
+		const where = gitWhere(root, repoOf([]));
+		const key = crossingKey({ kind: "builtin", program: "git", args: argv.slice(1), where });
+		expect(replayableDoorAnswer({ key, kind: "builtin", argv, where })).toBe(true);
+		expect(replayableDoorAnswer({ key, kind: "builtin", argv })).toBe(false);
+		expect(replayableDoorAnswer({ key: crossingKey({ kind: "builtin", program: "git", args: argv.slice(1) }), kind: "builtin", argv })).toBe(false);
+		expect(replayableDoorAnswer({ key, kind: "builtin", argv, where: gitWhere(outside, repoOf([])) })).toBe(false);
 	});
 });
 

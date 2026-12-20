@@ -27,8 +27,8 @@ export type Crossing =
 	| { kind: "socket"; path: string }
 	| { kind: "machine"; name: string }
 	| { kind: "door"; program: string; args: string[] }
-	/** T23: a built-in door call (ssh, scp, rsync, git remote), keyed by its exact argv. */
-	| { kind: "builtin"; program: string; args: string[] }
+	/** T23: a built-in door call (ssh, git remote), keyed by its exact argv; git's also by where (folder, repo, remotes; review P2.2 F11). */
+	| { kind: "builtin"; program: string; args: string[]; where?: string }
 	| { kind: "helper" }
 	| { kind: "push" }
 	| { kind: "job"; why: string }
@@ -82,8 +82,9 @@ export function crossingKey(c: Crossing): string {
 		case "machine":
 			return `machine:${c.name}`;
 		case "door":
+			return `door:${JSON.stringify([c.program, ...c.args])}`;
 		case "builtin":
-			return `${c.kind}:${JSON.stringify([c.program, ...c.args])}`;
+			return `builtin:${JSON.stringify([c.program, ...c.args])}${c.where !== undefined ? `@${c.where}` : ""}`;
 		case "job":
 			return `job:${c.why}`;
 		case "mach":
