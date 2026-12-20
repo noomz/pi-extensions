@@ -29,7 +29,7 @@ export const MACH_ALLOWED: readonly (readonly [name: string, usedBy: string])[] 
 ];
 
 /** Helpers that act outside the box through launchd or Apple events (spec §8). */
-const EXEC_DENIED = ["/usr/bin/open", "/usr/bin/osascript", "/bin/launchctl", "/usr/bin/security"];
+export const EXEC_DENIED = ["/usr/bin/open", "/usr/bin/osascript", "/bin/launchctl", "/usr/bin/security"];
 /**
  * Devices a plain shell writes to. A probe showed `> /dev/stderr`, `tee /dev/stdout`, process substitution (/dev/fd/N)
  * and /dev/tty all fail under (deny file-write*) with only /dev/null allowed. /dev/fd only reopens fds the process already has.
