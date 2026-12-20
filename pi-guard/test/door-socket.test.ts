@@ -1484,6 +1484,26 @@ describe("T23 P2.4 review (Codex)", () => {
 		expect(fs.existsSync(path.join(shims, "ls"))).toBe(false);
 		await h.shutdown();
 	});
+	test("#7: after a door per call for nc, nc by name routes into the box (its link asks at the door), never the host route", async () => {
+		const h = harness({ name: "seatbelt", watch: true, penv });
+		await h.start();
+		await ready(h);
+		const herdrSock = path.join(home, ".config/herdr/herdr.sock");
+		h.setRecords((mark) => [rec(herdrSock, mark, "nc")]);
+		expect(await h.call("cat a.txt", "c7a")).toBeUndefined();
+		expect(await h.result("c7a", "connect: Operation not permitted", 1, h.mkCtx(["d"]))).toContain("door for nc");
+		h.setRecords(() => []);
+		const n = h.wrapped.length;
+		const ctx = h.mkCtx(["n"]);
+		const r = await h.call(`nc -U ${herdrSock}`, "c7b", ctx);
+		expect([r?.block ?? false, ctx.rendered.length, h.wrapped.length]).toEqual([false, 0, n + 1]);
+		await h.result("c7b", "", 0);
+		// Called by full path it keeps its route (no link catches it).
+		const ctx2 = h.mkCtx(["n"]);
+		await h.call(`/usr/bin/nc -U ${herdrSock}`, "c7c", ctx2);
+		expect(h.wrapped.length).toBe(n + 1);
+		await h.shutdown();
+	});
 	//CODEX-NEXT
 });
 

@@ -384,7 +384,12 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	const doorPenv = (): NodeJS.ProcessEnv => opts.door?.penv ?? process.env;
 	// Review P2.2 F13 (V17): with no person present a door can only refuse, so a call keeps the f432068 route and blocks
 	// where aeb7e07 blocked, instead of running its other commands in the box first.
-	const routeCtx = (ctx: ExtensionContext): RouteCtx => ({ backend: boxDeps.backend?.name, hasUI: ctx.hasUI, paused, ...(doorsReady() && ctx.hasUI ? { doors: DOOR_SERVED } : {}) });
+	/** Codex P2.4 #7: the doors a call by name reaches: the fixed ones and each program linked at a socket card's door per call. */
+	const servedNow = (): ReadonlySet<string> => {
+		const linked = [...box.answers.values()].flatMap((a) => (a.kind === "socket" && a.door ? [a.door] : []));
+		return linked.length ? new Set([...DOOR_SERVED, ...linked]) : DOOR_SERVED;
+	};
+	const routeCtx = (ctx: ExtensionContext): RouteCtx => ({ backend: boxDeps.backend?.name, hasUI: ctx.hasUI, paused, ...(doorsReady() && ctx.hasUI ? { doors: servedNow() } : {}) });
 	/** T23 P2.4 (V36): the sockets answered for this session, as the view lists them. */
 	const socketView = () => [...box.answers.values()].flatMap((a) => (a.kind !== "socket" ? [] : [`${a.path} (${a.door === undefined ? "session" : `door: ${a.door}, asked each call`})`]));
 	/** T23 P2.4 (I.door, I.wall): socket cards need a ready door (Global Constraints: Seatbelt and doors ready); else the f432068 route. */
