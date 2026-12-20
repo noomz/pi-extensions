@@ -21,7 +21,7 @@ import { hardDenyBash } from "../harddeny.ts";
 import { parseCommand } from "../parse.ts";
 import { matches, type Rule } from "../rules.ts";
 import { HELPER_ARGV } from "./ps.ts";
-import { BUILTIN_DOOR_PROGRAMS, refusedDoorProgram } from "./programs.ts";
+import { builtinDoorFamily, refusedDoorProgram } from "./programs.ts";
 import { herdrOwnPane } from "./plain.ts";
 import { fitsBudget } from "../budget.ts";
 
@@ -249,7 +249,7 @@ export function doorFacts(call: DoorCall, ctx: DoorCtx): { facts: DoorFacts; why
 	}
 	// P2.3: the helper (ps, pgrep by name or real path), else a plain door; a built-in door program never reaches a plain one.
 	const helper = HELPER_PROGRAMS.has(fold(name)) || HELPER_PROGRAMS.has(fold(realName));
-	const builtinFamily = [fold(name), fold(realName)].find((n) => BUILTIN_DOOR_PROGRAMS.has(n));
+	const builtinFamily = [name, realName].map(builtinDoorFamily).find((n) => n !== undefined);
 	const key = helper ? crossingKey({ kind: "helper" }) : crossingKey({ kind: "door", program: real ?? argv0, args });
 	const answer = ctx.answers.get(key);
 	const budget = fitsBudget(call.argv);

@@ -74,13 +74,13 @@ const COMM_MAX = 15;
  */
 export function socketDialer(
 	processName: string,
-	o: { resolve: (prog: string) => string | undefined; boxWritable: (p: string) => boolean; refused: (name: string) => boolean; noPlain: ReadonlySet<string> },
+	o: { resolve: (prog: string) => string | undefined; boxWritable: (p: string) => boolean; refused: (name: string) => boolean; noPlain: (name: string) => boolean },
 ): string | undefined {
 	if (!/^[A-Za-z0-9._+-]+$/.test(processName) || processName.length >= COMM_MAX || processName.startsWith(".")) return undefined;
 	const real = o.resolve(processName);
 	if (!real || o.boxWritable(real)) return undefined;
 	const names = [processName.toLowerCase(), path.basename(real).toLowerCase()];
-	if (names.some((n) => o.refused(n) || o.noPlain.has(n))) return undefined;
+	if (names.some((n) => o.refused(n) || o.noPlain(n))) return undefined;
 	return processName;
 }
 
