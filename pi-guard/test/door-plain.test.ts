@@ -327,6 +327,15 @@ describe("the plain door at the server (D8, the choke point)", () => {
 		expect(started).toEqual([crossingKey({ kind: "helper" })]);
 		server.stop();
 	});
+	test("review P2.3 #10: reap kills a left-behind child that keeps the program's stdout open, and the call ends at once", async () => {
+		const marker = path.join(top, "left-behind-stdout");
+		const t0 = performance.now();
+		const code = await runProgram("/bin/sh", ["-c", `(sleep 1; touch ${marker}) &`], top, new AbortController().signal, () => {}, () => {}, { PATH: "/usr/bin:/bin" }, true);
+		expect(code).toBe(0);
+		expect(performance.now() - t0).toBeLessThan(700);
+		await new Promise((r) => setTimeout(r, 1300));
+		expect(fs.existsSync(marker)).toBe(false);
+	});
 	test("runProgram with reap kills a child the program left behind in its group", async () => {
 		const marker = path.join(top, "left-behind");
 		const code = await runProgram("/bin/sh", ["-c", `(sleep 0.5; touch ${marker}) >/dev/null 2>&1 &`], top, new AbortController().signal, () => {}, () => {}, { PATH: "/usr/bin:/bin" }, true);
