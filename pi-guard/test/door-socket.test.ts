@@ -456,6 +456,38 @@ describe("the extension with doors (fake Seatbelt, fake relay)", () => {
 	});
 });
 
+describe("review 2, finding 6 (V33): queued door cards", () => {
+	const h = harness({ name: "seatbelt" });
+	afterAll(() => h.shutdown());
+	const ready = async () => {
+		for (let i = 0; i < 100; i++) {
+			const v = await h.view();
+			if (v.includes("doors: process list (helper)") && !v.includes("starting")) return;
+			await settle();
+		}
+		throw new Error("doors not ready");
+	};
+	test("setup", async () => {
+		await h.start();
+	});
+	test("review 2, finding 6 (V33): a card queued behind one answered No is not shown; its call is refused", async () => {
+		await ready();
+		const ctx = h.mkCtx(["n"]);
+		await h.call("ps -ef", "d6", ctx);
+		const a = h.wrapped.at(-1)?.runId as string;
+		await h.call("pgrep tart", "d7", ctx);
+		const b = h.wrapped.at(-1)?.runId as string;
+		const relay = h.relay();
+		relay.request(61, a, ["ps", "-ef"]);
+		relay.request(62, b, ["pgrep", "tart"]);
+		await until(() => [61, 62].every((id) => relay.frames(id).some((f) => f.x !== undefined)));
+		expect(ctx.rendered.length).toBe(1);
+		expect(relay.frames(61)[0].e).toContain("the person refused the process list");
+		expect(relay.frames(62)[0].e).toContain("refused");
+		expect(relay.frames(62).at(-1)).toEqual({ x: REFUSED_EXIT });
+	});
+});
+
 describe("review 2, finding 4: a second start of the same session", () => {
 	test("an earlier start whose relay gets ready late stops without removing the live start's links, socket or markers", async () => {
 		const h = harness({ name: "seatbelt", readyMs: [150] });
