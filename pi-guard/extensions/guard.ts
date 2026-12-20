@@ -55,7 +55,7 @@ import { buildDoor, type Built } from "../src/door/build.ts";
 import { doorPlaces, type DoorPlaces, SUN_PATH_MAX } from "../src/door/places.ts";
 import { type DoorAnswer, type DoorCard, type DoorOut, type DoorRecord, type DoorRequest, DoorServer, type HelperRun, type RelayProc, resolveOnHost } from "../src/door/server.ts";
 import { boxCanWrite, type DoorCtx, HELPER_PROGRAMS } from "../src/door/verdict.ts";
-import { BUILTIN_PROGRAMS, type BuiltinCtx, readGitConfig, replayableDoorAnswer } from "../src/door/builtin.ts";
+import { type BuiltinCtx, readGitConfig, replayableDoorAnswer } from "../src/door/builtin.ts";
 import { doorAnswerEntries, type DoorAnswerEntry, type DoorAnswerWhat } from "../src/log.ts";
 import { crossingKey } from "../src/boundary.ts";
 import { q as shellQuote } from "../src/box/seatbelt.ts";
@@ -376,8 +376,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	const doorRuns = new Map<string, { ctx: ExtensionContext; toolCallId: string; command: string; generation: number }>();
 	const doorsReady = () => doorServer !== undefined && boxDeps.backend?.name === "seatbelt";
 	/** SPEC-boundary V34 (T22): what bashRoute reads beyond the box state; T23: the programs a ready door serves. */
-	/** T23 (D5): the programs a ready door serves: the process-list helper (P2.1), ssh, scp, rsync and git (P2.2). */
-	const DOOR_SERVED: ReadonlySet<string> = new Set([...HELPER_PROGRAMS, ...BUILTIN_PROGRAMS]);
+	/** T23 (D5): the programs a ready door serves: the process-list helper (P2.1), ssh and git (P2.2; no scp or rsync, owner decision 2026-12-20). */
+	const DOOR_SERVED: ReadonlySet<string> = new Set([...HELPER_PROGRAMS, "ssh", "git"]);
 	// Review P2.2 F13 (V17): with no person present a door can only refuse, so a call keeps the f432068 route and blocks
 	// where aeb7e07 blocked, instead of running its other commands in the box first.
 	const routeCtx = (ctx: ExtensionContext): RouteCtx => ({ backend: boxDeps.backend?.name, hasUI: ctx.hasUI, paused, ...(doorsReady() && ctx.hasUI ? { doors: DOOR_SERVED } : {}) });
@@ -580,7 +580,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				}
 				doorServer = server;
 				doorAt = places;
-				setDoorView(["process list (helper)", "ssh, scp, rsync, git (built-in)"]);
+				setDoorView(["process list (helper)", "ssh, git (built-in)"]);
 				refreshStatus(ctx);
 			})
 			.catch((err) => off(`the door could not start: ${err instanceof Error ? err.message : String(err)}`));

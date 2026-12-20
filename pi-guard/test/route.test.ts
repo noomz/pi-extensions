@@ -154,8 +154,12 @@ describe("T23 P2.2 (D5, V34): outsideReason with the built-in doors", () => {
 		const prep = prepare({ tool: "bash", input: { command: cmd } }, { env, cwd: root });
 		return outsideReason({ ...d, subjects: prep.subjects }, prep, env, root, doors);
 	};
-	test("served by a door: ssh, scp, rsync, git fetch / push / ls-remote route box", () => {
-		for (const cmd of ["ssh omarchy-ts uname -a", "ssh h 'ls -la'", "scp /a/b h:/tmp/", "rsync -a /a/ h:/b/", "git fetch origin", "git push origin main", "git ls-remote origin", "ps aux | grep x"]) expect([cmd, why(cmd, DOORS)]).toEqual([cmd, undefined]);
+	test("served by a door: ssh, git fetch / push / ls-remote route box", () => {
+		for (const cmd of ["ssh omarchy-ts uname -a", "ssh h 'ls -la'", "git fetch origin", "git push origin main", "git ls-remote origin", "ps aux | grep x"]) expect([cmd, why(cmd, DOORS)]).toEqual([cmd, undefined]);
+	});
+	test("owner decision 2026-12-20: scp and rsync to another machine are never door-served (aeb7e07's host card), even named in the door set", () => {
+		for (const cmd of ["scp /a/b h:/tmp/", "rsync -a /a/ h:/b/", "scp h:/x /a/y"]) expect([cmd, why(cmd, new Set([...DOORS, "scp", "rsync"]))]).toEqual([cmd, "remote"]);
+		expect(why("rsync -a /a/ /b/", DOORS)).toBeUndefined();
 	});
 	test("not served: git pull, clone, submodule (Open question 21), an absolute-path ssh, a network command beside a door program", () => {
 		expect(why("git pull", DOORS)).toBe("net");

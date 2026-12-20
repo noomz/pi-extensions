@@ -4,7 +4,7 @@
  * answerer instead of pi, and prints one line per scenario: <name> pass|fail <detail>. Exits non-zero on any fail.
  *   bun bench/door-harness.ts [--only <name>]
  * Scenarios: helper-once, unboxed-refused, other-session-refused, other-run-refused, quiet-long-run, no-compiler, relay-eof;
- * P2.2: git-status-local, git-push-twice, ssh-machine, scp-upload-asks, rsync-local.
+ * P2.2: git-status-local, git-push-twice, ssh-machine, scp-no-door, rsync-local (owner decision 2026-12-20: scp and rsync have no door).
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -142,7 +142,7 @@ try {
 		results.push(["no-compiler", ok, `build ${b.ok ? "ok" : b.why}; ps without doors: ${route}`]);
 	}
 	// ---- P2.2: the built-in doors, on their own server with a scripted answerer and the real built-in checks. ----
-	const p22 = ["git-status-local", "git-push-twice", "ssh-machine", "scp-upload-asks", "rsync-local"];
+	const p22 = ["git-status-local", "git-push-twice", "ssh-machine", "scp-no-door", "rsync-local"];
 	if (p22.some(want)) {
 		const bp = doorPlaces(env, "builtin-session");
 		const BRUN = "toolu_h4-44444444";
@@ -162,8 +162,7 @@ try {
 		const bare = path.join(top, "bare.git");
 		Bun.spawnSync(["git", "init", "-q", "--bare", bare]);
 		git(["remote", "add", "origin", bare]);
-		// The host's global pre-push hook (if any) allows only listed remotes: list the harness's bare remote.
-		for (const v of ["origin", bare, bare.replace(/\.git$/, "")]) git(["config", "--add", "prepush.allowRemote", v]);
+		// Door git reads no home or system config and runs no hook (review P2.2 F1, F2), so no host pre-push hook is met.
 		fs.mkdirSync(path.join(root, "src"), { recursive: true });
 		fs.writeFileSync(path.join(root, "src", "a.txt"), "a\n");
 		const cards: string[][] = [];
@@ -223,18 +222,18 @@ try {
 				const a = await brun("ssh omarchy-ts uname -a");
 				const b = await brun("ssh omarchy-ts uptime");
 				const sshCards = cards.length - n;
-				// V20: the machine answer never covers scp.
+				// V20: the machine answer never covers scp, which has no door: in the box it meets the walls (no fake-scp ran).
 				const c = await brun(`scp ${root}/README.md omarchy-ts:/tmp/`);
 				const scpCards = cards.length - n - sshCards;
-				results.push(["ssh-machine", a.code === 0 && b.code === 0 && a.out.includes("fake-ssh omarchy-ts uname -a") && b.out.includes("fake-ssh omarchy-ts uptime") && sshCards === 1 && scpCards === 1, `exits ${a.code}/${b.code}, ssh cards ${sshCards} (1 expected), out ${JSON.stringify(b.out.trim())}; ${crossingKey({ kind: "machine", name: "omarchy-ts" })}; scp after it: ${scpCards} card, exit ${c.code}`]);
+				results.push(["ssh-machine", a.code === 0 && b.code === 0 && a.out.includes("fake-ssh omarchy-ts uname -a") && b.out.includes("fake-ssh omarchy-ts uptime") && sshCards === 1 && scpCards === 0 && c.code !== 0 && !c.out.includes("fake-scp"), `exits ${a.code}/${b.code}, ssh cards ${sshCards} (1 expected), out ${JSON.stringify(b.out.trim())}; ${crossingKey({ kind: "machine", name: "omarchy-ts" })}; scp after it: ${scpCards} cards, exit ${c.code}`]);
 			}
-			if (want("scp-upload-asks")) {
+			if (want("scp-no-door")) {
+				// Owner decision 2026-12-20: no scp shim; a boxed scp is the real one, in the box, and never reaches the host.
 				const n = cards.length;
 				machines.add("omarchy-ts");
 				const a = await brun(`scp ${root}/README.md omarchy-ts:/tmp/`);
-				const b = await brun(`scp ${root}/README.md omarchy-ts:/tmp/`);
-				const rel = await brun("scp README.md omarchy-ts:/tmp/");
-				results.push(["scp-upload-asks", a.code === 0 && b.code === 0 && cards.length - n === 2 && rel.code === 126 && rel.err.includes("absolute local paths only"), `exits ${a.code}/${b.code}, cards ${cards.length - n} (2 expected, machine answered), relative: exit ${rel.code} ${JSON.stringify(rel.err.trim())}`]);
+				const shims = fs.readdirSync(bp.shims).sort();
+				results.push(["scp-no-door", a.code !== 0 && !a.out.includes("fake-scp") && cards.length === n && !shims.includes("scp") && !shims.includes("rsync"), `exit ${a.code}, cards ${cards.length - n}, shims ${shims.join(" ")}`]);
 			}
 			if (want("rsync-local")) {
 				const n = cards.length;

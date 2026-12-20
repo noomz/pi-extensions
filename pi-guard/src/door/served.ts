@@ -1,9 +1,10 @@
 /**
  * SPEC-boundary V34 (T23, D5): a command a door serves. On Seatbelt with doors ready, outsideReason skips it, so the
  * call routes box and the command reaches the host only through its door. Linux, doors off, /guard off and a session
- * whose box is off pass no doors and keep the f432068 route. P2.2: ssh, scp, rsync and git by their bare name (a program
- * called by absolute path skips the shim and meets the box's walls, so it keeps its route); never git pull, clone or
- * submodule (Open question 21: they keep the f432068 route).
+ * whose box is off pass no doors and keep the f432068 route. P2.2: ssh and git by their bare name (a program called by
+ * absolute path skips the shim and meets the box's walls, so it keeps its route); never git pull, clone or submodule
+ * (Open question 21: they keep the f432068 route); never scp or rsync (owner decision 2026-12-20: they keep aeb7e07's
+ * host-card route, and a local copy runs in the box).
  */
 import { gitArgs } from "../effects.ts";
 import type { SimpleCommand } from "../parse.ts";
@@ -17,5 +18,6 @@ export function doorServed(c: SimpleCommand, doors: ReadonlySet<string> | undefi
 		const sub = gitArgs(c)[0];
 		return sub === undefined || !GIT_LEGACY.has(sub);
 	}
-	return c.program === "ps" || c.program === "pgrep" || c.argv0 === c.program;
+	if (c.program === "ssh") return c.argv0 === c.program;
+	return c.program === "ps" || c.program === "pgrep";
 }

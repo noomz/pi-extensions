@@ -6,7 +6,7 @@ import { PassThrough } from "node:stream";
 import { getAllTools } from "./builtin-tools.ts";
 import type { BoxBackend, BoxPolicy } from "../src/box/types.ts";
 import { doorPlaces, session8 } from "../src/door/places.ts";
-import { type DoorAnswer, type DoorHooks, type DoorRecord, DoorServer, type HelperRun, REFUSED_EXIT, type RelayProc, WAITING_EXIT, WAITING_LINE } from "../src/door/server.ts";
+import { type DoorAnswer, type DoorHooks, type DoorRecord, DoorServer, type HelperRun, REFUSED_EXIT, type RelayProc, SHIM_PROGRAMS, WAITING_EXIT, WAITING_LINE } from "../src/door/server.ts";
 import type { DoorCtx } from "../src/door/verdict.ts";
 import { HELPER_ARGV } from "../src/door/ps.ts";
 import { KEY_SETTLE_MS } from "../src/ui.ts";
@@ -747,7 +747,7 @@ describe("T23 P2.2: ssh and git through built-in doors (fake Seatbelt, fake rela
 	const ready = async () => {
 		for (let i = 0; i < 100; i++) {
 			const v = await h.view();
-			if (v.includes("ssh, scp, rsync, git (built-in)") && !v.includes("starting")) return;
+			if (v.includes("ssh, git (built-in)") && !v.includes("starting")) return;
 			await settle();
 		}
 		throw new Error("doors not ready");
@@ -827,7 +827,13 @@ describe("T23 P2.2: ssh and git through built-in doors (fake Seatbelt, fake rela
 		expect(k.notes.join("\n")).toContain("not available yet: needs a confirm step typed input cannot pass");
 		expect(fs.existsSync(path.join(home, ".pi", "agent", "pi-guard", "standing.json"))).toBe(before);
 	});
-	test("7 (review F11d): rsync -a /abs/src/ /abs/build/ boxed is answered local, no card", async () => {
+	test("7 (owner decision 2026-12-20): scp and rsync have no shim; a local rsync that still reaches the door is answered local, no card; scp to a machine keeps aeb7e07's route", async () => {
+		expect([...SHIM_PROGRAMS]).toEqual(["ps", "pgrep", "ssh", "git"]);
+		for (const cmd of [`scp ${root}/a.txt omarchy-ts:/tmp/`, `rsync -a ${root}/ omarchy-ts:/srv/`]) {
+			const n = h.wrapped.length;
+			await h.call(cmd, `sc-${cmd.length}`, h.mkCtx(["n"]));
+			expect([cmd, h.wrapped.length]).toEqual([cmd, n]);
+		}
 		await ready();
 		const c = h.mkCtx(["n"]);
 		const f = await door(`rsync -a ${root}/src/ ${root}/build/`, "r1", ["rsync", "-a", `${root}/src/`, `${root}/build/`], c, 131);
@@ -948,6 +954,61 @@ describe("review P2.2 F17 (V21): an exact-call grant only after a verified start
 		await door(h, "git fetch origin", "sf2", ["git", "fetch", "origin"], c2, 402);
 		expect(c2.rendered.length).toBe(1);
 		await h.shutdown();
+	});
+});
+
+describe("review P2.2 F10: git's checks run again right before host git starts", () => {
+	test("a repo whose config gains a key off the allowlist while its card is open: refused, nothing ran; unchanged: runs", async () => {
+		const { TraceMonitor } = await import("../src/monitor.ts");
+		const fhome = path.join(top, "f10");
+		const places = doorPlaces({ home: fhome }, "f10-session");
+		const RUN = "toolu_f10-0000aaaa";
+		const repo = fs.realpathSync(root);
+		for (const changes of [false, true]) {
+			let reads = 0;
+			const ran: string[][] = [];
+			const relay = fakeRelay();
+			const env = { root: repo, home: fhome, cdpath: false };
+			const server = new DoorServer({
+				binary: "/bin/echo",
+				places,
+				spawnRelay: () => relay.proc,
+				program: async (_p, args, _c, _s, out, onStart) => (onStart(), ran.push(args), out("o", Buffer.from("ok\n")), 0),
+				hooks: {
+					ctx: () => ({
+						env,
+						boundary: { folders: [{ path: repo, undo: true, from: "start" as const }] },
+						rules: [],
+						marked: false,
+						answers: new Map(),
+						refused: new Set(),
+						inflight: new Set([RUN]),
+						resolve: (p: string) => (path.basename(p) === "git" ? "/usr/bin/git" : undefined),
+						exists: (p: string) => fs.existsSync(p),
+						machines: new Set<string>(),
+						sandboxes: [],
+						monitor: new TraceMonitor(env),
+						preflight: async () => ({ ok: true as const }),
+						gitConfig: async () => ({ entries: reads++ > 0 && changes ? [{ origin: "file:.git/config", key: "core.sshcommand" }] : [], commonDir: path.join(repo, ".git") }),
+					}),
+					ask: async () => "once",
+				},
+			});
+			const started = server.start();
+			relay.ready();
+			expect(await started).toBe(true);
+			relay.request(1, RUN, ["git", "fetch", "origin"], repo);
+			await until(() => relay.frames(1).some((f) => f.x !== undefined));
+			if (changes) {
+				expect(relay.frames(1).at(-1)).toEqual({ x: REFUSED_EXIT });
+				expect(relay.frames(1).map((f) => f.e ?? "").join("")).toContain("core.sshcommand");
+				expect(ran).toEqual([]);
+			} else {
+				expect(relay.frames(1).at(-1)).toEqual({ x: 0 });
+				expect(ran.length).toBe(1);
+			}
+			server.stop();
+		}
 	});
 });
 

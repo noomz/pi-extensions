@@ -1,5 +1,6 @@
 /**
- * SPEC-boundary I.door (T23 P2.2, D6): the built-in doors for ssh, scp, rsync and git. A built-in door call is judged on
+ * SPEC-boundary I.door (T23 P2.2, D6): the built-in doors for ssh and git (scp and rsync: a local copy runs in the box, any
+ * other is refused; owner decision 2026-12-20). A built-in door call is judged on
  * the argv the box expanded, with today's checks where they live: the full decide on the argv text (analyse: remote
  * hard-deny under REMOTE_ENV, a lifetime form in a remote script (V23), saved deny rules, the monitor, provenance and a
  * sandbox pin's sandboxCoverage), the ssh option allowlist before any ssh -G, the copy operand checks, and git's own
@@ -8,15 +9,13 @@
  *
  * Scope of an answer (I.keep, Open questions 12 and 18): ssh takes once, the exact call for the session, or the machine
  * for the session (V20: ssh to that destination only); git fetch and ls-remote take once or the exact call; push asks
- * every time (V27); scp, rsync and a remote script expandRemote cannot read ask every time.
+ * every time (V27); a remote script expandRemote cannot read asks every time.
  */
 import { execFile } from "node:child_process";
-import fs from "node:fs";
 import path from "node:path";
-import { protectedRel, gitControlPaths } from "../code-bearing.ts";
 import { analyse, type Decision } from "../decide.ts";
 import { crossingKey } from "../boundary.ts";
-import { neverListEntry, personOnly } from "../box/policy.ts";
+import { neverListEntry } from "../box/policy.ts";
 import type { Preflight } from "../box/git-preflight.ts";
 import { q } from "../box/seatbelt.ts";
 import { type Env, foldName, gitArgs, gitBuiltin, gitGlobals, isGuardPath, isSecretPath, physical, spellings, tagsOf, within } from "../effects.ts";
@@ -70,7 +69,7 @@ export interface BuiltinFacts {
 	stdinScript: boolean;
 	/** git: a refused global, an ext:: URL, an alias, a folder outside the boundary, or pull, clone, submodule. */
 	gitRefused: boolean;
-	/** git that stays in the box (gitIsLocal), or rsync with no remote operand. */
+	/** git that stays in the box (gitIsLocal), or a local scp or rsync copy. */
 	local: boolean;
 	preflightRefused: boolean;
 	configRefused: boolean;
@@ -179,13 +178,6 @@ const GIT_REMOTE_GLOBALS: ReadonlySet<string> = new Set(["--no-pager"]);
 const SSH_FLAGS = new Set("46CqvTtnaxk");
 const SSH_VALUE = new Set("opli");
 const SSH_OPTION_KEYS = new Set(["batchmode", "connecttimeout", "serveraliveinterval", "serveralivecountmax", "stricthostkeychecking", "loglevel"]);
-/** scp: -S, -F, -o (item 9), -J (a proxy) and -A (agent forwarding), -D (a local sftp-server program). */
-const SCP_VALUE = new Set("cFiJloPSDX");
-const SCP_REFUSED = new Set("SFoJAD");
-/** rsync: options that run a program or follow links (item 8, 9), or read or write a host file the card does not show. */
-const RSYNC_REFUSED_LONG = /^--(rsh|rsync-path|copy-links|copy-unsafe-links|files-from|include-from|exclude-from|password-file|log-file|write-batch|read-batch|only-write-batch|temp-dir|backup-dir|partial-dir|compare-dest|copy-dest|link-dest|filter|daemon|config|remote-option|early-input|sockopts)(=|$)/;
-const RSYNC_REFUSED_SHORT = new Set("eLTfFM");
-
 /** A family name: the program as typed or resolved, case folded. */
 const fold = (s: string) => s.toLowerCase();
 const DOTDOT = /(?:^|\/)\.\.(?:\/|$)/;
@@ -250,51 +242,13 @@ export function readsStdin(command: readonly string[]): boolean {
 	return rest.every((w) => w.startsWith("-"));
 }
 
-/** rsync with no remote operand and none of -e, --rsh or --rsync-path (review F11d). */
-function rsyncLocal(args: readonly string[]): boolean {
-	const rsh = args.some((a) => /^--(rsh|rsync-path)(=|$)/.test(a) || (/^-[^-]/.test(a) && a.slice(1).includes("e")));
+/** scp or rsync with no remote operand (and for rsync none of -e, --rsh or --rsync-path): a local copy, run in the box. */
+function copyLocal(program: "scp" | "rsync", args: readonly string[]): boolean {
+	const rsh = program === "rsync" && args.some((a) => /^--(rsh|rsync-path)(=|$)/.test(a) || (/^-[^-]/.test(a) && a.slice(1).includes("e")));
 	return !rsh && !args.some((a) => !a.startsWith("-") && isRemoteOperand(a));
 }
 
 const isRemoteOperand = (a: string) => /^(rsync|scp|sftp):\/\//i.test(a) || (!a.startsWith("/") && /^[^/]*:/.test(a));
-
-interface Copy {
-	operands: string[];
-	recursive: boolean;
-	bad?: string;
-}
-function copySplit(program: "scp" | "rsync", args: readonly string[]): Copy {
-	const out: Copy = { operands: [], recursive: false };
-	let done = false;
-	for (let i = 0; i < args.length; i++) {
-		const a = args[i];
-		if (!done && a === "--") {
-			done = true;
-			continue;
-		}
-		if (done || !a.startsWith("-") || a === "-") {
-			out.operands.push(a);
-			continue;
-		}
-		if (a.startsWith("--")) {
-			if (program === "scp" || RSYNC_REFUSED_LONG.test(a)) return { ...out, bad: a.split("=")[0] };
-			if (a === "--recursive" || a === "--archive") out.recursive = true;
-			continue;
-		}
-		const value = program === "scp" ? SCP_VALUE : new Set("B");
-		const refused = program === "scp" ? SCP_REFUSED : RSYNC_REFUSED_SHORT;
-		for (let j = 1; j < a.length; j++) {
-			const ch = a[j];
-			if (refused.has(ch)) return { ...out, bad: `-${ch}` };
-			if (ch === "r" || (program === "rsync" && ch === "a")) out.recursive = true;
-			if (value.has(ch)) {
-				if (j + 1 === a.length) i++;
-				break;
-			}
-		}
-	}
-	return out;
-}
 
 /** The folders of the session's boundary, by real path. */
 const folderRoots = (ctx: Pick<DoorCtx, "boundary">) => ctx.boundary.folders.map((f) => physical(f.path) ?? f.path);
@@ -310,41 +264,6 @@ function pathWhy(name: string, a: string, env: Env): string | undefined {
 		if (never) return `pi-guard: ${name}: ${p} is under ${never.entry} (${never.list})`;
 		if (ps.some((x) => isSecretPath(x, env, true))) return `pi-guard: ${name}: ${p} is a secret-named file`;
 	}
-	return undefined;
-}
-
-/** Item 8: an upload source, and with -r or -a everything under it: no link leaving the boundary, no secret, no never entry. */
-function uploadWhy(name: string, src: string, recursive: boolean, ctx: DoorCtx, roots: readonly string[], max = 20_000): string | undefined {
-	const stack = [src];
-	let seen = 0;
-	while (stack.length) {
-		const p = stack.pop() as string;
-		if (++seen > max) return `pi-guard: ${name}: ${src} holds more than ${max} entries, too many to check at the door`;
-		const st = fs.lstatSync(p, { throwIfNoEntry: false });
-		if (!st) continue;
-		if (st.isSymbolicLink()) {
-			const real = physical(p);
-			if (!real || !inFolders(real, roots)) return `pi-guard: ${name}: ${p} is a link that leaves the session's folders`;
-		}
-		const why = pathWhy(name, p, ctx.env);
-		if (why) return why;
-		if (recursive && st.isDirectory()) for (const e of fs.readdirSync(p)) stack.push(path.join(p, e));
-	}
-	return undefined;
-}
-
-/** Item 8: a download target is a real path in a boundary folder, not a link, not protected, not a person-only path. */
-function downloadWhy(name: string, dest: string, ctx: DoorCtx, roots: readonly string[]): string | undefined {
-	const st = fs.lstatSync(dest, { throwIfNoEntry: false });
-	if (st?.isSymbolicLink()) return `pi-guard: ${name}: the target ${dest} is a link`;
-	const real = st ? physical(dest) : (() => {
-		const dir = physical(path.dirname(dest));
-		return dir ? path.join(dir, path.basename(dest)) : null;
-	})();
-	const root = real ? roots.find((r) => within(real, r)) : undefined;
-	if (!real || !root) return `pi-guard: ${name}: the target ${dest} is outside the session's folders`;
-	if (protectedRel(path.relative(root, real)) || gitControlPaths(root, ctx.env).some((g) => within(real, g)) || personOnly(real, ctx.env))
-		return `pi-guard: ${name}: the target ${dest} is a protected path`;
 	return undefined;
 }
 
@@ -429,34 +348,12 @@ export async function builtinFacts(call: DoorCall, program: BuiltinProgram, ctx:
 				offers = ["once"];
 			}
 		}
-	} else if (program === "rsync" && rsyncLocal(args)) {
-		// Review F11d: no remote operand and no remote shell: the client execs rsync in the box, in the caller's own folder,
-		// so relative operands and local-only options are the box's business, not the door's.
-		f.local = true;
 	} else if (program === "scp" || program === "rsync") {
-		const cp = copySplit(program, args);
-		offers = ["once"];
-		if (cp.bad) set("badOption", `pi-guard: ${name}: ${cp.bad} is not an option the ${name} door takes`);
-		const remote = cp.operands.filter(isRemoteOperand);
-		const local = cp.operands.filter((a) => !isRemoteOperand(a));
-		for (const a of local) {
-			if (!path.isAbsolute(a)) set("badArg", `pi-guard: ${name}: the door takes absolute local paths only (${a})`);
-			else if (DOTDOT.test(a)) set("badArg", `pi-guard: ${name}: the door takes no .. in a path (${a})`);
-		}
-		if (!f.badArg && !f.badOption) {
-			const dest = cp.operands.at(-1);
-			const sources = cp.operands.slice(0, -1);
-			if (program === "rsync" && remote.length === 0) set("badOption", "pi-guard: rsync: a remote shell option with no remote operand cannot run at the door");
-			else if (dest !== undefined && isRemoteOperand(dest)) {
-				for (const s of sources.filter((x) => !isRemoteOperand(x))) {
-					const why = uploadWhy(name, s, cp.recursive, ctx, roots);
-					if (why) set("badArg", why);
-				}
-			} else if (dest !== undefined) {
-				const why = pathWhy(name, dest, ctx.env) ?? downloadWhy(name, dest, ctx, roots);
-				if (why) set("badArg", why);
-			}
-		}
+		// Owner decision 2026-12-20 ("Allowlists + no scp/rsync"; review P2.2 F6, F7, F8): scp and rsync are not served at a
+		// door. On Seatbelt they keep aeb7e07's host-card route (the gate sees them; doorServed and the shims leave them
+		// out). One that still reaches the door (guard-door scp ...) runs in the box when it copies locally, else is refused.
+		if (copyLocal(program, args)) f.local = true;
+		else set("badProgram", `pi-guard: ${name} to another machine does not run at a door; run it as its own command (not inside a script), where pi-guard asks for it`);
 	} else {
 		const c = parseCommand(text, okCwd ? call.cwd : "/", ctx.env).commands[0];
 		const globals = c ? gitGlobals(c) : [];
