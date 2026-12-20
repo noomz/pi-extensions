@@ -1855,7 +1855,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	}
 
 	/** Open socket cards by key, each with the session generation that showed it (Codex P2.4 #2). */
-	const pendingSockets = new Map<string, { generation: number; job: Promise<SocketOutcome> }>();
+	const pendingSockets = new Map<string, { generation: number; job: Promise<SocketOutcome>; door?: string }>();
 	type SocketOutcome = { choice: SocketChoice | "waiting" | "aborted" | "no-ui"; askMs?: number; wallCardMs?: number };
 
 	/** T23 P2.4: one socket card: TUI through show() with a timeout and ctx.signal, else ctx.ui.select with both. */
@@ -2018,9 +2018,11 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				const a = first;
 				const key = wallKey(a);
 				const m = buildSocketCard(a, run.original);
+				/** The dialer the answered card showed (Codex P2.4 #6), for the line the agent reads. */
+				let lineDoor = a.door;
 				const record = (answer: WallCardRecord["answer"], o: { askMs?: number; wallCardMs?: number } = {}) => {
 					cards.push({ key, text: m.title, answer, kind: "socket", ...(o.askMs !== undefined ? { askMs: Math.round(o.askMs) } : {}), ...(o.wallCardMs !== undefined ? { wallCardMs: Math.round(o.wallCardMs) } : {}) });
-					lines.push(socketLine(a, answer));
+					lines.push(socketLine(lineDoor === a.door ? a : { ...a, door: lineDoor }, answer));
 				};
 				if (box.refused(key)) {
 					socketSettled.add(key);
@@ -2045,21 +2047,25 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				const generation = box.generation;
 				const open = pendingSockets.get(key);
 				let job = open && open.generation === generation ? open.job : undefined;
+				// Codex P2.4 #6: a door per call is for the dialer the card showed, whichever run waits on that card.
+				let shownDoor = job ? open?.door : a.door;
 				if (!ctx.hasUI) job = Promise.resolve<SocketOutcome>({ choice: "no-ui" });
 				if (!job) {
+					shownDoor = a.door;
 					const mine = cardChain.then(() => askSocketCard(m, ctx, endedAt));
 					cardChain = mine.catch(() => undefined);
-					const held = { generation, job: mine };
+					const held = { generation, job: mine, ...(a.door ? { door: a.door } : {}) };
 					pendingSockets.set(key, held);
 					mine.finally(() => pendingSockets.get(key) === held && pendingSockets.delete(key)).catch(() => undefined);
 					job = mine;
 				}
 				const o = await job;
 				if (box.generation !== generation) return { cards };
+				lineDoor = shownDoor;
 				if (stale()) return { cards };
 				const choice = o.choice;
 				// A button the card did not offer (a hand-made answer) counts as no answer.
-				if (choice !== "no" && !(choice === "session" && a.session) && !(choice === "door" && a.door)) {
+				if (choice !== "no" && !(choice === "session" && a.session) && !(choice === "door" && shownDoor)) {
 					record(choice === "session" || choice === "door" ? "aborted" : choice, o);
 					continue;
 				}
@@ -2074,9 +2080,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					box.answer({ key, scope: "session", kind: "socket", path: a.path, undo: false });
 					granted = true;
 					entry = answerEntry(answered, "session");
-				} else if (a.door && doorServer?.addShim(a.door)) {
+				} else if (shownDoor && doorServer?.addShim(shownDoor)) {
 					// No allow: the program's next call from the box asks at its plain door; not written (a resume asks again).
-					box.answer({ key, scope: "session", kind: "socket", path: a.path, undo: false, door: a.door });
+					box.answer({ key, scope: "session", kind: "socket", path: a.path, undo: false, door: shownDoor });
 					granted = true;
 				} else answer = "aborted";
 				if (answer !== "aborted") socketSettled.add(key);
