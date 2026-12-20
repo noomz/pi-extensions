@@ -3,6 +3,8 @@
  * box. The helper runs one fixed command on the host, whatever the call's args, and the call's args only filter or shape
  * its rows here. Its output shows other programs' arguments: the card says so.
  */
+import { type ChildProcess, spawn } from "node:child_process";
+
 export const HELPER_ARGV: readonly string[] = ["/bin/ps", "-axww", "-o", "pid=,ppid=,pgid=,user=,stat=,etime=,command="];
 
 export interface PsRow {
@@ -38,8 +40,50 @@ const nameOf = (command: string) => {
 	return first.slice(first.lastIndexOf("/") + 1);
 };
 
+/** Which of texts match a POSIX extended regex: their indexes, or why there are none (a bad or too slow pattern). */
+export type Matcher = (pattern: string, texts: readonly string[], o: { icase: boolean; exact: boolean }) => Promise<{ hits: ReadonlySet<number> } | { err: string; code: number }>;
+
+/** Review 2, finding 10: how long a pattern may take before grep is killed. */
+export const GREP_MS = 2_000;
+
+/**
+ * Review 2, finding 10: the pattern runs in /usr/bin/grep -E, out of pi's process: POSIX ERE as pgrep's regcomp reads it,
+ * with no JS backtracking ((a+)+$ hung pi's main loop), and killed after GREP_MS whatever it does.
+ */
+export const grepMatch: Matcher = (pattern, texts, o) =>
+	new Promise((resolve) => {
+		let child: ChildProcess;
+		try {
+			child = spawn("/usr/bin/grep", ["-E", "-n", ...(o.icase ? ["-i"] : []), ...(o.exact ? ["-x"] : []), "-e", pattern], { stdio: ["pipe", "pipe", "ignore"], env: { LC_ALL: "C" } });
+		} catch {
+			resolve({ err: "pgrep: the pattern could not be matched (pi-guard's process-list helper)\n", code: 3 });
+			return;
+		}
+		let slow = false;
+		const t = setTimeout(() => {
+			slow = true;
+			child.kill("SIGKILL");
+		}, GREP_MS);
+		const out: Buffer[] = [];
+		child.stdout?.on("data", (d: Buffer) => out.push(d));
+		child.on("error", () => undefined);
+		child.on("close", (code) => {
+			clearTimeout(t);
+			if (slow) return resolve({ err: `pgrep: the pattern took over ${GREP_MS / 1000} s (pi-guard's process-list helper)\n`, code: 3 });
+			if (code !== 0 && code !== 1) return resolve({ err: `pgrep: bad pattern: ${pattern}\n`, code: 2 });
+			const hits = new Set<number>();
+			for (const line of Buffer.concat(out).toString("latin1").split("\n")) {
+				const n = Number.parseInt(line, 10);
+				if (n > 0) hits.add(n - 1);
+			}
+			resolve({ hits });
+		});
+		child.stdin?.on("error", () => undefined);
+		child.stdin?.end(texts.length ? `${texts.join("\n")}\n` : "");
+	});
+
 /** pgrep over the rows: -f, -l, -x, -i, -u <user> and one pattern. A signal (pkill's -<sig>) is not the helper's. */
-export function pgrepFilter(args: readonly string[], rows: readonly PsRow[]): HelperOut {
+export async function pgrepFilter(args: readonly string[], rows: readonly PsRow[], match: Matcher = grepMatch): Promise<HelperOut> {
 	let full = false, long = false, exact = false, icase = false;
 	let user: string | undefined;
 	let pattern: string | undefined;
@@ -68,14 +112,15 @@ export function pgrepFilter(args: readonly string[], rows: readonly PsRow[]): He
 		pattern = a;
 	}
 	if (pattern === undefined && user === undefined) return { out: "", err: "usage: pgrep [-filx] [-u user] pattern\n", code: 2 };
-	let re: RegExp | undefined;
-	try {
-		re = pattern === undefined ? undefined : new RegExp(exact ? `^(?:${pattern})$` : pattern, icase ? "i" : "");
-	} catch {
-		return { out: "", err: `pgrep: bad pattern: ${pattern}\n`, code: 2 };
+	const mine = rows.filter((r) => user === undefined || r.user === user);
+	const text = (r: PsRow) => (full ? r.command : nameOf(r.command));
+	let hits: readonly PsRow[] = mine;
+	if (pattern !== undefined) {
+		const m = await match(pattern, mine.map(text), { icase, exact });
+		if ("err" in m) return { out: "", err: m.err, code: m.code };
+		hits = mine.filter((_, i) => m.hits.has(i));
 	}
-	const hits = rows.filter((r) => (user === undefined || r.user === user) && (!re || re.test(full ? r.command : nameOf(r.command))));
-	const out = hits.map((r) => (long ? `${r.pid} ${full ? r.command : nameOf(r.command)}` : String(r.pid))).join("\n");
+	const out = hits.map((r) => (long ? `${r.pid} ${text(r)}` : String(r.pid))).join("\n");
 	return { out: out ? `${out}\n` : "", err: "", code: hits.length ? 0 : 1 };
 }
 
@@ -125,7 +170,7 @@ export function psView(args: readonly string[], rows: readonly PsRow[]): HelperO
 }
 
 /** The helper's answer for a ps or pgrep call, from the fixed command's output; self: the helper's own pid, left out. */
-export function helperView(program: "ps" | "pgrep", args: readonly string[], stdout: string, self?: number): HelperOut {
+export async function helperView(program: "ps" | "pgrep", args: readonly string[], stdout: string, self?: number, match: Matcher = grepMatch): Promise<HelperOut> {
 	const rows = parseRows(stdout).filter((r) => r.pid !== self);
-	return program === "pgrep" ? pgrepFilter(args, rows) : psView(args, rows);
+	return program === "pgrep" ? pgrepFilter(args, rows, match) : psView(args, rows);
 }
