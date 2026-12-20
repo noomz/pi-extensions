@@ -433,16 +433,28 @@ export class DoorServer {
 		}
 		if (signal.aborted) return this.refuse(req, `pi-guard: ${name}: the call ended; nothing ran`, "aborted", t0);
 		// Review P2.2 F10: git's checks again, right before host git starts (the card may have been open a while): the repo's
-		// config under the door's setup, its identity and the preflight are read anew. A refusal, or a key, folder or call
-		// that moved since the card, refuses. What is left: a file changed in the moment between this read and git's own.
-		if (builtin === "git" && v.door === "builtin") {
-			const now = this.o.hooks.ctx(req);
-			const again = now && "machines" in now ? await builtinVerdict(req, "git", now as BuiltinCtx).catch((e): DoorVerdict => ({ kind: "refuse", why: `pi-guard: git: the door could not check this call again (${e instanceof Error ? e.message : String(e)})` })) : undefined;
-			if (!again) return this.refuse(req, "pi-guard: the door is closed (the call or the session ended)", "refused", t0);
-			if (again.kind === "refuse") return this.refuse(req, again.why, "refused", t0);
-			if (again.key !== v.key || again.cwd !== v.cwd || JSON.stringify(again.argv) !== JSON.stringify(v.argv)) return this.refuse(req, "pi-guard: git: the repo changed while its card was open (its config, remotes or folder); nothing ran; run it again to ask again", "refused", t0);
-			if (automatic && again.kind !== "run") return this.refuse(req, CHANGED_LINE(name), "refused", t0);
-		}
+		// config under the door's setup, its identity and the preflight are read anew.
+		// Review P2.3 #1, Codex P2.4 #3 (V40): every door kind (helper, plain, ssh, git) runs its verdict again on a fresh
+		// context right before its program starts: a path argument or -i key swapped for a link, a program that resolves
+		// elsewhere now, a key refused meanwhile, a boundary that changed. A refusal, or a key, program, argv, folder or
+		// machine that moved since the card, refuses. The program's PATH is built from this fresh context. What is left: a file
+		// changed in the moment between this read and the program's own open (stated in the plan).
+		const now = this.o.hooks.ctx(req);
+		if (!now) return this.refuse(req, "pi-guard: the door is closed (the call or the session ended)", "refused", t0);
+		const failed = (e: unknown): DoorVerdict => ({ kind: "refuse", why: `pi-guard: ${name}: the door could not check this call again (${e instanceof Error ? e.message : String(e)})` });
+		let again: DoorVerdict;
+		if (builtin) again = "machines" in now ? await builtinVerdict(req, builtin, now as BuiltinCtx).catch(failed) : { kind: "refuse", why: "pi-guard: the door is closed (the call or the session ended)" };
+		else
+			try {
+				again = doorVerdict(req, now);
+			} catch (e) {
+				again = failed(e);
+			}
+		if (again.kind === "refuse") return this.refuse(req, again.why, "refused", t0);
+		if (again.door !== v.door || again.key !== v.key || again.program !== v.program || again.cwd !== v.cwd || again.machine !== v.machine || JSON.stringify(again.argv) !== JSON.stringify(v.argv))
+			return this.refuse(req, builtin === "git" ? "pi-guard: git: the repo changed while its card was open (its config, remotes or folder); nothing ran; run it again to ask again" : `pi-guard: ${name}: the call changed while its card was open (its program, a path it names, or the session's folders); nothing ran; run it again to ask again`, "refused", t0);
+		if (automatic && again.kind !== "run") return this.refuse(req, CHANGED_LINE(name), "refused", t0);
+		const fresh = now;
 		// Review P2.2 F15: an automatic run reads the live state once more after every await above, right before it starts.
 		if (automatic) {
 			const now = this.o.hooks.live ? this.o.hooks.live(req) : { hasUI: true, marked: false };
@@ -456,7 +468,7 @@ export class DoorServer {
 			const isGit = path.basename(v.program) === "git";
 			const args = isGit ? [...gitHostArgs(this.o.places.home), ...v.argv.slice(1)] : v.argv.slice(1);
 			// A program the door runs looks up others on PATH (git: ssh, its remote helpers): never in a folder the box can write.
-			const base = { ...doorEnv(process.env, { builtin: true }), PATH: hostPath(process.env.PATH, (dir) => boxCanWrite(dir, ctx)) };
+			const base = { ...doorEnv(process.env, { builtin: true }), PATH: hostPath(process.env.PATH, (dir) => boxCanWrite(dir, fresh)) };
 			const env = isGit ? gitHostEnv(base, this.o.places.home) : base;
 			const shown = answer;
 			const code = await (this.o.program ?? runProgram)(v.program, args, v.cwd ?? this.workDir, signal, (type, chunk) => this.send(req.id, type, chunk), () => this.o.hooks.started?.(card, shown as DoorAnswer, req), env);
@@ -471,7 +483,7 @@ export class DoorServer {
 			// killed when it exits. It passed the same choke point as every door (the live mark, no person: no run).
 			const penv = this.o.penv ?? process.env;
 			const herdr = path.basename(v.program).toLowerCase() === "herdr";
-			const env = { ...doorEnv(penv, { herdr }), PATH: hostPath(penv.PATH, (dir) => boxCanWrite(dir, ctx)) };
+			const env = { ...doorEnv(penv, { herdr }), PATH: hostPath(penv.PATH, (dir) => boxCanWrite(dir, fresh)) };
 			const shown = answer;
 			const code = await (this.o.program ?? runProgram)(v.program, v.argv.slice(1), this.workDir, signal, (type, chunk) => this.send(req.id, type, chunk), () => this.o.hooks.started?.(card, shown as DoorAnswer, req), env, true);
 			if (signal.aborted) return this.refuse(req, `pi-guard: ${name}: the call ended; it was stopped`, "aborted", t0);
