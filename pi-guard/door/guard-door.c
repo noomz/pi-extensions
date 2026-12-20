@@ -20,12 +20,15 @@
  *           the call was answered and the program runs), then for "x" or a hang-up with no wait of its own.
  *
  *   guard-door --version          prints the build hash.
+ *   guard-door --probe            prints the caller check in use: token (sandbox_check_by_audit_token) or pid.
  *   guard-door --check-run <id>   exits 0 when <id> has the shape of a run id.
  */
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <libproc.h>
 #include <limits.h>
+#include <mach/message.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -49,6 +52,21 @@ extern int sandbox_check(pid_t pid, const char *operation, int type, ...);
 extern const int SANDBOX_CHECK_NO_REPORT;
 #define SANDBOX_FILTER_NONE 0
 #define SANDBOX_FILTER_PATH 1
+/* Review F8d, Open question 24: sandbox_check_by_audit_token (private API too), looked up at start. With it the caller
+ * check names the process the kernel vouched for at connect time; without it, the pid plus its start time. */
+typedef int (*check_token_fn)(audit_token_t, const char *, int, ...);
+static check_token_fn check_token;
+
+static void probe_peer_check(int force_pid) {
+	check_token = force_pid ? NULL : (check_token_fn)dlsym(RTLD_DEFAULT, "sandbox_check_by_audit_token");
+}
+
+/* The pid's start time in microseconds: which process the number names. 0: no such process. */
+static unsigned long long start_of(pid_t pid) {
+	struct proc_bsdinfo bi;
+	if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, sizeof bi) != (int)sizeof bi) return 0;
+	return (unsigned long long)bi.pbi_start_tvsec * 1000000ull + bi.pbi_start_tvusec;
+}
 
 #define MAX_REQ (1 << 20)
 #define MAX_CONN 64
@@ -149,6 +167,9 @@ struct conn {
 	size_t len;
 	int asked; /* the request went to pi-guard */
 	pid_t pid; /* the peer at accept time */
+	unsigned long long start; /* its start time at accept time (0: gone) */
+	audit_token_t token; /* its audit token at accept time (has_token) */
+	int has_token;
 	long long deadline; /* ms: the request line must arrive by then */
 	char *out; /* frames queued for the caller: out[ooff..olen) */
 	size_t olen, ooff, ocap;
@@ -242,9 +263,16 @@ static void refuse(struct conn *c, const char *why) {
 }
 
 /* Prototype 1's predicate: sandboxed, may write its run's marker, may not write the control path. */
-static int member(pid_t pid, const char *markers, const char *control, const char *run, size_t runlen) {
+static int member(const struct conn *c, const char *markers, const char *control, const char *run, size_t runlen) {
 	char probe[PATH_MAX];
 	if (snprintf(probe, sizeof probe, "%s/%.*s/probe", markers, (int)runlen, run) >= (int)sizeof probe) return 0;
+	if (check_token && c->has_token) {
+		if (check_token(c->token, NULL, SANDBOX_FILTER_NONE) != 1) return 0;
+		if (check_token(c->token, "file-write-data", SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, probe) != 0) return 0;
+		if (check_token(c->token, "file-write-data", SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, control) == 0) return 0;
+		return 1;
+	}
+	pid_t pid = c->pid;
 	if (sandbox_check(pid, NULL, SANDBOX_FILTER_NONE) != 1) return 0;
 	if (sandbox_check(pid, "file-write-data", SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, probe) != 0) return 0;
 	if (sandbox_check(pid, "file-write-data", SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, control) == 0) return 0;
@@ -252,15 +280,15 @@ static int member(pid_t pid, const char *markers, const char *control, const cha
 }
 
 static void handle_request(struct conn *c, const char *markers, const char *control) {
-	pid_t pid = 0;
-	socklen_t pl = sizeof pid;
+	pid_t pid = c->pid;
 	char *line = c->buf, *sp;
 	size_t n = c->len;
-	if (getsockopt(c->fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &pl) != 0 || pid <= 0) return refuse(c, "pi-guard: the door could not tell who called\n");
+	/* Review F8d: the pid read at accept still names the process that connected (not a reused number). */
+	if (pid <= 0 || !c->start || start_of(pid) != c->start) return refuse(c, "pi-guard: the door could not tell who called\n");
 	sp = memchr(line, ' ', n);
 	size_t runlen = sp ? (size_t)(sp - line) : n;
 	if (!run_ok(line, runlen)) return refuse(c, "pi-guard: the door is only for calls pi-guard runs in its sandbox\n");
-	if (!member(pid, markers, control, line, runlen)) return refuse(c, "pi-guard: the door is only for calls pi-guard runs in its sandbox\n");
+	if (!member(c, markers, control, line, runlen)) return refuse(c, "pi-guard: the door is only for calls pi-guard runs in its sandbox\n");
 	/* Every argv word must be base64, so the JSON line below holds no text the caller chose. */
 	size_t argc = 0;
 	for (size_t i = runlen; i < n;) {
@@ -275,6 +303,8 @@ static void handle_request(struct conn *c, const char *markers, const char *cont
 	struct proc_vnodepathinfo vpi;
 	const char *cwd = "";
 	if (proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &vpi, sizeof vpi) == (int)sizeof vpi) cwd = vpi.pvi_cdir.vip_path;
+	/* The cwd was read by pid: the same process still holds it. */
+	if (start_of(pid) != c->start) return refuse(c, "pi-guard: the door could not tell who called\n");
 	char *cwd64 = b64enc((const unsigned char *)cwd, strlen(cwd));
 	size_t cap = n * 2 + strlen(cwd64 ? cwd64 : "") + 256;
 	char *out = malloc(cap);
@@ -357,7 +387,7 @@ static void on_signal(int sig) {
 	relay_exit(0);
 }
 
-static int relay(const char *path, const char *markers, const char *control) {
+static int relay(const char *path, const char *markers, const char *control, int force_pid) {
 	struct sockaddr_un a = {0};
 	if (strlen(path) >= sizeof a.sun_path) {
 		fprintf(stderr, "guard-door: socket path too long\n");
@@ -378,6 +408,7 @@ static int relay(const char *path, const char *markers, const char *control) {
 		return 2;
 	}
 	sock_path = path;
+	probe_peer_check(force_pid);
 	for (int i = 0; i < MAX_CONN; i++) conns[i].fd = -1;
 	relay_out("{\"ready\":true}\n");
 	unsigned long next = 1;
@@ -448,7 +479,9 @@ static int relay(const char *path, const char *markers, const char *control) {
 					if (tmp.fd >= 0) conn_close(&tmp, 0);
 					continue;
 				}
-				conns[slot] = (struct conn){.fd = fd, .id = next++, .pid = pid, .deadline = now_ms() + IDLE_MS};
+				conns[slot] = (struct conn){.fd = fd, .id = next++, .pid = pid, .start = start_of(pid), .deadline = now_ms() + IDLE_MS};
+				socklen_t tl = sizeof conns[slot].token;
+				conns[slot].has_token = getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &conns[slot].token, &tl) == 0 && tl == sizeof conns[slot].token;
 			} else {
 				struct conn *c = &conns[idx[k]];
 				if (c->fd >= 0 && (p[k].revents & POLLOUT)) conn_flush(c);
@@ -556,7 +589,13 @@ int main(int argc, char **argv) {
 		return 0;
 	}
 	if (argc == 3 && strcmp(argv[1], "--check-run") == 0) return run_ok(argv[2], strlen(argv[2])) ? 0 : 1;
-	if (argc == 5 && strcmp(argv[1], "--relay") == 0) return relay(argv[2], argv[3], argv[4]);
+	if (argc == 2 && strcmp(argv[1], "--probe") == 0) {
+		probe_peer_check(0);
+		printf("%s\n", check_token ? "token" : "pid");
+		return 0;
+	}
+	/* A sixth word "pid" forces the pid check (tests of the fallback); pi-guard never passes it. */
+	if ((argc == 5 || (argc == 6 && strcmp(argv[5], "pid") == 0)) && strcmp(argv[1], "--relay") == 0) return relay(argv[2], argv[3], argv[4], argc == 6);
 	if (argc < 2 || argv[1][0] == '-') {
 		fprintf(stderr, "usage: guard-door <program> [args...]\n");
 		return 2;

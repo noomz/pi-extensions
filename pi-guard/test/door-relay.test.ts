@@ -175,3 +175,83 @@ describe.if(!!compiler)("the relay under idle and stalled callers (real build, r
 		expect(Buffer.from(req.cwd, "base64").toString()).toBe(odd);
 	}, 30_000);
 });
+
+describe.if(!!compiler)("peer identity at the relay (review F8d; real build, real sandbox-exec)", () => {
+	const top = fs.realpathSync(fs.mkdtempSync("/private/tmp/pgdi-"));
+	const home = path.join(top, "h");
+	const root = path.join(home, "proj");
+	fs.mkdirSync(root, { recursive: true });
+	const env = { root, home, cdpath: false, scratch: [] as string[] };
+	const RUN = "toolu_05-eeee5555";
+	const relays: ReturnType<typeof Bun.spawn>[] = [];
+	afterAll(() => {
+		for (const r of relays) {
+			r.kill("SIGCONT");
+			(r.stdin as { end?(): void }).end?.();
+		}
+		fs.rmSync(top, { recursive: true, force: true });
+	});
+	let bin = "";
+	test("setup: build; --probe names the check in use", async () => {
+		const built = await buildDoor(doorPlaces(env, "probe"));
+		expect(built.ok).toBe(true);
+		if (!built.ok) return;
+		bin = built.path;
+		const probe = Bun.spawnSync([bin, "--probe"]).stdout.toString().trim();
+		expect(["token", "pid"]).toContain(probe);
+		console.log(`note: guard-door --probe on this machine: ${probe}`);
+	}, 30_000);
+	for (const mode of ["default", "pid"] as const) {
+		test(`${mode} check: the right run is let in; a caller that wrote its line and died before the relay read it is refused, with no line`, async () => {
+			const places = doorPlaces(env, `peer-${mode}`);
+			const m = markerOf(places, RUN);
+			fs.mkdirSync(path.dirname(m), { recursive: true });
+			fs.writeFileSync(m, "");
+			fs.mkdirSync(path.dirname(places.socket), { recursive: true, mode: 0o700 });
+			fs.writeFileSync(places.control, "");
+			const sb = path.join(top, `${mode}.sb`);
+			fs.writeFileSync(sb, seatbeltProfile({ ...buildPolicy(env, { caches: false, processEnv: {} }), door: { socket: places.socket, marker: m, markerRoot: path.dirname(places.markers), shims: places.shims, waitMs: 10_000 } }, `PG-${RUN}`));
+			const relay = Bun.spawn([bin, "--relay", places.socket, places.markers, places.control, ...(mode === "pid" ? ["pid"] : [])], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+			relays.push(relay);
+			const lines: string[] = [];
+			const reader = (relay.stdout as ReadableStream<Uint8Array>).getReader();
+			void (async () => {
+				let buf = "";
+				for (;;) {
+					const { value, done } = await reader.read();
+					if (done) return;
+					buf += new TextDecoder().decode(value);
+					let i: number;
+					while ((i = buf.indexOf("\n")) >= 0) {
+						const line = buf.slice(0, i);
+						buf = buf.slice(i + 1);
+						lines.push(line);
+						const req = JSON.parse(line) as { id?: number };
+						if (req.id) (relay.stdin as { write(s: string): void; flush?(): void }).write(`${req.id} x 3\n`), (relay.stdin as { flush?(): void }).flush?.();
+					}
+				}
+			})();
+			const until = Date.now() + 3000;
+			while (!lines.length && Date.now() < until) await Bun.sleep(10);
+			expect(lines[0]).toContain('"ready":true');
+			const boxed = () => Bun.spawn(["/usr/bin/sandbox-exec", "-f", sb, bin, "ps"], { cwd: root, env: { PATH: "/usr/bin:/bin", PI_GUARD_DOOR: places.socket, PI_GUARD_RUN: RUN, PI_GUARD_DOOR_WAIT_MS: "10000" }, stdout: "pipe", stderr: "pipe" });
+			expect(await boxed().exited).toBe(3);
+			expect(lines.length).toBe(2);
+			// The relay stops; the caller connects (the backlog takes it), writes its line and is killed; the relay goes on.
+			relay.kill("SIGSTOP");
+			try {
+				const dead = boxed();
+				await Bun.sleep(400);
+				dead.kill("SIGKILL");
+				await dead.exited;
+			} finally {
+				relay.kill("SIGCONT");
+			}
+			await Bun.sleep(400);
+			expect(lines.length).toBe(2);
+			// And the relay still serves the next member call.
+			expect(await boxed().exited).toBe(3);
+			expect(lines.length).toBe(3);
+		}, 30_000);
+	}
+});
