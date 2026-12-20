@@ -250,7 +250,8 @@ export class DoorServer {
 		}
 		const argv = Array.isArray(m.argv) ? m.argv.map(unb64) : [];
 		const cwd = unb64(m.cwd);
-		if (typeof m.run !== "string" || typeof m.pid !== "number" || cwd === undefined || !argv.length || argv.some((a) => a === undefined)) {
+		// Review 2, finding 5: a NUL in a word would cut the path a program opens short of the name the checks read.
+		if (typeof m.run !== "string" || typeof m.pid !== "number" || cwd === undefined || cwd.includes("\0") || !argv.length || argv.some((a) => a === undefined || a.includes("\0"))) {
 			this.send(m.id, "e", "pi-guard: bad door request\n");
 			this.exit(m.id, REFUSED_EXIT);
 			return;

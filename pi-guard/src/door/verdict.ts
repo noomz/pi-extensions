@@ -14,7 +14,7 @@ import { serviceKind } from "../admit.ts";
 import { type Boundary, crossingKey } from "../boundary.ts";
 import { BUILD_CACHE_DIRS, neverListEntry } from "../box/policy.ts";
 import { q } from "../box/seatbelt.ts";
-import { type Env, isGuardPath, isSecretPath, scratchRoots, spellings, within } from "../effects.ts";
+import { type Env, foldName, isGuardPath, isSecretPath, scratchRoots, spellings, within } from "../effects.ts";
 import { hardDenyBash } from "../harddeny.ts";
 import { parseCommand } from "../parse.ts";
 import { matches, type Rule } from "../rules.ts";
@@ -72,37 +72,44 @@ export function boxCanWrite(p: string, ctx: Pick<DoorCtx, "env" | "boundary">): 
 }
 
 const relativeValue = (v: string) => v === "." || v === ".." || v.startsWith("./") || v.startsWith("../");
+/** Review 2, findings 2 and 5: a ".." segment. The host resolves a link before "..", so no lexical check can follow it. */
+const DOTDOT = /(?:^|\/)\.\.(?:\/|$)/;
+
+/**
+ * Review 2, finding 5: the values one argument may carry: itself, the text after each "=", ":" and "@" (--x=k=v=/abs,
+ * @/abs, host:/abs), and each tail of a short-flag cluster (-f/abs, -f~, -fa/../x).
+ */
+export function argValues(a: string): string[] {
+	const out = new Set([a]);
+	for (let i = 0; i < a.length; i++) if (a[i] === "=" || a[i] === ":" || a[i] === "@") out.add(a.slice(i + 1));
+	if (a.startsWith("-") && !a.startsWith("--")) for (let i = 1; i < a.length && /[A-Za-z0-9]/.test(a[i]); i++) if (i + 1 < a.length) out.add(a.slice(i + 1));
+	return [...out];
+}
 
 /**
  * A relative path argument: the door runs in a fixed folder, so a relative path would name something else there. Also a
- * relative value after "=" (--key=../x, if=../x) or in a short-flag tail (-f../x, -f.).
+ * relative value inside the argument (after "=", ":", "@", or a short-flag tail: --key=../x, -f., -f./x), and a value
+ * naming another user's home (~user).
  */
 function relativeArg(a: string, cwd: string, exists: (p: string) => boolean): boolean {
 	if (relativeValue(a) || a.startsWith("~")) return true;
-	const eq = a.indexOf("=");
-	if (eq > 0 && relativeValue(a.slice(eq + 1))) return true;
-	if (/^-[A-Za-z0-9]+?\.\.?(\/.*)?$/.test(a) && !a.startsWith("--")) return true;
+	if (argValues(a).slice(1).some((v) => relativeValue(v) || (v.startsWith("~") && v !== "~" && !v.startsWith("~/")))) return true;
 	if (a.startsWith("-") || path.isAbsolute(a) || !a) return false;
 	return cwd !== "" && path.isAbsolute(cwd) && exists(path.join(cwd, a));
 }
 
 /**
- * Review F6: the absolute paths one argument may name: itself, the value of --x=v (or k=v), the tail of a short-flag
- * cluster (-f/abs, -f~/x, -ffile:///x), a file:// URL, each with ~ and ~/ expanded to home. Relative values are left to
- * relativeArg, which reads the whole argument only: pgrep -fl tart and ps -o pid=,comm= name no path.
+ * Review F6, review 2 finding 5: the absolute paths one argument may name: each of its values (argValues), a file:// URL
+ * in any case, each with ~ and ~/ expanded to home. Relative values are left to relativeArg: pgrep -fl tart and ps -o
+ * pid=,comm= name no path.
  */
 export function argPaths(a: string, home: string): string[] {
-	const values = [a];
-	const eq = a.indexOf("=");
-	if (eq > 0 && !path.isAbsolute(a)) values.push(a.slice(eq + 1));
-	const tail = a.startsWith("--") ? null : /^-[A-Za-z0-9]+?((?:\/|~\/|file:\/\/).*)$/.exec(a);
-	if (tail) values.push(tail[1]);
 	const out = new Set<string>();
-	for (const v of values) {
+	for (const v of argValues(a)) {
 		let p = v;
-		if (p.startsWith("file://")) {
+		if (/^file:\/\//i.test(p)) {
 			try {
-				p = fileURLToPath(p);
+				p = fileURLToPath(`file://${p.slice(7)}`);
 			} catch {
 				continue;
 			}
@@ -158,15 +165,28 @@ export function doorFacts(call: DoorCall, ctx: DoorCtx): { facts: DoorFacts; why
 	const hd = name ? parses.map((p) => hardDenyBash(p.text, p.parsed, ctx.env)).find((x) => x !== undefined) : undefined;
 	const deny = cmds.some((cmd) => ctx.rules.some((r) => r.effect === "deny" && matches(r, { tool: "bash", cmd }, ctx.env)));
 	// Review 2, finding 11b: a bare word is read under the caller's cwd; a call whose cwd is not known is refused.
-	let argWhy: string | undefined = path.isAbsolute(call.cwd) ? undefined : `pi-guard: ${name}: the door could not read the caller's folder`;
+	let argWhy: string | undefined = path.isAbsolute(call.cwd) && !call.cwd.includes("\0") ? undefined : `pi-guard: ${name}: the door could not read the caller's folder`;
+	const foldedEnv = { ...ctx.env, home: foldName(ctx.env.home) };
 	for (const a of argWhy ? [] : args) {
+		// Review 2, finding 5: a NUL ends the path a C program opens before the name these checks read.
+		if (a.includes("\0")) {
+			argWhy = `pi-guard: ${name}: an argument holds a NUL byte`;
+			break;
+		}
 		if (relativeArg(a, call.cwd, ctx.exists)) {
 			argWhy = `pi-guard: ${name}: the door takes absolute paths only (${a})`;
 			break;
 		}
+		// Review 2, findings 2 and 5: ".." anywhere in a path value, absolute or not (a link before it would be followed).
+		if (argValues(a).some((v) => DOTDOT.test(v))) {
+			argWhy = `pi-guard: ${name}: the door takes no .. in a path (${a})`;
+			break;
+		}
 		for (const p of argPaths(a, ctx.env.home)) {
-			if (isGuardPath(p, ctx.env)) argWhy = `pi-guard: ${name}: ${p} is pi-guard's own`;
-			const never = argWhy ? undefined : neverListEntry(p, ctx.env);
+			// Review 2, finding 2: guard and never paths over every spelling, folded (as ungrantable reads them).
+			const ps = spellings(p);
+			if (ps.some((x) => isGuardPath(x, ctx.env)) || ps.map(foldName).some((k) => isGuardPath(k, foldedEnv))) argWhy = `pi-guard: ${name}: ${p} is pi-guard's own`;
+			const never = argWhy ? undefined : ps.map((x) => neverListEntry(x, ctx.env)).find((x) => x);
 			if (never) argWhy = `pi-guard: ${name}: ${p} is under ${never.entry} (${never.list})`;
 			if (!argWhy && spellings(p).some((x) => isSecretPath(x, ctx.env, true))) argWhy = `pi-guard: ${name}: ${p} is a secret-named file`;
 			if (argWhy) break;

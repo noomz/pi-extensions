@@ -238,6 +238,15 @@ describe("DoorServer with a fake relay", () => {
 		expect(asks).toBe(0);
 		stale.server.stop();
 	});
+	test("review 2, finding 5: a request whose argv or cwd holds a NUL byte is a bad request", async () => {
+		const { relay, server } = await serve({ ask: async () => "once" });
+		relay.request(1, RUN, ["ps", "/Users/u/.zshrc\0.txt"]);
+		relay.request(2, RUN, ["ps"], "/tmp\0x");
+		await until(() => [1, 2].every((id) => relay.frames(id).some((f) => f.x !== undefined)));
+		expect(relay.frames(1)).toEqual([{ e: "pi-guard: bad door request\n" }, { x: REFUSED_EXIT }]);
+		expect(relay.frames(2)).toEqual([{ e: "pi-guard: bad door request\n" }, { x: REFUSED_EXIT }]);
+		server.stop();
+	});
 	test("a malformed request line is refused", async () => {
 		const { relay, server } = await serve({});
 		relay.raw('{"id":7,"run":"x","pid":1,"cwd":"!!","argv":["cHM="]}\n');
