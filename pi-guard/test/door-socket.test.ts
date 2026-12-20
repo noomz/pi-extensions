@@ -1012,4 +1012,61 @@ describe("review P2.2 F10: git's checks run again right before host git starts",
 	});
 });
 
+describe("review P2.2 F15 (advisor follow-up): the mark is read again after git's re-check, right before an automatic run", () => {
+	test("a session-answered git fetch whose session is marked during the re-check: refused, nothing ran", async () => {
+		const { TraceMonitor } = await import("../src/monitor.ts");
+		const { builtinVerdict } = await import("../src/door/builtin.ts");
+		const fhome = path.join(top, "f15b");
+		const places = doorPlaces({ home: fhome }, "f15b-session");
+		const RUN = "toolu_f15b-0000aaaa";
+		const repo = fs.realpathSync(root);
+		const env = { root: repo, home: fhome, cdpath: false };
+		const answers = new Map<string, "once" | "session">();
+		let reads = 0;
+		let marked = false;
+		const ctx = () => ({
+			env,
+			boundary: { folders: [{ path: repo, undo: true, from: "start" as const }] },
+			rules: [],
+			marked,
+			answers,
+			refused: new Set<string>(),
+			inflight: new Set([RUN]),
+			resolve: (p: string) => (path.basename(p) === "git" ? "/usr/bin/git" : undefined),
+			exists: (p: string) => fs.existsSync(p),
+			machines: new Set<string>(),
+			sandboxes: [],
+			monitor: new TraceMonitor(env),
+			preflight: async () => ({ ok: true as const }),
+			// The second read is the re-check right before spawn: a secret is read while it runs.
+			gitConfig: async () => (++reads === 2 && (marked = true), { entries: [], commonDir: path.join(repo, ".git") }),
+		});
+		const call = { run: RUN, pid: 1, cwd: repo, argv: ["git", "fetch", "origin"] };
+		const first = await builtinVerdict(call, "git", ctx());
+		expect(first.kind).toBe("card");
+		answers.set(first.kind === "card" ? first.key : "", "session");
+		reads = 0;
+		const ran: string[][] = [];
+		const asked: string[] = [];
+		const relay = fakeRelay();
+		const server = new DoorServer({
+			binary: "/bin/echo",
+			places,
+			spawnRelay: () => relay.proc,
+			program: async (_p, args, _c, _s, out, onStart) => (onStart(), ran.push(args), out("o", Buffer.from("ok\n")), 0),
+			hooks: { ctx, ask: async (card) => (asked.push(card.key), "once"), live: () => ({ hasUI: true, marked }) },
+		});
+		const started = server.start();
+		relay.ready();
+		expect(await started).toBe(true);
+		relay.request(1, RUN, call.argv, repo);
+		await until(() => relay.frames(1).some((f) => f.x !== undefined));
+		expect(relay.frames(1).at(-1)).toEqual({ x: REFUSED_EXIT });
+		expect(relay.frames(1).map((f) => f.e ?? "").join("")).toContain("run it again");
+		expect(ran).toEqual([]);
+		expect(asked).toEqual([]);
+		server.stop();
+	});
+});
+
 const crossingKeyOf = (argv: string[]) => `builtin:${JSON.stringify(argv)}`;
