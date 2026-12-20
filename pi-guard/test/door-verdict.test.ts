@@ -181,8 +181,11 @@ describe("doorVerdict refuses (I.door)", () => {
 		expect(why(["rm", "-rf", "/"])).toContain("refused at the door (");
 		expect(why(["ps", "aux"], { rules: [rule("deny ps *")] })).toContain("denied by saved rule");
 	});
-	test("P2.1 serves only ps and pgrep", () => {
-		expect(why(["herdr", "pane", "list"])).toBe("pi-guard: no door for herdr yet");
+	test("P2.3: a built-in door program (by name or real path) has no plain door", () => {
+		expect(why(["git", "fetch"])).toContain("which has no plain door");
+		expect(why(["mygit", "fetch"], { resolve: (p: string) => ({ mygit: "/usr/bin/git" })[p] })).toContain("is git, which has no plain door");
+		expect(why(["myssh", "h"], { resolve: (p: string) => ({ myssh: "/usr/bin/ssh" })[p] })).toContain("is ssh, which has no plain door");
+		expect(why(["herdr", "pane", "list"])).toBe("card");
 	});
 	test("a refused helper is not asked again (V33)", () => {
 		expect(why(["pgrep", "tart"], { refused: new Set([crossingKey({ kind: "helper" })]) })).toContain("not asked again");

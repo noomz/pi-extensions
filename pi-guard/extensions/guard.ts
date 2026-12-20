@@ -282,7 +282,7 @@ export interface GuardOptions {
 	 * T23 (I.door): the door's parts. build: the door binary (default buildDoor); spawnRelay and helper: the relay process
 	 * and the process-list helper (tests pass fakes); off: no doors at all (the f432068 route).
 	 */
-	door?: { build?: (places: DoorPlaces) => Promise<Built>; spawnRelay?: (binary: string, args: string[]) => RelayProc; helper?: (cwd: string, signal: AbortSignal) => Promise<HelperRun>; program?: (program: string, args: string[], cwd: string, signal: AbortSignal, out: DoorOut, onStart: () => void, env?: Record<string, string>) => Promise<number>; off?: boolean };
+	door?: { build?: (places: DoorPlaces) => Promise<Built>; spawnRelay?: (binary: string, args: string[]) => RelayProc; helper?: (cwd: string, signal: AbortSignal) => Promise<HelperRun>; program?: (program: string, args: string[], cwd: string, signal: AbortSignal, out: DoorOut, onStart: () => void, env?: Record<string, string>, reap?: boolean) => Promise<number>; off?: boolean; penv?: NodeJS.ProcessEnv };
 }
 
 export default function (pi: ExtensionAPI) {
@@ -377,7 +377,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	const doorsReady = () => doorServer !== undefined && boxDeps.backend?.name === "seatbelt";
 	/** SPEC-boundary V34 (T22): what bashRoute reads beyond the box state; T23: the programs a ready door serves. */
 	/** T23 (D5): the programs a ready door serves: the process-list helper (P2.1), ssh and git (P2.2; no scp or rsync, owner decision 2026-12-20). */
-	const DOOR_SERVED: ReadonlySet<string> = new Set([...HELPER_PROGRAMS, "ssh", "git"]);
+	const DOOR_SERVED: ReadonlySet<string> = new Set([...HELPER_PROGRAMS, "ssh", "git", "herdr"]);
+	/** P2.3: the environment plain doors read (pi's own herdr pane, the host PATH); tests pass a fake. */
+	const doorPenv = (): NodeJS.ProcessEnv => opts.door?.penv ?? process.env;
 	// Review P2.2 F13 (V17): with no person present a door can only refuse, so a call keeps the f432068 route and blocks
 	// where aeb7e07 blocked, instead of running its other commands in the box first.
 	const routeCtx = (ctx: ExtensionContext): RouteCtx => ({ backend: boxDeps.backend?.name, hasUI: ctx.hasUI, paused, ...(doorsReady() && ctx.hasUI ? { doors: DOOR_SERVED } : {}) });
@@ -443,8 +445,10 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			answers,
 			refused: box.refusals,
 			inflight,
-			resolve: (p) => resolveOnHost(p, process.env.PATH, (dir) => boxCanWrite(dir, where)),
+			resolve: (p) => resolveOnHost(p, doorPenv().PATH, (dir) => boxCanWrite(dir, where)),
 			exists: (p) => fs.existsSync(p),
+			// P2.3 (review F9): herdr calls that type into or close this pane are refused at the door.
+			...(doorPenv().HERDR_PANE_ID ? { ownPane: doorPenv().HERDR_PANE_ID } : {}),
 			// P2.2: the built-in doors.
 			machines: new Set(box.machines()),
 			sandboxes: st.settings.sandboxes ?? [],
@@ -514,6 +518,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					...(opts.door?.spawnRelay ? { spawnRelay: opts.door.spawnRelay } : {}),
 					...(opts.door?.helper ? { helper: opts.door.helper } : {}),
 					...(opts.door?.program ? { program: opts.door.program } : {}),
+					...(opts.door?.penv ? { penv: opts.door.penv } : {}),
 					// Review 2, finding 7: the relay died: this session's calls go back to the f432068 route, and the view says so.
 					onExit: () => {
 						if (doorServer !== server) return;
@@ -530,7 +535,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 							// V33: a refused key is not asked again this session. The helper asks once (I.keep): no session answer.
 							if (answer === "no") {
 								box.refuse(card.key);
-								if (card.door === "builtin") logDoorAnswer(e, { key: card.key, scope: "refused", kind: "other" });
+								if (card.door !== "helper") logDoorAnswer(e, { key: card.key, scope: "refused", kind: "other" });
 								return;
 							}
 							// P2.2 (I.keep, Open question 23): a machine for the session, written into the session at once.
@@ -545,7 +550,10 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 						},
 						// Review P2.2 F17 (V21): an exact call answered "session" is kept once its program started, never before.
 						started: (card, answer) => {
-							if (box.generation !== generation || card.door !== "builtin" || answer !== "session" || !card.offers?.includes("session")) return;
+							if (box.generation !== generation) return;
+							// P2.3 (I.keep): a plain call or the helper run on a Once, listed by /guard keep (never kept, Override 5).
+							if (card.door !== "builtin" && answer === "once") box.doorOnce.push({ key: card.key, kind: card.door === "helper" ? "helper" : "plain", argv: [...card.argv] });
+							if (card.door !== "builtin" || answer !== "session" || !card.offers?.includes("session")) return;
 							const where = card.where !== undefined ? { where: card.where } : {};
 							box.doorAnswer({ key: card.key, kind: "builtin", argv: [...card.argv], ...where });
 							logDoorAnswer(e, { key: card.key, scope: "session", kind: "builtin", argv: [...card.argv], ...where });
@@ -580,7 +588,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				}
 				doorServer = server;
 				doorAt = places;
-				setDoorView(["process list (helper)", "ssh, git (built-in)"]);
+				setDoorView(["process list (helper)", "ssh, git (built-in)", "herdr and other programs (plain: a card for each call)"]);
 				refreshStatus(ctx);
 			})
 			.catch((err) => off(`the door could not start: ${err instanceof Error ? err.message : String(err)}`));
@@ -2334,13 +2342,15 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		// T23 P2.2 (I.keep, review F14d): machines and built-in calls answered for the session.
 		for (const a of box.doorAnswers.values())
 			items.set(a.key, a.kind === "machine" ? { kind: "machine", path: a.machine, scopes: ["session"] } : { kind: "door call", path: a.argv.join(" "), scopes: ["session"] });
+		// T23 P2.3 (I.keep): plain door calls and the helper run on a Once.
+		for (const a of box.doorOnce) if (!items.has(a.key)) items.set(a.key, { kind: a.kind === "helper" ? "helper" : "door call", path: a.argv.join(" "), scopes: ["once"] });
 		// Gemini review of P1.4, finding 5: the folder holding an exact path may be one a card added, not only a start folder.
 		const folders = (heldBoundary()?.folders ?? []).map((f) => f.path);
 		for (const x of items.values()) {
 			try {
 				const folder = x.kind === "protected" ? folders.find((f) => x.path !== f && within(x.path, f)) : undefined;
-				if (x.kind === "machine" || x.kind === "door call") {
-					if (!KEEP[x.kind === "machine" ? "machine" : "builtin"].standing) x.notStanding = "I.keep never makes it standing";
+				if (x.kind === "machine" || x.kind === "door call" || x.kind === "helper") {
+					if (!KEEP[x.kind === "machine" ? "machine" : x.kind === "helper" ? "helper" : x.scopes.includes("session") ? "builtin" : "door"].standing) x.notStanding = "I.keep never makes it standing";
 					continue;
 				}
 				x.notStanding = !KEEP[x.kind].standing

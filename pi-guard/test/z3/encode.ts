@@ -391,12 +391,12 @@ export const STILL_SMT = "(declare-const answered Bool)(declare-const refused Bo
 /**
  * SPEC-boundary I.door, V19 (T23): door/verdict.ts doorFromFacts as SMT, standalone (not in Encoding.parts()). door: 0
  * refuse, 1 card, 2 run. The program class (refusedName, refusedReal, boxWritable), the argument class (badArg) and the
- * answer (answered, marked) are free booleans.
+ * answer (answered, marked) are free booleans. P2.3: overBudget (I.budget) and ownPane (herdr into pi's own pane) refuse.
  */
-export const DOOR_VARS = ["member", "hardDenied", "denyRule", "refusedName", "found", "refusedReal", "boxWritable", "badArg", "serviceStart", "served", "refusedKey", "marked", "answered"] as const;
+export const DOOR_VARS = ["member", "hardDenied", "denyRule", "refusedName", "found", "refusedReal", "boxWritable", "badArg", "serviceStart", "overBudget", "ownPane", "served", "refusedKey", "marked", "answered"] as const;
 export const DOOR_SMT =
 	DOOR_VARS.map((v) => `(declare-const ${v} Bool)`).join("") +
-	"(define-fun door () Int (ite (or (not member) hardDenied denyRule refusedName (not found) refusedReal boxWritable badArg serviceStart (not served) refusedKey) 0 (ite (or marked (not answered)) 1 2)))";
+	"(define-fun door () Int (ite (or (not member) hardDenied denyRule refusedName (not found) refusedReal boxWritable badArg serviceStart overBudget ownPane (not served) refusedKey) 0 (ite (or marked (not answered)) 1 2)))";
 
 /**
  * SPEC-boundary V20, V27, V19 (T23 P2.2): door/builtin.ts builtinFromFacts as SMT, standalone (not in Encoding.parts()).
@@ -404,12 +404,12 @@ export const DOOR_SMT =
  * script pi-guard can read; scp (1), rsync (2) and git (3) never have it. A push is git's (3) or a remote script's (ssh, 0;
  * review P2.2 F12); mustAsk (a saved ask rule, provenance; F14) asks like push and marked. retarget (ssh -l, -p, -i:
  * another account, port or key than the destination word names; F20) keeps the machine fact off. kind: 0 refuse, 1 card, 2 run-local, 3 run-pin,
- * 4 run-machine, 5 run-session.
+ * 4 run-machine, 5 run-session. P2.3: overBudget (I.budget) refuses after local, as preflightRefused does.
  */
-export const BUILTIN_VARS = ["member", "badProgram", "denied", "badOption", "badArg", "stdinScript", "gitRefused", "local", "preflightRefused", "configRefused", "refusedKey", "push", "marked", "mustAsk", "unexpandable", "pin", "session"] as const;
+export const BUILTIN_VARS = ["member", "badProgram", "denied", "badOption", "badArg", "stdinScript", "gitRefused", "local", "preflightRefused", "configRefused", "overBudget", "refusedKey", "push", "marked", "mustAsk", "unexpandable", "pin", "session"] as const;
 export const BUILTIN_SMT =
 	BUILTIN_VARS.map((v) => `(declare-const ${v} Bool)`).join("") +
 	"(declare-const prog Int)(declare-const dest Int)(declare-const answeredMachine Int)(declare-const hasMachine Bool)" +
 	"(assert (and (>= prog 0) (<= prog 3)))(assert (=> push (or (= prog 0) (= prog 3))))" +
 	"(declare-const retarget Bool)(define-fun machine () Bool (and hasMachine (= prog 0) (= dest answeredMachine) (not unexpandable) (not retarget)))" +
-	"(define-fun kind () Int (ite (or (not member) badProgram denied badOption badArg stdinScript gitRefused) 0 (ite local 2 (ite (or preflightRefused configRefused refusedKey) 0 (ite (or push marked mustAsk unexpandable) 1 (ite pin 3 (ite machine 4 (ite session 5 1))))))))";
+	"(define-fun kind () Int (ite (or (not member) badProgram denied badOption badArg stdinScript gitRefused) 0 (ite local 2 (ite (or preflightRefused configRefused overBudget refusedKey) 0 (ite (or push marked mustAsk unexpandable) 1 (ite pin 3 (ite machine 4 (ite session 5 1))))))))";

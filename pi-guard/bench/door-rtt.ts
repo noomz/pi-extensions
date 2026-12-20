@@ -5,7 +5,9 @@
  *   door   the compiled client (as ps, through the session's link) calling the real relay and DoorServer, whose card is
  *          answered once by a script and whose program is a no-op standing in for /usr/bin/true (the bench's fake helper)
  * and the door's own cost: door median minus base median. Gate (roadmap, proposed): under 10 ms.
- *   bun bench/door-rtt.ts
+ *   bun bench/door-rtt.ts [--plain]
+ * --plain (T23 P2.3, review F15a): the door call is a plain door (guard-door true): its card answered once by the script,
+ * then the real /usr/bin/true spawned on the host, no shell, through the plain door's own path.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -18,6 +20,7 @@ import { DoorServer } from "../src/door/server.ts";
 import type { DoorCtx } from "../src/door/verdict.ts";
 
 const RUNS = 40;
+const PLAIN = process.argv.includes("--plain");
 if (process.platform !== "darwin" || !(await findCompiler(execRunner))) {
 	console.log(`door-rtt: skipped (${process.platform !== "darwin" ? "needs macOS sandbox-exec" : "no C compiler"})`);
 	process.exit(0);
@@ -41,7 +44,7 @@ try {
 	const marker = markerOf(places, RUN);
 	fs.mkdirSync(path.dirname(marker), { recursive: true });
 	fs.writeFileSync(marker, "");
-	const ctx = (): DoorCtx => ({ env, boundary: { folders: [] }, rules: [], marked: false, answers: new Map(), refused: new Set(), inflight: new Set([RUN]), resolve: () => "/bin/ps", exists: () => false });
+	const ctx = (): DoorCtx => ({ env, boundary: { folders: [] }, rules: [], marked: false, answers: new Map(), refused: new Set(), inflight: new Set([RUN]), resolve: (p) => (p === "true" ? "/usr/bin/true" : "/bin/ps"), exists: () => false });
 	server = new DoorServer({ binary: built.path, places, hooks: { ctx, ask: async () => "once" }, helper: async () => ({ stdout: "", stderr: "", code: 0 }) });
 	if (!(await server.start())) throw new Error("the relay did not start");
 	const policy = { ...buildPolicy(env, { caches: false, processEnv: {} }), door: { socket: places.socket, marker, markerRoot: path.dirname(places.markers), shims: places.shims, waitMs: 5000 } };
@@ -67,15 +70,15 @@ try {
 	const asyncBase: number[] = [];
 	for (let i = 0; i < 5; i++) await asyncBoxed(["/usr/bin/true"]);
 	for (let i = 0; i < RUNS; i++) asyncBase.push(await asyncBoxed(["/usr/bin/true"]));
-	const ps = path.join(places.shims, "ps");
-	for (let i = 0; i < 5; i++) await asyncBoxed([ps]);
+	const ps = PLAIN ? [built.path, "true"] : [path.join(places.shims, "ps")];
+	for (let i = 0; i < 5; i++) await asyncBoxed(ps);
 	const doorMs: number[] = [];
-	for (let i = 0; i < RUNS; i++) doorMs.push(await asyncBoxed([ps]));
+	for (let i = 0; i < RUNS; i++) doorMs.push(await asyncBoxed(ps));
 	const door = stats(doorMs);
 	const ab = stats(asyncBase);
 	console.log(`door-rtt base (boxed /usr/bin/true): n=${RUNS} ${fmt(base)}`);
 	console.log(`door-rtt base, spawned as the door runs are: n=${RUNS} ${fmt(ab)}`);
-	console.log(`door-rtt door (boxed client, relay, DoorServer, card answered once): n=${RUNS} ${fmt(door)}`);
+	console.log(`door-rtt door${PLAIN ? " --plain (guard-door true: plain card answered once, /usr/bin/true run on the host)" : " (boxed client, relay, DoorServer, card answered once)"}: n=${RUNS} ${fmt(door)}`);
 	const cost = door.median - ab.median;
 	console.log(`door-rtt door minus base (median): ${cost.toFixed(2)} ms (gate < 10 ms: ${cost < 10 ? "pass" : "fail"})`);
 	if (cost >= 10) process.exitCode = 1;

@@ -145,6 +145,25 @@ describe("T23 (D5, V34): a command a ready door serves is no reason to leave the
 		expect(why("ps aux; herdr pane list", HELPER_PROGRAMS)).toBe("host-only");
 		expect(why("ps aux && curl https://example.com", HELPER_PROGRAMS)).toBe("net");
 	});
+	test("P2.3 (D5, Open question 19): herdr by its bare name is served by its plain door in every herdrKind; without doors the f432068 reasons", async () => {
+		const { outsideReason } = await import("../src/box/boxable.ts");
+		const { prepare } = await import("../src/decide.ts");
+		const env = { root: "/home/dev/proj", home: "/home/dev", cdpath: false };
+		const DOORS = new Set(["ps", "pgrep", "ssh", "git", "herdr"]);
+		const why = (command: string, doors?: ReadonlySet<string>) => {
+			const prep = prepare({ tool: "bash", input: { command } }, { env, cwd: env.root });
+			return outsideReason({ decision: "allow", stage: "rule", subjects: [], envelope: false } as never, prep, env, env.root, doors);
+		};
+		// read, screen (net tag) and act (remote-exec tag): all through the door.
+		for (const c of ["herdr pane list", "herdr pane layout --pane w1:p2", "herdr pane read p1 --lines 50", "herdr pane run p1 ls", "herdr --machine oma pane list", "ps aux; herdr pane list"]) expect([c, why(c, DOORS)]).toEqual([c, undefined]);
+		// Without doors: as at f432068.
+		expect(why("herdr pane list")).toBe("host-only");
+		expect(why("herdr pane read p1")).toBe("net");
+		expect(why("herdr pane run p1 ls")).toBe("remote");
+		// By path it skips the shim and keeps its route; beside a network call it keeps the legacy route (T25).
+		expect(why("/opt/homebrew/bin/herdr pane list", DOORS)).toBe("host-only");
+		expect(why("herdr pane list && curl https://example.com", DOORS)).toBe("net");
+	});
 });
 
 describe("T23 P2.2 (D5, V34): outsideReason with the built-in doors", () => {

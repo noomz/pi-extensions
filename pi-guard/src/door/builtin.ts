@@ -22,6 +22,7 @@ import { type Env, foldName, gitArgs, gitBuiltin, gitGlobals, isGuardPath, isSec
 import type { TraceMonitor } from "../monitor.ts";
 import { INTERPRETERS, parseCommand, SHELLS } from "../parse.ts";
 import { expandRemote, REMOTE_ENV } from "../remote.ts";
+import { fitsBudget, fitsScript } from "../budget.ts";
 import type { Sandbox, SshConfig } from "../sandbox.ts";
 import { doorEnv } from "./env.ts";
 import { gitHostArgs, gitHostEnv, gitKeyAllowed } from "./git-host.ts";
@@ -82,6 +83,11 @@ export interface BuiltinFacts {
 	 * text (provenance): a card whatever answer exists, as at aeb7e07, where these were never boxed or answered for.
 	 */
 	mustAsk: boolean;
+	/**
+	 * P2.3 (I.budget, review F14c): the argv the card shows, or an ssh remote script, is over the budget or holds a
+	 * character the card cannot show. After local: a local exec stays in the box and shows no card (Task 10 item 6).
+	 */
+	overBudget: boolean;
 	/** ssh whose remote script expandRemote cannot read: a card every time, no answer covers it. */
 	unexpandable: boolean;
 	/** A sandbox pin covers the call as aeb7e07's sandboxCoverage did. */
@@ -89,14 +95,14 @@ export interface BuiltinFacts {
 	machine: boolean;
 	session: boolean;
 }
-export const BUILTIN_FACTS = ["member", "badProgram", "denied", "badOption", "badArg", "stdinScript", "gitRefused", "local", "preflightRefused", "configRefused", "refusedKey", "push", "marked", "mustAsk", "unexpandable", "pin", "machine", "session"] as const;
+export const BUILTIN_FACTS = ["member", "badProgram", "denied", "badOption", "badArg", "stdinScript", "gitRefused", "local", "preflightRefused", "configRefused", "overBudget", "refusedKey", "push", "marked", "mustAsk", "unexpandable", "pin", "machine", "session"] as const;
 export type BuiltinKind = "refuse" | "card" | "run-local" | "run-pin" | "run-machine" | "run-session";
 
 /** SPEC-boundary I.door, V19, V20, V27 (T23): the built-in verdict's kind from its facts. */
 export function builtinFromFacts(f: BuiltinFacts): BuiltinKind {
 	if (!f.member || f.badProgram || f.denied || f.badOption || f.badArg || f.stdinScript || f.gitRefused) return "refuse";
 	if (f.local) return "run-local";
-	if (f.preflightRefused || f.configRefused || f.refusedKey) return "refuse";
+	if (f.preflightRefused || f.configRefused || f.overBudget || f.refusedKey) return "refuse";
 	if (f.push || f.marked || f.mustAsk || f.unexpandable) return "card";
 	if (f.pin) return "run-pin";
 	if (f.machine) return "run-machine";
@@ -289,7 +295,7 @@ export async function builtinFacts(call: DoorCall, program: BuiltinProgram, ctx:
 	const name = program;
 	const real = ctx.resolve(argv0);
 	const roots = folderRoots(ctx);
-	const f: BuiltinFacts = { member: ctx.inflight.has(call.run), badProgram: false, denied: false, badOption: false, badArg: false, stdinScript: false, gitRefused: false, local: false, preflightRefused: false, configRefused: false, refusedKey: false, push: false, marked: ctx.marked, mustAsk: false, unexpandable: false, pin: false, machine: false, session: false };
+	const f: BuiltinFacts = { member: ctx.inflight.has(call.run), badProgram: false, denied: false, badOption: false, badArg: false, stdinScript: false, gitRefused: false, local: false, preflightRefused: false, configRefused: false, overBudget: false, refusedKey: false, push: false, marked: ctx.marked, mustAsk: false, unexpandable: false, pin: false, machine: false, session: false };
 	const whys: [keyof BuiltinFacts, string][] = [];
 	const set = (k: keyof BuiltinFacts, why: string) => {
 		if (!f[k]) whys.push([k, why]);
@@ -338,6 +344,8 @@ export async function builtinFacts(call: DoorCall, program: BuiltinProgram, ctx:
 			offers = s.retarget ? ["once", "session"] : ["once", "session", "machine"];
 			const c = parseCommand(text, okCwd ? call.cwd : "/", ctx.env).commands[0];
 			const r = c ? expandRemote(c) : undefined;
+			const fits = r?.parsed.ok ? fitsScript(r.parsed) : undefined;
+			if (fits && !fits.ok) set("overBudget", fits.why);
 			if (!r || !r.parsed.ok) {
 				f.unexpandable = true;
 				offers = ["once"];
@@ -432,6 +440,9 @@ export async function builtinFacts(call: DoorCall, program: BuiltinProgram, ctx:
 	if (decided?.forcedAsk === true || decided?.stage === "provenance" || note !== undefined) f.mustAsk = true;
 	if (decided?.decision === "allow" && /^covered by sandbox /.test(decided.reason)) f.pin = true;
 
+	// P2.3 (I.budget): the argv the card would show.
+	const fits = fitsBudget(program === "git" ? canonical : call.argv);
+	if (!fits.ok) set("overBudget", fits.why);
 	// Before a host git runs: the preflight, then code-bearing config from a file the box can write, on the canonical call.
 	if (program === "git" && !f.local && cwd && builtinFromFacts(f) !== "refuse") {
 		const pf = await ctx.preflight(canonical, cwd).catch((e): Preflight => ({ ok: false, why: String(e) }));

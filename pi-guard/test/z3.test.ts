@@ -567,9 +567,9 @@ test("I.door (SPEC-boundary): no door call Z3 finds runs a refused program or ru
 	// The TS order is the SMT order at every combination Z3 is asked about.
 	const names = ["refuse", "card", "run"] as const;
 	type F = Record<(typeof DOOR_VARS)[number], boolean>;
-	// Drawn uniformly, a call passes all eleven refusing facts once in 2048 draws: the generator also draws calls that pass
+	// Drawn uniformly, a call passes all thirteen refusing facts once in 8192 draws: the generator also draws calls that pass
 	// them all (card or run by marked and answered) and calls that fail exactly one, so every verdict is reached.
-	const PASS: F = { member: true, hardDenied: false, denyRule: false, refusedName: false, found: true, refusedReal: false, boxWritable: false, badArg: false, serviceStart: false, served: true, refusedKey: false, marked: false, answered: false };
+	const PASS: F = { member: true, hardDenied: false, denyRule: false, refusedName: false, found: true, refusedReal: false, boxWritable: false, badArg: false, serviceStart: false, overBudget: false, ownPane: false, served: true, refusedKey: false, marked: false, answered: false };
 	const gates = DOOR_VARS.filter((k) => k !== "marked" && k !== "answered");
 	const free = fc.array(fc.boolean(), { minLength: DOOR_VARS.length, maxLength: DOOR_VARS.length }).map((bits) => Object.fromEntries(DOOR_VARS.map((k, i) => [k, bits[i]])) as F);
 	const passing = fc.record({ marked: fc.boolean(), answered: fc.boolean() }).map((o) => ({ ...PASS, ...o }));
@@ -648,7 +648,7 @@ test("V20 (SPEC-boundary): a machine answer Z3 finds covers only ssh to that mac
 	expect(await run("(reset)" + BUILTIN_SMT + "(assert (or (and (= kind 2) (not local)) (and (= kind 3) (not pin)) (and (= kind 5) (not session))))(check-sat)")).toBe("unsat");
 	// The TS order is the SMT order at every combination Z3 is asked about (machine from the SMT's own definition).
 	type F = Record<(typeof BUILTIN_VARS)[number], boolean>;
-	const PASS: F = { member: true, badProgram: false, denied: false, badOption: false, badArg: false, stdinScript: false, gitRefused: false, local: false, preflightRefused: false, configRefused: false, refusedKey: false, push: false, marked: false, mustAsk: false, unexpandable: false, pin: false, session: false };
+	const PASS: F = { member: true, badProgram: false, denied: false, badOption: false, badArg: false, stdinScript: false, gitRefused: false, local: false, preflightRefused: false, configRefused: false, overBudget: false, refusedKey: false, push: false, marked: false, mustAsk: false, unexpandable: false, pin: false, session: false };
 	const names = ["refuse", "card", "run-local", "run-pin", "run-machine", "run-session"] as const;
 	const gates = BUILTIN_VARS.filter((k) => !["marked", "mustAsk", "session", "pin", "local", "unexpandable", "push"].includes(k));
 	const tail = fc.record({ marked: fc.boolean(), mustAsk: fc.boolean(), session: fc.boolean(), pin: fc.boolean(), local: fc.boolean(), unexpandable: fc.boolean() });

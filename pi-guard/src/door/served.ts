@@ -4,7 +4,8 @@
  * whose box is off pass no doors and keep the f432068 route. P2.2: ssh and git by their bare name (a program called by
  * absolute path skips the shim and meets the box's walls, so it keeps its route); never git pull, clone or submodule
  * (Open question 21: they keep the f432068 route); never scp or rsync (owner decision 2026-12-20: they keep aeb7e07's
- * host-card route, and a local copy runs in the box).
+ * host-card route, and a local copy runs in the box). P2.3: herdr by its bare name, every herdrKind (read, screen, act):
+ * each call asks at its plain door, and herdr's hostOnly/herdrKind route stays for Linux, doors off and box off.
  */
 import { gitArgs } from "../effects.ts";
 import type { SimpleCommand } from "../parse.ts";
@@ -19,5 +20,7 @@ export function doorServed(c: SimpleCommand, doors: ReadonlySet<string> | undefi
 		return sub === undefined || !GIT_LEGACY.has(sub);
 	}
 	if (c.program === "ssh") return c.argv0 === c.program;
+	// P2.3 (Open question 19): herdr by its bare name reaches the host only through its plain door (its shim).
+	if (c.program === "herdr") return c.argv0 === c.program;
 	return c.program === "ps" || c.program === "pgrep";
 }

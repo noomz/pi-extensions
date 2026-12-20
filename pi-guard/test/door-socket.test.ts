@@ -293,7 +293,9 @@ fs.mkdirSync(path.join(vol, "bin"), { recursive: true });
 const scratch = { mount: vol, dev: fs.statSync(vol).dev, writable: path.join(vol, "w"), tmp: path.join(vol, "w/tmp"), cache: path.join(vol, "w/cache"), bin: path.join(vol, "bin") };
 
 /** One createGuard per backend name and door option. */
-function harness(o: { name: "seatbelt" | "bwrap"; spawnFails?: boolean; doorOff?: boolean; build?: "ok" | "fail"; readyMs?: number[]; scratchFail?: boolean; resetInWrap?: boolean }) {
+function harness(o: { name: "seatbelt" | "bwrap"; spawnFails?: boolean; doorOff?: boolean; build?: "ok" | "fail"; readyMs?: number[]; scratchFail?: boolean; resetInWrap?: boolean; penv?: NodeJS.ProcessEnv }) {
+	/** P2.3: the env each door program got. */
+	const envs: (Record<string, string> | undefined)[] = [];
 	/** P2.2: the built-in door programs the fake host ran. */
 	const ran: { program: string; args: string[]; cwd: string }[] = [];
 	const handlers = new Map<string, Handler>();
@@ -390,6 +392,7 @@ function harness(o: { name: "seatbelt" | "bwrap"; spawnFails?: boolean; doorOff?
 			},
 			cardTimeoutMs: 200,
 			door: {
+				...(o.penv ? { penv: o.penv } : {}),
 				off: o.doorOff,
 				build: async () => (o.build === "fail" ? { ok: false, why: "no C compiler: xcode-select --install" } : { ok: true, path: "/bin/echo", hash: "fakehash" }),
 				spawnRelay: () => {
@@ -399,7 +402,8 @@ function harness(o: { name: "seatbelt" | "bwrap"; spawnFails?: boolean; doorOff?
 					return mine.proc;
 				},
 				helper: async () => ({ stdout: PS_OUT, stderr: "", code: 0, pid: 999 }),
-				program: async (program: string, args: string[], cwd: string, _s: AbortSignal, out: (t: "o" | "e", c: Buffer) => void, onStart: () => void) => {
+				program: async (program: string, args: string[], cwd: string, _s: AbortSignal, out: (t: "o" | "e", c: Buffer) => void, onStart: () => void, env?: Record<string, string>) => {
+					envs.push(env);
 					if (o.spawnFails) {
 						out("e", Buffer.from("spawn failed\n"));
 						return 126;
@@ -425,7 +429,7 @@ function harness(o: { name: "seatbelt" | "bwrap"; spawnFails?: boolean; doorOff?
 		await commands.get("guard")?.handler("boundary", ctx);
 		return ctx.notes.join("\n");
 	};
-	return { ran, handlers, commands, entries, wrapped, mkCtx, start, call, view, relay: () => relay, maxOpen: () => maxOpen, resetInWrap: () => void (o.resetInWrap = true), shutdown: () => handlers.get("session_shutdown")?.({}, mkCtx()) };
+	return { ran, envs, handlers, commands, entries, wrapped, mkCtx, start, call, view, relay: () => relay, maxOpen: () => maxOpen, resetInWrap: () => void (o.resetInWrap = true), shutdown: () => handlers.get("session_shutdown")?.({}, mkCtx()) };
 }
 
 describe("the extension with doors (fake Seatbelt, fake relay)", () => {
@@ -828,7 +832,7 @@ describe("T23 P2.2: ssh and git through built-in doors (fake Seatbelt, fake rela
 		expect(fs.existsSync(path.join(home, ".pi", "agent", "pi-guard", "standing.json"))).toBe(before);
 	});
 	test("7 (owner decision 2026-12-20): scp and rsync have no shim; a local rsync that still reaches the door is answered local, no card; scp to a machine keeps aeb7e07's route", async () => {
-		expect([...SHIM_PROGRAMS]).toEqual(["ps", "pgrep", "ssh", "git"]);
+		expect([...SHIM_PROGRAMS]).toEqual(["ps", "pgrep", "ssh", "git", "herdr"]);
 		for (const cmd of [`scp ${root}/a.txt omarchy-ts:/tmp/`, `rsync -a ${root}/ omarchy-ts:/srv/`]) {
 			const n = h.wrapped.length;
 			await h.call(cmd, `sc-${cmd.length}`, h.mkCtx(["n"]));
@@ -1070,3 +1074,127 @@ describe("review P2.2 F15 (advisor follow-up): the mark is read again after git'
 });
 
 const crossingKeyOf = (argv: string[]) => `builtin:${JSON.stringify(argv)}`;
+
+describe("T23 P2.3: herdr and other programs through plain doors (fake Seatbelt, fake relay, fake herdr on a fake host PATH)", () => {
+	// Never the real herdr: the host PATH is a folder with a fake herdr, and the door program is the harness's fake.
+	const fakebin = path.join(top, "fakebin-herdr");
+	fs.mkdirSync(fakebin, { recursive: true });
+	fs.writeFileSync(path.join(fakebin, "herdr"), "#!/bin/sh\necho fake-herdr\n", { mode: 0o755 });
+	const HERDR = fs.realpathSync(path.join(fakebin, "herdr"));
+	const PANE = "wC:pJ2";
+	const penv = { PATH: `${fakebin}:/usr/bin:/bin`, HOME: home, HERDR_PANE_ID: PANE, HERDR_TAB_ID: "t1", HERDR_SOCKET_PATH: "/tmp/fake-herdr.sock" };
+	const h = harness({ name: "seatbelt", penv });
+	beforeAll(async () => {
+		await h.start();
+	});
+	afterAll(() => h.shutdown());
+	const ready = async () => {
+		for (let i = 0; i < 100; i++) {
+			const v = await h.view();
+			if (v.includes("herdr and other programs") && !v.includes("starting")) return;
+			await settle();
+		}
+		throw new Error("doors not ready");
+	};
+	const door = async (command: string, toolCallId: string, argv: string[], ctx: ReturnType<typeof h.mkCtx>, reqId: number) => {
+		const n = h.wrapped.length;
+		const r = await h.call(command, toolCallId, ctx);
+		expect([command, r, h.wrapped.length]).toEqual([command, undefined, n + 1]);
+		const relay = h.relay();
+		relay.request(reqId, h.wrapped.at(-1)?.runId as string, argv, root);
+		await until(() => relay.frames(reqId).some((f) => f.x !== undefined), 3000);
+		await h.handlers.get("tool_execution_end")?.({ toolCallId, toolName: "bash" }, ctx);
+		return relay.frames(reqId);
+	};
+
+	test("1: herdr pane layout --pane <pi's pane> routes box; the card shows the expanded argv and the resolved program; Once runs it; the same call asks again", async () => {
+		await ready();
+		const argv = ["herdr", "pane", "layout", "--pane", PANE];
+		const c1 = h.mkCtx(["y"]);
+		const f1 = await door('herdr pane layout --pane "$HERDR_PANE_ID"', "h1", argv, c1, 301);
+		expect(f1.at(-1)).toEqual({ x: 0 });
+		expect(c1.rendered.length).toBe(1);
+		const card = c1.rendered[0].join(" ");
+		expect(card).toContain(`herdr pane layout --pane ${PANE}`);
+		expect(card).toContain(HERDR);
+		expect(card).toContain("pi-guard does not know what this program does");
+		expect(h.ran.at(-1)).toMatchObject({ program: HERDR, args: ["pane", "layout", "--pane", PANE] });
+		const c2 = h.mkCtx(["y"]);
+		expect((await door('herdr pane layout --pane "$HERDR_PANE_ID"', "h2", argv, c2, 302)).at(-1)).toEqual({ x: 0 });
+		expect(c2.rendered.length).toBe(1);
+		const entries = h.entries.filter((e) => (e.data as { type?: string }).type === "wall-card").map((e) => (e.data as { cards: { kind: string }[] }).cards[0].kind);
+		expect(entries.filter((k) => k === "door").length).toBeGreaterThanOrEqual(2);
+	});
+	test("2: herdr pane list, pane read and pane run (read, screen, act) route box and ask at the door", async () => {
+		await ready();
+		for (const [i, argv] of [["herdr", "pane", "list"], ["herdr", "pane", "read", "p9"], ["herdr", "pane", "run", "p9", "ls"]].entries()) {
+			const c = h.mkCtx(["y"]);
+			expect((await door(argv.join(" "), `h-2-${i}`, argv, c, 310 + i)).at(-1)).toEqual({ x: 0 });
+			expect([argv.join(" "), c.rendered.length]).toEqual([argv.join(" "), 1]);
+		}
+	});
+	test("3 (review F9): send-text into pi's own pane, a missing target and --current are refused with no card; nothing runs", async () => {
+		await ready();
+		for (const [i, argv] of [["herdr", "pane", "send-text", PANE, "hi"], ["herdr", "pane", "send-keys"], ["herdr", "pane", "run", "--current", "ls"], ["herdr", "agent", "prompt", "a1", "hi"]].entries()) {
+			const n = h.ran.length;
+			const c = h.mkCtx(["y"]);
+			const f = await door(argv.join(" "), `h-3-${i}`, argv, c, 320 + i);
+			expect([argv.join(" "), f.at(-1), c.rendered.length, h.ran.length]).toEqual([argv.join(" "), { x: 126 }, 0, n]);
+			expect(f.find((x) => x.e)?.e).toContain("pi-guard: herdr");
+		}
+	});
+	test("3 (D8): the herdr door program gets its socket, never pi's pane, and a PATH from the host", async () => {
+		await ready();
+		const c = h.mkCtx(["y"]);
+		await door("herdr pane list", "h-env", ["herdr", "pane", "list"], c, 330);
+		expect(h.envs.at(-1)).toEqual({ TERM: "dumb", PATH: `${fakebin}:/usr/bin:/bin`, HOME: home, HERDR_SOCKET_PATH: "/tmp/fake-herdr.sock" });
+	});
+	test("7: a door call from a script the agent ran asks like any other (Open question 14)", async () => {
+		await ready();
+		fs.writeFileSync(path.join(root, "run.sh"), "herdr pane list\n");
+		const c = h.mkCtx(["y"]);
+		expect((await door("bash ./run.sh", "h-7", ["herdr", "pane", "list"], c, 340)).at(-1)).toEqual({ x: 0 });
+		expect(c.rendered.length).toBe(1);
+	});
+	test("8 (I.keep): /guard keep lists the door calls run on a Once; /guard keep <n> on one is refused, nothing written", async () => {
+		await ready();
+		const ctx = h.mkCtx();
+		await h.commands.get("guard")?.handler("keep", ctx);
+		const list = ctx.notes.join("\n");
+		expect(list).toContain(`door call herdr pane layout --pane ${PANE} (once)`);
+		const n = list.split("\n").findIndex((l) => l.includes("door call herdr pane layout"));
+		const before = fs.existsSync(path.join(home, ".pi", "agent", "pi-guard", "standing.json"));
+		const k = h.mkCtx();
+		await h.commands.get("guard")?.handler(`keep ${n}`, k);
+		expect(k.notes.join("\n")).toContain("not available yet: needs a confirm step typed input cannot pass");
+		expect(fs.existsSync(path.join(home, ".pi", "agent", "pi-guard", "standing.json"))).toBe(before);
+	});
+	test("V33: a plain call answered No is refused again with no card", async () => {
+		await ready();
+		const argv = ["herdr", "pane", "get", "p5"];
+		const c1 = h.mkCtx(["n"]);
+		expect((await door(argv.join(" "), "h-n1", argv, c1, 350)).at(-1)).toEqual({ x: 126 });
+		const c2 = h.mkCtx(["y"]);
+		const f = await door(argv.join(" "), "h-n2", argv, c2, 351);
+		expect([f.at(-1), c2.rendered.length]).toEqual([{ x: 126 }, 0]);
+	});
+	test("the view and the prompt name the plain doors (V36)", async () => {
+		await ready();
+		expect(await h.view()).toContain("herdr and other programs (plain: a card for each call)");
+	});
+});
+
+describe("T23 P2.3 test 2: bwrap, and Seatbelt with doors off, route herdr as at f432068", () => {
+	for (const o of [{ name: "bwrap" as const }, { name: "seatbelt" as const, doorOff: true }])
+		test(`${o.name}${o.doorOff ? ", doors off" : ""}`, async () => {
+			const h = harness(o);
+			await h.start();
+			await settle();
+			for (const cmd of ["herdr pane list", "herdr pane read p1", "herdr pane run p1 ls"]) {
+				const n = h.wrapped.length;
+				await h.call(cmd, `hb-${cmd.length}`, h.mkCtx(["n"]));
+				expect([cmd, h.wrapped.length]).toEqual([cmd, n]);
+			}
+			await h.shutdown();
+		});
+});
