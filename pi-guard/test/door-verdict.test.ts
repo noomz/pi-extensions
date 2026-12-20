@@ -114,6 +114,8 @@ describe("doorVerdict refuses (I.door)", () => {
 		expect(why(["ps", path.join(root, ".env")])).toContain("secret");
 		expect(why(["ps", `--env-file=${path.join(root, ".env")}`])).toContain("secret");
 		expect(why(["ps", `-e${path.join(root, "prod.pem")}`])).toContain("secret");
+		// A relative value would name a path from the door's fixed folder (~/.local/state/pi-guard/cwd).
+		for (const a of ["--key=../../../../.ssh/id_ed25519", "-f../../../../.zshrc", "--x=.", "--x=..", "-f./x", "-f..", "if=../x"]) expect([a, why(["ps", a])]).toEqual([a, expect.stringContaining("absolute paths only")]);
 		// Not paths: the helper's own forms stay a card.
 		for (const args of [["-fl", "tart"], ["-o", "pid=,comm="], ["-p", "1"], ["aux"], ["-ef"], ["-u", "me", "-x", "tart"]]) expect([args, why(["pgrep", ...args])]).toEqual([args, "card"]);
 	});
