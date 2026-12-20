@@ -8,6 +8,7 @@ import { createRequire } from "node:module";
 import type { BashRoute, RouteInput } from "../../src/route.ts";
 import type { WallFacts } from "../../src/box/walls.ts";
 import type { DoorFacts } from "../../src/door/verdict.ts";
+import type { BuiltinFacts, BuiltinKind } from "../../src/door/builtin.ts";
 import type { Rule } from "../../src/rules.ts";
 import type { Features } from "../z3/encode.ts";
 import { buildModel } from "./build.ts";
@@ -167,6 +168,11 @@ export function loadModel() {
 		doorVerdict: (f: DoorFacts): "refuse" | "card" | "run" => {
 			const r = D.DoorVerdictOf(Decide.DoorFacts.create_DoorFacts(f.member, f.hardDenied, f.denyRule, f.refusedName, f.found, f.refusedReal, f.boxWritable, f.badArg, f.serviceStart, f.served, f.refusedKey, f.marked, f.answered));
 			return r.is_DoorRefuse ? "refuse" : r.is_DoorCard ? "card" : "run";
+		},
+		/** SPEC-boundary I.door, V19, V20, V27 (T23 P2.2): Decide.BuiltinVerdictOf for door/builtin.ts builtinFromFacts's facts. */
+		builtinVerdict: (f: BuiltinFacts): BuiltinKind => {
+			const r = D.BuiltinVerdictOf(Decide.BuiltinFacts.create_BuiltinFacts(f.member, f.badProgram, f.denied, f.badOption, f.badArg, f.stdinScript, f.gitRefused, f.local, f.preflightRefused, f.configRefused, f.refusedKey, f.push, f.marked, f.unexpandable, f.pin, f.machine, f.session));
+			return r.is_BRefuse ? "refuse" : r.is_BCard ? "card" : r.is_BRunLocal ? "run-local" : r.is_BRunPin ? "run-pin" : r.is_BRunMachine ? "run-machine" : "run-session";
 		},
 		/** SPEC-decidable I.admit, V31 (T23 P2.5): Decide.AdmitTool over an admit list, the four facts abstracted as one string. */
 		admitTool: (name: string, builtinPath: boolean, facts: string, list: { tool: string; role: "plain" | "gated"; facts: string }[]): "admit" | "gate" | "refuse" => {

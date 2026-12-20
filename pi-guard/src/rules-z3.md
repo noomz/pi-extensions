@@ -86,3 +86,13 @@ Three standalone checks, outside `Encoding.parts()` (which encodes rule matching
 ## Run
 
 `bun test test/z3.test.ts` (2000 cases per property, about 2 minutes on an Arch Linux benchmark host). `bun run test:z3` runs 10000.
+
+## The built-in door verdict (SPEC-boundary V19, V20, V27, T23 P2.2)
+
+`BUILTIN_SMT` in `test/z3/encode.ts` encodes `builtinFromFacts()` (`src/door/builtin.ts`) on its own, apart from
+`Encoding.parts()`. Each fact `builtinFacts()` computes is a Bool, except the machine fact, which is defined, not free:
+it holds only for ssh (`prog` 0) whose destination `dest` is the answered machine and whose remote script pi-guard can
+read. A push is git (`prog` 3). `kind` is an Int (0 refuse, 1 card, 2 run-local, 3 run-pin, 4 run-machine, 5
+run-session). The V20 test checks four closed formulas (a run on the machine answer is ssh to that destination; a push
+that reaches the host is asked or refused; a marked session runs only a local exec without a card; every run names its
+answer in scope), then that the TS order and the SMT order agree on generated facts.

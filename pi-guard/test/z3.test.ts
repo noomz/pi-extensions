@@ -24,8 +24,9 @@ import { DYN, parseCommand } from "../src/parse.ts";
 import { bashSubjects } from "../src/remote.ts";
 import { contains, matches, overlaps, type Rule, type Subject } from "../src/rules.ts";
 import { command, env, pair, ROOT_GLOBS, rooted, rootedSubjects, rule, rulesFor, runs, subjects } from "./gen.ts";
-import { DOOR_SMT, DOOR_VARS, Encoding, features, flagUniverse, lit, ROUTE_SMT, ROUTES, STILL_SMT, WALL_SMT, WALL_VARS, wallOfferSmt } from "./z3/encode.ts";
+import { BUILTIN_SMT, BUILTIN_VARS, DOOR_SMT, DOOR_VARS, Encoding, features, flagUniverse, lit, ROUTE_SMT, ROUTES, STILL_SMT, WALL_SMT, WALL_VARS, wallOfferSmt } from "./z3/encode.ts";
 import { doorFromFacts } from "../src/door/verdict.ts";
+import { builtinFromFacts } from "../src/door/builtin.ts";
 
 const TIMEOUT = 600_000;
 type Z3 = Awaited<ReturnType<typeof init>>["Z3"];
@@ -583,4 +584,42 @@ test("I.door (SPEC-boundary): no door call Z3 finds runs a refused program or ru
 		{ numRuns: Math.ceil(runs / 20), examples: [[PASS], [{ ...PASS, answered: true }], [{ ...PASS, member: false }]] },
 	);
 	expect([...seen].sort()).toEqual(["card", "refuse", "run"]);
+}, TIMEOUT);
+
+test("V20 (SPEC-boundary): a machine answer Z3 finds covers only ssh to that machine", async () => {
+	// Universal: a run on the machine answer is ssh (prog 0) to the answered destination; never scp, rsync, git or another host.
+	expect(await run("(reset)" + BUILTIN_SMT + "(assert (= kind 4))(assert (or (not (= prog 0)) (not (= dest answeredMachine))))(check-sat)")).toBe("unsat");
+	// V27: a push that reaches the host is asked or refused, whatever answer exists.
+	expect(await run("(reset)" + BUILTIN_SMT + "(assert push)(assert (not local))(assert (not (or (= kind 0) (= kind 1))))(check-sat)")).toBe("unsat");
+	// A marked session runs only a local exec without a card.
+	expect(await run("(reset)" + BUILTIN_SMT + "(assert marked)(assert (>= kind 3))(check-sat)")).toBe("unsat");
+	// V19: every run names its answer in scope.
+	expect(await run("(reset)" + BUILTIN_SMT + "(assert (or (and (= kind 2) (not local)) (and (= kind 3) (not pin)) (and (= kind 5) (not session))))(check-sat)")).toBe("unsat");
+	// The TS order is the SMT order at every combination Z3 is asked about (machine from the SMT's own definition).
+	type F = Record<(typeof BUILTIN_VARS)[number], boolean>;
+	const PASS: F = { member: true, badProgram: false, denied: false, badOption: false, badArg: false, stdinScript: false, gitRefused: false, local: false, preflightRefused: false, configRefused: false, refusedKey: false, push: false, marked: false, unexpandable: false, pin: false, session: false };
+	const names = ["refuse", "card", "run-local", "run-pin", "run-machine", "run-session"] as const;
+	const gates = BUILTIN_VARS.filter((k) => !["marked", "session", "pin", "local", "unexpandable", "push"].includes(k));
+	const tail = fc.record({ marked: fc.boolean(), session: fc.boolean(), pin: fc.boolean(), local: fc.boolean(), unexpandable: fc.boolean() });
+	const where = fc.record({ prog: fc.integer({ min: 0, max: 3 }), dest: fc.integer({ min: 0, max: 2 }), m: fc.integer({ min: 0, max: 2 }), has: fc.boolean() });
+	const facts = fc.oneof(
+		tail.map((t) => ({ ...PASS, ...t })),
+		fc.tuple(fc.constantFrom(...gates), tail).map(([k, t]) => ({ ...PASS, ...t, [k]: true }) as F),
+		fc.array(fc.boolean(), { minLength: BUILTIN_VARS.length, maxLength: BUILTIN_VARS.length }).map((b) => Object.fromEntries(BUILTIN_VARS.map((k, i) => [k, b[i]])) as F),
+	);
+	const seen = new Set<string>();
+	await fc.assert(
+		fc.asyncProperty(facts, where, async (f0, w) => {
+			const f = { ...f0, push: f0.push && w.prog === 3 };
+			const pin = BUILTIN_VARS.map((k) => (f[k] ? "(assert " + k + ")" : "(assert (not " + k + "))")).join("") + `(assert (= prog ${w.prog}))(assert (= dest ${w.dest}))(assert (= answeredMachine ${w.m}))(assert ${w.has ? "hasMachine" : "(not hasMachine)"})`;
+			if ((await run("(reset)" + BUILTIN_SMT + pin + "(check-sat)")) !== "sat") throw new Error("facts unsat");
+			const smt = names[Number((await run("(get-value (kind))")).match(/kind (\d)/)?.[1])];
+			const machine = w.has && w.prog === 0 && w.dest === w.m && !f.unexpandable;
+			const ts = builtinFromFacts({ ...f, machine });
+			seen.add(ts);
+			if (ts !== smt) throw new Error("ts " + ts + ", smt " + smt + ": " + JSON.stringify({ f, w }));
+		}),
+		{ numRuns: Math.ceil(runs / 10), examples: [[PASS, { prog: 0, dest: 1, m: 1, has: true }], [{ ...PASS, session: true }, { prog: 3, dest: 0, m: 1, has: false }], [{ ...PASS, pin: true }, { prog: 0, dest: 0, m: 1, has: false }], [{ ...PASS, local: true }, { prog: 3, dest: 0, m: 0, has: false }]] },
+	);
+	expect([...seen].sort()).toEqual([...names].sort());
 }, TIMEOUT);
