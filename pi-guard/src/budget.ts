@@ -24,9 +24,11 @@ export const argBytes = (argv: readonly string[]) => enc.encode(argv.join(" ")).
 
 /**
  * A character the card cannot show as itself (review F14c): NUL and the other C0 controls except tab and newline, DEL,
- * C1, and the BiDi controls that can make a card read in another order (embeddings, overrides, isolates, the marks).
+ * C1, the BiDi controls that can make a card read in another order (embeddings, overrides, isolates, the marks), and
+ * (review P2.3 #6) every other invisible format character (Cf: zero-width ones, the soft hyphen, tags) and the line and
+ * paragraph separators (Zl, Zp). Tab and newline are shown on the card as $'..' escapes (ui.ts shellWord).
  */
-const UNSHOWABLE = /[\x00-\x08\x0b-\x1f\x7f-\x9f\u{200e}\u{200f}\u{061c}\u{202a}-\u{202e}\u{2066}-\u{2069}]/u;
+const UNSHOWABLE = /[\x00-\x08\x0b-\x1f\x7f-\x9f\u{200e}\u{200f}\u{061c}\u{202a}-\u{202e}\u{2066}-\u{2069}\p{Cf}\p{Zl}\p{Zp}]/u;
 export const unshowable = (s: string) => UNSHOWABLE.test(s);
 const codePoint = (s: string) => `U+${(s.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, "0")}`;
 
