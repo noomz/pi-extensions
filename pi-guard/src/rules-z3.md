@@ -92,7 +92,11 @@ Three standalone checks, outside `Encoding.parts()` (which encodes rule matching
 `BUILTIN_SMT` in `test/z3/encode.ts` encodes `builtinFromFacts()` (`src/door/builtin.ts`) on its own, apart from
 `Encoding.parts()`. Each fact `builtinFacts()` computes is a Bool, except the machine fact, which is defined, not free:
 it holds only for ssh (`prog` 0) whose destination `dest` is the answered machine and whose remote script pi-guard can
-read. A push is git (`prog` 3). `kind` is an Int (0 refuse, 1 card, 2 run-local, 3 run-pin, 4 run-machine, 5
-run-session). The V20 test checks four closed formulas (a run on the machine answer is ssh to that destination; a push
-that reaches the host is asked or refused; a marked session runs only a local exec without a card; every run names its
-answer in scope), then that the TS order and the SMT order agree on generated facts.
+read, and whose call no `-l`, `-p` or `-i` retargets (`retarget`). A push is git's (`prog` 3) or an ssh remote
+script's (`prog` 0; Codex review of P2.2, F12). `mustAsk` (a saved ask rule or provenance, F14) asks like push and
+marked. `kind` is an Int (0 refuse, 1 card, 2 run-local, 3 run-pin, 4 run-machine, 5 run-session). The V20 test checks
+four closed formulas (a run on the machine answer is ssh to that destination; a push that reaches the host is asked or
+refused; a marked session runs only a local exec without a card; every run names its answer in scope), then that the
+TS order and the SMT order agree on generated facts. The F20 test runs production `builtinFacts()` on generated calls
+and pins every fact but push and machine from it; push comes from an independent model (`test/door-oracle.ts`) and
+machine from the SMT's own definition, so a fact the production gathering gets wrong shows up as a different kind.

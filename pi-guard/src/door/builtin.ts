@@ -421,7 +421,10 @@ export async function builtinFacts(call: DoorCall, program: BuiltinProgram, ctx:
 		}
 	}
 	// Item 10 (review F14b): a host, remote operand or repo URL that first appeared in third-party text: the card says so.
-	const traced = program === "ssh" ? (machine !== undefined ? [machine] : []) : program === "git" ? args.filter((a) => !a.startsWith("-")) : args.filter(isRemoteOperand);
+	// Like aeb7e07's traceableArgs, an endpoint is what third-party text can steer: ssh's destination, a git URL or path (a
+	// word with ":" or "/"; a remote name resolves through the repo's config, which where pins), a copy's remote operand.
+	// Plain words (fetch, origin, main) are not traced, so text that merely contains them forces no card (mustAsk, F14).
+	const traced = program === "ssh" ? (machine !== undefined ? [machine] : []) : program === "git" ? canonical.slice(1).filter((a) => !a.startsWith("-") && /[:/]/.test(a)) : args.filter(isRemoteOperand);
 	const hit = ctx.monitor.cameFrom(traced);
 	let note: string | undefined = hit ? `"${hit.arg.slice(0, 80)}" first appeared in the output of ${hit.source}, which a third party wrote` : undefined;
 	if (!note && decided?.stage === "provenance" && decided.provenance) note = decided.reason;
