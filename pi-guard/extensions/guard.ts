@@ -995,13 +995,15 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			// Gemini review of P1.4, finding 3: answers grant only once the box has set up (scratch volume, self-test over the
 			// start folders), so a box that fails leaves no resumed folder in the file tools' boundary. Folders first, then the
 			// exact paths against the boundary holding them (finding 7).
+			const gitPathsOf = new Map<string, string[]>();
+			const control = (root: string, env: Env) => gitPathsOf.get(root) ?? (gitPathsOf.set(root, gitControlPaths(root, env)).get(root) as string[]);
 			const replay = (kind: "folder" | "protected") => {
 				const refusals = [...box.refusals];
 				withPathCache(() => {
 					for (const a of answers) {
 						if (a.kind !== kind || a.scope !== "session" || box.refused(a.key) || box.answers.has(a.key)) continue;
 						try {
-							const grant = replayable(a, sessionBoundary as Boundary, e, refusals);
+							const grant = replayable(a, sessionBoundary as Boundary, e, refusals, control);
 							if (grant) box.answer({ key: a.key, scope: "session", kind: a.kind, path: a.path, undo: grant.undo });
 						} catch {
 							/* a check that throws grants nothing (review F7) */

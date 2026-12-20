@@ -224,7 +224,7 @@ export interface WallFacts {
 	widerOk: boolean;
 }
 
-export function wallFacts(rec: DenialRecord, b: Boundary, env: Env): WallFacts {
+export function wallFacts(rec: DenialRecord, b: Boundary, env: Env, control: (root: string, env: Env) => string[] = gitControlPaths): WallFacts {
 	const refused = rec.target;
 	const attributed = rec.attributed;
 	const write = typeof rec.op === "string" && rec.op.startsWith("file-write");
@@ -240,7 +240,7 @@ export function wallFacts(rec: DenialRecord, b: Boundary, env: Env): WallFacts {
 	if (facts.folder) {
 		const folder = facts.folder;
 		facts.already = b.exact.includes(p);
-		facts.gitControl = gitControlPaths(folder.path, env).some((g) => atOrUnder(p, g) || atOrUnder(p, physical(g) ?? g));
+		facts.gitControl = control(folder.path, env).some((g) => atOrUnder(p, g) || atOrUnder(p, physical(g) ?? g));
 		const rel = path.relative(folder.path, p);
 		// .github itself: the box denies the folder (copilot-instructions.md spans two parts), protectedRel names only the file.
 		facts.protectedName = protectedRel(rel) || path.basename(rel).normalize("NFKC").toUpperCase().toLowerCase() === ".github";
@@ -279,13 +279,14 @@ const REPLAY_CHILD = "pi-guard-replay";
  * askFromFacts) over the boundary now: an exact path only when that card names the same path and is not once only; a
  * folder only when that card's first offer is its key and it offers the answer, the wider offer dropped when it holds a
  * folder refused on the branch (as wallCardsAt drops it). A path not as the card wrote it (its real path) fails to match.
- * The grant's undo is the card's, never the entry's. Gemini review of P1.4, findings 1, 2, 4, 6, 7.
+ * The grant's undo is the card's, never the entry's. Gemini review of P1.4, findings 1, 2, 4, 6, 7. control: a replay of many
+ * answers reads each folder's git paths once (finding 8).
  */
-export function replayable(a: { key: string; kind: "folder" | "protected"; path: string }, b: Boundary, env: Env, refusals: Iterable<string> = []): { undo: boolean } | undefined {
+export function replayable(a: { key: string; kind: "folder" | "protected"; path: string }, b: Boundary, env: Env, refusals: Iterable<string> = [], control: (root: string, env: Env) => string[] = gitControlPaths): { undo: boolean } | undefined {
 	if (!path.isAbsolute(a.path) || ungrantable(a.path, env) !== undefined) return undefined;
 	if (a.kind === "protected") {
 		if (a.key !== `protected:${a.path}`) return undefined;
-		const card = askFromFacts(wallFacts({ op: "file-write-create", target: a.path, process: "", attributed: true }, b, env));
+		const card = askFromFacts(wallFacts({ op: "file-write-create", target: a.path, process: "", attributed: true }, b, env, control));
 		return !("told" in card) && card.kind === "protected" && card.path === a.path && !card.onceOnly ? { undo: card.undo } : undefined;
 	}
 	const first = a.key.slice("folder:".length);
