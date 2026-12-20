@@ -459,6 +459,14 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					places,
 					...(opts.door?.spawnRelay ? { spawnRelay: opts.door.spawnRelay } : {}),
 					...(opts.door?.helper ? { helper: opts.door.helper } : {}),
+					// Review 2, finding 7: the relay died: this session's calls go back to the f432068 route, and the view says so.
+					onExit: () => {
+						if (doorServer !== server) return;
+						doorServer = undefined;
+						doorAt = undefined;
+						setDoorView(["off (the door relay exited)"]);
+						refreshStatus(ctx);
+					},
 					hooks: {
 						ctx: (req) => doorCtxOf(req, generation),
 						ask: (card, req, signal) => askDoor(card, req, signal, generation),

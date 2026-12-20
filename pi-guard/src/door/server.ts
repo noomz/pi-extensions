@@ -144,6 +144,8 @@ export class DoorServer {
 			spawnRelay?: (binary: string, args: string[]) => RelayProc;
 			helper?: (cwd: string, signal: AbortSignal) => Promise<HelperRun>;
 			readyMs?: number;
+			/** Review 2, finding 7: the relay exited on its own (not by stop): the server has stopped itself. */
+			onExit?: () => void;
 		},
 	) {}
 
@@ -180,6 +182,10 @@ export class DoorServer {
 		relay.once("exit", () => {
 			this.readyWait?.(false);
 			this.abortAll();
+			// Review 2, finding 7: a relay that dies leaves no door behind that the session still routes to.
+			if (this.stopped) return;
+			this.stop();
+			this.o.onExit?.();
 		});
 		(relay.stdin as Writable & { on?: Writable["on"] }).on?.("error", () => undefined);
 		return new Promise<boolean>((resolve) => {

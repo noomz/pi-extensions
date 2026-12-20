@@ -455,6 +455,46 @@ describe("the extension with doors (fake Seatbelt, fake relay)", () => {
 	});
 });
 
+describe("review 2, finding 7: the relay exits on its own", () => {
+	test("DoorServer: onExit fires once, the links go; stop() before an exit never fires it", async () => {
+		const home3 = path.join(top, "exit");
+		const places3 = doorPlaces({ home: home3 }, "exit-session");
+		let exits = 0;
+		const mk = () => {
+			const relay = fakeRelay();
+			const server = new DoorServer({ binary: "/bin/echo", places: places3, spawnRelay: () => relay.proc, onExit: () => void exits++, hooks: { ctx: () => undefined, ask: async () => "no-ui" } });
+			return { relay, server };
+		};
+		const a = mk();
+		const started = a.server.start();
+		a.relay.ready();
+		expect(await started).toBe(true);
+		a.relay.proc.kill();
+		expect(exits).toBe(1);
+		expect(a.server.stopped).toBe(true);
+		expect(fs.existsSync(places3.shims)).toBe(false);
+		const b = mk();
+		const s2 = b.server.start();
+		b.relay.ready();
+		await s2;
+		b.server.stop();
+		b.relay.proc.kill();
+		expect(exits).toBe(1);
+	});
+	test("the extension: the view says the door is off and ps keeps the f432068 route", async () => {
+		const h = harness({ name: "seatbelt" });
+		await h.start();
+		for (let i = 0; i < 100 && !((await h.view()).includes("doors: process list (helper)") && !(await h.view()).includes("starting")); i++) await settle();
+		expect(await h.view()).toContain("doors: process list (helper)");
+		h.relay().proc.kill();
+		expect(await h.view()).toContain("doors: off (the door relay exited)");
+		const n = h.wrapped.length;
+		await h.call("ps aux | grep tart", "x1", h.mkCtx(["n"]));
+		expect(h.wrapped.length).toBe(n);
+		await h.shutdown();
+	});
+});
+
 describe("the f432068 route without ready doors", () => {
 	test("doors off: ps keeps its host-only route, the view says so", async () => {
 		const h = harness({ name: "seatbelt", doorOff: true });
