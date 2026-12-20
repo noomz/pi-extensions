@@ -192,6 +192,14 @@ describe("the plain door verdict (I.door, give-up 7)", () => {
 		const cmd = doorCardModel({ door: "plain", program: "/bin/x", argv: ["x"] }, `echo safe${String.fromCodePoint(0x202e)}txt${String.fromCodePoint(0x2028)}x${String.fromCodePoint(0xe0041)}`);
 		expect(cmd.command.join("")).toBe(`echo safe${BS}u202etxt${BS}u2028x${BS}u{e0041}`);
 	});
+	test("review P2.3 #7 (SPEC-boundary §C): an argument that first appeared in third-party text puts a note on the plain card", () => {
+		const monitor = { cameFrom: (args: string[]) => (args.includes("p7") ? { arg: "p7", source: "web_fetch https://x.test" } : undefined) };
+		const x = v(["herdr", "pane", "read", "p7"], { monitor });
+		expect(x).toMatchObject({ kind: "card", door: "plain", note: '"p7" first appeared in the output of web_fetch https://x.test, which a third party wrote' });
+		expect(v(["herdr", "pane", "read", "p8"], { monitor })).not.toHaveProperty("note");
+		const m = doorCardModel({ door: "plain", program: HOST.herdr, argv: ["herdr", "pane", "read", "p7"], note: (x as { note: string }).note }, "herdr pane read p7");
+		expect(m.lines).toContain('Careful: "p7" first appeared in the output of web_fetch https://x.test, which a third party wrote.');
+	});
 	test("6: a marked session gets a card (a plain call never runs without one)", () => {
 		expect(v(["tart", "list"], { marked: true }).kind).toBe("card");
 	});

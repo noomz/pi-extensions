@@ -1405,6 +1405,7 @@ export function doorCardModel(
 				printable(`It runs ${card.program} on this machine, outside the box, with exactly these words:`),
 				printable(`  ${card.argv.map(shellWord).join(" ")}`),
 				"pi-guard does not know what this program does with its arguments.",
+				...(card.note ? [printable(`Careful: ${card.note}.`)] : []),
 				"Once: this call only. No: refused for this session.",
 			];
 	return {
