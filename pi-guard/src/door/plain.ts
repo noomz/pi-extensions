@@ -14,19 +14,34 @@ import { argValues } from "./verdict.ts";
 export const HERDR_PANE_TYPING: ReadonlySet<string> = new Set(["send-text", "send-keys", "run", "close"]);
 /** herdr agent subcommands that change something (herdr/src/cli/agent/bindings.rs). */
 export const HERDR_AGENT_MUTATING: ReadonlySet<string> = new Set(["focus", "send-keys", "rename", "prompt", "start", "attach"]);
-/** herdr's prefix options that take a value (herdr/src/cli/target.rs parse_machine_prefix). */
-const PREFIX_VALUE = /^--(machine|remote|session)$/;
+/**
+ * Review P2.3 #3: the options herdr reads before its group, each with a value (herdr/src/cli/target.rs
+ * parse_machine_prefix): --machine v, --machine=v, --session v, --remote v, --remote-keybindings v, and the =v forms.
+ * Any other option, or "--", before the group is refused: the door could not tell which word herdr takes as the group.
+ */
+const PREFIX_VALUE = /^--(machine|remote|session|remote-keybindings)$/;
+const PREFIX_INLINE = /^--(machine|remote|session|remote-keybindings)=/;
+/** Between group and verb herdr takes the first word as the verb (pane.rs, agent.rs: args.first()); only help may stand there. */
+const BETWEEN_OK = new Set(["-h", "--help"]);
 
-/** The herdr group and verb, after its prefix options. */
-export function herdrVerb(args: readonly string[]): { group?: string; verb?: string; rest: string[] } {
+/** The herdr group and verb, after its prefix options; bad: an option the door does not know, where it stands. */
+export function herdrVerb(args: readonly string[]): { group?: string; verb?: string; rest: string[]; bad?: string } {
 	let i = 0;
-	while (i < args.length && args[i].startsWith("-")) i += PREFIX_VALUE.test(args[i]) ? 2 : 1;
-	return { group: args[i], verb: args[i + 1], rest: args.slice(i + 2) };
+	while (i < args.length && args[i].startsWith("-")) {
+		if (PREFIX_VALUE.test(args[i])) i += 2;
+		else if (PREFIX_INLINE.test(args[i])) i += 1;
+		else return { rest: [], bad: args[i] };
+	}
+	const group = args[i];
+	const next = args[i + 1];
+	if (next !== undefined && next.startsWith("-")) return BETWEEN_OK.has(next) ? { group, rest: [] } : { group, rest: [], bad: next };
+	return { group, verb: next, rest: args.slice(i + 2) };
 }
 
 /** The V38 line when a herdr call would type into or close pi's own pane (or may), else undefined. args: argv after herdr. */
 export function herdrOwnPane(args: readonly string[], ownPane: string | undefined): string | undefined {
-	const { group, verb, rest } = herdrVerb(args);
+	const { group, verb, rest, bad } = herdrVerb(args);
+	if (bad !== undefined) return `pi-guard: herdr: ${bad} before the subcommand is not an option the door knows, so it cannot tell which pane the call acts on; it is refused`;
 	if (group === "agent" && verb !== undefined && HERDR_AGENT_MUTATING.has(verb))
 		return `pi-guard: herdr agent ${verb} is refused at the door: an agent may be pi's own pane, which the door cannot tell from its name`;
 	if (group !== "pane" || verb === undefined || !HERDR_PANE_TYPING.has(verb)) return undefined;
