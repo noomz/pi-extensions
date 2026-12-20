@@ -597,10 +597,10 @@ test("V20 (SPEC-boundary): a machine answer Z3 finds covers only ssh to that mac
 	expect(await run("(reset)" + BUILTIN_SMT + "(assert (or (and (= kind 2) (not local)) (and (= kind 3) (not pin)) (and (= kind 5) (not session))))(check-sat)")).toBe("unsat");
 	// The TS order is the SMT order at every combination Z3 is asked about (machine from the SMT's own definition).
 	type F = Record<(typeof BUILTIN_VARS)[number], boolean>;
-	const PASS: F = { member: true, badProgram: false, denied: false, badOption: false, badArg: false, stdinScript: false, gitRefused: false, local: false, preflightRefused: false, configRefused: false, refusedKey: false, push: false, marked: false, unexpandable: false, pin: false, session: false };
+	const PASS: F = { member: true, badProgram: false, denied: false, badOption: false, badArg: false, stdinScript: false, gitRefused: false, local: false, preflightRefused: false, configRefused: false, refusedKey: false, push: false, marked: false, mustAsk: false, unexpandable: false, pin: false, session: false };
 	const names = ["refuse", "card", "run-local", "run-pin", "run-machine", "run-session"] as const;
-	const gates = BUILTIN_VARS.filter((k) => !["marked", "session", "pin", "local", "unexpandable", "push"].includes(k));
-	const tail = fc.record({ marked: fc.boolean(), session: fc.boolean(), pin: fc.boolean(), local: fc.boolean(), unexpandable: fc.boolean() });
+	const gates = BUILTIN_VARS.filter((k) => !["marked", "mustAsk", "session", "pin", "local", "unexpandable", "push"].includes(k));
+	const tail = fc.record({ marked: fc.boolean(), mustAsk: fc.boolean(), session: fc.boolean(), pin: fc.boolean(), local: fc.boolean(), unexpandable: fc.boolean() });
 	const where = fc.record({ prog: fc.integer({ min: 0, max: 3 }), dest: fc.integer({ min: 0, max: 2 }), m: fc.integer({ min: 0, max: 2 }), has: fc.boolean() });
 	const facts = fc.oneof(
 		tail.map((t) => ({ ...PASS, ...t })),
@@ -610,7 +610,7 @@ test("V20 (SPEC-boundary): a machine answer Z3 finds covers only ssh to that mac
 	const seen = new Set<string>();
 	await fc.assert(
 		fc.asyncProperty(facts, where, async (f0, w) => {
-			const f = { ...f0, push: f0.push && w.prog === 3 };
+			const f = { ...f0, push: f0.push && (w.prog === 3 || w.prog === 0) };
 			const pin = BUILTIN_VARS.map((k) => (f[k] ? "(assert " + k + ")" : "(assert (not " + k + "))")).join("") + `(assert (= prog ${w.prog}))(assert (= dest ${w.dest}))(assert (= answeredMachine ${w.m}))(assert ${w.has ? "hasMachine" : "(not hasMachine)"})`;
 			if ((await run("(reset)" + BUILTIN_SMT + pin + "(check-sat)")) !== "sat") throw new Error("facts unsat");
 			const smt = names[Number((await run("(get-value (kind))")).match(/kind (\d)/)?.[1])];

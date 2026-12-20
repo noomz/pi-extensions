@@ -645,18 +645,19 @@ module Decide {
   // SPEC-boundary I.door, V19, V20, V27 (T23 P2.2): door/builtin.ts builtinFromFacts over its facts, each a free boolean,
   // in its order: the caller's run in flight, a bad program (not found, not its family, box-writable), analyse refused the
   // argv text, an option off the allowlist, a bad argument, an ssh script on stdin, a refused git form; then a local exec
-  // runs in the box; then a failed git preflight, code-bearing config the box can write, a refused key refuse; push, a
-  // marked session and an unreadable remote script ask; a sandbox pin, a machine answer, a session answer run; else a card.
+  // runs in the box; then a failed git preflight, code-bearing config the box can write, a refused key refuse; push (git's
+  // or a remote script's), a marked session, a saved ask rule or provenance (mustAsk; review P2.2 F12, F14) and an
+  // unreadable remote script ask; a sandbox pin, a machine answer, a session answer run; else a card.
   datatype BuiltinFacts = BuiltinFacts(member: bool, badProgram: bool, denied: bool, badOption: bool, badArg: bool, stdinScript: bool,
                                        gitRefused: bool, local: bool, preflightRefused: bool, configRefused: bool, refusedKey: bool,
-                                       push: bool, marked: bool, unexpandable: bool, pin: bool, machine: bool, session: bool)
+                                       push: bool, marked: bool, mustAsk: bool, unexpandable: bool, pin: bool, machine: bool, session: bool)
   datatype BuiltinKind = BRefuse | BCard | BRunLocal | BRunPin | BRunMachine | BRunSession
 
   function BuiltinVerdictOf(f: BuiltinFacts): BuiltinKind {
     if !f.member || f.badProgram || f.denied || f.badOption || f.badArg || f.stdinScript || f.gitRefused then BRefuse
     else if f.local then BRunLocal
     else if f.preflightRefused || f.configRefused || f.refusedKey then BRefuse
-    else if f.push || f.marked || f.unexpandable then BCard
+    else if f.push || f.marked || f.mustAsk || f.unexpandable then BCard
     else if f.pin then BRunPin
     else if f.machine then BRunMachine
     else if f.session then BRunSession
@@ -678,10 +679,16 @@ module Decide {
   // V20, V19: a machine answer runs a call only when the machine fact holds (ssh to that destination, a remote script
   // pi-guard can read), never a push or an unreadable script; every run names an answer in scope.
   lemma MachineOnlyThatMachine(f: BuiltinFacts)
-    ensures BuiltinVerdictOf(f) == BRunMachine ==> f.machine && !f.push && !f.marked && !f.unexpandable && !f.local
-    ensures BuiltinVerdictOf(f) == BRunPin ==> f.pin && !f.push && !f.marked
-    ensures BuiltinVerdictOf(f) == BRunSession ==> f.session && !f.push && !f.marked && !f.unexpandable
+    ensures BuiltinVerdictOf(f) == BRunMachine ==> f.machine && !f.push && !f.marked && !f.mustAsk && !f.unexpandable && !f.local
+    ensures BuiltinVerdictOf(f) == BRunPin ==> f.pin && !f.push && !f.marked && !f.mustAsk
+    ensures BuiltinVerdictOf(f) == BRunSession ==> f.session && !f.push && !f.marked && !f.mustAsk && !f.unexpandable
     ensures !f.member ==> BuiltinVerdictOf(f) == BRefuse
+  {}
+
+  // Review P2.2 F14: a saved ask rule or provenance (mustAsk) asks at every built-in door call that reaches the host,
+  // whatever pin, machine or session answer exists.
+  lemma MustAskAsks(f: BuiltinFacts)
+    ensures f.mustAsk && !f.local ==> BuiltinVerdictOf(f) == BRefuse || BuiltinVerdictOf(f) == BCard
   {}
 
 }

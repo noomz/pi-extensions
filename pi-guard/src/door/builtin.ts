@@ -19,10 +19,10 @@ import { crossingKey } from "../boundary.ts";
 import { neverListEntry, personOnly } from "../box/policy.ts";
 import type { Preflight } from "../box/git-preflight.ts";
 import { q } from "../box/seatbelt.ts";
-import { type Env, foldName, gitArgs, gitBuiltin, gitGlobals, isGuardPath, isSecretPath, physical, spellings, within } from "../effects.ts";
+import { type Env, foldName, gitArgs, gitBuiltin, gitGlobals, isGuardPath, isSecretPath, physical, spellings, tagsOf, within } from "../effects.ts";
 import type { TraceMonitor } from "../monitor.ts";
 import { INTERPRETERS, parseCommand, SHELLS } from "../parse.ts";
-import { expandRemote } from "../remote.ts";
+import { expandRemote, REMOTE_ENV } from "../remote.ts";
 import type { Sandbox, SshConfig } from "../sandbox.ts";
 import { argPaths, argValues, boxCanWrite, type DoorCall, type DoorCtx, type DoorVerdict } from "./verdict.ts";
 
@@ -69,6 +69,11 @@ export interface BuiltinFacts {
 	push: boolean;
 	/** The monitor's mark, or the monitor would block this call's egress: a card whatever answer exists. */
 	marked: boolean;
+	/**
+	 * Review P2.2 F14: a saved ask rule matched the argv text (forcedAsk), or its host, operand or URL came from third-party
+	 * text (provenance): a card whatever answer exists, as at aeb7e07, where these were never boxed or answered for.
+	 */
+	mustAsk: boolean;
 	/** ssh whose remote script expandRemote cannot read: a card every time, no answer covers it. */
 	unexpandable: boolean;
 	/** A sandbox pin covers the call as aeb7e07's sandboxCoverage did. */
@@ -76,7 +81,7 @@ export interface BuiltinFacts {
 	machine: boolean;
 	session: boolean;
 }
-export const BUILTIN_FACTS = ["member", "badProgram", "denied", "badOption", "badArg", "stdinScript", "gitRefused", "local", "preflightRefused", "configRefused", "refusedKey", "push", "marked", "unexpandable", "pin", "machine", "session"] as const;
+export const BUILTIN_FACTS = ["member", "badProgram", "denied", "badOption", "badArg", "stdinScript", "gitRefused", "local", "preflightRefused", "configRefused", "refusedKey", "push", "marked", "mustAsk", "unexpandable", "pin", "machine", "session"] as const;
 export type BuiltinKind = "refuse" | "card" | "run-local" | "run-pin" | "run-machine" | "run-session";
 
 /** SPEC-boundary I.door, V19, V20, V27 (T23): the built-in verdict's kind from its facts. */
@@ -84,7 +89,7 @@ export function builtinFromFacts(f: BuiltinFacts): BuiltinKind {
 	if (!f.member || f.badProgram || f.denied || f.badOption || f.badArg || f.stdinScript || f.gitRefused) return "refuse";
 	if (f.local) return "run-local";
 	if (f.preflightRefused || f.configRefused || f.refusedKey) return "refuse";
-	if (f.push || f.marked || f.unexpandable) return "card";
+	if (f.push || f.marked || f.mustAsk || f.unexpandable) return "card";
 	if (f.pin) return "run-pin";
 	if (f.machine) return "run-machine";
 	return f.session ? "run-session" : "card";
@@ -297,7 +302,7 @@ export async function builtinFacts(call: DoorCall, program: BuiltinProgram, ctx:
 	const name = program;
 	const real = ctx.resolve(argv0);
 	const roots = folderRoots(ctx);
-	const f: BuiltinFacts = { member: ctx.inflight.has(call.run), badProgram: false, denied: false, badOption: false, badArg: false, stdinScript: false, gitRefused: false, local: false, preflightRefused: false, configRefused: false, refusedKey: false, push: false, marked: ctx.marked, unexpandable: false, pin: false, machine: false, session: false };
+	const f: BuiltinFacts = { member: ctx.inflight.has(call.run), badProgram: false, denied: false, badOption: false, badArg: false, stdinScript: false, gitRefused: false, local: false, preflightRefused: false, configRefused: false, refusedKey: false, push: false, marked: ctx.marked, mustAsk: false, unexpandable: false, pin: false, machine: false, session: false };
 	const whys: [keyof BuiltinFacts, string][] = [];
 	const set = (k: keyof BuiltinFacts, why: string) => {
 		if (!f[k]) whys.push([k, why]);
@@ -340,8 +345,14 @@ export async function builtinFacts(call: DoorCall, program: BuiltinProgram, ctx:
 			// V20: the machine answer is for the destination as typed; -l, -p or -i reach another account, port or key.
 			offers = s.retarget ? ["once", "session"] : ["once", "session", "machine"];
 			const c = parseCommand(text, okCwd ? call.cwd : "/", ctx.env).commands[0];
-			if (!c || !expandRemote(c)) {
+			const r = c ? expandRemote(c) : undefined;
+			if (!r || !r.parsed.ok) {
 				f.unexpandable = true;
+				offers = ["once"];
+			} else if (r.parsed.commands.some((rc) => tagsOf(rc, REMOTE_ENV).has("push") || tagsOf(rc, REMOTE_ENV).has("publish"))) {
+				// Review P2.2 F12 (V27): a push or publish in the remote script is a push: the push card, once, whatever answer.
+				f.push = true;
+				key = crossingKey({ kind: "push" });
 				offers = ["once"];
 			}
 		}
@@ -424,6 +435,8 @@ export async function builtinFacts(call: DoorCall, program: BuiltinProgram, ctx:
 	const hit = ctx.monitor.cameFrom(traced);
 	let note: string | undefined = hit ? `"${hit.arg.slice(0, 80)}" first appeared in the output of ${hit.source}, which a third party wrote` : undefined;
 	if (!note && decided?.stage === "provenance" && decided.provenance) note = decided.reason;
+	// Review P2.2 F14: a saved ask rule and provenance outrank every reusable answer (pin, machine, exact call).
+	if (decided?.forcedAsk === true || decided?.stage === "provenance" || note !== undefined) f.mustAsk = true;
 	if (decided?.decision === "allow" && /^covered by sandbox /.test(decided.reason)) f.pin = true;
 
 	// Before a host git runs: the preflight, then code-bearing config from a file the box can write.

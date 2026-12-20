@@ -127,6 +127,39 @@ describe("item 4 (V27): push asks every time", () => {
 	});
 });
 
+describe("review P2.2 F12 (V27): a push in a remote script is a push", () => {
+	test("ssh h 'git push origin main' under a machine answer and an exact-call answer: a once-only push card", async () => {
+		const machines = new Set(["h"]);
+		for (const argv of [["ssh", "h", "git push origin main"], ["ssh", "h", "git", "push", "origin", "main"], ["ssh", "h", "cd /srv/app && git push"], ["ssh", "h", "npm publish"]]) {
+			const answers = new Map([[crossingKey({ kind: "builtin", program: "ssh", args: argv.slice(1) }), "session" as const]]);
+			const v = await verdict(argv, { machines, answers });
+			expect([argv.join(" "), v.kind, v.kind === "card" && v.key, v.kind === "card" && v.offers]).toEqual([argv.join(" "), "card", "push", ["once"]]);
+		}
+		// A refused push refuses a remote one too (V33).
+		expect(await verdict(["ssh", "h", "git push"], { machines, refused: new Set(["push"]) })).toMatchObject({ kind: "refuse", why: expect.stringContaining("refused a push") });
+		expect(await verdict(["ssh", "h", "git status"], { machines })).toMatchObject({ kind: "run", answer: "machine" });
+	});
+});
+
+describe("review P2.2 F14: a saved ask rule and provenance outrank every reusable answer", () => {
+	test("a host-scoped ask rule for uptime: a card under a machine answer, an exact-call answer and a pin", async () => {
+		const ask = { effect: "ask" as const, tool: "bash" as const, program: "uptime", host: "h" };
+		const argv = ["ssh", "h", "uptime"];
+		const answers = new Map([[crossingKey({ kind: "builtin", program: "ssh", args: argv.slice(1) }), "session" as const]]);
+		expect(await verdict(argv, { machines: new Set(["h"]), answers })).toMatchObject({ kind: "run" });
+		expect(await verdict(argv, { machines: new Set(["h"]), answers, rules: [ask] })).toMatchObject({ kind: "card" });
+		const pin: Sandbox = { name: "h", user: "admin", host: "192.168.64.5", port: 22 };
+		const sshConfig = () => ({ stdout: "hostname 192.168.64.5\nuser admin\nport 22\n", stderr: "" });
+		expect(await verdict(argv, { sandboxes: [pin], sshConfig })).toMatchObject({ kind: "run", answer: "pin" });
+		expect(await verdict(argv, { sandboxes: [pin], sshConfig, rules: [ask] })).toMatchObject({ kind: "card" });
+	});
+	test("a host from third-party text: a card even under a machine answer", async () => {
+		const mon = new TraceMonitor(env);
+		(mon as unknown as { cameFrom: (a: string[]) => unknown }).cameFrom = (a: string[]) => (a.includes("evil-host") ? { arg: "evil-host", source: "curl x" } : undefined);
+		expect(await verdict(["ssh", "evil-host", "uptime"], { monitor: mon, machines: new Set(["evil-host"]) })).toMatchObject({ kind: "card", note: expect.stringContaining("third party") });
+	});
+});
+
 describe("item 5: a marked session asks at every door call", () => {
 	test("ssh to a machine in the task, and a session-answered fetch: cards", async () => {
 		const tainted = new TraceMonitor(env);
@@ -316,6 +349,7 @@ describe("builtinFromFacts (pure order)", () => {
 		expect(builtinFromFacts({ ...none, member: true, push: true, session: true, machine: true })).toBe("card");
 		expect(builtinFromFacts({ ...none, member: true, marked: true, pin: true })).toBe("card");
 		expect(builtinFromFacts({ ...none, member: true, machine: true })).toBe("run-machine");
+		expect(builtinFromFacts({ ...none, member: true, mustAsk: true, machine: true, pin: true, session: true })).toBe("card");
 		expect(builtinFromFacts({ ...none, member: true, local: true, denied: true })).toBe("refuse");
 	});
 	test("builtinFacts returns one V38 line for the first refusing fact", async () => {
