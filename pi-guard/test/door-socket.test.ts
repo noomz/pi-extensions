@@ -350,7 +350,8 @@ function harness(o: { name: "seatbelt" | "bwrap"; spawnFails?: boolean; doorOff?
 	const theme = { fg: (_c: string, s: string) => s, bold: (s: string) => s, bg: (_c: string, s: string) => s, inverse: (s: string) => s };
 	let open = 0;
 	let maxOpen = 0;
-	const mkCtx = (keys: string[] | "hold" = ["y"], hasUI = true) => {
+	/** keys, "hold" (never answered), or a promise of keys (answered when it resolves; Codex P2.4 review tests). */
+	const mkCtx = (keys: string[] | "hold" | Promise<string[]> = ["y"], hasUI = true) => {
 		const notes: string[] = [];
 		const rendered: string[][] = [];
 		return {
@@ -378,14 +379,14 @@ function harness(o: { name: "seatbelt" | "bwrap"; spawnFails?: boolean; doorOff?
 						const comp = factory({ requestRender: () => {} }, theme, {}, done);
 						rendered.push(comp.render(80));
 						if (keys === "hold") return;
-						setTimeout(() => {
+						void Promise.resolve(keys).then((ks) => setTimeout(() => {
 							clock += 1000;
-							for (const k of keys) {
+							for (const k of ks) {
 								comp.handleInput(k);
 								clock += KEY_SETTLE_MS;
 								for (const run of [...held]) run();
 							}
-						}, 5);
+						}, 5));
 					}),
 			},
 		};
@@ -1381,6 +1382,47 @@ describe("T23 P2.4: a refused connect to a unix socket is a socket card at tool_
 		expect(h.wrapped.at(-1)?.sockets).toBeUndefined();
 		await h.shutdown();
 	});
+});
+
+describe("T23 P2.4 review (Codex)", () => {
+	const sock = path.join(top, "cx.sock");
+	const rec = (target: string, mark: string, process = "nc"): Denial => ({ process, pid: 7, op: "network-outbound", path: target, time: Date.now(), mark, kernel: true });
+	const penv = { PATH: "/usr/bin:/bin", HOME: home };
+	const ready = async (h: ReturnType<typeof harness>) => {
+		for (let i = 0; i < 100; i++) {
+			const v = await h.view();
+			if (v.includes("doors: process list (helper)") && !v.includes("starting")) return;
+			await settle();
+		}
+		throw new Error("doors not ready");
+	};
+	test("#2: a socket card left open across a session reset never answers the next session's wall (headless or not)", async () => {
+		const h = harness({ name: "seatbelt", watch: true, penv });
+		await h.start();
+		await ready(h);
+		let release: (k: string[]) => void = () => {};
+		const later = new Promise<string[]>((r) => (release = r));
+		h.setRecords((mark) => [rec(sock, mark)]);
+		expect(await h.call("cat a.txt", "c2a")).toBeUndefined();
+		const old = h.result("c2a", "connect: Operation not permitted", 1, h.mkCtx(later));
+		await settle();
+		// The session starts again (a reset) while that card is open; a headless run of the new session walls on the same socket.
+		await h.start(h.mkCtx([], false));
+		await ready(h).catch(() => undefined);
+		h.setRecords((mark) => [rec(sock, mark)]);
+		const n = h.wrapped.length;
+		const r = await h.call("cat a.txt", "c2b", h.mkCtx([], false));
+		const fresh = r === undefined ? h.result("c2b", "connect: Operation not permitted", 1, h.mkCtx([], false)) : Promise.resolve("");
+		await settle();
+		release(["s"]);
+		await old;
+		await fresh;
+		h.setRecords(() => []);
+		await h.call("cat a.txt", "c2c", h.mkCtx([], false));
+		expect(h.wrapped.slice(n).every((w) => w.sockets === undefined)).toBe(true);
+		await h.shutdown();
+	});
+	//CODEX-NEXT
 });
 
 describe("T23 P2.4 test 4: bwrap, and Seatbelt with doors off, keep the f432068 route for a socket wall", () => {
