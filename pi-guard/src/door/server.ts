@@ -108,10 +108,12 @@ export function runProgram(program: string, args: string[], cwd: string, signal:
 		child.stdout?.on("data", (d: Buffer) => out("o", d));
 		child.stderr?.on("data", (d: Buffer) => out("e", d));
 		child.on("error", (e) => out("e", Buffer.from(`${String(e)}\n`)));
+		// D8 (P2.3), review P2.3 #10: a plain door program's group does not outlive it (no jobs until T24). Killed on "exit",
+		// while the leader's pid is still its own: "close" waits for every holder of the pipes, so a child left behind with
+		// stdout open would keep the call (and the group) alive.
+		if (reap) child.once("exit", kill);
 		child.on("close", (code) => {
 			signal.removeEventListener("abort", kill);
-			// D8 (P2.3): a plain door program's group does not outlive its call (no jobs until T24).
-			if (reap) kill();
 			resolve(code ?? 126);
 		});
 	});
