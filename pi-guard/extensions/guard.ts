@@ -1189,6 +1189,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		sessionBoundary = undefined;
 		boxDeps.backend = undefined;
 		pendingCards.clear();
+		// Codex P2.4 #2: a socket card of the last session never answers this one.
+		pendingSockets.clear();
 		cardChain = Promise.resolve();
 		// P1.1 review finding 2: the box set-up below changes box state only while this session is the current one.
 		const generation = box.generation;
@@ -1852,7 +1854,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		}
 	}
 
-	const pendingSockets = new Map<string, Promise<SocketOutcome>>();
+	/** Open socket cards by key, each with the session generation that showed it (Codex P2.4 #2). */
+	const pendingSockets = new Map<string, { generation: number; job: Promise<SocketOutcome> }>();
 	type SocketOutcome = { choice: SocketChoice | "waiting" | "aborted" | "no-ui"; askMs?: number; wallCardMs?: number };
 
 	/** T23 P2.4: one socket card: TUI through show() with a timeout and ctx.signal, else ctx.ui.select with both. */
@@ -2033,15 +2036,22 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					continue;
 				}
 				asked++;
-				let job = pendingSockets.get(key);
+				// Codex P2.4 #2: with no person present nothing is asked and no other card's answer is taken; a card joins only
+				// one of this session.
+				const generation = box.generation;
+				const open = pendingSockets.get(key);
+				let job = open && open.generation === generation ? open.job : undefined;
+				if (!ctx.hasUI) job = Promise.resolve<SocketOutcome>({ choice: "no-ui" });
 				if (!job) {
 					const mine = cardChain.then(() => askSocketCard(m, ctx, endedAt));
 					cardChain = mine.catch(() => undefined);
-					pendingSockets.set(key, mine);
-					mine.finally(() => pendingSockets.get(key) === mine && pendingSockets.delete(key)).catch(() => undefined);
+					const held = { generation, job: mine };
+					pendingSockets.set(key, held);
+					mine.finally(() => pendingSockets.get(key) === held && pendingSockets.delete(key)).catch(() => undefined);
 					job = mine;
 				}
 				const o = await job;
+				if (box.generation !== generation) return { cards };
 				if (stale()) return { cards };
 				const choice = o.choice;
 				// A button the card did not offer (a hand-made answer) counts as no answer.
