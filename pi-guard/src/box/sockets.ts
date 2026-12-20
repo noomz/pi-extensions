@@ -90,12 +90,37 @@ export const socketRecord = (r: DenialRecord) => r.op === "network-outbound" && 
  * path and is never offered for a door-only socket; a door per call only for a program socketDialer names.
  */
 export function socketAsk(rec: DenialRecord, env: Env, penv: NodeJS.ProcessEnv, dialer: (processName: string) => string | undefined = () => undefined): SocketAsk | { told: string; refused: string } | undefined {
-	if (!socketRecord(rec)) return undefined;
-	if (!rec.attributed) return { told: "not attributed to this run", refused: rec.target };
-	const doorOnly = socketDoorOnly(rec.target, env, penv);
-	const door = dialer(rec.process);
-	return { kind: "socket", path: rec.target, refused: rec.target, session: doorOnly === undefined, ...(doorOnly ? { doorOnly } : {}), ...(door ? { door } : {}) };
+	const socket = socketRecord(rec);
+	const doorOnly = socket && rec.attributed ? socketDoorOnly(rec.target, env, penv) : undefined;
+	const door = socket && rec.attributed ? dialer(rec.process) : undefined;
+	const v = socketFromFacts({ socket, attributed: rec.attributed, doorOnly: doorOnly !== undefined, dialer: door !== undefined });
+	if (v.ask === "none") return undefined;
+	if (v.ask === "told") return { told: "not attributed to this run", refused: rec.target };
+	return { kind: "socket", path: rec.target, refused: rec.target, session: v.session, ...(doorOnly ? { doorOnly } : {}), ...(door && v.door ? { door } : {}) };
 }
+
+/**
+ * The facts socketAsk decides on (Decide.dfy SocketFacts models them as free booleans; test/dafny.test.ts replays
+ * socketFromFacts against Decide.SocketAskOf): a socket record, attributed to this run, a door-only socket, a dialer a
+ * plain door may run.
+ */
+export interface SocketFacts {
+	socket: boolean;
+	attributed: boolean;
+	doorOnly: boolean;
+	dialer: boolean;
+}
+export const SOCKET_FACTS = ["socket", "attributed", "doorOnly", "dialer"] as const;
+
+/** SPEC-boundary V32, V20, I.door (T23 P2.4): no card for no socket record, told when unattributed, else a card whose session offer needs a socket that is not door only. */
+export function socketFromFacts(f: SocketFacts): { ask: "none" | "told" | "card"; session: boolean; door: boolean } {
+	if (!f.socket) return { ask: "none", session: false, door: false };
+	if (!f.attributed) return { ask: "told", session: false, door: false };
+	return { ask: "card", session: !f.doorOnly, door: f.dialer };
+}
+
+/** SPEC-boundary V20 (T23 P2.4; Decide.SocketAllowed): a socket is allowed in a profile only when answered for the session, not door per call, and not door only. */
+export const socketAllowFromFacts = (f: { answered: boolean; doorAnswer: boolean; doorOnly: boolean }) => f.answered && !f.doorAnswer && !f.doorOnly;
 
 /** V20, V33: a socket answer's key (crossingKey's socket kind). */
 export const socketKey = (p: string) => `socket:${p}`;
@@ -110,5 +135,6 @@ export function replayableSocket(a: { key: string; path: string }, env: Env, pen
 
 /** V20: the socket allows a profile may carry: the answered paths, absolute, deduplicated, never a door-only one. */
 export function socketAllows(answered: readonly string[], env: Env, penv: NodeJS.ProcessEnv = process.env): string[] {
-	return [...new Set(answered)].filter((p) => path.isAbsolute(p) && !p.includes("\n") && !p.includes('"') && socketDoorOnly(p, env, penv) === undefined);
+	const unusable = (p: string) => !path.isAbsolute(p) || p.includes("\n") || p.includes('"');
+	return [...new Set(answered)].filter((p) => socketAllowFromFacts({ answered: true, doorAnswer: false, doorOnly: unusable(p) || socketDoorOnly(p, env, penv) !== undefined }));
 }

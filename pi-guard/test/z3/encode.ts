@@ -399,6 +399,18 @@ export const DOOR_SMT =
 	"(define-fun door () Int (ite (or (not member) hardDenied denyRule refusedName (not found) refusedReal boxWritable badArg serviceStart overBudget ownPane (not served) refusedKey) 0 (ite (or marked plain (not answered)) 1 2)))";
 
 /**
+ * SPEC-boundary I.door, V20, V32 (T23 P2.4): box/sockets.ts socketFromFacts and socketAllowFromFacts as SMT, standalone (not
+ * in Encoding.parts()). ask: 0 none, 1 told, 2 card; offerSession: the card offers This session; allow: the profile allows it.
+ */
+export const SOCKET_VARS = ["socket", "attributed", "doorOnly", "dialer", "answered", "doorAnswer"] as const;
+export const SOCKET_SMT =
+	SOCKET_VARS.map((v) => `(declare-const ${v} Bool)`).join("") +
+	"(define-fun ask () Int (ite (not socket) 0 (ite (not attributed) 1 2)))" +
+	"(define-fun offerSession () Bool (and (= ask 2) (not doorOnly)))" +
+	"(define-fun offerDoor () Bool (and (= ask 2) dialer))" +
+	"(define-fun allow () Bool (and answered (not doorAnswer) (not doorOnly)))";
+
+/**
  * SPEC-decidable I.budget (T23 P2.3): the door budget over the bytes and words a card shows, standalone, with the limits
  * passed in (tests read them from src/budget.ts, so the T13 report changes one file). Ties DOOR_SMT's overBudget to them.
  */

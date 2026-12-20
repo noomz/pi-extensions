@@ -712,6 +712,53 @@ module Decide {
 
   // Review P2.2 F14: a saved ask rule or provenance (mustAsk) asks at every built-in door call that reaches the host,
   // whatever pin, machine or session answer exists.
+  // SPEC-boundary I.door, I.wall, V20, V32 (T23 P2.4): box/sockets.ts socketFromFacts over its facts, each a free boolean:
+  // no card for a record that is no unix-socket connect, told when the kernel did not tag it with this run's mark, else a
+  // socket card whose session offer needs a socket that is not door only (herdr, IPC, docker, tmux, pi-guard's own, hidden
+  // or never listed: socketDoorOnly), with door per call when a plain door may run the dialer.
+  datatype SocketFacts = SocketFacts(socket: bool, attributed: bool, doorOnly: bool, dialer: bool)
+  datatype SocketAsk = SNone | STold | SCard(session: bool, door: bool)
+
+  function SocketAskOf(f: SocketFacts): SocketAsk {
+    if !f.socket then SNone
+    else if !f.attributed then STold
+    else SCard(!f.doorOnly, f.dialer)
+  }
+
+  // socketAllowFromFacts: a profile allows a socket only when it was answered for the session, not door per call, and not door only.
+  function SocketAllowed(answered: bool, doorAnswer: bool, doorOnly: bool): bool {
+    answered && !doorAnswer && !doorOnly
+  }
+
+  // One session answer as buildPolicy reads it: the socket (by id), whether it was answered door per call, whether it is door only.
+  datatype SockAnswer = SockAnswer(path: nat, door: bool, doorOnly: bool)
+
+  // The socket allows a profile carries (socketAllows over BoxState.sockets).
+  function SocketAllows(xs: seq<SockAnswer>): seq<nat> {
+    if |xs| == 0 then []
+    else (if SocketAllowed(true, xs[0].door, xs[0].doorOnly) then [xs[0].path] else []) + SocketAllows(xs[1..])
+  }
+
+  // V20: every socket allow in a profile names an answered socket that is neither door per call nor door only, and every
+  // such answer is allowed.
+  lemma SocketAllowOnlyAnswered(xs: seq<SockAnswer>)
+    ensures forall p :: p in SocketAllows(xs) ==> exists a :: a in xs && a.path == p && !a.door && !a.doorOnly
+    ensures forall a :: a in xs && !a.door && !a.doorOnly ==> a.path in SocketAllows(xs)
+  {
+    if |xs| > 0 {
+      SocketAllowOnlyAnswered(xs[1..]);
+      assert forall a :: a in xs ==> a == xs[0] || a in xs[1..];
+    }
+  }
+
+  // Open question 15, V32: a door-only socket (herdr's among them) is never offered nor allowed for the session, whatever
+  // the answers; an unattributed record gets no card.
+  lemma HerdrSocketNeverSession(f: SocketFacts, answered: bool, doorAnswer: bool)
+    ensures f.doorOnly ==> !(SocketAskOf(f).SCard? && SocketAskOf(f).session)
+    ensures f.doorOnly ==> !SocketAllowed(answered, doorAnswer, true)
+    ensures !f.attributed ==> !SocketAskOf(f).SCard?
+  {}
+
   lemma MustAskAsks(f: BuiltinFacts)
     ensures f.mustAsk && !f.local ==> BuiltinVerdictOf(f) == BRefuse || BuiltinVerdictOf(f) == BCard
   {}
