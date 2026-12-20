@@ -8,7 +8,7 @@ import { BUILD_CACHE_DIRS, buildPolicy, containsNever, EXEC_DIRS, forgetSecretSc
 import { buildBoundary } from "../src/boundary.ts";
 import { seatbeltProfile } from "../src/box/seatbelt.ts";
 import type { Wall } from "../src/box/types.ts";
-import { ungrantable, wallTarget } from "../src/box/walls.ts";
+import { replayable, ungrantable, wallAsk, wallTarget } from "../src/box/walls.ts";
 import { projectFileReview, trustedDir, trustedFile } from "../src/trusted-dirs.ts";
 import { analyse, decide } from "../src/decide.ts";
 import { TraceMonitor } from "../src/monitor.ts";
@@ -157,6 +157,25 @@ describe("buildPolicy", () => {
 		expect(isGuardPath(file, f.env)).toBe(true);
 		for (const p of [file, dir]) expect([p, ungrantable(p, f.env)]).toEqual([p, expect.any(String)]);
 		for (const d of [path.join(f.home, ".pi/agent"), path.join(f.home, ".pi")]) expect([d, containsNever(d, f.env)]).toEqual([d, true]);
+		// G-P1.4-9: the verdicts themselves. edit and write refuse; the deny follows every allow, even one naming the file.
+		for (const tool of ["edit", "write"])
+			for (const x of [file, dir]) {
+				const a = analyse({ tool, input: { path: x, content: "x" } }, { env: { ...f.env }, cwd: f.root, rules: [], monitor: new TraceMonitor(f.env) });
+				expect([tool, x, a.final?.decision]).toEqual([tool, x, "deny"]);
+			}
+		const wide = seatbeltProfile({ ...p, allowExact: [file], roots: [...p.roots, dir] });
+		const denyAt = (op: string) => wide.lastIndexOf(`(deny ${op}`);
+		expect(wide.slice(denyAt("file-write*"))).toContain(`(subpath "${path.join(f.home, ".pi")}")`);
+		expect(denyAt("file-write*")).toBeGreaterThan(wide.lastIndexOf("(allow file-write*"));
+		// No card offers it and no resumed answer grants it.
+		for (const x of [file, path.join(dir, "new/x")]) {
+			const card = wallAsk({ op: "file-write-create", target: x, process: "p", attributed: true }, buildBoundary(f.env, {}), f.env);
+			expect([x, "told" in card && card.final]).toEqual([x, true]);
+		}
+		const b = buildBoundary(f.env, {});
+		expect(replayable({ key: `folder:${dir}`, kind: "folder", path: dir }, b, f.env)).toBeUndefined();
+		expect(replayable({ key: `folder:${path.join(dir, "x")}`, kind: "folder", path: dir }, b, f.env)).toBeUndefined();
+		expect(replayable({ key: `protected:${file}`, kind: "protected", path: file }, b, f.env)).toBeUndefined();
 	});
 	test("hidden follows credential env vars", () => {
 		const q = buildPolicy(f.env, { caches: false, processEnv: { AWS_SHARED_CREDENTIALS_FILE: "~/creds/aws", DOCKER_CONFIG: path.join(f.home, "dk") } });

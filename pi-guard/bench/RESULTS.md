@@ -237,3 +237,14 @@ Same machine and harness, branch at 0078b63.
 - Each replayed answer is checked as its card was (`replayable`: `ungrantable` and `containsNever`, about 1.9 ms each with the real `$PATH` dirs); one path cache over the whole replay brings 50 answers from 97 ms to 14 ms. Limit base + 50 ms: within.
 - Live (tunnelkeeper clone, model openrouter `~deepseek/deepseek-flash-latest`): `mkdir -p .scratch/t69/control/.github` boxed and refused, card answered This session; the session holds one `answer` entry (scope session, undo true). `/guard keep` listed "1. exact path …/.github (session); standing: allowed"; `/guard keep 1` refused ("not available yet …"); no standing.json. Quit, resumed with `--session <id>`: `/guard boundary` lists the exact path; after removing `.github` from outside, the same mkdir ran boxed with no wall and no card. Control: a new session in the clone, same mkdir: one card (answered No, one `answer` entry scope refused). A write inside an existing `.github` (`touch .github/x`) is not walled with no answer, so it cannot show a resume.
 - Not run: the standing scenarios of Task 16 step 7 (nothing writes standing.json), a forked branch live (unit tests cover a fresh branch).
+
+### After the Gemini review of P1.4
+
+Answers now replay after the box set-up (finding 3), so `--ready` (new flag) times session_start through `/guard box on`, which awaits it; `--protected N` (new flag) adds N exact `.github` answers in the repo, each put through the card's check (finding 8).
+
+| harness | a65ce6c | branch |
+|---|---|---|
+| session_start --standing 50 | 1.5 / 1.7 ms | 2.8 / 3.2 ms |
+| session_start --answers 50 --protected 10 --ready | 19.1 / 21.1 ms | 50.6 / 53.7 ms |
+
+- Before the per-replay memo of each folder's git paths, the second row was 109.7 / 120.6 ms (two `git` runs per exact path). Limit base + 50 ms: within. session_start itself (no `--ready`) is 2.3 / 2.9 ms: the replay runs after it returns.

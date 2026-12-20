@@ -125,7 +125,8 @@ describe("previous builds load with standing.json and answer entries present (I.
 			expect(withNew.started).toBe(true);
 			expect(withNew.logEntries).toEqual(without.logEntries);
 			expect(withNew.logEntries.length).toBe(1);
-			expect(withNew.list).toEqual(without.list);			expect(withNew.warnings).toEqual(without.warnings);
+			expect(withNew.list).toEqual(without.list);
+			expect(withNew.list.join("\n")).toContain("docs/**");			expect(withNew.warnings).toEqual(without.warnings);
 		}, 60_000);
 	}
 });

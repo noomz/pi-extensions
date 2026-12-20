@@ -2,10 +2,12 @@
  * Time pi-guard's session_start handler (T22 perf base). Drives the given build's createGuard with a fake pi, a fixture
  * home and git repo under the system temp dir, sandbox on with a fake seatbelt-named backend, and prints p50 and p95 ms
  * of 30 session_start calls.
- *   bun bench/session-start.ts <pi-guard dir> [--standing N] [--answers N]
+ *   bun bench/session-start.ts <pi-guard dir> [--standing N] [--answers N] [--protected N] [--ready]
  * --standing N first writes N standing folder answers for the fixture repo into the fixture home's
  * .pi/agent/pi-guard/standing.json (a build that does not read the file ignores it). --answers N puts N session answer
- * entries (P1.4) for folders outside the repo on the branch each session_start replays (a build before P1.4 ignores them).
+ * entries (P1.4) for folders outside the repo on the branch each session_start replays (a build before P1.4 ignores them);
+ * --protected N adds N session answers for exact .github paths inside the repo (each check reads the repo's git paths).
+ * --ready times session_start through the box set-up (/guard box on awaits it): from P1.4 fixes, answers replay then.
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -18,6 +20,9 @@ const at = process.argv.indexOf("--standing");
 const standing = at > 0 ? Number(process.argv[at + 1]) : 0;
 const atAnswers = process.argv.indexOf("--answers");
 const answers = atAnswers > 0 ? Number(process.argv[atAnswers + 1]) : 0;
+const atProtected = process.argv.indexOf("--protected");
+const protectedN = atProtected > 0 ? Number(process.argv[atProtected + 1]) : 0;
+const ready = process.argv.includes("--ready");
 const RUNS = 30;
 
 const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-start-bench-")));
@@ -40,11 +45,12 @@ for (const d of [scratch.tmp, scratch.cache, scratch.bin]) fs.mkdirSync(d, { rec
 
 type Handler = (event: unknown, ctx: unknown) => Promise<unknown>;
 const handlers = new Map<string, Handler>();
+const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
 const entries: unknown[] = [];
 const BUILTIN = ["read", "grep", "find", "ls", "bash", "edit", "write"].map((name) => ({ name, sourceInfo: { path: `builtin:${name}`, source: "builtin", scope: "user", origin: "top-level" } }));
 const pi = {
 	on: (name: string, h: Handler) => void handlers.set(name, h),
-	registerCommand: () => {},
+	registerCommand: (name: string, c: { handler: (args: string, ctx: unknown) => Promise<void> }) => void commands.set(name, c),
 	registerToolRenderer: () => {},
 	getAllTools: () => BUILTIN,
 	exec: async () => ({ code: 1, stdout: "", stderr: "" }),
@@ -79,10 +85,15 @@ try {
 		entries.length = 0;
 		for (let j = 0; j < answers; j++) {
 			const p = path.join(home, "vms", `vm-${j}`);
-			entries.push({ type: "custom", customType: "pi-guard", data: { type: "answer", key: `folder:${p}`, kind: "folder", path: p, scope: "session", undo: false, at: "" } });
+			entries.push({ type: "custom", customType: "pi-guard", data: { type: "answer", key: `folder:${p}`, kind: "folder", path: p, scope: "session", undo: false, root, at: "" } });
+		}
+		for (let j = 0; j < protectedN; j++) {
+			const p = path.join(root, `sub-${j}`, ".github");
+			entries.push({ type: "custom", customType: "pi-guard", data: { type: "answer", key: `protected:${p}`, kind: "protected", path: p, scope: "session", undo: true, root, at: "" } });
 		}
 		const t = performance.now();
 		await start({}, ctx);
+		if (ready) await commands.get("guard")?.handler("box on", ctx);
 		ms.push(performance.now() - t);
 		// Let the background set-up (scratch, self-test) settle before the next start.
 		await new Promise((r) => setTimeout(r, 30));
@@ -92,4 +103,4 @@ try {
 }
 ms.sort((a, b) => a - b);
 const q = (p: number) => ms[Math.min(ms.length - 1, Math.ceil(p * ms.length) - 1)].toFixed(1);
-console.log(`session_start ${path.resolve(dir)}${standing ? ` --standing ${standing}` : ""}${answers ? ` --answers ${answers}` : ""}: n=${RUNS} p50 ${q(0.5)} ms p95 ${q(0.95)} ms`);
+console.log(`session_start ${path.resolve(dir)}${standing ? ` --standing ${standing}` : ""}${answers ? ` --answers ${answers}` : ""}${protectedN ? ` --protected ${protectedN}` : ""}${ready ? " --ready" : ""}: n=${RUNS} p50 ${q(0.5)} ms p95 ${q(0.95)} ms`);

@@ -18,6 +18,8 @@ execFileSync("git", ["init", "-q", "."], { cwd: root });
 const agent = path.join(home, ".pi", "agent");
 fs.mkdirSync(path.join(agent, "pi-guard"), { recursive: true });
 fs.writeFileSync(path.join(agent, "pi-guard.json"), JSON.stringify({ sandbox: "on", rules: ["bun test"] }));
+// G-P1.4-12: a saved rule in rules.json, the file beside standing.json, loads unchanged with it present.
+fs.writeFileSync(path.join(agent, "pi-guard", "rules.json"), JSON.stringify({ rules: [{ rule: { effect: "allow", tool: "edit", pathGlob: `${root}/docs/**` } }] }));
 const entries: unknown[] = [{ type: "custom", customType: "pi-guard", data: { v: 1, toolCallId: "t1", tool: "bash", stage: "rule", outcome: "allow", ms: 1 } }];
 if (mode === "with") {
 	fs.writeFileSync(path.join(agent, "pi-guard", "standing.json"), JSON.stringify({ v: 1, project: { [root]: [{ kind: "folder", path: path.join(home, "kept"), at: "2026-12-20T00:00:00Z" }] } }));
@@ -72,6 +74,8 @@ try {
 } catch (err) {
 	out.error = String(err instanceof Error ? (err.stack ?? err.message) : err);
 } finally {
+	// G-P1.4-12: the box set-up (walks, scratch, self-test) runs on after session_start; let it settle before the home goes.
+	await new Promise((r) => setTimeout(r, 200));
 	fs.rmSync(home, { recursive: true, force: true });
 }
 console.log(JSON.stringify(out));
