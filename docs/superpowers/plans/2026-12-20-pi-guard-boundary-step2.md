@@ -601,3 +601,45 @@ Review: `/Users/noomz/Projects/Opensources/pi-extensions/.planning/research/rede
 | F20 | proofs assume derived machine/push | confirmed | `288aca4` (props and Z3 on production facts vs `door-oracle.ts`) | `props`, `z3` "F20" |
 
 Residuals: F10 leaves the moment between the last check and git's own config read; keys git uses to run programs on fetch and push are pinned on the command line, but a rewritten remote URL, `url.*.insteadOf` or include could still change the destination in that moment. F16 stays as at `aeb7e07` (Open question 26). Door git drops system and home config (Open question 25).
+
+## Review P2.3 (Gemini, 2026-12-21)
+
+Review: `/Users/noomz/Projects/Opensources/pi-extensions/.planning/research/redesign/R-gemini-review-p23.md` (13 findings, request changes) of `e00e53e..6616454`. Triage by the main thread; each finding checked against the code first. Fixes are commits `1962515`..`0ae785b` on this branch (with `4ebb408` for the P2.4 terminal sockets).
+
+| # | Finding (short) | Verdict | Fixed in | Test |
+|---|---|---|---|---|
+| 1 | plain doors and `ssh -i` skip the pre-spawn re-check | confirmed (git only re-checked) | `cad4d03` (every door kind re-runs its verdict on a fresh ctx; verdict, door, key, program, argv, folder or machine changed refuses; PATH from the fresh ctx) | `door-plain` "review P2.3 #1" (plain link swap, program moved, helper key refused meanwhile, ssh -i key swap) |
+| 2 | never-list ancestors (incl. `$HOME`) pass `badArg` | confirmed | `1962515` (`containsNever` on every spelling) | `door-plain` "#2" |
+| 3 | herdr own-pane check bypassed by option placement | confirmed | `e2c1706` (allowlist before the group: `--machine`, `--session`, `--remote`, `--remote-keybindings`, and `=v` forms, from herdr `target.rs`; only `-h`/`--help` between group and verb; else refused, `--` too) | `door-plain` "#3" |
+| 4 | wrappers reach plain doors; built-in names not folded | partly: no names added (refused lists stay incomplete, the card is the last check); folding confirmed | `e8f019d` (`builtinDoorFamily`: case, version incl. `git-2.47`, alias `openrsync`; `sftp` joins the built-in family) | `door-plain` "#4" |
+| 5 | door cwd writable, inside `DOOR_HOME` | confirmed | `00efbb8` (`~/.local/state/pi-guard-cwd`, mode 0555, shared, never removed; before each spawn: a real folder, 0555, this user's, empty, not box-writable) | `door-plain` "#5" |
+| 6 | card spoofing: `\n`/`\t` ambiguous, Cf/Zl/Zp shown, outer command | confirmed | `c56fb78` (a word with a control is shown as `$'..'`; Cf, Zl, Zp refused by the budget and escaped by `printable()` by code point) | `budget` "#6", `door-plain` "#6" |
+| 7 | plain cards drop provenance | confirmed | `6a79ee1` (`monitor.cameFrom` on the argv; note on the card) | `door-plain` "#7" |
+| 8 | helper Once never reaches `hooks.started` | confirmed | `4b3401c` | `door-plain` "#8" |
+| 9 | `boxCanWrite` does not resolve links | confirmed | `d7364de` | `door-plain` "#9" |
+| 10 | reap on `close`, not `exit` | confirmed | `d13bddc` | `door-plain` "#10" (grandchild keeps stdout) |
+| 11 | `,`/`;` lists and `%2e%2e` in `file://` | confirmed; also an undecodable `file://` value was skipped (fail open) | `3223517` (lists split; URL paths read decoded; undecodable refused) | `door-plain` "#11" |
+| 12 | per-program shim after a Once not built | confirmed, left (owner, Open question 9); P2.4 added `DoorServer.addShim` for the socket card's door per call only | — | — |
+| 13 | budget proofs miss unshowable chars; plain prop vacuous | confirmed | `0ae785b` (`Decide.FitsBudget` and `budgetSmt` gain `showable`; differential generates unshowable chars; props require plain card, plain refuse, helper run) | `dafny`, `z3`, `props` |
+
+P2.4 item from the brief: sockets of the terminal that hosts pi are door only, read from pi's environment (`TMUX`, `KITTY_LISTEN_ON` with kitty's `-pid` rule, `WEZTERM_UNIX_SOCKET` and its `wezterm` folder, `ALACRITTY_SOCKET`, `NVIM`, `STY`/`SCREENDIR`, `HERDR_SOCKET_PATH`/`HERDR_SOCKET` with herdr's stem rule, `HERDR_CLIENT_SOCKET_PATH`, `ZELLIJ`), plus other instances of the same terminal (a trailing number): `4ebb408`, `sockets-terminal`.
+
+Residuals: #1 leaves the moment between the re-check and the program's own open. The door cwd (#5) is checked, not locked: a host program that chmods it can write there until the next check refuses. A zero-width joiner in an emoji is now refused at a door (#6).
+
+## Review P2.4 (Codex, 2026-12-21)
+
+Review: `/Users/noomz/Projects/Opensources/pi-extensions/.planning/research/redesign/R-codex-review-p24.md` (11 findings, request changes) of `e00e53e..60ff722`. Each reproduced by a failing test first. Fixes are commits `bd5dabf`..`9563249` (with `4ebb408` and `cad4d03` shared with the Gemini review).
+
+| # | Finding (short) | Verdict | Fixed in | Test |
+|---|---|---|---|---|
+| 1 | terminal sockets get session access; `HERDR_CLIENT_SOCKET_PATH`, API paths without `.sock` | confirmed | `4ebb408` | `sockets-terminal` (card, replay, profile) |
+| 2 | pending socket card crosses a session reset | confirmed | `bd5dabf` (cleared on reset, bound to its generation, never joined without UI) | `door-socket` "Codex #2" |
+| 3 | plain doors skip the V40 re-check | confirmed | `cad4d03` | `door-plain` "review P2.3 #1" |
+| 4 | socket grants survive resume with doors off | confirmed | `5f941dc` (a socket allow only while a door is ready) | `door-socket` "Codex #4" |
+| 5 | headless retry after a socket wall regresses V17 | confirmed (aeb7e07: block; HEAD: box) | `ba676fc` (only an answered socket card handles the network wall); `door-base.json` gains `retries` from aeb7e07's extension | `door-socket` "Codex #5" |
+| 6 | one door-per-call answer installs several programs | confirmed | `26c8cc9` (the dialer the card showed) | `door-socket` "Codex #6" |
+| 7 | the door retry takes the legacy host route | confirmed | `d212540` (linked programs route by bare name; never a built-in family name) | `door-socket` "Codex #7" |
+| 8 | socket path offer vs profile; ambiguous rendering | confirmed | `8d67472` (one eligibility in `socketDoorOnly`; `pathShown`) | `sockets-terminal` "#8" |
+| 9 | exit-zero socket refusal disappears | confirmed | `220a855` | `door-socket` "Codex #9" |
+| 10 | startup boundary omits restored sockets | confirmed | `e69ce61` (a second notice when replay restores answers, before any run) | `door-socket` "Codex #10" |
+| 11 | socket proofs blind to classification errors | confirmed | `9563249` (README states the lemmas as conditional on `socketDoorOnly`; `sockets-oracle` checks it against an independent table of forbidden endpoint families with spelling, link and env variants; it fails on `00efbb8`'s classifier) | `sockets-oracle` |
