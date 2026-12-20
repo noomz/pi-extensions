@@ -109,7 +109,7 @@ export interface ParseResult {
 export const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "ash", "csh", "tcsh"]);
 /** Shells whose `-c` script is read as nested commands (POSIX syntax). */
 const NESTED_SHELLS = new Set(["sh", "bash", "dash"]);
-const INTERPRETERS = new Set([...SHELLS, "python", "python3", "node", "perl", "ruby", "php", "deno", "bun", "osascript"]);
+export const INTERPRETERS = new Set([...SHELLS, "python", "python3", "node", "perl", "ruby", "php", "deno", "bun", "osascript"]);
 const DANGEROUS_ENV = new Set(["PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "BASH_ENV", "ENV", "PROMPT_COMMAND", "IFS", "DYLD_INSERT_LIBRARIES"]);
 const REDIR_OPS: Record<number, string> = {
 	63: ">", 64: ">>", 65: "<", 66: "<>", 67: "<&", 68: ">&", 69: ">|", 70: ">>|",
@@ -125,7 +125,7 @@ const WRAPPER_VALUE_FLAGS: Record<string, Set<string>> = {
 	ionice: new Set(["-c", "-n", "-p"]),
 	xargs: new Set(["-I", "-n", "-P", "-d", "-L", "-s", "-E", "-a"]),
 };
-const PLAIN_WRAPPERS = new Set(["time", "nohup", "command", "builtin", "exec", "nice", "timeout", "stdbuf", "ionice"]);
+export const PLAIN_WRAPPERS = new Set(["time", "nohup", "command", "builtin", "exec", "nice", "timeout", "stdbuf", "ionice"]);
 /** Names a function may not take: builtins and programs the walker reads specially, whose meaning a body would change. */
 const GUARDED_NAMES = new Set([
 	...INTERPRETERS, ...PLAIN_WRAPPERS, "sudo", "doas", "env", "xargs", ":", ".", "source", "eval", "cd", "pushd", "popd",

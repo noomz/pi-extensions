@@ -27,6 +27,8 @@ export type Crossing =
 	| { kind: "socket"; path: string }
 	| { kind: "machine"; name: string }
 	| { kind: "door"; program: string; args: string[] }
+	/** T23: a built-in door call (ssh, scp, rsync, git remote), keyed by its exact argv. */
+	| { kind: "builtin"; program: string; args: string[] }
 	| { kind: "helper" }
 	| { kind: "push" }
 	| { kind: "job"; why: string }
@@ -57,6 +59,7 @@ export const KEEP: Record<Crossing["kind"], KeepRule> = {
 	port: { card: "session", standing: false },
 	door: { card: "once", standing: true },
 	helper: { card: "once", standing: true },
+	builtin: { card: "session", standing: true },
 	push: { card: "once", standing: false },
 	never: { card: "never", standing: false },
 	job: { card: "never", standing: false },
@@ -79,7 +82,8 @@ export function crossingKey(c: Crossing): string {
 		case "machine":
 			return `machine:${c.name}`;
 		case "door":
-			return `door:${JSON.stringify([c.program, ...c.args])}`;
+		case "builtin":
+			return `${c.kind}:${JSON.stringify([c.program, ...c.args])}`;
 		case "job":
 			return `job:${c.why}`;
 		case "mach":

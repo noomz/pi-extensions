@@ -1,0 +1,128 @@
+/** T23 P2.1 Task 3: the pure door verdict (SPEC-boundary I.door, V19, V23, V17, Open question 8). */
+import { afterAll, describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { crossingKey, KEEP } from "../src/boundary.ts";
+import { type DoorCall, type DoorCtx, doorVerdict } from "../src/door/verdict.ts";
+import { REFUSED_DOOR } from "../src/door/programs.ts";
+import { HELPER_ARGV } from "../src/door/ps.ts";
+import type { Env } from "../src/effects.ts";
+import { parseRule, type Rule } from "../src/rules.ts";
+
+const top = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "door-verdict-")));
+afterAll(() => fs.rmSync(top, { recursive: true, force: true }));
+const home = path.join(top, "home");
+const root = path.join(home, "proj");
+fs.mkdirSync(path.join(root, "sub"), { recursive: true });
+fs.writeFileSync(path.join(root, "notes.txt"), "x");
+const env: Env = { root, home, cdpath: false, scratch: ["/private/tmp"] };
+// A host PATH stand-in: real programs by name; a link to a shell; one program inside the session folder.
+const binDir = path.join(top, "bin");
+fs.mkdirSync(binDir);
+fs.symlinkSync("/bin/sh", path.join(binDir, "innocent"));
+fs.writeFileSync(path.join(root, "tool"), "#!/bin/sh\n", { mode: 0o755 });
+const HOST: Record<string, string> = { ps: "/bin/ps", pgrep: "/usr/bin/pgrep", rm: "/bin/rm", herdr: "/opt/homebrew/bin/herdr", innocent: "/bin/sh", mytool: path.join(root, "tool"), launchctl: "/bin/launchctl", git: "/usr/bin/git" };
+
+const RUN = "toolu_1-abcd0123";
+const ctxOf = (o: Partial<DoorCtx> = {}): DoorCtx => ({
+	env,
+	boundary: { folders: [{ path: root, undo: true, from: "start" }] },
+	rules: [],
+	marked: false,
+	answers: new Map(),
+	refused: new Set(),
+	inflight: new Set([RUN]),
+	resolve: (p) => (path.isAbsolute(p) ? (fs.existsSync(p) ? fs.realpathSync(p) : undefined) : HOST[p]),
+	exists: (p) => fs.existsSync(p),
+	...o,
+});
+const call = (argv: string[], o: Partial<DoorCall> = {}): DoorCall => ({ run: RUN, pid: 123, cwd: root, argv, ...o });
+const rule = (text: string): Rule => {
+	const r = parseRule(text, env, { pathGlob: `${root}/**` }).rule;
+	if (!r) throw new Error(`bad rule ${text}`);
+	return r;
+};
+const why = (argv: string[], o: Partial<DoorCtx> = {}, c: Partial<DoorCall> = {}) => {
+	const v = doorVerdict(call(argv, c), ctxOf(o));
+	return v.kind === "refuse" ? v.why : v.kind;
+};
+
+describe("doorVerdict refuses (I.door)", () => {
+	test("an unknown run, and one not in flight", () => {
+		expect(why(["ps"], {}, { run: "other-run" })).toContain("only for calls of this session");
+		expect(why(["ps"], { inflight: new Set() })).toContain("only for calls of this session");
+	});
+	test("a program not found on the host PATH", () => {
+		expect(why(["nosuchprog"])).toContain("not found");
+	});
+	test("a program inside a session folder, scratch or a cache (the box could write it)", () => {
+		expect(why(["mytool"])).toContain("folder the sandbox can write");
+		const inScratch = "/private/tmp";
+		expect(why(["x"], { resolve: () => path.join(inScratch, "x") })).toContain("folder the sandbox can write");
+		expect(why(["x"], { resolve: () => path.join(home, ".cache", "x") })).toContain("folder the sandbox can write");
+	});
+	test("every name in REFUSED_DOOR, by name, by absolute path and by a link to one", () => {
+		for (const name of REFUSED_DOOR) {
+			const v = doorVerdict(call([name, "-c", "x"]), ctxOf({ resolve: () => `/usr/bin/${name}` }));
+			expect([name, v.kind]).toEqual([name, "refuse"]);
+			const abs = doorVerdict(call([`/usr/bin/${name}`]), ctxOf({ resolve: () => `/usr/bin/${name}` }));
+			expect([name, abs.kind]).toEqual([name, "refuse"]);
+		}
+		expect(why(["python3.12", "-c", "x"], { resolve: () => "/usr/bin/python3.12" })).toContain("cannot run at a door");
+		expect(why(["innocent"])).toContain("/bin/sh");
+		expect(why([path.join(binDir, "innocent")])).toContain("/bin/sh");
+	});
+	test("a relative path argument", () => {
+		for (const a of [".", "..", "./x", "../x", "~x", "~/x", "notes.txt", "sub"]) expect([a, why(["ps", a])]).toEqual([a, expect.stringContaining("absolute paths only")]);
+		expect(why(["ps", "notes.txt"], {}, { cwd: "/" })).toBe("card");
+	});
+	test("an argument at or under a guard path or a never-list entry", () => {
+		expect(why(["ps", path.join(home, ".pi/agent/pi-guard/rules.json")])).toContain("pi-guard's own");
+		expect(why(["ps", path.join(home, ".ssh/id_ed25519")])).toContain("never read");
+		expect(why(["ps", path.join(home, ".zshrc")])).toContain("never written");
+		expect(why(["ps", `--file=${path.join(home, ".ssh")}`])).toContain("never read");
+	});
+	test("a service start (V23)", () => {
+		expect(why(["git", "maintenance", "start"])).toContain("starting a service");
+	});
+	test("hard-deny and a saved deny rule, with the rule named (V17)", () => {
+		expect(why(["rm", "-rf", "/"])).toContain("refused at the door (");
+		expect(why(["ps", "aux"], { rules: [rule("deny ps *")] })).toContain("denied by saved rule");
+	});
+	test("P2.1 serves only ps and pgrep", () => {
+		expect(why(["herdr", "pane", "list"])).toBe("pi-guard: no door for herdr yet");
+	});
+	test("a refused helper is not asked again (V33)", () => {
+		expect(why(["pgrep", "tart"], { refused: new Set([crossingKey({ kind: "helper" })]) })).toContain("not asked again");
+	});
+});
+
+describe("doorVerdict asks and runs (V19, Open question 8)", () => {
+	test("a helper call with no answer is a card naming the fixed program and the call's argv", () => {
+		const v = doorVerdict(call(["ps", "aux"]), ctxOf());
+		expect(v).toEqual({ kind: "card", door: "helper", key: "helper", program: HELPER_ARGV[0], argv: ["ps", "aux"] });
+	});
+	test("a saved allow rule does not turn the card into a run", () => {
+		expect(doorVerdict(call(["ps", "aux"]), ctxOf({ rules: [rule("ps *"), rule("ps aux")] })).kind).toBe("card");
+	});
+	test("a session answer runs, and the run carries it", () => {
+		const v = doorVerdict(call(["pgrep", "-f", "tart"]), ctxOf({ answers: new Map([["helper", "session"]]) }));
+		expect(v.kind === "run" && v.answer).toBe("session");
+	});
+	test("a session marked by a secret read asks even with a session answer", () => {
+		expect(doorVerdict(call(["ps"]), ctxOf({ marked: true, answers: new Map([["helper", "session"]]) })).kind).toBe("card");
+	});
+	test("every verdict that is not a refusal is a card or a run with an answer", () => {
+		for (const o of [{}, { answers: new Map([["helper", "session" as const]]) }, { marked: true }]) {
+			const v = doorVerdict(call(["ps"]), ctxOf(o));
+			if (v.kind === "run") expect(["once", "session", "machine", "local"]).toContain(v.answer);
+			else expect(v.kind).toBe("card");
+		}
+	});
+	test("the helper asks once (I.keep) and the builtin kind asks once per session", () => {
+		expect(KEEP.helper.card).toBe("once");
+		expect(KEEP.builtin.card).toBe("session");
+		expect(crossingKey({ kind: "builtin", program: "/usr/bin/ssh", args: ["h", "ls"] })).toBe('builtin:["/usr/bin/ssh","h","ls"]');
+	});
+});
