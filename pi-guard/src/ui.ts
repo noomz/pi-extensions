@@ -1180,7 +1180,9 @@ export function boundaryPrompt(b: Boundary): string {
 		: b.boxOff
 			? ` No call runs in the sandbox this session (${b.boxOff}).`
 			: "";
-	return `pi-guard session boundary: ${where}${exact} Reads: everything except the hidden list.${off} When a task needs something outside the boundary, try the command anyway.${b.off ? "" : " The system enforces the boundary."} If the owner is asked, the owner's answer will be told to you.`;
+	// T23 (I.door): a ready door is named, with the client the box calls it through.
+	const doors = b.doors.length && !b.off && !b.boxOff && !b.doors.some((d) => d.startsWith("off") || d.endsWith(": starting")) ? ` Doors to this machine outside the sandbox: ${b.doors.join(", ")}; ps and pgrep reach it through \`guard-door <program> <args>\` (already first on PATH), and the owner is asked.` : "";
+	return `pi-guard session boundary: ${where}${exact} Reads: everything except the hidden list.${off}${doors} When a task needs something outside the boundary, try the command anyway.${b.off ? "" : " The system enforces the boundary."} If the owner is asked, the owner's answer will be told to you.`;
 }
 
 export function buildWallModel(i: WallInput): WallModel {
@@ -1306,6 +1308,31 @@ export function buildFolderCard(ask: WallAsk, command: string): FolderCardModel 
  * The folder card's buttons: Once, This session (each offer), No. Enter presses the focused one; Esc closes the card with
  * no answer (V28: cancelled is not refused; Gemini review of P1.3, finding 9).
  */
+/** T23 (I.door, I.wall, V27): what a door card says about the helper. */
+export const HELPER_CARD_TEXT = "pi-guard lists every process on this machine for the box; the output shows other programs' arguments";
+
+/**
+ * SPEC-boundary I.door, I.wall (T23, Open question 6): a door card is a folder card's machinery with Once and No (the
+ * helper asks once, I.keep): one question about one door call, shown while the boxed process waits at the socket.
+ */
+export function doorCardModel(card: { door: "helper" | "builtin" | "plain"; program: string; argv: readonly string[] }, command: string): FolderCardModel {
+	const helper = card.door === "helper";
+	const lines = helper
+		? [
+				`${HELPER_CARD_TEXT}.`,
+				printable(`It runs the fixed command ${card.program} -axww on the host; the call's own args (${card.argv.slice(1).join(" ") || "none"}) only filter its rows.`),
+				"The rest of the command stays in the box. Once: this call only. No: refused for this session.",
+			]
+		: [printable(`It runs ${[card.program, ...card.argv.slice(1)].join(" ")} on this machine, outside the box.`), "Once: this call only. No: refused for this session."];
+	return {
+		title: printable(helper ? `A sandboxed command asks for the process list (${card.argv[0]})` : `A sandboxed command asks to run ${card.argv[0]} outside the box`),
+		command: command.split("\n").map((l) => printable(l.replace(/\t/g, "  "))),
+		lines,
+		offers: [],
+		onceOnly: true,
+	};
+}
+
 export class FolderCardState {
 	hover?: string;
 	focus = 0;
@@ -1338,6 +1365,9 @@ export class FolderCardState {
 		return this.handle(id);
 	}
 }
+
+/** The door card's screen: the folder card's (Once, No). */
+export const doorCardScreen = (m: FolderCardModel, st: FolderCardState, width: number, t: ThemeLike): Screen => folderCardScreen(m, st, width, t);
 
 export function folderCardScreen(m: FolderCardModel, st: FolderCardState, width: number, t: ThemeLike): Screen {
 	const regions: Region[] = [];

@@ -1,0 +1,458 @@
+/** T23 P2.1 Task 4: the door server, the helper card from the socket message, routing (SPEC-boundary I.door, V19, V27, V28, V33, V34, V36, V38). */
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import path from "node:path";
+import { PassThrough } from "node:stream";
+import { getAllTools } from "./builtin-tools.ts";
+import type { BoxBackend, BoxPolicy } from "../src/box/types.ts";
+import { doorPlaces } from "../src/door/places.ts";
+import { type DoorAnswer, type DoorHooks, type DoorRecord, DoorServer, type HelperRun, REFUSED_EXIT, type RelayProc, WAITING_EXIT, WAITING_LINE } from "../src/door/server.ts";
+import type { DoorCtx } from "../src/door/verdict.ts";
+import { HELPER_ARGV } from "../src/door/ps.ts";
+import { KEY_SETTLE_MS } from "../src/ui.ts";
+
+// A short home: the socket path must fit sun_path (104 bytes); under os.tmpdir() it would not.
+const top = fs.realpathSync(fs.mkdtempSync("/private/tmp/pgds-"));
+afterAll(() => fs.rmSync(top, { recursive: true, force: true }));
+
+const PS_OUT = ["    1     0     1 root     Ss   10-01:02:03 /sbin/launchd", "  501     1   501 me       S       01:02:03 /opt/homebrew/bin/tart run vm1"].join("\n");
+
+/** A relay stand-in: what the server writes to its stdin, and a way to feed its stdout. */
+function fakeRelay() {
+	const stdin = new PassThrough();
+	const stdout = new PassThrough();
+	const written: string[] = [];
+	let exitFn: (() => void) | undefined;
+	stdin.setEncoding("utf8");
+	stdin.on("data", (d: string) => written.push(...d.split("\n").filter(Boolean)));
+	const proc: RelayProc = { stdin, stdout, kill: () => exitFn?.(), once: (_e, fn) => void (exitFn = fn) };
+	const b64 = (s: string) => Buffer.from(s).toString("base64");
+	return {
+		proc,
+		written,
+		ready: () => stdout.write('{"ready":true}\n'),
+		request: (id: number, run: string, argv: string[], cwd = "/") => stdout.write(`${JSON.stringify({ id, run, pid: 4242, cwd: b64(cwd), argv: argv.map(b64) })}\n`),
+		gone: (id: number) => stdout.write(`${JSON.stringify({ id, gone: true })}\n`),
+		raw: (s: string) => stdout.write(s),
+		frames: (id: number): { x?: number; o?: string; e?: string; l?: string }[] =>
+			written
+				.filter((l) => l.startsWith(`${id} `))
+				.map((l) => {
+					const [, type, payload] = l.split(" ");
+					return type === "x" ? { x: Number(payload) } : { [type]: Buffer.from(payload, "base64").toString() };
+				}),
+	};
+}
+
+const settle = () => new Promise((r) => setTimeout(r, 15));
+async function until(f: () => boolean, ms = 2000) {
+	const end = Date.now() + ms;
+	while (!f() && Date.now() < end) await settle();
+	if (!f()) throw new Error("timed out");
+}
+
+describe("DoorServer with a fake relay", () => {
+	const home = path.join(top, "srv");
+	const places = doorPlaces({ home }, "srv-session");
+	const RUN = "toolu_1-0000aaaa";
+	const ctxOf = (o: Partial<DoorCtx> = {}): DoorCtx => ({
+		env: { root: path.join(home, "proj"), home, cdpath: false },
+		boundary: { folders: [] },
+		rules: [],
+		marked: false,
+		answers: new Map(),
+		refused: new Set(),
+		inflight: new Set([RUN]),
+		resolve: (p) => ({ ps: "/bin/ps", pgrep: "/usr/bin/pgrep" })[p],
+		exists: () => false,
+		...o,
+	});
+	async function serve(hooks: Partial<DoorHooks>, o: { ctx?: Partial<DoorCtx> } = {}) {
+		const relay = fakeRelay();
+		const helperCalls: AbortSignal[] = [];
+		const records: DoorRecord[] = [];
+		const server = new DoorServer({
+			binary: "/bin/echo",
+			places,
+			spawnRelay: () => relay.proc,
+			helper: async (_cwd, signal): Promise<HelperRun> => (helperCalls.push(signal), { stdout: PS_OUT, stderr: "", code: 0, pid: 999 }),
+			hooks: { ctx: () => ctxOf(o.ctx), ask: async () => "no-ui", record: (_r, rec) => void records.push(rec), ...hooks },
+		});
+		const started = server.start();
+		relay.ready();
+		expect(await started).toBe(true);
+		return { relay, server, helperCalls, records };
+	}
+
+	test("start makes the session's links to the client, the socket folder and the control file", async () => {
+		const { server } = await serve({});
+		expect(fs.readlinkSync(path.join(places.shims, "ps"))).toBe("/bin/echo");
+		expect(fs.readlinkSync(path.join(places.shims, "pgrep"))).toBe("/bin/echo");
+		expect(fs.statSync(path.dirname(places.socket)).mode & 0o777).toBe(0o700);
+		expect(fs.existsSync(places.control)).toBe(true);
+		server.stop();
+		expect(fs.existsSync(places.shims)).toBe(false);
+	});
+	test("a helper card: Once runs the fixed command and the filtered rows reach the client (V19)", async () => {
+		const asked: string[][] = [];
+		const { relay, server, helperCalls, records } = await serve({ ask: async (card) => (asked.push([card.door, card.program, ...card.argv]), "once") });
+		relay.request(1, RUN, ["pgrep", "-l", "tart"]);
+		await until(() => relay.frames(1).some((f) => f.x !== undefined));
+		expect(asked).toEqual([["helper", HELPER_ARGV[0], "pgrep", "-l", "tart"]]);
+		expect(helperCalls.length).toBe(1);
+		expect(relay.frames(1)).toEqual([{ o: "501 tart\n" }, { x: 0 }]);
+		expect(records[0]).toMatchObject({ program: "pgrep", args: ["-l", "tart"], answer: "once", exit: 0 });
+		server.stop();
+	});
+	test("No refuses with a V38 line; the session's refusal means the next helper call is refused with no card (V33)", async () => {
+		const refused = new Set<string>();
+		let asks = 0;
+		const relay = fakeRelay();
+		const server = new DoorServer({
+			binary: "/bin/echo",
+			places,
+			spawnRelay: () => relay.proc,
+			helper: async () => ({ stdout: PS_OUT, stderr: "", code: 0 }),
+			hooks: { ctx: () => ctxOf({ refused }), ask: async () => (asks++, "no"), answered: (card, a) => void (a === "no" && refused.add(card.key)) },
+		});
+		const started = server.start();
+		relay.ready();
+		await started;
+		relay.request(1, RUN, ["ps", "aux"]);
+		await until(() => relay.frames(1).some((f) => f.x !== undefined));
+		expect(relay.frames(1)).toEqual([{ e: "pi-guard: the person refused the process list; ps did not run and is not asked again this session\n" }, { x: REFUSED_EXIT }]);
+		relay.request(2, RUN, ["pgrep", "tart"]);
+		await until(() => relay.frames(2).some((f) => f.x !== undefined));
+		expect(asks).toBe(1);
+		expect(relay.frames(2)[0].e).toContain("not asked again");
+		server.stop();
+	});
+	test("a card that times out: the client gets the waiting line and exit 75, not a refusal (V28)", async () => {
+		const { relay, server, helperCalls } = await serve({ ask: async () => "waiting" });
+		relay.request(1, RUN, ["ps"]);
+		await until(() => relay.frames(1).some((f) => f.x !== undefined));
+		expect(relay.frames(1)).toEqual([{ e: `${WAITING_LINE}\n` }, { x: WAITING_EXIT }]);
+		expect(helperCalls.length).toBe(0);
+		server.stop();
+	});
+	test("the caller hangs up while its card is open: the card's signal aborts, nothing runs, nothing is granted", async () => {
+		let signalOf: AbortSignal | undefined;
+		const { relay, server, helperCalls, records } = await serve({
+			ask: (_c, _r, signal) =>
+				new Promise<DoorAnswer>((resolve) => {
+					signalOf = signal;
+					signal.addEventListener("abort", () => resolve("once"));
+				}),
+		});
+		relay.request(1, RUN, ["ps"]);
+		await until(() => signalOf !== undefined);
+		relay.gone(1);
+		await until(() => records.length === 1);
+		expect(signalOf?.aborted).toBe(true);
+		expect(helperCalls.length).toBe(0);
+		expect(records[0].answer).toBe("aborted");
+		server.stop();
+	});
+	test("no UI: refused with a line naming the door program and that a person is needed (V38)", async () => {
+		const { relay, server } = await serve({});
+		relay.request(1, RUN, ["ps", "-ef"]);
+		await until(() => relay.frames(1).some((f) => f.x !== undefined));
+		expect(relay.frames(1)[0].e).toBe("pi-guard: ps runs outside the sandbox only after a person allows it at its door, and no person is present; it did not run\n");
+		server.stop();
+	});
+	test("a run not in flight, and a stale session (no ctx): refused, no card", async () => {
+		let asks = 0;
+		const { relay, server } = await serve({ ask: async () => (asks++, "once") });
+		relay.request(1, "toolu_9-ffffffff", ["ps"]);
+		await until(() => relay.frames(1).some((f) => f.x !== undefined));
+		expect(relay.frames(1)[0].e).toContain("only for calls of this session");
+		server.stop();
+		const stale = await serve({ ctx: () => undefined, ask: async () => (asks++, "once") });
+		stale.relay.request(1, RUN, ["ps"]);
+		await until(() => stale.relay.frames(1).some((f) => f.x !== undefined));
+		expect(stale.relay.frames(1)[0].e).toContain("door is closed");
+		expect(asks).toBe(0);
+		stale.server.stop();
+	});
+	test("a malformed request line is refused", async () => {
+		const { relay, server } = await serve({});
+		relay.raw('{"id":7,"run":"x","pid":1,"cwd":"!!","argv":["cHM="]}\n');
+		await until(() => relay.frames(7).some((f) => f.x !== undefined));
+		expect(relay.frames(7)).toEqual([{ e: "pi-guard: bad door request\n" }, { x: REFUSED_EXIT }]);
+		server.stop();
+	});
+});
+
+// ---- The extension: routing, the card from the socket message, the queue, the view (fake Seatbelt, fake relay). ----
+
+type Handler = (event: unknown, ctx: unknown) => Promise<unknown>;
+const home = path.join(top, "ext");
+const root = path.join(home, "proj");
+fs.mkdirSync(root, { recursive: true });
+fs.writeFileSync(path.join(root, "a.txt"), "a\n");
+Bun.spawnSync(["git", "init", "-q", "."], { cwd: root });
+const vol = path.join(top, "vol");
+fs.mkdirSync(path.join(vol, "w/tmp"), { recursive: true });
+fs.mkdirSync(path.join(vol, "w/cache"), { recursive: true });
+fs.mkdirSync(path.join(vol, "bin"), { recursive: true });
+const scratch = { mount: vol, dev: fs.statSync(vol).dev, writable: path.join(vol, "w"), tmp: path.join(vol, "w/tmp"), cache: path.join(vol, "w/cache"), bin: path.join(vol, "bin") };
+
+/** One createGuard per backend name and door option. */
+function harness(o: { name: "seatbelt" | "bwrap"; doorOff?: boolean; build?: "ok" | "fail" }) {
+	const handlers = new Map<string, Handler>();
+	const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
+	const entries: { type: "custom"; customType: string; data: unknown }[] = [];
+	let relay = fakeRelay();
+	const wrapped: { runId: string; door?: BoxPolicy["door"] }[] = [];
+	let clock = 0;
+	const held = new Set<() => void>();
+	const defer = (fn: () => void) => {
+		const run = () => (held.delete(run), fn());
+		held.add(run);
+		return () => void held.delete(run);
+	};
+	const backend: BoxBackend = {
+		name: o.name,
+		available: () => true,
+		wrap: (command, _cwd, policy, w) => (wrapped.push({ runId: w.runId, door: policy.door }), { command: `FAKEBOX ${command}`, cleanup: () => {}, mode: "in-place" }),
+		walls: () => [],
+		selfTest: async () => ({ ok: true, detail: "fake" }),
+	};
+	const pi = {
+		on: (name: string, h: Handler) => void handlers.set(name, h),
+		registerCommand: (name: string, c: never) => void commands.set(name, c),
+		registerToolRenderer: () => {},
+		getAllTools,
+		exec: async () => ({ code: 1, stdout: "", stderr: "" }),
+		appendEntry: (customType: string, data: unknown) => void entries.push({ type: "custom", customType, data }),
+	};
+	const theme = { fg: (_c: string, s: string) => s, bold: (s: string) => s, bg: (_c: string, s: string) => s, inverse: (s: string) => s };
+	let open = 0;
+	let maxOpen = 0;
+	const mkCtx = (keys: string[] | "hold" = ["y"], hasUI = true) => {
+		const notes: string[] = [];
+		const rendered: string[][] = [];
+		return {
+			notes,
+			rendered,
+			cwd: root,
+			hasUI,
+			mode: "tui",
+			isProjectTrusted: () => true,
+			sessionManager: { getBranch: () => entries, getSessionId: () => "door-ext-session" },
+			modelRegistry: { findOfType: () => undefined },
+			signal: undefined,
+			ui: {
+				theme,
+				notify: (m: string) => void notes.push(m),
+				setStatus: () => {},
+				input: async () => undefined,
+				select: async () => undefined,
+				confirm: async () => false,
+				custom: (factory: (tui: unknown, theme: unknown, kb: unknown, done: (r: unknown) => void) => { render(w: number): string[]; handleInput(d: string): void }) =>
+					new Promise((resolve) => {
+						open++;
+						maxOpen = Math.max(maxOpen, open);
+						const done = (r: unknown) => (open--, resolve(r));
+						const comp = factory({ requestRender: () => {} }, theme, {}, done);
+						rendered.push(comp.render(80));
+						if (keys === "hold") return;
+						setTimeout(() => {
+							clock += 1000;
+							for (const k of keys) {
+								comp.handleInput(k);
+								clock += KEY_SETTLE_MS;
+								for (const run of [...held]) run();
+							}
+						}, 5);
+					}),
+			},
+		};
+	};
+	let created = false;
+	const create = async () => {
+		if (created) return;
+		created = true;
+		const mod = await import("../extensions/guard.ts");
+		mod.createGuard(pi as never, {
+			home,
+			now: () => clock,
+			defer,
+			box: backend,
+			scratch: async () => scratch,
+			cardTimeoutMs: 200,
+			door: {
+				off: o.doorOff,
+				build: async () => (o.build === "fail" ? { ok: false, why: "no C compiler: xcode-select --install" } : { ok: true, path: "/bin/echo", hash: "fakehash" }),
+				spawnRelay: () => {
+					relay = fakeRelay();
+					setTimeout(() => relay.ready(), 1);
+					return relay.proc;
+				},
+				helper: async () => ({ stdout: PS_OUT, stderr: "", code: 0, pid: 999 }),
+			},
+		});
+	};
+	const start = async (ctx = mkCtx()) => {
+		await create();
+		entries.length = 0;
+		fs.mkdirSync(path.join(home, ".pi", "agent"), { recursive: true });
+		fs.writeFileSync(path.join(home, ".pi", "agent", "pi-guard.json"), JSON.stringify({ sandbox: "on" }));
+		await handlers.get("session_start")?.({}, ctx);
+		return ctx;
+	};
+	const call = (command: string, id: string, ctx = mkCtx()) => handlers.get("tool_call")?.({ toolName: "bash", toolCallId: id, input: { command } }, ctx) as Promise<{ block?: boolean; reason?: string } | undefined>;
+	const view = async (ctx = mkCtx()) => {
+		await commands.get("guard")?.handler("boundary", ctx);
+		return ctx.notes.join("\n");
+	};
+	return { handlers, commands, entries, wrapped, mkCtx, start, call, view, relay: () => relay, maxOpen: () => maxOpen, shutdown: () => handlers.get("session_shutdown")?.({}, mkCtx()) };
+}
+
+describe("the extension with doors (fake Seatbelt, fake relay)", () => {
+	const h = harness({ name: "seatbelt" });
+	beforeAll(async () => {
+		await h.start();
+	});
+	afterAll(() => h.shutdown());
+
+	const ready = async () => {
+		for (let i = 0; i < 100; i++) {
+			if ((await h.view()).includes("doors: process list (helper)") && !(await h.view()).includes("starting")) return;
+			await settle();
+		}
+		throw new Error("doors not ready");
+	};
+
+	test("the view and the prompt name the door once ready (V36)", async () => {
+		await ready();
+		const v = await h.view();
+		expect(v).toContain("doors: process list (helper)");
+		const guidelines: string[] = [];
+		await h.handlers.get("before_agent_start")?.({ systemPromptOptions: { promptGuidelines: guidelines } }, h.mkCtx());
+		expect(guidelines.join("\n")).toContain("guard-door <program> <args>");
+	});
+	test("ps aux | grep tart routes box with the door in its policy (V34); the helper card from the socket message runs the helper", async () => {
+		await ready();
+		const ctx = h.mkCtx(["y"]);
+		const r = await h.call("ps aux | grep tart", "d1", ctx);
+		expect(r).toBeUndefined();
+		const w = h.wrapped.at(-1);
+		expect(w?.door?.socket).toBe(doorPlaces({ home }, "door-ext-session").socket);
+		const relay = h.relay();
+		relay.request(1, w?.runId as string, ["ps", "aux"]);
+		await until(() => relay.frames(1).some((f) => f.x !== undefined));
+		expect(relay.frames(1).at(-1)).toEqual({ x: 0 });
+		expect(relay.frames(1)[0].o).toContain("tart run vm1");
+		expect(ctx.rendered.length).toBe(1);
+		expect(ctx.rendered[0].join(" ")).toContain("pi-guard lists every process on this machine");
+		const cards = h.entries.map((e) => e.data as { type?: string; toolCallId?: string; cards?: { kind?: string; answer: string }[] }).filter((d) => d.type === "wall-card" && d.toolCallId === "d1");
+		expect(cards.flatMap((c) => c.cards ?? [])).toEqual([expect.objectContaining({ kind: "helper", answer: "once" })]);
+		const door = h.entries.map((e) => e.data as { type?: string; toolCallId?: string }).filter((d) => d.type === "door" && d.toolCallId === "d1");
+		expect(door.length).toBe(1);
+	});
+	test("two door calls from one batch: the cards queue, never two open", async () => {
+		await ready();
+		const ctx = h.mkCtx(["y"]);
+		await h.call("ps -ef", "d2", ctx);
+		const a = h.wrapped.at(-1)?.runId as string;
+		await h.call("pgrep tart", "d3", ctx);
+		const b = h.wrapped.at(-1)?.runId as string;
+		const relay = h.relay();
+		relay.request(11, a, ["ps", "-ef"]);
+		relay.request(12, b, ["pgrep", "tart"]);
+		await until(() => [11, 12].every((id) => relay.frames(id).some((f) => f.x !== undefined)));
+		expect(h.maxOpen()).toBe(1);
+		expect(ctx.rendered.length).toBe(2);
+	});
+	test("a door call naming a run whose call ended is refused, with no card", async () => {
+		await ready();
+		const ctx = h.mkCtx(["y"]);
+		await h.call("ps", "d4", ctx);
+		const id = h.wrapped.at(-1)?.runId as string;
+		await h.handlers.get("tool_execution_end")?.({ toolCallId: "d4", toolName: "bash" }, ctx);
+		const relay = h.relay();
+		relay.request(21, id, ["ps"]);
+		await until(() => relay.frames(21).some((f) => f.x !== undefined));
+		expect(relay.frames(21)[0].e).toContain("only for calls of this session");
+		expect(ctx.rendered.length).toBe(0);
+	});
+	test("a card that times out leaves the call waiting (exit 75), and the next call asks again", async () => {
+		await ready();
+		const ctx = h.mkCtx("hold");
+		await h.call("ps", "d5", ctx);
+		const id = h.wrapped.at(-1)?.runId as string;
+		const relay = h.relay();
+		relay.request(31, id, ["ps"]);
+		await until(() => relay.frames(31).some((f) => f.x !== undefined), 3000);
+		expect(relay.frames(31)).toEqual([{ e: `${WAITING_LINE}\n` }, { x: WAITING_EXIT }]);
+		relay.request(32, id, ["ps"]);
+		await until(() => relay.frames(32).some((f) => f.x !== undefined), 3000);
+		expect(ctx.rendered.length).toBe(2);
+	});
+	test("session_shutdown stops the door: no route through it any more", async () => {
+		await ready();
+		await h.shutdown();
+		const relay = h.relay();
+		expect(relay.proc.stdin.writableEnded).toBe(true);
+	});
+});
+
+describe("the f432068 route without ready doors", () => {
+	test("doors off: ps keeps its host-only route, the view says so", async () => {
+		const h = harness({ name: "seatbelt", doorOff: true });
+		await h.start();
+		await h.call("ps aux | grep tart", "o1", h.mkCtx(["n"]));
+		expect(h.wrapped.length).toBe(0);
+		expect(await h.view()).toMatch(/machines, doors, jobs, tools: none/);
+		await h.shutdown();
+	});
+	test("no compiler: the view says doors: off (no C compiler...), and ps is not boxed", async () => {
+		const h = harness({ name: "seatbelt", build: "fail" });
+		await h.start();
+		for (let i = 0; i < 50 && !(await h.view()).includes("doors: off"); i++) await settle();
+		expect(await h.view()).toContain("doors: off (no C compiler: xcode-select --install)");
+		await h.call("ps aux", "o2", h.mkCtx(["n"]));
+		expect(h.wrapped.length).toBe(0);
+		await h.shutdown();
+	});
+	test("bwrap: no door is built or routed", async () => {
+		const h = harness({ name: "bwrap" });
+		await h.start();
+		await settle();
+		expect(await h.view()).toMatch(/machines, doors, jobs, tools: none/);
+		await h.call("ps aux", "o3", h.mkCtx(["n"]));
+		expect(h.wrapped.every((w) => w.door === undefined)).toBe(true);
+		await h.shutdown();
+	});
+});
+
+describe("the call ends while its door card is open (D7)", () => {
+	test("abortRun closes the card of that run only; nothing runs, nothing is granted", async () => {
+		const home2 = path.join(top, "abort");
+		const places2 = doorPlaces({ home: home2 }, "abort-session");
+		const relay = fakeRelay();
+		const signals = new Map<string, AbortSignal>();
+		let helperRuns = 0;
+		const ctx = (): DoorCtx => ({ env: { root: home2, home: home2, cdpath: false }, boundary: { folders: [] }, rules: [], marked: false, answers: new Map(), refused: new Set(), inflight: new Set(["run-a", "run-b"]), resolve: () => "/bin/ps", exists: () => false });
+		const server = new DoorServer({
+			binary: "/bin/echo",
+			places: places2,
+			spawnRelay: () => relay.proc,
+			helper: async () => (helperRuns++, { stdout: PS_OUT, stderr: "", code: 0 }),
+			hooks: { ctx, ask: (_c, req, signal) => new Promise<DoorAnswer>((resolve) => (signals.set(req.run, signal), signal.addEventListener("abort", () => resolve("aborted")))) },
+		});
+		const started = server.start();
+		relay.ready();
+		await started;
+		relay.request(1, "run-a", ["ps"]);
+		relay.request(2, "run-b", ["ps"]);
+		await until(() => signals.size === 2);
+		server.abortRun("run-a");
+		await until(() => relay.frames(1).some((f) => f.x !== undefined));
+		expect(relay.frames(1)[0].e).toContain("was closed");
+		expect(signals.get("run-b")?.aborted).toBe(false);
+		expect(helperRuns).toBe(0);
+		server.stop();
+	});
+});

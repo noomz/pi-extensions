@@ -4,6 +4,7 @@ import type { SimpleCommand } from "../parse.ts";
 import type { Outside } from "../route.ts";
 import { expandRemote, remoteReadonly, remoteSetsDir, transportEndpoints } from "../remote.ts";
 import type { BoxCtx, BoxVerdict } from "./types.ts";
+import { doorServed } from "../door/served.ts";
 
 /** Stages (and user ask rules) that no box may replace: the call keeps its verdict and card. */
 const NEVER_BOXED = new Set<Decision["stage"]>(["hard-deny", "monitor", "deny-rule", "provenance", "script-changed"]);
@@ -29,8 +30,9 @@ export const HOST_ONLY: Record<string, string> = {
 	pgrep: "pgrep needs a system service the sandbox denies",
 	herdr: "herdr needs its server's socket, which the sandbox refuses",
 };
-export function hostOnly(prep: Prepared): string | undefined {
-	const c = commandsOf(prep).find((x) => HOST_ONLY[x.program]);
+export function hostOnly(prep: Prepared, doors?: ReadonlySet<string>): string | undefined {
+	// T23 (D5): a command a ready door serves reaches the host through it, so it is no reason to leave the box.
+	const c = commandsOf(prep).find((x) => HOST_ONLY[x.program] && !doorServed(x, doors));
 	return c && HOST_ONLY[c.program];
 }
 
@@ -46,11 +48,11 @@ export const OUTSIDE_ROOT_KEEPS_CARD = false;
  * SPEC-boundary V34 (T22): why the call needs what the box cannot give, classified as at aeb7e07: another host, the
  * network, a host program, or a push or publish (the tags followsBox reads; npm run publish sets publish without net).
  */
-export function outsideReason(d: Decision, prep: Prepared, env: Env, cwd: string): Outside {
+export function outsideReason(d: Decision, prep: Prepared, env: Env, cwd: string, doors?: ReadonlySet<string>): Outside {
 	if (remoteCall(d, prep, env)) return "remote";
 	const tags = commandsOf(prep).map((c) => tagsOf(c, env));
 	if (tags.some((t) => t.has("net"))) return "net";
-	if (hostOnly(prep)) return "host-only";
+	if (hostOnly(prep, doors)) return "host-only";
 	if (tags.some((t) => t.has("push") || t.has("publish"))) return "publish";
 	if (OUTSIDE_ROOT_KEEPS_CARD && d.decision === "ask" && !inRoot(cwd, env)) return "outside-root";
 	return undefined;

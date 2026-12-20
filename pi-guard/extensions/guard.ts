@@ -18,7 +18,7 @@ import { describe, matches, parseRule, type Rule, tildePath } from "../src/rules
 import { admitTool, type ToolIdentity, toolSource } from "../src/admit.ts";
 import { commitKeeps, type Keep } from "../src/keep.ts";
 import { type Boundary, type BoundaryShadow, buildBoundary, cardsFor, KEEP, fileCrossings, predictedCrossings, sessionFolders } from "../src/boundary.ts";
-import { answerEntries, answerEntry, type BoundaryEntry, type BoxCostEntry, type WallCardEntry, type WallCardRecord, LOG_TYPE, type LogEntry, logEntries, logEntry, retryId, type Route, runEndEntry, statsText, type UserChoice, userChoice } from "../src/log.ts";
+import { answerEntries, answerEntry, type BoundaryEntry, type DoorEntry, type BoxCostEntry, type WallCardEntry, type WallCardRecord, LOG_TYPE, type LogEntry, logEntries, logEntry, retryId, type Route, runEndEntry, statsText, type UserChoice, userChoice } from "../src/log.ts";
 import { boxable } from "../src/box/boxable.ts";
 import { type ParseResult, parseCommand, resolveIn, resolveToolPath, type SimpleCommand } from "../src/parse.ts";
 import {
@@ -50,6 +50,10 @@ import { restoreMissing } from "../src/box/missing.ts";
 import { ensureScratch, type Scratch } from "../src/box/scratch.ts";
 import { type DenialRecord, type Wall, type BoxBackend, type BoxPolicy, type BoxShell, DEFAULT_SHELL } from "../src/box/types.ts";
 import { CheckpointStore } from "../src/checkpoint/store.ts";
+import { buildDoor, type Built } from "../src/door/build.ts";
+import { doorPlaces, type DoorPlaces, SUN_PATH_MAX } from "../src/door/places.ts";
+import { type DoorAnswer, type DoorCard, type DoorRecord, type DoorRequest, DoorServer, type HelperRun, type RelayProc, resolveOnHost } from "../src/door/server.ts";
+import { boxCanWrite, type DoorCtx, HELPER_PROGRAMS } from "../src/door/verdict.ts";
 
 /** Session entries that change the monitor's state (clears, vouches); replayed on session_start. */
 const STATE_TYPE = "pi-guard-state";
@@ -70,6 +74,7 @@ import {
 	askScreen,
 	boundaryLines,
 	boundaryPrompt,
+	doorCardModel,
 	buildAskModel,
 	type Counters,
 	type Defer,
@@ -268,6 +273,11 @@ export interface GuardOptions {
 	cardTimeoutMs?: number;
 	/** SPEC-boundary T21: runs the box-cost probe's wrapped `true`. Default: bash. Tests pass a fake one. */
 	boxCostRun?: (cmd: string, signal: AbortSignal) => Promise<{ code: number | null; timedOut?: boolean }>;
+	/**
+	 * T23 (I.door): the door's parts. build: the door binary (default buildDoor); spawnRelay and helper: the relay process
+	 * and the process-list helper (tests pass fakes); off: no doors at all (the f432068 route).
+	 */
+	door?: { build?: (places: DoorPlaces) => Promise<Built>; spawnRelay?: (binary: string, args: string[]) => RelayProc; helper?: (cwd: string, signal: AbortSignal) => Promise<HelperRun>; off?: boolean };
 }
 
 export default function (pi: ExtensionAPI) {
@@ -339,7 +349,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	function rebuildBoundary(e: Env): void {
 		if (!sessionBoundary) return;
 		const live = sessionBoundary.folders.filter((f) => f.from === "start").map((f) => f.path);
-		sessionBoundary = buildBoundary(e, { paused, live, answers: box.folders(), exact: [...legacyExact, ...box.exact()], boxOff: boxOffWhy() });
+		sessionBoundary = buildBoundary(e, { paused, live, answers: box.folders(), exact: [...legacyExact, ...box.exact()], boxOff: boxOffWhy(), doors: doorView });
 		if (boxDeps.backend?.name === "seatbelt") e.boundaryFolders = e.roots = folderSpellings(sessionBoundary, e);
 	}
 	/** Why no call runs in the box (V36: the view says so), or none when the box is on. */
@@ -353,8 +363,15 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		}
 		return sessionBoundary;
 	}
-	/** SPEC-boundary V34 (T22): what bashRoute reads beyond the box state. */
-	const routeCtx = (ctx: ExtensionContext): RouteCtx => ({ backend: boxDeps.backend?.name, hasUI: ctx.hasUI, paused });
+	/** T23 (I.door): the session's door server once ready, its places, and what the view says about doors. */
+	let doorServer: DoorServer | undefined;
+	let doorAt: DoorPlaces | undefined;
+	let doorView: string[] = [];
+	/** T23 (D7): the boxed calls in flight that may call a door, by run id: the card's ctx, the call and its signal. */
+	const doorRuns = new Map<string, { ctx: ExtensionContext; toolCallId: string; command: string; generation: number }>();
+	const doorsReady = () => doorServer !== undefined && boxDeps.backend?.name === "seatbelt";
+	/** SPEC-boundary V34 (T22): what bashRoute reads beyond the box state; T23: the programs a ready door serves. */
+	const routeCtx = (ctx: ExtensionContext): RouteCtx => ({ backend: boxDeps.backend?.name, hasUI: ctx.hasUI, paused, ...(doorsReady() ? { doors: HELPER_PROGRAMS } : {}) });
 	const boxDeps: BoxDeps = {
 		backend: undefined,
 		store: checkpoints,
@@ -362,7 +379,115 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		boxDir,
 		state: box,
 		boundary: { seen: () => boundarySeen, next: (s) => void (boundarySeen = s) },
+		door: () => (doorsReady() && doorAt ? { places: doorAt, waitMs: cardTimeoutMs + 10_000 } : undefined),
 	};
+
+	/** T23 (D1): stops the session's door: the relay exits, open door cards close, nothing more runs at it. */
+	function stopDoors(): void {
+		doorServer?.stop();
+		doorServer = undefined;
+		doorAt = undefined;
+		doorView = [];
+		doorRuns.clear();
+	}
+
+	/** T23 (V36): the boundary value with the doors the view lists now. */
+	function setDoorView(view: string[]): void {
+		doorView = view;
+		if (sessionBoundary) sessionBoundary = { ...sessionBoundary, doors: [...view] };
+	}
+
+	/** T23 (I.door, D6): what doorVerdict reads for one request, from the call's own run entry. */
+	function doorCtxOf(req: DoorRequest, generation: number): DoorCtx | undefined {
+		const run = doorRuns.get(req.run);
+		const b = heldBoundary();
+		if ((run && run.generation !== generation) || box.generation !== generation || !b) return undefined;
+		// A run not in flight still gets the verdict's own refusal (from the session's current store and env).
+		const held = run ? setup(run.ctx) : store && monitor && env ? { store, monitor, env } : undefined;
+		if (!held) return undefined;
+		const { store: st, monitor: mon, env: e } = held;
+		const inflight = new Set([...doorRuns].filter(([, r]) => r.generation === generation).map(([id]) => id));
+		const answers = new Map([...box.answers.values()].map((a) => [a.key, a.scope] as const));
+		const where = { env: e, boundary: b };
+		return {
+			env: e,
+			boundary: b,
+			rules: st.all().map((r) => r.rule),
+			marked: mon.taint !== null,
+			answers,
+			refused: box.refusals,
+			inflight,
+			resolve: (p) => resolveOnHost(p, process.env.PATH, (dir) => boxCanWrite(dir, where)),
+			exists: (p) => fs.existsSync(p),
+		};
+	}
+
+	/** T23 (D7): the door card, on the card chain (never two open), closed by the call's end, Esc or the caller hanging up. */
+	async function askDoor(card: DoorCard, req: DoorRequest, signal: AbortSignal, generation: number): Promise<DoorAnswer> {
+		const run = doorRuns.get(req.run);
+		if (!run || run.generation !== generation) return "aborted";
+		const m = doorCardModel(card, run.command);
+		const both = run.ctx.signal ? AbortSignal.any([signal, run.ctx.signal]) : signal;
+		const mine = cardChain.then(() => askCard(m, run.ctx, performance.now(), both));
+		cardChain = mine.catch(() => undefined);
+		const o = await mine;
+		const answer: DoorAnswer = typeof o.choice === "object" ? (o.choice.answer === "session" ? "once" : o.choice.answer) : o.choice;
+		if (box.generation === generation)
+			try {
+				pi.appendEntry(LOG_TYPE, { type: "wall-card", toolCallId: run.toolCallId, cards: [{ key: card.key, text: m.title, answer, kind: card.door === "plain" ? "door" : card.door, ...(o.askMs !== undefined ? { askMs: Math.round(o.askMs) } : {}) }] } satisfies WallCardEntry);
+			} catch {}
+		return answer;
+	}
+
+	/**
+	 * T23 (I.door, D3): builds the door and starts its relay, without holding session_start. Until it is ready, and when it
+	 * cannot be (no compiler, a failed build, a socket path too long), calls keep the f432068 route; the view says why.
+	 */
+	function startDoors(ctx: ExtensionContext, e: Env, generation: number): void {
+		const sessionId = (ctx.sessionManager as { getSessionId?: () => string }).getSessionId?.() ?? `${process.pid}-${Date.now()}`;
+		const places = doorPlaces(e, sessionId);
+		const off = (why: string) => box.generation === generation && setDoorView([`off (${why})`]);
+		if (Buffer.byteLength(places.socket) >= SUN_PATH_MAX) return void off(`the socket path is too long: ${places.socket}`);
+		// Until the relay listens, calls keep the f432068 route; the view says the door is on its way.
+		setDoorView(["process list (helper): starting"]);
+		void (opts.door?.build ?? ((p: DoorPlaces) => buildDoor(p)))(places)
+			.then(async (built) => {
+				if (box.generation !== generation) return;
+				if (!built.ok) return void off(built.why);
+				const server = new DoorServer({
+					binary: built.path,
+					places,
+					...(opts.door?.spawnRelay ? { spawnRelay: opts.door.spawnRelay } : {}),
+					...(opts.door?.helper ? { helper: opts.door.helper } : {}),
+					hooks: {
+						ctx: (req) => doorCtxOf(req, generation),
+						ask: (card, req, signal) => askDoor(card, req, signal, generation),
+						answered: (card, answer) => {
+							// V33: a refused helper is not asked again this session. The helper asks once (I.keep): no session answer.
+							if (answer === "no" && box.generation === generation) box.refuse(card.key);
+						},
+						record: (req, rec: DoorRecord) => {
+							const run = doorRuns.get(req.run);
+							if (!run || box.generation !== generation) return;
+							try {
+								pi.appendEntry(LOG_TYPE, { type: "door", toolCallId: run.toolCallId, door: rec } satisfies DoorEntry);
+							} catch {}
+						},
+					},
+				});
+				const ok = await server.start();
+				if (box.generation !== generation) return void server.stop();
+				if (!ok) {
+					server.stop();
+					return void off("the door relay did not start");
+				}
+				doorServer = server;
+				doorAt = places;
+				setDoorView(["process list (helper)"]);
+				refreshStatus(ctx);
+			})
+			.catch((err) => off(`the door could not start: ${err instanceof Error ? err.message : String(err)}`));
+	}
 
 	/** Spec 2026-12-10 §7: walks a session that died left behind (links.ts). A root one cannot finish stays out of the box. */
 	async function finishWalks(ctx: ExtensionContext, generation: number): Promise<void> {
@@ -881,6 +1006,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	// Spec 2026-12-11 warm-up §D5: a checkpoint still being made in the background stops with the session (its git is
 	// killed); run.ts stops it at process exit.
 	pi.on("session_shutdown", async () => {
+		// T23 (D1): the relay also exits on its own when pi's end of its stdin closes (rpc mode may skip this event).
+		stopDoors();
 		box.warming?.abort();
 		// Gemini review G10: the box-cost probe's children stop with the session, and it logs nothing after it.
 		box.generation++;
@@ -915,6 +1042,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		suggester.reset();
 		counters.auto = counters.asking = counters.blocked = 0;
 		box.reset();
+		stopDoors();
 		// Gemini review of P1.3, finding 7: nothing of the last session reaches this one. setup() copies the held boundary's
 		// folders into a new env when the backend is Seatbelt, and a card of the last session is never this one's answer.
 		sessionBoundary = undefined;
@@ -960,6 +1088,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				box.ready = backend.name === "seatbelt"
 					? Promise.all([finishWalks(ctx, generation), attachScratch(ctx, generation)]).then(([, ok]) => ok && selfTest(ctx, backend, setup(ctx).env, generation))
 					: selfTest(ctx, backend, e, generation);
+				// T23 (I.door): Seatbelt only; built in the background, so session_start does not wait for the compiler.
+				if (backend.name === "seatbelt" && !opts.door?.off) startDoors(ctx, e, generation);
 			}
 		}
 		// After the box set-up, so the view says when no call runs in the box, and so a repo pi-guard cannot read never
@@ -978,9 +1108,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			legacyExact = [];
 		}
 		try {
-			sessionBoundary = buildBoundary(e, { paused, exact: legacyExact });
+			sessionBoundary = buildBoundary(e, { paused, exact: legacyExact, doors: doorView });
 		} catch (err) {
-			sessionBoundary = buildBoundary(e, { paused, live: [], exact: legacyExact });
+			sessionBoundary = buildBoundary(e, { paused, live: [], exact: legacyExact, doors: doorView });
 			if (ctx.hasUI) ctx.ui.notify(`pi-guard: the repo's worktrees could not be read (${err instanceof Error ? err.message : String(err)}); the boundary lists only the folder pi started in.`, "warning");
 		}
 		// I.keep, V21 (P1.4): a resumed or forked branch gets its session answers and refusals back (only those on its branch,
@@ -1062,6 +1192,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		activeScriptRuns.delete(event.toolCallId);
 		askedInline.delete(event.toolCallId);
 		if (run) {
+			doorRuns.delete(run.runId);
+			doorServer?.abortRun(run.runId);
 			// Ended without a tool_result (aborted before it ran).
 			run.wrappedRun.cleanup();
 			box.boxed.delete(event.toolCallId);
@@ -1091,6 +1223,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		const runAborted = ctx.signal?.aborted === true;
 		if (run) {
 			// Restores input.command to the original before the monitor reads it below.
+			// T23 (D7): the run is over: a door call naming it now is refused, and its open door card closes.
+			doorRuns.delete(run.runId);
+			doorServer?.abortRun(run.runId);
 			const res = await finishBox(boxDeps, event.toolCallId, run, { input, content: event.content, structuredContent: (event as { structuredContent?: unknown }).structuredContent }, (m) => ctx.hasUI && ctx.ui.notify(m, "warning"));
 			// Codex review 2, C9: a run that finished after a session reset logs nothing into the new session.
 			if (!res.stale) pi.appendEntry(LOG_TYPE, res.entry);
@@ -1499,6 +1634,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		}
 		input.command = r.run.wrapped;
 		box.boxed.set(toolCallId, r.run);
+		// T23 (D7): a door call from this run finds its card's ctx by the run id the box carries.
+		if (r.run.policy.door) doorRuns.set(r.run.runId, { ctx, toolCallId, command, generation: box.generation });
 		// Even a run boxed to no root taints: it can write the system temp dir and caches, which later calls read (review 20).
 		box.tainted = true;
 		log.box = { backend: boxDeps.backend?.name ?? "none", checkpoints: r.run.checkpoints.map((c) => c.id), follows: o.follows, from: d.stage, roots };
@@ -1514,15 +1651,15 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	type CardOutcome = { choice: FolderChoice | "waiting" | "aborted" | "no-ui"; askMs?: number; wallCardMs?: number };
 
 	/** One folder card: TUI through show() with a timeout and ctx.signal, else ctx.ui.select with both. */
-	async function askCard(m: FolderCardModel, ctx: ExtensionContext, endedAt: number): Promise<CardOutcome> {
+	async function askCard(m: FolderCardModel, ctx: ExtensionContext, endedAt: number, signalOf: AbortSignal | undefined = ctx.signal ?? undefined): Promise<CardOutcome> {
 		if (!ctx.hasUI) return { choice: "no-ui" };
-		if (ctx.signal?.aborted) return { choice: "aborted" };
+		if (signalOf?.aborted) return { choice: "aborted" };
 		counters.asking++;
 		refreshStatus(ctx);
 		const drawn = performance.now();
 		try {
 			let choice: CardOutcome["choice"];
-			const signal = ctx.signal ?? undefined;
+			const signal = signalOf;
 			if (ctx.mode === "tui") {
 				const state = new FolderCardState(m);
 				choice = await show<FolderChoice | "waiting" | "aborted">(ctx, (w, t) => folderCardScreen(m, state, w, t), (k) => state.handle(k), state, { ...keyClock, reads: (k) => state.reads(k) }, { timeoutMs: cardTimeoutMs, signal, onTimeout: "waiting", onAbort: "aborted" });

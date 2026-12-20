@@ -63,6 +63,8 @@ export interface RouteCtx {
 	backend: string | undefined;
 	hasUI: boolean;
 	paused: boolean;
+	/** T23 (D5): the programs a ready door serves this session; none on Linux, with doors off, paused or with the box off. */
+	doors?: ReadonlySet<string>;
 }
 
 /**
@@ -72,7 +74,7 @@ export interface RouteCtx {
 export function routeOf(d: Decision, prep: Prepared, state: BoxState, env: Env, cwd: string, rc: RouteCtx, approved = false, unwalled = false): BashRoute {
 	if (prep.command === undefined) return "legacy";
 	const walled = !unwalled && (state.needsOutside.has(prep.command) || state.related(prep.parsed?.commands) !== undefined);
-	return bashRoute({ decision: d.decision, stage: d.stage, forcedAsk: !!d.forcedAsk, hasUI: rc.hasUI, approved, outside: outsideReason(d, prep, env, cwd), walled, backend: rc.backend, paused: rc.paused, configured: state.configured, enabled: state.enabled });
+	return bashRoute({ decision: d.decision, stage: d.stage, forcedAsk: !!d.forcedAsk, hasUI: rc.hasUI, approved, outside: outsideReason(d, prep, env, cwd, rc.doors), walled, backend: rc.backend, paused: rc.paused, configured: state.configured, enabled: state.enabled });
 }
 
 /** rc: without it (callers that predate T22) only the aeb7e07 route is planned. */
