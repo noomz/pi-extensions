@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { crossingKey, KEEP } from "../src/boundary.ts";
 import { type DoorCall, type DoorCtx, doorVerdict } from "../src/door/verdict.ts";
-import { REFUSED_DOOR } from "../src/door/programs.ts";
+import { REFUSED_DOOR, refusedDoorProgram } from "../src/door/programs.ts";
 import { HELPER_ARGV } from "../src/door/ps.ts";
 import type { Env } from "../src/effects.ts";
 import { parseRule, type Rule } from "../src/rules.ts";
@@ -72,6 +72,26 @@ describe("doorVerdict refuses (I.door)", () => {
 		expect(why(["python3.12", "-c", "x"], { resolve: () => "/usr/bin/python3.12" })).toContain("cannot run at a door");
 		expect(why(["innocent"])).toContain("/bin/sh");
 		expect(why([path.join(binDir, "innocent")])).toContain("/bin/sh");
+	});
+	test("review F7: macOS exec wrappers, awk, sqlite3, expect, tcl, lua, editors, pagers, kill, EXEC_DENIED and PROJECT_CODE are refused by name, absolute path and link", () => {
+		const added = ["arch", "caffeinate", "xcrun", "taskpolicy", "security", "su", "login", "awk", "gawk", "nawk", "expect", "tclsh", "wish", "sqlite3", "lua", "vi", "vim", "nvim", "emacs", "nano", "less", "more", "man", "kill", "pkill", "killall", "pnpx", "twine", "vsce"];
+		const execDenied = ["open", "osascript", "launchctl", "security"];
+		const projectCode = ["npm", "bun", "node", "deno", "pip3", "bundle", "gem", "composer", "dotnet", "mise", "docker", "podman", "terraform", "brew"];
+		const links = fs.mkdtempSync(path.join(top, "links-"));
+		for (const name of new Set([...added, ...execDenied, ...projectCode])) {
+			expect([name, REFUSED_DOOR.has(name)]).toEqual([name, true]);
+			expect([name, why([name], { resolve: () => `/usr/bin/${name}` })]).toEqual([name, expect.stringContaining("cannot run at a door")]);
+			expect([name, doorVerdict(call([`/usr/bin/${name}`]), ctxOf({ resolve: () => `/usr/bin/${name}` })).kind]).toEqual([name, "refuse"]);
+			// A link with an innocent name whose real path is the refused program.
+			const target = path.join(links, name);
+			fs.writeFileSync(target, "#!/bin/sh\n", { mode: 0o755 });
+			const link = path.join(links, `safe-${name}`);
+			fs.symlinkSync(target, link);
+			expect([name, why([link])]).toEqual([name, expect.stringContaining("cannot run at a door")]);
+		}
+	});
+	test("the built-in door programs are not refused by name (their own door would refuse them)", () => {
+		for (const name of ["git", "ssh", "scp", "rsync"]) expect([name, REFUSED_DOOR.has(name), refusedDoorProgram(name)]).toEqual([name, false, false]);
 	});
 	test("a relative path argument", () => {
 		for (const a of [".", "..", "./x", "../x", "~x", "~/x", "notes.txt", "sub"]) expect([a, why(["ps", a])]).toEqual([a, expect.stringContaining("absolute paths only")]);
