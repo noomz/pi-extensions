@@ -1529,8 +1529,18 @@ export interface SocketCardModel {
 	door?: string;
 }
 
+/**
+ * Codex P2.4 #8: a path shown reversibly: as is when plain, else in double quotes with its own backslashes and quotes
+ * escaped and every control, format or separator character as an escape (a tab never reads like a typed backslash-t).
+ */
+export function pathShown(p: string): string {
+	if (!/[\\"\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(p)) return p;
+	return `"${printable(p.replace(/[\\"]/g, (c) => `\\${c}`))}"`;
+}
+
 /** SPEC-boundary I.door, I.wall (T23 P2.4): the socket card: This session (one socket path), Door per call, No. No Once. */
-export function buildSocketCard(ask: { path: string; session: boolean; doorOnly?: string; door?: string }, command: string): SocketCardModel {
+export function buildSocketCard(ask0: { path: string; session: boolean; doorOnly?: string; door?: string }, command: string): SocketCardModel {
+	const ask = { ...ask0, path: pathShown(ask0.path) };
 	const lines = [
 		printable(`The box refused a connect to the unix socket ${ask.path}.`),
 		...(ask.session

@@ -6,6 +6,7 @@ import path from "node:path";
 import { replayableSocket, socketAllows, socketAsk, socketDoorOnly, socketKey } from "../src/box/sockets.ts";
 import type { DenialRecord } from "../src/box/types.ts";
 import type { Env } from "../src/effects.ts";
+import { buildSocketCard } from "../src/ui.ts";
 
 const top = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "sock-term-")));
 afterAll(() => fs.rmSync(top, { recursive: true, force: true }));
@@ -40,6 +41,21 @@ describe("terminal sockets found from pi's environment are door only at the card
 		test(name, () => {
 			for (const p of paths) expect(doorOnlyEverywhere(p, penv)).toEqual([p, true, true, true, true]);
 		});
+	test("Codex P2.4 #8: a path the profile cannot name gets no session offer, no replay and no allow, at every point alike", () => {
+		const TAB = String.fromCharCode(9);
+		const BS = String.fromCharCode(92);
+		for (const p of [t("q", 'a"b.sock'), t("q", `a${TAB}b.sock`), t("q", `a${BS}b.sock`), t("q", `a${String.fromCodePoint(0x202e)}b.sock`)]) expect(doorOnlyEverywhere(p, {})).toEqual([p, true, true, true, true]);
+	});
+	test("Codex P2.4 #8: the socket card shows a tab and a typed backslash-t differently, and escapes direction controls", () => {
+		const TAB = String.fromCharCode(9);
+		const BS = String.fromCharCode(92);
+		const a = buildSocketCard({ path: t("q", `a${TAB}b.sock`), session: false }, "x");
+		const b = buildSocketCard({ path: t("q", `a${BS}tb.sock`), session: false }, "x");
+		expect(a.title).not.toBe(b.title);
+		expect(a.lines.join(" ")).not.toBe(b.lines.join(" "));
+		const c = buildSocketCard({ path: t("q", `a${String.fromCodePoint(0x202e)}b.sock`), session: false }, "x");
+		expect(c.title.includes(String.fromCodePoint(0x202e))).toBe(false);
+	});
 	test("an unrelated socket keeps its session offer; an env value that names no socket path adds nothing", () => {
 		const penv = { TMUX: `${t("ts", "work")},1,0`, KITTY_LISTEN_ON: "fd:3", STY: "", NVIM: "relative" };
 		const p = t("other", "app.sock");
