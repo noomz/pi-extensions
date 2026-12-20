@@ -362,22 +362,24 @@ export const WALL_SMT =
 	"(define-fun ask () Int (ite (or (not attributed) (not write) (not absolute) ungrantable) 0 (ite inFolder (ite already 0 (ite gitControl 1 (ite protectedName 2 0))) (ite (not holderOk) 0 (ite widerOk 4 3)))))";
 
 /**
- * SPEC-boundary V37 (T22): a target t whose holder o (t = o/n, n one name) is at or above a never entry, while t itself is
- * under none: the folders a card could wrongly offer. entries: absolute paths.
+ * SPEC-boundary V37 (T22): a target t whose folder o (t = o/n, or t = o/sub/n with di = 1) is at or above a never entry,
+ * while t itself is under none: the folders a card could wrongly offer. With di = 1 the holder o/sub holds no entry, so
+ * the card offers it and the check reaches the wider offer o (Gemini review of P1.3, finding 17: with di = 0 alone every
+ * holder holds an entry, every witness is told, and no offer was ever checked). entries: absolute paths.
  */
-export function wallOfferSmt(entries: readonly string[]): { smt: string; target: (oi: number, ni: number) => string } {
+export function wallOfferSmt(entries: readonly string[]): { smt: string; target: (oi: number, ni: number, di?: number) => string } {
 	// o ranges over every entry and every folder above one, n over a few names, both as indexes (the string theory's
 	// prefix search did not finish); the prefix relation of folders and entries is the data the solver searches.
 	const dirs = [...new Set(entries.flatMap((e) => e.split("/").slice(1).map((_, i, parts) => `/${parts.slice(0, i + 1).join("/")}`)))];
 	const names = ["x", "Makefile", ".git", "config.json", "settings.json"];
-	const target = (oi: number, ni: number) => `${dirs[oi]}/${names[ni]}`;
+	const target = (oi: number, ni: number, di = 0) => (di ? `${dirs[oi]}/pg-sub/${names[ni]}` : `${dirs[oi]}/${names[ni]}`);
 	const atOrUnder = (p: string, d: string) => p === d || p.startsWith(`${d}/`);
 	const holds = dirs.map((d, i) => (entries.some((e) => atOrUnder(e, d)) ? i : -1)).filter((i) => i >= 0);
 	const under: string[] = [];
-	for (const [oi] of dirs.entries()) for (const [ni] of names.entries()) if (entries.some((e) => atOrUnder(target(oi, ni), e))) under.push(`(and (= oi ${oi}) (= ni ${ni}))`);
+	for (const [oi] of dirs.entries()) for (const [ni] of names.entries()) for (const di of [0, 1]) if (entries.some((e) => atOrUnder(target(oi, ni, di), e))) under.push(`(and (= oi ${oi}) (= ni ${ni}) (= di ${di}))`);
 	return {
 		smt:
-			`(declare-const oi Int)(declare-const ni Int)(assert (and (>= oi 0) (< oi ${dirs.length}) (>= ni 0) (< ni ${names.length})))` +
+			`(declare-const oi Int)(declare-const ni Int)(declare-const di Int)(assert (and (>= oi 0) (< oi ${dirs.length}) (>= ni 0) (< ni ${names.length}) (>= di 0) (<= di 1)))` +
 			`(assert (or ${holds.map((i) => `(= oi ${i})`).join(" ")}))(assert (not (or false ${under.join(" ")})))`,
 		target,
 	};
