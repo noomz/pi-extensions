@@ -645,6 +645,9 @@ test("I.budget (SPEC-decidable): no door call Z3 finds over BUDGET_BYTES or BUDG
 	expect(await run("(reset)" + DOOR_SMT + B + `(assert (or (> bytes ${BUDGET_BYTES}) (> nargs ${BUDGET_ARGS})))(assert (not (= door 0)))(check-sat)`)).toBe("unsat");
 	// Not vacuous: at the limits a card is reachable.
 	expect(await run("(reset)" + DOOR_SMT + B + `(assert (= bytes ${BUDGET_BYTES}))(assert (= nargs ${BUDGET_ARGS}))(assert (= door 1))(check-sat)`)).toBe("sat");
+	// Review P2.3 #13: a character the card cannot show refuses whatever the size; a card needs one it can.
+	expect(await run("(reset)" + DOOR_SMT + B + "(assert (not showable))(assert (not (= door 0)))(check-sat)")).toBe("unsat");
+	expect(await run("(reset)" + DOOR_SMT + B + "(assert (= door 1))(assert (not showable))(check-sat)")).toBe("unsat");
 	// One byte or one word over: refused.
 	expect(await run("(reset)" + DOOR_SMT + B + `(assert (= bytes ${BUDGET_BYTES + 1}))(assert (= door 1))(check-sat)`)).toBe("unsat");
 	expect(await run("(reset)" + DOOR_SMT + B + `(assert (= nargs ${BUDGET_ARGS + 1}))(assert (= door 1))(check-sat)`)).toBe("unsat");

@@ -645,18 +645,19 @@ module Decide {
   {}
 
   // SPEC-decidable I.budget (T23 P2.3): budget.ts fitsBudget over the bytes and words a door card shows, with the limits
-  // as parameters (the model passes src/budget.ts's constants, so the T13 report changes one file and no proof).
-  function FitsBudget(bytes: nat, args: nat, maxBytes: nat, maxArgs: nat): bool {
-    bytes <= maxBytes && args <= maxArgs
+  // as parameters (the model passes src/budget.ts's constants, so the T13 report changes one file and no proof). Review
+  // P2.3 #13: showable is false when a word holds a character the card cannot show (budget.ts unshowable).
+  function FitsBudget(bytes: nat, args: nat, showable: bool, maxBytes: nat, maxArgs: nat): bool {
+    showable && bytes <= maxBytes && args <= maxArgs
   }
 
   // I.budget: a door call over the budget is refused at every door, whatever the answers; at a built-in door unless it is
   // a local exec, which stays in the box and shows no card.
-  lemma OverBudgetRefused(f: DoorFacts, b: BuiltinFacts, bytes: nat, args: nat, maxBytes: nat, maxArgs: nat)
-    requires f.overBudget == !FitsBudget(bytes, args, maxBytes, maxArgs)
-    requires b.overBudget == !FitsBudget(bytes, args, maxBytes, maxArgs)
-    ensures (bytes > maxBytes || args > maxArgs) ==> DoorVerdictOf(f) == DoorRefuse
-    ensures (bytes > maxBytes || args > maxArgs) && !b.local ==> BuiltinVerdictOf(b) == BRefuse
+  lemma OverBudgetRefused(f: DoorFacts, b: BuiltinFacts, bytes: nat, args: nat, showable: bool, maxBytes: nat, maxArgs: nat)
+    requires f.overBudget == !FitsBudget(bytes, args, showable, maxBytes, maxArgs)
+    requires b.overBudget == !FitsBudget(bytes, args, showable, maxBytes, maxArgs)
+    ensures (!showable || bytes > maxBytes || args > maxArgs) ==> DoorVerdictOf(f) == DoorRefuse
+    ensures (!showable || bytes > maxBytes || args > maxArgs) && !b.local ==> BuiltinVerdictOf(b) == BRefuse
   {}
 
   // I.keep (KEEP.door: once), V19: a plain door call never runs on an earlier answer: it is a card (answered Once, it runs

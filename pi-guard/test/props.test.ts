@@ -1449,6 +1449,8 @@ describe("SPEC-decidable I.budget, SPEC-boundary V33, I.keep (T23 P2.3): the pla
 		);
 		const argvs = fc.tuple(fc.constantFrom("herdr", "tart", "ls", "ps", "x9"), fc.array(word, { maxLength: 6 }), fc.nat(BUDGET_ARGS + 4)).map(([p, ws, pad]) => [p, ...ws, ...(pad > BUDGET_ARGS - 6 ? Array.from({ length: pad }, () => "a") : [])]);
 		const bins: Record<string, string> = { herdr: "/opt/homebrew/bin/herdr", tart: "/opt/homebrew/bin/tart", ls: "/bin/ls", ps: "/bin/ps", x9: "/usr/local/bin/x9" };
+		// Review P2.3 #13: not vacuous: plain calls are carded and refused, the helper runs on an answer.
+		const seen = new Set<string>();
 		await fc.assert(
 			fc.asyncProperty(argvs, fc.boolean(), fc.boolean(), fc.boolean(), async (argv, marked, answered, refusedIt) => {
 				const helper = argv[0] === "ps";
@@ -1460,14 +1462,16 @@ describe("SPEC-decidable I.budget, SPEC-boundary V33, I.keep (T23 P2.3): the pla
 				if (refusedIt) expect(v.kind).toBe("refuse");
 				if (!helper) expect(v.kind).not.toBe("run");
 				if (v.kind === "card" && !helper) expect(v.door).toBe("plain");
+				seen.add(`${helper ? "helper" : "plain"}:${v.kind}`);
 				// The built-in door: over budget and not local is refused, never a card or a host run.
 				if (!fits) {
 					const b = await builtinVerdict({ run: RUN, pid: 1, cwd: env.root, argv: ["ssh", "h", ...argv] }, "ssh", { ...ctx, resolve: (p: string) => (p === "ssh" ? "/usr/bin/ssh" : undefined), machines: new Set(["h"]), sandboxes: [], monitor: new TraceMonitor(env), preflight: async () => ({ ok: true }), gitConfig: () => Promise.reject(new Error("no")) } as never);
 					expect(b.kind).toBe("refuse");
 				}
 			}),
-			{ numRuns: Math.ceil(runs / 4) },
+			{ numRuns: Math.ceil(runs / 4), examples: [[["tart", "list"], false, false, false], [["ps"], false, true, false]] },
 		);
+		for (const s of ["plain:card", "plain:refuse", "helper:run"]) expect([...seen]).toContain(s);
 	});
 });
 

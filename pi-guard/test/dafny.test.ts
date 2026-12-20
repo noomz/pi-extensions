@@ -567,21 +567,25 @@ test("SPEC-boundary I.door, V20, V32 (T23 P2.4): box/sockets.ts socketFromFacts 
 }, TIMEOUT);
 
 test("SPEC-decidable I.budget (T23 P2.3): budget.ts fitsBudget gives what Decide.FitsBudget gives with src/budget.ts's limits", async () => {
-	const { argBytes, fitsBudget, BUDGET_ARGS, BUDGET_BYTES } = await import("../src/budget.ts");
-	const seen = new Set<boolean>();
+	const { argBytes, fitsBudget, unshowable, BUDGET_ARGS, BUDGET_BYTES } = await import("../src/budget.ts");
+	const seen = new Set<string>();
+	// Review P2.3 #13: characters the card cannot show (C0, DEL, C1, BiDi, Cf, Zl, Zp) and ones it shows (tab, newline, CJK).
+	const odd = fc.option(fc.constantFrom(0, 0x1b, 0x7f, 0x85, 0x202e, 0x2066, 0x200b, 0x200d, 0xfeff, 0xad, 0xe0041, 0x2028, 0x2029, 9, 10, 0x4e00), { nil: undefined });
 	fc.assert(
-		fc.property(fc.integer({ min: 0, max: BUDGET_BYTES + 64 }), fc.integer({ min: 1, max: BUDGET_ARGS + 4 }), (len, n) => {
-			// n words of printable text, about len bytes in all.
+		fc.property(fc.integer({ min: 0, max: BUDGET_BYTES + 64 }), fc.integer({ min: 1, max: BUDGET_ARGS + 4 }), odd, (len, n, c) => {
+			// n words of text, about len bytes in all; the last word may hold one odd character.
 			const argv = Array.from({ length: n }, (_, i) => "x".repeat(i === 0 ? Math.max(1, len - 2 * (n - 1)) : 1));
+			if (c !== undefined) argv[n - 1] += String.fromCodePoint(c);
+			const showable = !argv.some(unshowable);
 			const ts = fitsBudget(argv).ok;
-			const model = M.fitsBudget(argBytes(argv), argv.length);
-			seen.add(ts);
+			const model = M.fitsBudget(argBytes(argv), argv.length, showable);
+			seen.add(`${ts}:${showable}`);
 			tally("fitsBudget", String(ts), ts === model);
 			if (ts !== model) throw new Error("ts " + ts + ", model " + model + ": " + argBytes(argv) + " bytes, " + argv.length + " words");
 		}),
-		{ numRuns: runs, examples: [[BUDGET_BYTES, 1], [BUDGET_BYTES + 1, 1], [10, BUDGET_ARGS], [10, BUDGET_ARGS + 1]] },
+		{ numRuns: runs, examples: [[BUDGET_BYTES, 1, undefined], [BUDGET_BYTES + 1, 1, undefined], [10, BUDGET_ARGS, undefined], [10, BUDGET_ARGS + 1, undefined], [10, 2, 0x202e], [10, 2, 10]] },
 	);
-	expect([...seen].sort()).toEqual([false, true]);
+	expect([...seen].sort()).toEqual(["false:false", "false:true", "true:true"]);
 }, TIMEOUT);
 
 test("SPEC-decidable I.admit, V31 (T23 P2.5): admit.ts admitTool over an admit list gives the admission Decide.AdmitTool gives", async () => {
