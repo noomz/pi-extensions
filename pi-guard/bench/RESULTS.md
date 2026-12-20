@@ -248,3 +248,17 @@ Answers now replay after the box set-up (finding 3), so `--ready` (new flag) tim
 | session_start --answers 50 --protected 10 --ready | 19.1 / 21.1 ms | 50.6 / 53.7 ms |
 
 - Before the per-replay memo of each folder's git paths, the second row was 109.7 / 120.6 ms (two `git` runs per exact path). Limit base + 50 ms: within. session_start itself (no `--ready`) is 2.3 / 2.9 ms: the replay runs after it returns.
+
+## Step 2 base (f432068)
+
+Branch point of step 2 (T23), extracted with `git archive f432068 pi-guard`. Same machine (Apple silicon, macOS 27.3, bun 1.4.4, Apple clang 21.0.0), 2026-12-20.
+
+| harness | f432068 |
+|---|---|
+| session_start p50 / p95 (`bench/session-start.ts`) | 2.6 / 2.7 ms |
+| tool_call, admitted built-in read (`--tool read`, new flag, n=200) | 0.8 / 0.8 ms |
+| boxed `/usr/bin/true` (`bench/door-rtt.ts` base, n=40) | min 10.97, median 11.35, max 12.12 ms |
+
+- `--doors [cold]` (new flag) ends each session with session_shutdown and, warm, builds the door binary once first; a build without doors (this one) ignores it.
+- `bench/latency.ts` did not run: it imports the baseline package `specpi-jev-guard` from `~/.pi/agent/npm`, which is not installed on this machine. Its pi-guard stages do not change in P2.1 (no parse, rule or decide change).
+- Tests at the branch point: 3431 pass, 33 skip, 0 fail (`bun test test`, with a fresh `test/dafny/build/model.cjs` from oma; the copy from the main checkout was stale and failed 3 Dafny differential tests). Dafny on oma: Glob 13, Rules 19, Decide 47, 0 errors.
