@@ -82,7 +82,7 @@ type Out = { content?: { type: string; text: string }[] } | undefined;
 const theme = { fg: (_c: string, s: string) => s, bold: (s: string) => s, bg: (_c: string, s: string) => s, inverse: (s: string) => s };
 
 /** One pi with the guard loaded (a second instance stands for another pi session's start in the same home). */
-async function instance(o: { backend?: BoxBackend } = {}) {
+async function instance(o: { backend?: BoxBackend; build?: () => Promise<{ ok: false; why: string }> } = {}) {
 	const handlers = new Map<string, Handler>();
 	const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
 	const entries: { type: "custom"; customType: string; data: Record<string, unknown> }[] = [];
@@ -95,7 +95,7 @@ async function instance(o: { backend?: BoxBackend } = {}) {
 		appendEntry: (customType: string, data: Record<string, unknown>) => void entries.push({ type: "custom", customType, data }),
 	};
 	const mod = await import("../extensions/guard.ts");
-	mod.createGuard(pi as never, { home, box: o.backend ?? backend, scratch, checkpoints: new CheckpointStore(path.join(home, ".pi/agent/pi-guard/checkpoints"), { home }), jobRun: checkedRun });
+	mod.createGuard(pi as never, { home, box: o.backend ?? backend, scratch, checkpoints: new CheckpointStore(path.join(home, ".pi/agent/pi-guard/checkpoints"), { home }), jobRun: checkedRun, ...(o.build ? { door: { build: o.build } } : {}) });
 	let sid = "";
 	const notes: string[] = [];
 	let status = "";
@@ -380,6 +380,78 @@ describe.if(!!compiler)("T24 Task 6: jobs end with the session (real guard-door 
 		await a.end("quit");
 	}, 120_000);
 
+	test("G1 test 10: /guard off while a job runs, then session end: the job stops", async () => {
+		const a = await instance();
+		await a.begin("sess-10");
+		await a.run("sleep 79 >/dev/null 2>&1 &", "x1");
+		const [p] = a.jobPids();
+		pids.add(p);
+		await a.guard("off", true);
+		expect(alive(p)).toBe(true);
+		await a.end("quit");
+		expect(alive(p)).toBe(false);
+		expect(a.log("jobs-end")).toMatchObject([{ reason: "shutdown", stopped: ["j1"], left: [] }]);
+		expect(markerDirs()).toEqual([]);
+	}, 120_000);
+
+	test("G1 test 11: the relay exits while a job runs: the markers stay, /guard jobs still lists it, session end stops it", async () => {
+		const a = await instance();
+		await a.begin("sess-11");
+		await a.run("sleep 80 >/dev/null 2>&1 &", "y1");
+		const [p] = a.jobPids();
+		pids.add(p);
+		const [rec] = records().filter((n) => JSON.parse(fs.readFileSync(path.join(sDir, n), "utf8")).session === "sess-11");
+		const name = rec.slice(0, -".jobs".length);
+		const relay = JSON.parse(fs.readFileSync(path.join(sDir, `${name}.owner`), "utf8")).relay as number;
+		expect(relay).toBeGreaterThan(1);
+		process.kill(relay, "SIGKILL");
+		for (let i = 0; i < 100 && !(await a.guard("boundary")).includes("the door relay exited"); i++) await Bun.sleep(50);
+		expect(await a.guard("boundary")).toContain("the door relay exited");
+		expect(fs.existsSync(path.join(home, ".local/state/pi-guard-run", name))).toBe(true);
+		expect(await a.guard("jobs")).toContain("  j1  sleep 80");
+		expect(alive(p)).toBe(true);
+		await a.end("quit");
+		expect(alive(p)).toBe(false);
+		expect(a.log("jobs-end").at(-1)).toMatchObject({ stopped: ["j1"], left: [] });
+	}, 120_000);
+
+	test("G1 test 12: an owner whose --alive exits 2 is unknown: its job is neither stopped nor swept", async () => {
+		const a = await instance();
+		const b = await instance();
+		await a.begin("sess-12");
+		await a.run("sleep 81 >/dev/null 2>&1 &", "z1");
+		const [p] = a.jobPids();
+		pids.add(p);
+		const [rec] = records().filter((n) => JSON.parse(fs.readFileSync(path.join(sDir, n), "utf8")).session === "sess-12");
+		const name = rec.slice(0, -".jobs".length);
+		const runs = path.join(home, ".local/state/pi-guard-run", name);
+		const past = new Date(Date.now() - 10 * 60_000);
+		for (const f of [path.join(sDir, rec), path.join(sDir, `${name}.owner`), runs]) fs.utimesSync(f, past, past);
+		fault.aliveCode = 2;
+		await b.begin("sess-12-b");
+		delete fault.aliveCode;
+		expect(alive(p)).toBe(true);
+		expect(fs.existsSync(path.join(sDir, rec))).toBe(true);
+		expect(fs.existsSync(runs)).toBe(true);
+		expect(await b.guard("jobs")).toContain(`${name} (pi ${process.pid}, owner unknown)`);
+		expect(await b.guard(`stop ${name}:j1`)).toContain("belongs to a session that may still run");
+		expect(b.log("job").filter((d) => d.event === "stopped")).toEqual([]);
+		await b.end("quit");
+		await a.end("quit");
+		expect(alive(p)).toBe(false);
+	}, 120_000);
+
+	test("plan Task 7.2: /guard box off refuses a job as at aeb7e07, and the view says why", async () => {
+		const a = await instance();
+		await a.begin("sess-boxoff");
+		await a.guard("box off");
+		const r = await a.gate("sleep 5 &", "bo1");
+		expect(r?.block).toBe(true);
+		expect(r?.reason).toStartWith("■ refused by pi-guard (unsupervised job): starts a background job");
+		expect(await a.guard("boundary")).toContain("jobs: off (box off)");
+		await a.end("quit");
+	}, 120_000);
+
 	test("review C1 H1 (plan Task 7 G1): /guard stop <name>:j1 of a gone owner's leftover the automatic stop left running stops j1 only; its sibling j2 runs on", async () => {
 		const a = await instance();
 		const b = await instance();
@@ -426,6 +498,21 @@ describe.if(!!compiler)("T24 Task 6: jobs end with the session (real guard-door 
 
 	test("no scan or stop ever named a marker that did not exist", () => {
 		expect(missing).toEqual([]);
+	});
+});
+
+describe("plan Task 7.2: no C compiler (the door cannot be built): jobs are off and refused as at aeb7e07", () => {
+	test("a job is refused, the view says the door is off, and no guard-door mode ever runs", async () => {
+		const n = calls.length;
+		const a = await instance({ build: async () => ({ ok: false, why: "no C compiler (xcrun clang not found)" }) });
+		await a.startRaw("sess-nocc");
+		for (let i = 0; i < 100 && !(await a.guard("boundary")).includes("no C compiler"); i++) await Bun.sleep(20);
+		const r = await a.gate("sleep 5 &", "nc1");
+		expect(r?.block).toBe(true);
+		expect(r?.reason).toStartWith("■ refused by pi-guard (unsupervised job): starts a background job");
+		expect(await a.guard("boundary")).toMatch(/jobs: off \([^)]*no C compiler/);
+		await a.end("quit");
+		expect(calls.length).toBe(n);
 	});
 });
 
