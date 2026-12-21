@@ -8,6 +8,7 @@ import { createRequire } from "node:module";
 import type { BashRoute, RouteInput } from "../../src/route.ts";
 import type { WallFacts } from "../../src/box/walls.ts";
 import type { DoorFacts } from "../../src/door/verdict.ts";
+import type { DoorJobFacts } from "../../src/door/job.ts";
 import type { BuiltinFacts, BuiltinKind } from "../../src/door/builtin.ts";
 import type { SocketFacts } from "../../src/box/sockets.ts";
 import type { Rule } from "../../src/rules.ts";
@@ -178,6 +179,13 @@ export function loadModel() {
 		doorVerdict: (f: DoorFacts): "refuse" | "card" | "run" => {
 			const r = D.DoorVerdictOf(Decide.DoorFacts.create_DoorFacts(f.member, f.hardDenied, f.denyRule, f.refusedName, f.found, f.refusedReal, f.boxWritable, f.badArg, f.serviceStart, f.overBudget, f.ownPane, f.served, f.refusedKey, f.plain, f.marked, f.answered));
 			return r.is_DoorRefuse ? "refuse" : r.is_DoorCard ? "card" : "run";
+		},
+		/** SPEC-boundary I.job, I.keep (T24 P3.2): Decide.DoorJobOf for door/job.ts doorJobFromFacts's facts. */
+		doorJob: (f: DoorJobFacts, tartOk: boolean): "refuse" | "card" => {
+			const d = f.door;
+			const door = Decide.DoorFacts.create_DoorFacts(d.member, d.hardDenied, d.denyRule, d.refusedName, d.found, d.refusedReal, d.boxWritable, d.badArg, d.serviceStart, d.overBudget, d.ownPane, d.served, d.refusedKey, d.plain, d.marked, d.answered);
+			const r = D.DoorJobOf(Decide.DoorJobFacts.create_DoorJobFacts(door, f.inFlight, f.setid, f.selfSandbox, f.tartRun, f.refusedJob, f.jobsReady, f.hasUI), tartOk);
+			return r.is_DoorJobRefuse ? "refuse" : "card";
 		},
 		/** SPEC-decidable I.budget (T23 P2.3): Decide.FitsBudget with src/budget.ts's limits. */
 		/** SPEC-boundary I.door, V20, V32 (T23 P2.4): Decide.SocketAskOf for box/sockets.ts socketFromFacts's facts. */

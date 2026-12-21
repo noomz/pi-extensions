@@ -703,6 +703,37 @@ module Decide {
     ensures f.ownPane ==> DoorVerdictOf(f) == DoorRefuse
   {}
 
+  // SPEC-boundary I.job, I.keep, V23 (T24 P3.2): door/job.ts doorJobFromFacts over the door call's facts and its own, each a
+  // free boolean, in its order: not in flight or not a member; any plain-door refusal (DoorVerdictOf); a setuid or setgid
+  // program, one that sandboxes itself, tart run while tartOk (TART_RUN_JOB) is off; the process-list helper (not plain),
+  // a door-job key refused this session (V33), jobs not ready, no person; else a card. There is no run.
+  datatype DoorJobFacts = DoorJobFacts(door: DoorFacts, inFlight: bool, setid: bool, selfSandbox: bool, tartRun: bool,
+                                       refusedJob: bool, jobsReady: bool, hasUI: bool)
+  datatype DoorJobVerdict = DoorJobRefuse | DoorJobCard
+
+  function DoorJobOf(f: DoorJobFacts, tartOk: bool): DoorJobVerdict {
+    if !f.inFlight || !f.door.member then DoorJobRefuse
+    else if DoorVerdictOf(f.door) == DoorRefuse then DoorJobRefuse
+    else if f.setid || f.selfSandbox || (f.tartRun && !tartOk) then DoorJobRefuse
+    else if !f.door.plain || f.refusedJob || !f.jobsReady || !f.hasUI then DoorJobRefuse
+    else DoorJobCard
+  }
+
+  // I.keep (door job: once, never standing): no answer in scope and no mark changes a door job's verdict, so a door job is
+  // asked every time it starts; any plain-door refusal is a door-job refusal; a card needs the run in flight, a plain door
+  // call, a person, jobs ready and a key not refused.
+  lemma DoorJobAlwaysAsks(f: DoorJobFacts, tartOk: bool, answered: bool, marked: bool)
+    ensures DoorJobOf(f, tartOk) == DoorJobOf(f.(door := f.door.(answered := answered, marked := marked)), tartOk)
+    ensures DoorVerdictOf(f.door) == DoorRefuse ==> DoorJobOf(f, tartOk) == DoorJobRefuse
+    ensures DoorJobOf(f, tartOk) == DoorJobCard ==> f.inFlight && f.door.member && f.door.plain && f.hasUI && f.jobsReady && !f.refusedJob
+  {}
+
+  // A setuid or setgid program, a program that puts itself in a sandbox, and tart run before its probe passed are refused
+  // before start, whatever the answers.
+  lemma DoorJobRefusedSetid(f: DoorJobFacts, tartOk: bool)
+    ensures f.setid || f.selfSandbox || (f.tartRun && !tartOk) ==> DoorJobOf(f, tartOk) == DoorJobRefuse
+  {}
+
   // SPEC-boundary I.door, V19, V20, V27 (T23 P2.2): door/builtin.ts builtinFromFacts over its facts, each a free boolean,
   // in its order: the caller's run in flight, a bad program (not found, not its family, box-writable), analyse refused the
   // argv text, an option off the allowlist, a bad argument, an ssh script on stdin, a refused git form; then a local exec

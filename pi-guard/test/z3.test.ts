@@ -28,7 +28,7 @@ import { contains, matches, overlaps, type Rule, type Subject } from "../src/rul
 import { command, env, pair, ROOT_GLOBS, rooted, rootedSubjects, rule, rulesFor, runs, subjects } from "./gen.ts";
 import { BUDGET_ARGS, BUDGET_BYTES } from "../src/budget.ts";
 import { socketAllowFromFacts, socketFromFacts } from "../src/box/sockets.ts";
-import { BUILTIN_SMT, BUILTIN_VARS, budgetSmt, SOCKET_SMT, SOCKET_VARS, DOOR_SMT, DOOR_VARS, Encoding, features, flagUniverse, lit, ROUTE_SMT, ROUTES, STILL_SMT, WALL_SMT, WALL_VARS, wallOfferSmt } from "./z3/encode.ts";
+import { BUILTIN_SMT, BUILTIN_VARS, budgetSmt, SOCKET_SMT, SOCKET_VARS, DOOR_JOB_SMT, DOOR_JOB_VARS, DOOR_SMT, DOOR_VARS, Encoding, features, flagUniverse, lit, ROUTE_SMT, ROUTES, STILL_SMT, WALL_SMT, WALL_VARS, wallOfferSmt } from "./z3/encode.ts";
 import { doorFromFacts } from "../src/door/verdict.ts";
 import { builtinFromFacts } from "../src/door/builtin.ts";
 
@@ -641,6 +641,37 @@ test("I.door (SPEC-boundary): no door call Z3 finds runs a refused program or ru
 		{ numRuns: Math.ceil(runs / 20), examples: [[PASS], [{ ...PASS, answered: true }], [{ ...PASS, member: false }]] },
 	);
 	expect([...seen].sort()).toEqual(["card", "refuse", "run"]);
+}, TIMEOUT);
+
+test("SPEC-boundary I.job, I.keep, V23 (T24 P3.2): no door job Z3 finds starts without a card, after a plain-door refusal, or for a setuid, self-sandboxing or unprobed tart program", async () => {
+	const { doorJobFromFacts } = await import("../src/door/job.ts");
+	// Any plain-door refusal is a door-job refusal.
+	expect(await run("(reset)" + DOOR_JOB_SMT + "(assert (= door 0))(assert (= doorJob 1))(check-sat)")).toBe("unsat");
+	expect(await run("(reset)" + DOOR_JOB_SMT + "(assert (or setid selfSandbox (and tartRun (not tartOk))))(assert (= doorJob 1))(check-sat)")).toBe("unsat");
+	// The helper (not plain), no person, jobs off, a refused key, not in flight: never a card.
+	expect(await run("(reset)" + DOOR_JOB_SMT + "(assert (or (not plain) (not hasUI) (not jobsReady) refusedJob (not inFlight)))(assert (= doorJob 1))(check-sat)")).toBe("unsat");
+	// I.keep: an answer in scope (answered) or the mark changes nothing: a card exists with each.
+	for (const pin of ["(assert answered)(assert (not marked))", "(assert (not answered))(assert marked)"]) expect(await run("(reset)" + DOOR_JOB_SMT + pin + "(assert (= doorJob 1))(check-sat)")).toBe("sat");
+	// The TS order is the SMT order on generated fact sets (door facts and door-job facts, tartOk).
+	type F = Record<(typeof DOOR_VARS)[number] | (typeof DOOR_JOB_VARS)[number], boolean>;
+	const all = [...DOOR_VARS, ...DOOR_JOB_VARS];
+	const PASS = { member: true, hardDenied: false, denyRule: false, refusedName: false, found: true, refusedReal: false, boxWritable: false, badArg: false, serviceStart: false, overBudget: false, ownPane: false, served: true, refusedKey: false, plain: true, marked: false, answered: false, inFlight: true, setid: false, selfSandbox: false, tartRun: false, tartOk: false, refusedJob: false, jobsReady: true, hasUI: true } as F;
+	const free = fc.array(fc.boolean(), { minLength: all.length, maxLength: all.length }).map((bits) => Object.fromEntries(all.map((k, i) => [k, bits[i]])) as F);
+	const oneOff = fc.constantFrom(...all).map((k) => ({ ...PASS, [k]: !PASS[k] }) as F);
+	const seen = new Set<string>();
+	await fc.assert(
+		fc.asyncProperty(fc.oneof(free, oneOff, fc.constant(PASS)), async (f) => {
+			const pin = all.map((k) => (f[k] ? "(assert " + k + ")" : "(assert (not " + k + "))")).join("");
+			if ((await run("(reset)" + DOOR_JOB_SMT + pin + "(check-sat)")) !== "sat") throw new Error("facts unsat");
+			const smt = Number((await run("(get-value (doorJob))")).match(/doorJob (\d)/)?.[1]) === 1 ? "card" : "refuse";
+			const { inFlight, setid, selfSandbox, tartRun, tartOk, refusedJob, jobsReady, hasUI, ...door } = f;
+			const ts = doorJobFromFacts({ door, inFlight, setid, selfSandbox, tartRun, refusedJob, jobsReady, hasUI }, tartOk);
+			seen.add(ts);
+			if (ts !== smt) throw new Error("ts " + ts + ", smt " + smt + ": " + JSON.stringify(f));
+		}),
+		{ numRuns: Math.ceil(runs / 20), examples: [[PASS], [{ ...PASS, setid: true }], [{ ...PASS, plain: false }]] },
+	);
+	expect([...seen].sort()).toEqual(["card", "refuse"]);
 }, TIMEOUT);
 
 test("review P2.2 F20: production facts (builtinFacts) give the kind Z3 gives with push and machine from an independent model", async () => {

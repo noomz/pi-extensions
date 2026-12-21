@@ -401,6 +401,16 @@ export const DOOR_SMT =
 	"(define-fun door () Int (ite (or (not member) hardDenied denyRule refusedName (not found) refusedReal boxWritable badArg serviceStart overBudget ownPane (not served) refusedKey) 0 (ite (or marked plain (not answered)) 1 2)))";
 
 /**
+ * SPEC-boundary I.job, I.keep, V23 (T24 P3.2): door/job.ts doorJobFromFacts as SMT on top of DOOR_SMT. doorJob: 0 refuse, 1
+ * card (no run exists). tartOk stands for TART_RUN_JOB.
+ */
+export const DOOR_JOB_VARS = ["inFlight", "setid", "selfSandbox", "tartRun", "tartOk", "refusedJob", "jobsReady", "hasUI"] as const;
+export const DOOR_JOB_SMT =
+	DOOR_SMT +
+	DOOR_JOB_VARS.map((v) => `(declare-const ${v} Bool)`).join("") +
+	"(define-fun doorJob () Int (ite (or (not inFlight) (not member) (= door 0) setid selfSandbox (and tartRun (not tartOk)) (not plain) refusedJob (not jobsReady) (not hasUI)) 0 1))";
+
+/**
  * SPEC-boundary I.door, V20, V32 (T23 P2.4): box/sockets.ts socketFromFacts and socketAllowFromFacts as SMT, standalone (not
  * in Encoding.parts()). ask: 0 none, 1 told, 2 card; offerSession: the card offers This session; allow: the profile allows it.
  */
