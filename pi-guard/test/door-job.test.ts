@@ -5,6 +5,7 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import fs from "node:fs";
+import { PassThrough } from "node:stream";
 import os from "node:os";
 import path from "node:path";
 import { crossingKey, KEEP } from "../src/boundary.ts";
@@ -12,6 +13,7 @@ import { scanJobs, jobRunOf, stopJobs } from "../src/box/jobs.ts";
 import { buildDoor, execRunner, findCompiler } from "../src/door/build.ts";
 import { appSandboxOf, DOOR_JOB_FACTS, doorJobFacts, doorJobFiles, doorJobFromFacts, doorJobKey, doorJobProfile, doorJobVerdict, type ProgramFacts, programFacts, sameProgram, TART_RUN_JOB, TART_RUN_WHY, tartRunOf } from "../src/door/job.ts";
 import { doorJobDir, doorPlaces, jobMarkerOf } from "../src/door/places.ts";
+import { type DoorAnswer, type DoorCard, DoorServer, readJobLog, type RelayProc } from "../src/door/server.ts";
 import { type DoorCall, type DoorCtx, doorVerdict } from "../src/door/verdict.ts";
 import type { Env } from "../src/effects.ts";
 import { doorRefusals, REFUSAL_HOST } from "./fixtures/door-refusals.ts";
@@ -253,4 +255,206 @@ describe.if(!!compiler)("the allow-all profile under real sandbox-exec (D10, rev
 		expect(await one(d2.control, d2.marker)).toEqual(b);
 		expect(await one(sessionControl, sessionMarker)).toEqual(s);
 	}, 20_000);
+});
+
+describe.if(!!compiler)("door jobs at the door server (Task 11: card every time, V40 re-check, own places, exempt from the call-end kill)", () => {
+	const h3 = fs.realpathSync(fs.mkdtempSync(path.join(top, "srv-")));
+	const places = doorPlaces({ home: h3 }, "door-job-server");
+	const markerRoot = path.dirname(places.markers);
+	let bin = "";
+	beforeAll(async () => {
+		fs.mkdirSync(places.markers, { recursive: true });
+		fs.mkdirSync(path.dirname(places.socket), { recursive: true });
+		fs.writeFileSync(places.control, "", { mode: 0o600 });
+		const built = await buildDoor(places);
+		if (built.ok) bin = built.path;
+	}, 60_000);
+	function relay() {
+		const stdin = new PassThrough();
+		const stdout = new PassThrough();
+		const written: string[] = [];
+		stdin.setEncoding("utf8");
+		stdin.on("data", (d: string) => written.push(...d.split("\n").filter(Boolean)));
+		const proc: RelayProc = { stdin, stdout, kill: () => {}, once: () => {} };
+		const b64 = (s: string) => Buffer.from(s).toString("base64");
+		return {
+			proc,
+			written,
+			ready: () => stdout.write('{"ready":true}\n'),
+			request: (id: number, argv: string[], run = RUN) => stdout.write(`${JSON.stringify({ id, run, pid: 1, cwd: b64(root), job: true, argv: argv.map(b64) })}\n`),
+			exit: (id: number) => written.find((l) => l.startsWith(`${id} x `)),
+			text: (id: number) => written.filter((l) => l.startsWith(`${id} o `) || l.startsWith(`${id} e `)).map((l) => Buffer.from(l.split(" ")[2] ?? "", "base64").toString()).join(""),
+		};
+	}
+	const until = async (f: () => unknown, ms = 3000) => {
+		for (const end = Date.now() + ms; !f() && Date.now() < end; ) await Bun.sleep(10);
+	};
+	let n = 0;
+	async function serve(o: { ask?: DoorAnswer | ((card: DoorCard) => DoorAnswer | Promise<DoorAnswer>); refused?: Set<string>; ready?: boolean; hasUI?: boolean; sandboxExec?: string } = {}) {
+		const r = relay();
+		const asked: DoorCard[] = [];
+		const started: { id: string; pid: number; marker: string; control: string; log: string; runId: string }[] = [];
+		const failed: { id: string; why: string }[] = [];
+		const answered: [string, DoorAnswer][] = [];
+		const refused = o.refused ?? new Set<string>();
+		const server = new DoorServer({
+			binary: bin,
+			places,
+			spawnRelay: () => r.proc,
+			penv: { PATH: "/usr/bin:/bin", HOME: home },
+			...(o.sandboxExec ? { sandboxExec: o.sandboxExec } : {}),
+			hooks: {
+				ctx: () => ctxOf({ refused }),
+				ask: async (card) => {
+					asked.push(card);
+					return typeof o.ask === "function" ? o.ask(card) : (o.ask ?? "once");
+				},
+				answered: (card, a) => {
+					answered.push([card.key, a]);
+					if (a === "no") refused.add(card.key);
+				},
+				live: () => ({ hasUI: o.hasUI ?? true, marked: false }),
+			},
+			jobs: {
+				ready: () => o.ready ?? true,
+				place: () => {
+					n++;
+					return { id: `d${n}`, dir: doorJobDir(places, n), markerRoot, log: path.join(h3, "j", `d${n}.log`) };
+				},
+				started: (req, j) => void started.push({ id: j.id, pid: j.pid, marker: j.marker, control: j.control, log: j.log, runId: req.run }),
+				failed: (id, why) => void failed.push({ id, why }),
+			},
+		});
+		const s = server.start();
+		r.ready();
+		expect(await s).toBe(true);
+		return { r, server, asked, started, failed, answered, refused };
+	}
+	const grandchild = async (marker: string, control: string) => {
+		let found: number[] = [];
+		await until(async () => false, 0);
+		for (const end = Date.now() + 3000; Date.now() < end; ) {
+			found = (await scanJobs(jobRunOf(bin), control, [marker])).get(marker)?.map((p) => p.pid) ?? [];
+			if (found.length) break;
+			await Bun.sleep(50);
+		}
+		for (const p of found) pids.add(p);
+		return found;
+	};
+
+	test("2: a door-job card shows the exact argv and offers Once only; Once starts it under its own profile, recorded as d1 before the client hears 'started'; the call's end does not stop it (4)", async () => {
+		const { r, server, asked, started } = await serve();
+		r.request(1, [forker, "30"]);
+		await until(() => r.exit(1));
+		expect(r.exit(1)).toBe("1 x 0");
+		expect(asked.map((c) => [c.door, c.argv, c.program])).toEqual([["door-job", [forker, "30"], forker]]);
+		expect(started.map((s) => [s.id, s.runId])).toEqual([["d1", RUN]]);
+		expect(r.text(1)).toContain(`pi-guard: door job d1 started (pid ${started[0].pid}); output: ${started[0].log}. /guard jobs lists it; it stops when the session ends.`);
+		expect(fs.readFileSync(path.join(path.dirname(started[0].marker), "profile.sb"), "utf8")).toBe(doorJobProfile(markerRoot, started[0].marker, "d1"));
+		const live = await grandchild(started[0].marker, started[0].control);
+		expect(live.length).toBe(1);
+		// The call ends: its door calls are aborted, the door job is not.
+		server.abortRun(RUN);
+		await Bun.sleep(200);
+		expect(await grandchild(started[0].marker, started[0].control)).toEqual(live);
+		// The session scan never flags it.
+		fs.mkdirSync(path.dirname(jobMarkerOf(places)), { recursive: true });
+		if (!fs.existsSync(jobMarkerOf(places))) fs.writeFileSync(jobMarkerOf(places), "", { mode: 0o400 });
+		expect((await scanJobs(jobRunOf(bin), places.control, [jobMarkerOf(places)])).get(jobMarkerOf(places))).toEqual([]);
+		expect(await stopJobs(jobRunOf(bin), started[0].control, [started[0].marker], 500)).toEqual([]);
+		server.stop();
+	}, 20_000);
+	test("2, V33: No refuses it, and the same call is refused for the session with no card; a card timeout is waiting (75), nothing started", async () => {
+		const { r, server, asked, started } = await serve({ ask: "no" });
+		r.request(1, [forker, "30"]);
+		await until(() => r.exit(1));
+		expect(r.exit(1)).toBe("1 x 126");
+		expect(r.text(1)).toContain("as a door job");
+		r.request(2, [forker, "30"]);
+		await until(() => r.exit(2));
+		expect([r.exit(2), asked.length, started.length]).toEqual(["2 x 126", 1, 0]);
+		expect(r.text(2)).toContain("not asked again");
+		server.stop();
+		const w = await serve({ ask: "waiting" });
+		w.r.request(1, [forker, "31"]);
+		await until(() => w.r.exit(1));
+		expect([w.r.exit(1), w.started.length]).toEqual(["1 x 75", 0]);
+		w.server.stop();
+	});
+	test("3 (V40): the program replaced while the card is open, the program gaining setuid, or a path argument swapped for a link: refused, nothing starts", async () => {
+		const prog = path.join(binDir, "forker-copy");
+		fs.copyFileSync(forker, prog);
+		fs.chmodSync(prog, 0o755);
+		const a = await serve({
+			ask: () => {
+				fs.rmSync(prog);
+				fs.copyFileSync(selfbox, prog);
+				fs.chmodSync(prog, 0o755);
+				return "once";
+			},
+		});
+		a.r.request(1, [prog, "30"]);
+		await until(() => a.r.exit(1));
+		expect([a.r.exit(1), a.started.length]).toEqual(["1 x 126", 0]);
+		expect(a.r.text(1)).toContain("the program changed while the card was open");
+		a.server.stop();
+		const b = await serve({ ask: () => (fs.chmodSync(prog, 0o4755), "once") });
+		b.r.request(1, [prog, "30"]);
+		await until(() => b.r.exit(1));
+		expect([b.r.exit(1), b.started.length]).toEqual(["1 x 126", 0]);
+		b.server.stop();
+		const arg = path.join(binDir, "argfile");
+		fs.writeFileSync(arg, "x");
+		const c = await serve({
+			ask: () => {
+				fs.rmSync(arg);
+				fs.symlinkSync(path.join(home, ".pi", "agent", "pi-guard.json"), arg);
+				return "once";
+			},
+		});
+		c.r.request(1, [forker, "30", arg]);
+		await until(() => c.r.exit(1));
+		expect([c.r.exit(1), c.started.length]).toEqual(["1 x 126", 0]);
+		c.server.stop();
+	});
+	test("5: a door job asked by a run that is not in flight (a job whose call ended) is refused, naming /guard jobs; jobs off and no person are refused with no card", async () => {
+		const { r, server, asked } = await serve();
+		r.request(1, [forker, "30"], "toolu_gone-0000");
+		await until(() => r.exit(1));
+		expect(r.exit(1)).toBe("1 x 126");
+		expect(r.text(1)).toContain("/guard jobs");
+		server.stop();
+		for (const o of [{ ready: false }, { hasUI: false }]) {
+			const x = await serve(o);
+			x.r.request(1, [forker, "30"]);
+			await until(() => x.r.exit(1));
+			expect([x.r.exit(1), x.asked.length, x.started.length]).toEqual(["1 x 126", 0, 0]);
+			x.server.stop();
+		}
+		expect(asked.length).toBe(0);
+	});
+	test("6: a program that sandboxes itself exits 71 under the allow-all profile: the job is reported failed with the reason; a spawn error answers with a refusal and records nothing", async () => {
+		const { r, server, started, failed } = await serve();
+		r.request(1, [selfbox]);
+		await until(() => r.exit(1));
+		expect(r.exit(1)).toBe("1 x 0");
+		await until(() => failed.length, 3000);
+		expect(failed).toEqual([{ id: started[0].id, why: "pi-guard: selfbox cannot run under the allow-all profile (it puts itself in a sandbox); refused as a job" }]);
+		server.stop();
+		const x = await serve({ sandboxExec: path.join(binDir, "no-such-sandbox-exec") });
+		x.r.request(1, [forker, "30"]);
+		await until(() => x.r.exit(1));
+		expect([x.r.exit(1), x.started.length]).toEqual(["1 x 126", 0]);
+		expect(x.r.text(1)).toContain("could not start");
+		x.server.stop();
+	});
+	test("review G1 F6.6: the exit-71 log read takes a regular file only, at most 64 KiB", () => {
+		const f = path.join(binDir, "big.log");
+		fs.writeFileSync(f, `${"x".repeat(70 << 10)}sandbox_apply`);
+		expect(readJobLog(f)?.length).toBe(64 << 10);
+		fs.symlinkSync("/dev/zero", path.join(binDir, "zero.log"));
+		expect(readJobLog(path.join(binDir, "zero.log"))).toBeUndefined();
+		fs.writeFileSync(path.join(binDir, "ok.log"), "sandbox-exec: sandbox_apply: Operation not permitted\n");
+		expect(readJobLog(path.join(binDir, "ok.log"))).toContain("sandbox_apply");
+	});
 });

@@ -1401,11 +1401,12 @@ export const HELPER_CARD_TEXT = "pi-guard lists every process on this machine fo
  * helper asks once, I.keep): one question about one door call, shown while the boxed process waits at the socket.
  */
 export function doorCardModel(
-	card: { door: "helper" | "builtin" | "plain"; program: string; argv: readonly string[]; offers?: readonly ("once" | "session" | "machine")[]; machine?: string; note?: string; key?: string; cwd?: string },
+	card: { door: "helper" | "builtin" | "plain" | "door-job"; program: string; argv: readonly string[]; offers?: readonly ("once" | "session" | "machine")[]; machine?: string; note?: string; key?: string; cwd?: string },
 	command: string,
 	push?: { commits: number; files: string[]; lines: string[]; secretFound?: boolean; binary?: boolean },
 ): FolderCardModel {
 	if (card.door === "builtin") return builtinCardModel(card, command, push);
+	if (card.door === "door-job") return doorJobCardModel(card, command);
 	const helper = card.door === "helper";
 	const lines = helper
 		? [
@@ -1425,6 +1426,27 @@ export function doorCardModel(
 		title: printable(helper ? `A sandboxed command asks for the process list (${card.argv[0]})` : `A sandboxed command asks to run ${card.argv[0]} outside the box`),
 		command: command.split("\n").map((l) => printable(l.replace(/\t/g, "  "))),
 		lines,
+		offers: [],
+		onceOnly: true,
+	};
+}
+
+/**
+ * SPEC-boundary I.job, I.keep (T24 P3.2): the door-job card, every time: the exact argv, that it runs outside the sandbox
+ * until the session ends with no wall but its own control file, and that pi-guard can stop it. Once or No; no session
+ * answer and nothing /guard keep may keep.
+ */
+export function doorJobCardModel(card: { program: string; argv: readonly string[] }, command: string): FolderCardModel {
+	return {
+		title: printable(`A sandboxed command asks to start ${card.argv[0]} as a job outside the box`),
+		command: command.split("\n").map((l) => printable(l.replace(/\t/g, "  "))),
+		lines: [
+			printable(`It starts ${card.program} on this machine with exactly these words:`),
+			printable(`  ${card.argv.map(shellWord).join(" ")}`),
+			"It runs outside the sandbox until the session ends, with no wall but its own control file; pi-guard can stop it (/guard jobs, /guard stop).",
+			"pi-guard does not know what this program does with its arguments.",
+			"Once: start it now. No: refused for this session. A door job asks every time.",
+		],
 		offers: [],
 		onceOnly: true,
 	};
