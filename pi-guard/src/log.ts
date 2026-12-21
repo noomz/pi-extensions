@@ -125,7 +125,8 @@ export interface WallCardRecord {
 	/** From the end of the run to the card drawn (ms). */
 	wallCardMs?: number;
 	/** T23 (I.door): a door card's kind; absent for a wall card about a folder or protected path. */
-	kind?: "door" | "helper" | "builtin" | "socket" | "machine";
+	/** T24 P3.2: "door-job": a door job's card (Once or No, every time). */
+	kind?: "door" | "helper" | "builtin" | "socket" | "machine" | "door-job";
 }
 
 /** T23 (I.door): one door call of a boxed run, logged when it ends, under the run's toolCallId; logEntries merges it into door. Has no `v`. */

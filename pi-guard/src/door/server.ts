@@ -15,16 +15,21 @@ import { boxCanWrite, type DoorCall, type DoorCtx, type DoorKind, type DoorVerdi
 import { BUILTIN_PROGRAMS, type BuiltinCtx, type BuiltinOffer, type BuiltinProgram, builtinVerdict } from "./builtin.ts";
 import { doorEnv, hostPath } from "./env.ts";
 import { gitHostArgs, gitHostEnv } from "./git-host.ts";
+import { doorJobFiles, doorJobProfile, doorJobVerdict, type ProgramFacts, programFacts, sameProgram } from "./job.ts";
+import { doorFacts } from "./verdict.ts";
 
 export { doorEnv };
 
 export interface DoorRequest extends DoorCall {
 	id: number;
+	/** T24 P3.2 (D10): a door-job request (guard-door --job; the relay's own flag). */
+	job?: true;
 }
 /** What a door card got: an answer, or why there is none (waiting: the card timed out, V28). */
 export type DoorAnswer = "once" | "session" | "machine" | "no" | "waiting" | "aborted" | "no-ui";
 export interface DoorCard {
-	door: DoorKind;
+	/** T24 P3.2: "door-job": a door job's card (Once only, every time). */
+	door: DoorKind | "door-job";
 	key: string;
 	program: string;
 	argv: string[];
@@ -63,6 +68,36 @@ export interface DoorHooks {
 	/** Each finished door call. */
 	record?(req: DoorRequest, rec: DoorRecord): void;
 }
+/** T24 P3.2 (I.job, D10): what the extension gives door jobs. */
+export interface DoorJobHooks {
+	/** Jobs ready for this request's session right now (D3: Seatbelt, box on, guard on, doors and job places ready). */
+	ready(req: DoorRequest): boolean;
+	/** Reserves the next door job's id and its own folder (<markers>/.dj-<n>) and log; undefined: no job places. */
+	place(): { id: string; dir: string; markerRoot: string; log: string } | undefined;
+	/** The job's program runs: record it (table, record, log) before the client is answered. */
+	started(req: DoorRequest, job: { id: string; pid: number; program: string; argv: string[]; marker: string; control: string; log: string }): void;
+	/** Its program exited 71 within 1 s with sandbox_apply in its log: it cannot run under the allow-all profile. */
+	failed(id: string, why: string): void;
+}
+
+/** Review G1 F6.6: a door job's log, read only when it is a regular file, at most 64 KiB. */
+export function readJobLog(file: string): string | undefined {
+	try {
+		const st = fs.lstatSync(file);
+		if (!st.isFile()) return undefined;
+		const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+		try {
+			const buf = Buffer.alloc(Math.min(st.size, 64 << 10));
+			const n = fs.readSync(fd, buf, 0, buf.length, 0);
+			return buf.subarray(0, n).toString("utf8");
+		} finally {
+			fs.closeSync(fd);
+		}
+	} catch {
+		return undefined;
+	}
+}
+
 export interface RelayProc {
 	stdin: Writable;
 	stdout: Readable;
@@ -213,6 +248,12 @@ export class DoorServer {
 			keepMarkers?: () => boolean;
 			/** T24 (D9, review G1 F4.1): pi's kernel start time, written into the owner record beside its pid. */
 			ownerStart?: string;
+			/** T24 P3.2: door jobs (none: a door-job request is refused). */
+			jobs?: DoorJobHooks;
+			/** T24 P3.2: a door job's program facts (tests pass a fake). */
+			programFacts?: (real: string) => Promise<ProgramFacts>;
+			/** T24 P3.2: sandbox-exec (tests name a missing one for a spawn error). */
+			sandboxExec?: string;
 			/** Is this pid alive (the sweep of stale door places; tests pass a fake). */
 			alive?: (pid: number) => boolean;
 		},
@@ -266,6 +307,8 @@ export class DoorServer {
 			fs.rmSync(p.shims, { recursive: true, force: true });
 			fs.mkdirSync(p.shims, { recursive: true, mode: 0o755 });
 			for (const name of SHIM_PROGRAMS) fs.symlinkSync(this.o.binary, path.join(p.shims, name));
+			// T24 P3.2 (OQ9): guard-door itself, first on the box PATH, so a call can ask for a door job (guard-door --job).
+			fs.symlinkSync(this.o.binary, path.join(p.shims, "guard-door"));
 			if (!fs.existsSync(p.control)) fs.writeFileSync(p.control, "", { mode: 0o600 });
 		} catch {
 			return false;
@@ -370,7 +413,7 @@ export class DoorServer {
 	}
 
 	private line(line: string): void {
-		let m: { ready?: boolean; id?: unknown; gone?: boolean; run?: unknown; pid?: unknown; cwd?: unknown; argv?: unknown };
+		let m: { ready?: boolean; id?: unknown; gone?: boolean; run?: unknown; pid?: unknown; cwd?: unknown; argv?: unknown; job?: unknown };
 		try {
 			m = JSON.parse(line);
 		} catch {
@@ -390,7 +433,7 @@ export class DoorServer {
 			this.exit(m.id, REFUSED_EXIT);
 			return;
 		}
-		const req: DoorRequest = { id: m.id, run: m.run, pid: m.pid, cwd, argv: argv as string[] };
+		const req: DoorRequest = { id: m.id, run: m.run, pid: m.pid, cwd, argv: argv as string[], ...(m.job === true ? { job: true as const } : {}) };
 		const ac = new AbortController();
 		this.live.set(req.id, ac);
 		this.runOf.set(req.id, req.run);
@@ -429,6 +472,8 @@ export class DoorServer {
 		const ctx = this.o.hooks.ctx(req);
 		const name = path.basename(req.argv[0]);
 		if (!ctx) return this.refuse(req, "pi-guard: the door is closed (this session's doors are not ready)", "refused", t0);
+		// T24 P3.2 (D10, review G1 F6.1): a door job branches before the built-in dispatch: ssh or git as a door job is refused there.
+		if (req.job) return this.handleJob(req, ctx, signal, t0);
 		let v: DoorVerdict;
 		// P2.2: ssh, scp, rsync and git by the name the box called (the verdict checks the resolved program's family too).
 		const family = name.toLowerCase();
@@ -529,7 +574,7 @@ export class DoorServer {
 			const env = { ...doorEnv(penv, { herdr }), PATH: hostPath(penv.PATH, (dir) => boxCanWrite(dir, fresh)) };
 			const shown = answer;
 			const code = await (this.o.program ?? runProgram)(v.program, v.argv.slice(1), this.workDir, signal, (type, chunk) => this.send(req.id, type, chunk), () => this.o.hooks.started?.(card, shown as DoorAnswer, req), env, true);
-			if (signal.aborted) return this.refuse(req, `pi-guard: ${name}: the call ended; it was stopped`, "aborted", t0);
+			if (signal.aborted) return this.refuse(req, `pi-guard: ${name}: the call ended; it was stopped. To keep a program running after its call, start it as a door job: guard-door --job ${name} <args> (a card each time; /guard jobs lists it)`, "aborted", t0);
 			this.exit(req.id, code);
 			this.o.hooks.record?.(req, { program: req.argv[0], args: req.argv.slice(1), answer, exit: code, ms: Math.round(performance.now() - t0) });
 			return;
@@ -545,6 +590,125 @@ export class DoorServer {
 		this.send(req.id, "e", view.err);
 		this.exit(req.id, view.code);
 		this.o.hooks.record?.(req, { program: req.argv[0], args: req.argv.slice(1), answer, exit: view.code, ms: Math.round(performance.now() - t0) });
+	}
+
+	/**
+	 * T24 P3.2 (I.job, I.keep, V23, V33, V40; D10): a door job. The verdict (every plain-door check, then setuid, self-
+	 * sandboxing, tart run, the helper, a refused key, jobs off, no person); a card every time (Once or No); then, right
+	 * before spawn, a fresh context, fresh door facts and program facts, the same key, program and argv, the same program on
+	 * disk (sameProgram), the work folder, a person present and jobs ready. Its own folder, marker, control and profile;
+	 * spawned detached under sandbox-exec, stdin closed, output to its log, env and folder of a plain door, never killed at
+	 * the call's end (no abort signal, no reap). Recorded before the client hears it started.
+	 */
+	private async handleJob(req: DoorRequest, ctx: DoorCtx | BuiltinCtx, signal: AbortSignal, t0: number): Promise<void> {
+		const name = path.basename(req.argv[0]);
+		const jobs = this.o.jobs;
+		if (!jobs) return this.refuse(req, `pi-guard: ${name}: door jobs are off this session`, "refused", t0);
+		const facts = this.o.programFacts ?? ((real: string) => programFacts(real));
+		const read = async (c: DoorCtx | BuiltinCtx) => {
+			const real = doorFacts(req, c).real;
+			try {
+				return real ? await facts(real) : undefined;
+			} catch {
+				return undefined;
+			}
+		};
+		const live = this.o.hooks.live ? this.o.hooks.live(req) : { hasUI: true, marked: false };
+		if (!live) return this.refuse(req, "pi-guard: the door is closed (the call or the session ended)", "refused", t0);
+		const program = await read(ctx);
+		let v: ReturnType<typeof doorJobVerdict>;
+		try {
+			v = doorJobVerdict(req, ctx, { ...(program ? { program } : {}), jobsReady: jobs.ready(req), hasUI: live.hasUI });
+		} catch (e) {
+			return this.refuse(req, `pi-guard: ${name}: the door could not check this door job (${e instanceof Error ? e.message : String(e)})`, "refused", t0);
+		}
+		if (v.kind === "refuse") return this.refuse(req, v.why, "refused", t0);
+		const card: DoorCard = { door: "door-job", key: v.key, program: v.program, argv: v.argv };
+		let answer: DoorAnswer;
+		try {
+			answer = await this.o.hooks.ask(card, req, signal);
+		} catch {
+			answer = "aborted";
+		}
+		if (signal.aborted && answer !== "no") answer = "aborted";
+		this.o.hooks.answered?.(card, answer, req);
+		if (answer === "no") return this.refuse(req, `pi-guard: the person refused ${what(card)} as a door job; it did not start and is not asked again this session`, "no", t0);
+		if (answer === "waiting") return this.refuse(req, WAITING_LINE, "waiting", t0, WAITING_EXIT);
+		if (answer === "no-ui") return this.refuse(req, noUi(name), "no-ui", t0);
+		if (answer !== "once") return this.refuse(req, `pi-guard: the card about ${what(card)} was closed (stopped); ${name} did not start`, "aborted", t0);
+		// V40: everything again, right before spawn.
+		const now = this.o.hooks.ctx(req);
+		const live2 = this.o.hooks.live ? this.o.hooks.live(req) : { hasUI: true, marked: false };
+		if (!now || !live2) return this.refuse(req, "pi-guard: the door is closed (the call or the session ended)", "refused", t0);
+		const program2 = await read(now);
+		let again: ReturnType<typeof doorJobVerdict>;
+		try {
+			again = doorJobVerdict(req, now, { ...(program2 ? { program: program2 } : {}), jobsReady: jobs.ready(req), hasUI: live2.hasUI });
+		} catch (e) {
+			again = { kind: "refuse", why: `pi-guard: ${name}: the door could not check this door job again (${e instanceof Error ? e.message : String(e)})` };
+		}
+		if (again.kind === "refuse") return this.refuse(req, again.why, "refused", t0);
+		if (again.key !== v.key || again.program !== v.program || JSON.stringify(again.argv) !== JSON.stringify(v.argv) || !program || !program2 || !sameProgram(program, program2))
+			return this.refuse(req, `pi-guard: ${name}: the program changed while the card was open (or a path it names, or the session's folders); nothing started; run it again to ask again`, "refused", t0);
+		const dirWhy = this.workDirWhy(now);
+		if (dirWhy) return this.refuse(req, `pi-guard: ${name}: the door's empty folder is not as it must be (${dirWhy}); nothing started`, "refused", t0);
+		if (signal.aborted) return this.refuse(req, `pi-guard: ${name}: the call ended; nothing started`, "aborted", t0);
+		const place = jobs.place();
+		if (!place) return this.refuse(req, `pi-guard: ${name}: no place for a door job this session; nothing started`, "refused", t0);
+		const f = doorJobFiles(place.dir);
+		let fd: number | undefined;
+		const undo = () => {
+			try {
+				if (fd !== undefined) fs.closeSync(fd);
+			} catch {}
+			fd = undefined;
+			fs.rmSync(place.dir, { recursive: true, force: true });
+		};
+		try {
+			fs.mkdirSync(place.dir, { recursive: false, mode: 0o700 });
+			fs.writeFileSync(f.marker, "", { mode: 0o400, flag: "wx" });
+			fs.writeFileSync(f.control, "", { mode: 0o600, flag: "wx" });
+			fs.writeFileSync(f.profile, doorJobProfile(place.markerRoot, f.marker, place.id), { mode: 0o600, flag: "wx" });
+			fs.mkdirSync(path.dirname(place.log), { recursive: true, mode: 0o700 });
+			fd = fs.openSync(place.log, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | fs.constants.O_NOFOLLOW, 0o600);
+		} catch (e) {
+			undo();
+			return this.refuse(req, `pi-guard: ${name}: the door job's places could not be made (${e instanceof Error ? e.message : String(e)}); nothing started`, "refused", t0);
+		}
+		const penv = this.o.penv ?? process.env;
+		const env = { ...doorEnv(penv), PATH: hostPath(penv.PATH, (dir) => boxCanWrite(dir, now)) };
+		let child: ChildProcess;
+		try {
+			child = spawn(this.o.sandboxExec ?? "/usr/bin/sandbox-exec", ["-f", f.profile, v.program, ...v.argv.slice(1)], { cwd: this.workDir, env, detached: true, stdio: ["ignore", fd, fd] });
+		} catch (e) {
+			undo();
+			return this.refuse(req, `pi-guard: ${name}: the door job could not start (${e instanceof Error ? e.message : String(e)})`, "refused", t0);
+		}
+		const t1 = performance.now();
+		const ok = await new Promise<boolean>((resolve) => {
+			child.once("spawn", () => resolve(true));
+			child.once("error", () => resolve(false));
+		});
+		try {
+			if (fd !== undefined) fs.closeSync(fd);
+		} catch {}
+		fd = undefined;
+		if (!ok || !child.pid) {
+			undo();
+			return this.refuse(req, `pi-guard: ${name}: the door job could not start (sandbox-exec did not run)`, "refused", t0);
+		}
+		child.unref();
+		// D10: exit 71 within 1 s with sandbox_apply in its log: a program that puts itself in a sandbox.
+		child.once("exit", (code) => {
+			if (code !== 71 || performance.now() - t1 > 1_000) return;
+			if (!readJobLog(place.log)?.includes("sandbox_apply")) return;
+			jobs.failed(place.id, `pi-guard: ${name} cannot run under the allow-all profile (it puts itself in a sandbox); refused as a job`);
+		});
+		jobs.started(req, { id: place.id, pid: child.pid, program: v.program, argv: [...v.argv], marker: f.marker, control: f.control, log: place.log });
+		this.write(`${req.id} s\n`);
+		this.send(req.id, "o", `pi-guard: door job ${place.id} started (pid ${child.pid}); output: ${place.log}. /guard jobs lists it; it stops when the session ends.\n`);
+		this.exit(req.id, 0);
+		this.o.hooks.record?.(req, { program: req.argv[0], args: req.argv.slice(1), answer: "once", exit: 0, ms: Math.round(performance.now() - t0) });
 	}
 }
 
