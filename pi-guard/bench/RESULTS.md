@@ -345,3 +345,11 @@ rounds in alternating order. Load average 38-40 (other programs), 859 user pids.
 
 The 12.03 ms of Task 0 is `sandbox-exec` alone; a call through the guard costs about 370 ms here, most of it the
 checkpoint. The rows above replace the summed "no job" and "one job" estimates.
+
+## Step 3 P3.2 (T24 Task 12, 2026-12-21)
+
+`bun bench/job-scan.ts` (load 5.7-6.5, the full suite running beside it): user pids 817; scan 1 marker median 7.70 / p95 10.86
+ms; 10 markers median 30.12 / p95 30.89 ms; one door job + one box job running (2 scans, one per control: the session's
+with the box job's and the session marker, the door job's own): median 19.13 / p95 20.92 ms (gate 100 ms: pass; both found).
+`bun bench/door-harness.ts`: all 22 scenarios pass, with door-job-once (1 card, flagged by its own scan, not by the session
+scan), door-job-setuid-refused (/bin/ps, no card) and door-job-ends-with-session (nothing left).
