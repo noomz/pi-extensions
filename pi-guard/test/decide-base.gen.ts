@@ -92,11 +92,12 @@ export function fileRows(m: FileMods, corpus: ReturnType<typeof fileCorpus>): Fi
 }
 
 /** What analyse() lets the call do without a person: nothing when it denies or asks, else what its commands may do. */
-export function authority(m: Mods, command: string, tainted: boolean): Authority {
+export function authority(m: Mods, command: string, tainted: boolean, jobs = false): Authority {
 	const mon = new m.monitor.TraceMonitor(env);
 	if (tainted) mon.observe({ tool: "read", path: `${env.home}/.ssh/id_ed25519` });
 	const call = { tool: "bash", input: { command } };
-	const deps = { env: { ...env }, cwd: env.root, rules: [], monitor: mon };
+	// T24: jobs is never passed by the generator (the fixture is the jobs-off base); decide-base's jobs-on differential passes it.
+	const deps = { env: { ...env }, cwd: env.root, rules: [], monitor: mon, ...(jobs ? { jobs: true as const } : {}) };
 	const a = m.decide.analyse(call, deps);
 	const d = a.final ?? a.pending;
 	if (!d || d.decision !== "allow") return d?.decision === "deny" ? "deny" : "ask";

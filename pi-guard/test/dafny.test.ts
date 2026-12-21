@@ -27,7 +27,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
-import { lifetimeWhy } from "../src/admit.ts";
+import { jobFormWhy, lifetimeWhy, remoteLifetimeWhy } from "../src/admit.ts";
 import { analyse, type Call, type Decision, owedOf, prepare } from "../src/decide.ts";
 import { legacyUnseen } from "../src/grants.ts";
 import { buildRequest } from "../src/request.ts";
@@ -359,6 +359,13 @@ const CALL_PATHS = ["src/a.ts", ".env", "/tmp/a.ts", "~/.ssh/config", "~/.pi/age
 const guardCall: fc.Arbitrary<Call> = fc.oneof(
 	{ weight: 3, arbitrary: fc.oneof(command, edge, simple.map((c) => "ssh build-mac '" + c + "'")).map((c) => ({ tool: "bash", input: { command: c } })) },
 	{ weight: 1, arbitrary: fc.tuple(fc.constantFrom("edit", "write"), fc.constantFrom(...CALL_PATHS)).map(([tool, p]) => ({ tool, input: { path: p } })) },
+	// T24 (V23): lifetime forms, local job forms and the ones refused whatever jobs says, so LifeRefused is replayed.
+	{
+		weight: 1,
+		arbitrary: fc
+			.tuple(fc.oneof(command, simple), fc.constantFrom((c: string) => `${c} &`, (c: string) => `nohup ${c}`, (c: string) => `${c} & disown`, (c: string) => `setsid ${c}`, (c: string) => `ssh build-mac '${c} &'`, (c: string) => `${c} & crontab f`))
+			.map(([c, wrap]) => ({ tool: "bash", input: { command: wrap(c) } })),
+	},
 );
 /** A real project with two worktrees, beside it and in $TMPDIR, under a fake home: analyse() reads roots from disk. */
 const RB = fs.realpathSync(fs.mkdtempSync("/tmp/pi-guard-dafny-roots-"));
@@ -391,7 +398,7 @@ const decisionCase = (env: Env, calls: fc.Arbitrary<Call>) => calls.chain((call)
 	const nearE = (s: Subject) => near(s, env);
 	const r = ss.length ? fc.oneof(matchRules, fc.constantFrom(...ss).chain(nearE), fc.constantFrom(...ss).chain(nearE)) : matchRules;
 	const sometimes = fc.constantFrom(false, false, false, true);
-	return fc.record({ call: fc.constant(call), rules: fc.array(r, { maxLength: 4 }), taint: sometimes, untrusted: sometimes });
+	return fc.record({ call: fc.constant(call), rules: fc.array(r, { maxLength: 4 }), taint: sometimes, untrusted: sometimes, jobs: fc.boolean() });
 });
 const VERDICT: Record<string, Verdict> = { allow: "Allowed", deny: "Denied", ask: "Asked" };
 
@@ -407,11 +414,11 @@ function builtinFact(s: Subject, env: Env): boolean {
 
 const decisionAgrees =
 	(env: Env) =>
-	({ call, rules, taint, untrusted }: { call: Call; rules: Rule[]; taint: boolean; untrusted: boolean }) => {
+	({ call, rules, taint, untrusted, jobs }: { call: Call; rules: Rule[]; taint: boolean; untrusted: boolean; jobs: boolean }) => {
 		const monitor = new TraceMonitor(env);
 		if (taint) monitor.observe({ tool: "read", path: env.home + "/.ssh/id_ed25519" });
 		if (untrusted) monitor.noteUntrusted("web_search", String(call.input.command ?? call.input.path));
-		const deps = { env, cwd: env.root, rules, monitor };
+		const deps = { env, cwd: env.root, rules, monitor, ...(jobs ? { jobs: true as const } : {}) };
 		const a = analyse(call, deps);
 		const ts = a.final ? VERDICT[a.final.decision] : "Asked";
 		const prep = prepare(call, deps);
@@ -438,7 +445,10 @@ const decisionAgrees =
 			monitorDenied: parsed !== undefined && !!monitor.check({ tool: "bash", parsed }),
 			parseOk: parsed === undefined || parsed.ok,
 			provenance: subjects.some((s) => !!monitor.cameFrom(traceableArgs(s, env))),
-			outlives: lifetimeWhy(prep) !== undefined,
+			// T24: a job form (every lifetime form local and in-box) and any other lifetime form; jobsOn is deps.jobs.
+			outlivesJob: parsed !== undefined && jobFormWhy(parsed) !== undefined && remoteLifetimeWhy(prep) === undefined,
+			outlivesOther: lifetimeWhy(prep) !== undefined && !(parsed !== undefined && jobFormWhy(parsed) !== undefined && remoteLifetimeWhy(prep) === undefined),
+			jobsOn: jobs,
 		};
 		const model = M.decide(rules, q);
 		tally("decision", (a.final?.stage ?? "pending") + " -> " + model, ts === model);
@@ -477,6 +487,7 @@ test("SPEC-boundary V34 (T22): route.ts bashRoute routes every input as Decide.B
 		paused: fc.boolean(),
 		configured: fc.boolean(),
 		enabled: fc.boolean(),
+		job: fc.boolean(),
 	}) as fc.Arbitrary<RouteInput>;
 	fc.assert(
 		fc.property(input, (i) => {

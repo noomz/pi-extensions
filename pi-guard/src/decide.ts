@@ -182,7 +182,10 @@ export interface Owed {
 	readonly review: Review;
 	/** The sandbox may pay the debt: an asked call the box can take, or an allowed call that must run boxed (review "containment"). */
 	readonly containment: boolean;
-	/** Nothing it starts outlives the call (admit.ts lifetimeWhy). When false the call is refused: stage "unsupervised", or "hard-deny" if that came first (V23). */
+	/**
+	 * Nothing it starts outlives the call (admit.ts lifetimeWhy), or (T24) what does runs in the box as a job (Decision.job).
+	 * When false the call is refused: stage "unsupervised", or "hard-deny" if that came first (V23).
+	 */
 	readonly lifetimeOk: boolean;
 	readonly sources: readonly string[];
 }
@@ -214,7 +217,7 @@ export function owedOf(d: Decision, req: Request, o: { mustBox?: boolean; boxabl
 				: d.jev
 					? "classifier"
 					: "none";
-	return Object.freeze({ denied, review, containment: !denied && (!!o.mustBox || !!o.boxable), lifetimeOk: req.lifetime === "returns", sources: Object.freeze(sources) });
+	return Object.freeze({ denied, review, containment: !denied && (!!o.mustBox || !!o.boxable), lifetimeOk: req.lifetime === "returns" || d.job !== undefined, sources: Object.freeze(sources) });
 }
 
 /** Deterministic part of the pipeline. `pending` means Jev (or a human) must decide. */

@@ -45,6 +45,9 @@ input a Bool; `outside` is `features()`'s `net` or a remote host, or the facts `
 (a host-only program, a push or publish tag). The V34 test checks two closed formulas (an allowed call with no outside
 reason and no earlier wall is `box` on Seatbelt; without Seatbelt or a working box every route is `legacy`) and
 replays each call Z3 finds inside a generated allow rule: the TS route equals the SMT route at the call's own facts.
+T24 adds `job` (the call runs as a job, `Decision.job`): a job whose call could not run in the box (no Seatbelt, paused,
+not configured, box off, no UI, an outside reason, walled) is `block` before every other branch, so a job never takes
+`legacy` and a yes on its card is `box` or `block`; three closed formulas check it.
 
 ## The door verdict (SPEC-boundary I.door, V19, T23)
 
