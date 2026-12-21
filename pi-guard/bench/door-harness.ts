@@ -7,6 +7,7 @@
  * P2.2: git-status-local, git-push-twice, ssh-machine, scp-no-door, rsync-local (owner decision 2026-12-20: scp and rsync have no door).
  * P2.3: herdr-plain, own-pane-refused, over-budget, builtin-budget (a fake herdr and ssh on the harness host PATH).
  * P2.4: socket-session (bench/fixtures/unix-dial.c built here, boxed with a mark under the real kernel watch).
+ * T24 P3.2: door-job-once, door-job-setuid-refused, door-job-ends-with-session (test/fixtures/jobs/forker.c built here).
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -16,7 +17,9 @@ import { buildPolicy } from "../src/box/policy.ts";
 import { seatbeltProfile } from "../src/box/seatbelt.ts";
 import { prepare } from "../src/decide.ts";
 import { buildDoor, execRunner, findCompiler, NO_COMPILER, type Runner } from "../src/door/build.ts";
-import { doorPlaces, markerOf } from "../src/door/places.ts";
+import { doorJobDir, doorPlaces, jobLogOf, jobMarkerOf, markerOf } from "../src/door/places.ts";
+import { jobRunOf, scanJobs, stopJobs } from "../src/box/jobs.ts";
+import { buildFixture } from "../test/fixtures/jobs/build.ts";
 import { type DoorAnswer, type DoorRecord, DoorServer, resolveOnHost } from "../src/door/server.ts";
 import type { DoorCtx } from "../src/door/verdict.ts";
 import { type BuiltinCtx, readGitConfig } from "../src/door/builtin.ts";
@@ -358,6 +361,73 @@ try {
 			results.push(["socket-session", ok, `build ${built.exitCode}; boxed dial without allow exit ${refused}; records ${JSON.stringify(recs.filter((r) => r.op === "network-outbound").map((r) => [r.target, r.attributed]))}; card ${JSON.stringify(card)}; with the allow exits ${ok1}/${ok2}, server heard ${JSON.stringify(got)}; herdr socket session offered: ${herdr && !("told" in herdr) ? herdr.session : "n/a"}`]);
 		} finally {
 			srv.kill();
+		}
+	}
+	// T24 P3.2 (Task 11 step 4): door jobs at their own server: one card and a start under the job's own profile; a setuid
+	// program refused before any card; the session's end (its stop by the job's own control) leaves nothing.
+	if (want("door-job-once") || want("door-job-setuid-refused") || want("door-job-ends-with-session")) {
+		const forker = buildFixture("forker");
+		const jp = doorPlaces(env, "job-session");
+		const JRUN = "toolu_h7-77777777";
+		const jm = markerOf(jp, JRUN);
+		fs.mkdirSync(path.dirname(jm), { recursive: true });
+		fs.writeFileSync(jm, "");
+		const jobCards: string[][] = [];
+		const startedJobs: { id: string; marker: string; control: string }[] = [];
+		let n = 0;
+		const js = new DoorServer({
+			binary: built.path,
+			places: jp,
+			penv: { PATH: "/usr/bin:/bin", HOME: home },
+			hooks: { ctx: () => ({ ...ctx(), inflight: new Set([JRUN]) }), ask: async (card): Promise<DoorAnswer> => (jobCards.push(card.argv), "once") },
+			jobs: {
+				ready: () => true,
+				place: () => ((n += 1), { id: `d${n}`, dir: doorJobDir(jp, n), markerRoot: path.dirname(jp.markers), log: jobLogOf(jp, `d${n}`) }),
+				started: (_req, j) => void startedJobs.push({ id: j.id, marker: j.marker, control: j.control }),
+				failed: () => {},
+			},
+		});
+		const scan = jobRunOf(built.path);
+		try {
+			if (!forker) throw new Error("forker did not build");
+			if (!(await js.start())) throw new Error("the job relay did not start");
+			const sb = path.join(top, "job.sb");
+			fs.writeFileSync(sb, seatbeltProfile({ ...buildPolicy(env, { caches: false, processEnv: {} }), door: { socket: jp.socket, marker: jm, markerRoot: path.dirname(jp.markers), shims: jp.shims, waitMs: 5000 } }, `PG-${JRUN}`));
+			const jrun = async (args: string[]) => {
+				const p = Bun.spawn(["/usr/bin/sandbox-exec", "-f", sb, path.join(jp.shims, "guard-door"), "--job", ...args], { cwd: root, env: { PATH: "/usr/bin:/bin", PI_GUARD_DOOR: jp.socket, PI_GUARD_RUN: JRUN, PI_GUARD_DOOR_WAIT_MS: "5000" }, stdout: "pipe", stderr: "pipe" });
+				const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+				return { out, err, code };
+			};
+			const once = await jrun([forker, "30"]);
+			const j = startedJobs[0];
+			let flagged: number[] = [];
+			for (let i = 0; j && i < 60 && !flagged.length; i++) {
+				flagged = (await scanJobs(scan, j.control, [j.marker])).get(j.marker)?.map((p) => p.pid) ?? [];
+				if (!flagged.length) await Bun.sleep(50);
+			}
+			const session = jobMarkerOf(jp);
+			fs.mkdirSync(path.dirname(session), { recursive: true });
+			fs.writeFileSync(session, "", { mode: 0o400 });
+			const bySession = (await scanJobs(scan, jp.control, [session])).get(session) ?? [];
+			if (want("door-job-once")) results.push(["door-job-once", once.code === 0 && once.out.includes("door job d1 started") && jobCards.length === 1 && flagged.length > 0 && !bySession.length, `exit ${once.code}, cards ${jobCards.length}, flagged by its own scan ${JSON.stringify(flagged)}, by the session scan ${bySession.length}`]);
+			const cardsBefore = jobCards.length;
+			const suid = await jrun(["/bin/ps", "-p", "1"]);
+			if (want("door-job-setuid-refused")) results.push(["door-job-setuid-refused", suid.code === 126 && suid.err.includes("setuid or setgid") && jobCards.length === cardsBefore, `exit ${suid.code}: ${suid.err.trim()}; cards ${jobCards.length - cardsBefore}`]);
+			const left = j ? await stopJobs(scan, j.control, [j.marker], 500) : [{ pid: -1 }];
+			const after = j ? ((await scanJobs(scan, j.control, [j.marker])).get(j.marker) ?? []) : [];
+			const alive = flagged.filter((pid) => {
+				try {
+					process.kill(pid, 0);
+					return true;
+				} catch {
+					return false;
+				}
+			});
+			if (want("door-job-ends-with-session")) results.push(["door-job-ends-with-session", !!j && !left.length && !after.length && !alive.length, `left ${left.length}, after ${after.length}, alive ${JSON.stringify(alive)}`]);
+		} catch (e) {
+			for (const name of ["door-job-once", "door-job-setuid-refused", "door-job-ends-with-session"]) if (want(name) && !results.some(([x]) => x === name)) results.push([name, false, String(e)]);
+		} finally {
+			js.stop();
 		}
 	}
 	if (want("relay-eof")) {

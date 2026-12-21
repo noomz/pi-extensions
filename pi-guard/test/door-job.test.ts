@@ -458,3 +458,21 @@ describe.if(!!compiler)("door jobs at the door server (Task 11: card every time,
 		expect(readJobLog(path.join(binDir, "ok.log"))).toContain("sandbox_apply");
 	});
 });
+
+describe("the job record with a door job (review G1 F6.6, H2, H3)", () => {
+	test("a door job is trusted only with its derived own control and marker (<start>/.dj-N) and no walk; a crossed control, a box walk or a wrong N is no record", async () => {
+		const { checkJobRecord, doorJobPathsOk } = await import("../src/box/jobs.ts");
+		const { session8 } = await import("../src/door/places.ts");
+		const places = doorPlaces({ home: path.join(top, "h4") }, "rec-session", "0000abcd");
+		const name = path.basename(places.shims);
+		const boxDir = path.join(top, "boxdir");
+		const f = doorJobFiles(doorJobDir(places, 2));
+		const dj = { id: "d2", kind: "door" as const, runId: "toolu_x-1", command: "x", startedAt: "t", marker: f.marker, control: f.control, procs: [], walkFile: "" };
+		expect(doorJobPathsOk(dj)).toBe(true);
+		const rec = (jobs: unknown[]) => ({ session: "rec-session", name, owner: { pid: 1, start: "1.000001" }, markers: places.markers, control: places.control, sessionMarkers: [jobMarkerOf(places)], jobs, at: "t" });
+		expect(session8("rec-session")).toBe(name.slice(0, 8));
+		expect(checkJobRecord(rec([dj]), name, places, boxDir)).toBeDefined();
+		for (const bad of [{ control: places.control }, { walkFile: path.join(boxDir, "toolu_x-1.walk") }, { id: "d3" }, { marker: path.join(places.markers, ".dj-2", "other") }, { kind: "box" }])
+			expect([bad, checkJobRecord(rec([{ ...dj, ...bad }]), name, places, boxDir)]).toEqual([bad, undefined]);
+	});
+});

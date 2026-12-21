@@ -55,8 +55,11 @@ if (mode === "with" || mode === "jobs") {
 	fs.writeFileSync(path.join(home, ".local/state/pi-guard-run/control"), "");
 	// T24 (D9, review G1 F9.1): an owner record with a start time, a job record and the session's job marker folder.
 	fs.writeFileSync(path.join(home, ".local/state/pi-guard/s/abcd1234-11111111.owner"), JSON.stringify({ pid: 1, start: "1700000000.000001", relay: 2 }));
-	fs.writeFileSync(path.join(home, ".local/state/pi-guard/s/abcd1234-11111111.jobs"), JSON.stringify({ session: "s", name: "abcd1234-11111111", owner: { pid: 1, start: "1700000000.000001" }, markers: path.join(home, ".local/state/pi-guard-run/abcd1234-11111111"), control: path.join(home, ".local/state/pi-guard-run/control"), sessionMarkers: [], jobs: [{ id: "j1", kind: "box", runId: "r1", command: "sleep 9 &", startedAt: "2026-12-21T00:00:00Z", marker: "/nonexistent/probe", control: "/nonexistent/control", procs: [], walkFile: "/nonexistent.walk" }], at: "2026-12-21T00:00:00Z" }));
+	fs.writeFileSync(path.join(home, ".local/state/pi-guard/s/abcd1234-11111111.jobs"), JSON.stringify({ session: "s", name: "abcd1234-11111111", owner: { pid: 1, start: "1700000000.000001" }, markers: path.join(home, ".local/state/pi-guard-run/abcd1234-11111111"), control: path.join(home, ".local/state/pi-guard-run/control"), sessionMarkers: [], jobs: [{ id: "j1", kind: "box", runId: "r1", command: "sleep 9 &", startedAt: "2026-12-21T00:00:00Z", marker: "/nonexistent/probe", control: "/nonexistent/control", procs: [], walkFile: "/nonexistent.walk" }, { id: "d1", kind: "door", runId: "r1", command: "/opt/x/forker 60", startedAt: "2026-12-21T00:00:00Z", marker: path.join(home, ".local/state/pi-guard-run/abcd1234-11111111/.dj-1/probe"), control: path.join(home, ".local/state/pi-guard-run/abcd1234-11111111/.dj-1/control"), procs: [], walkFile: "" }], at: "2026-12-21T00:00:00Z" }));
 	fs.mkdirSync(path.join(home, ".local/state/pi-guard-run/abcd1234-11111111/.job"), { recursive: true });
+	// T24 P3.2: a door job's own folder (marker, control, profile).
+	fs.mkdirSync(path.join(home, ".local/state/pi-guard-run/abcd1234-11111111/.dj-1"), { recursive: true });
+	for (const f of ["probe", "control", "profile.sb"]) fs.writeFileSync(path.join(home, ".local/state/pi-guard-run/abcd1234-11111111/.dj-1", f), "");
 	// T24 (review G1 test 14): a job's run marker probe, a pending walk with an owner, and the new log entries (job,
 	// jobs-end, a box-result with jobScan and jobWalls) of a call with no gate entry.
 	fs.mkdirSync(path.join(home, ".local/state/pi-guard-run/abcd1234-11111111/r1"), { recursive: true });
@@ -68,6 +71,10 @@ if (mode === "with" || mode === "jobs") {
 		{ type: "custom", customType: "pi-guard", data: { type: "box-result", toolCallId: "t-job", walls: [], held: [], conflicts: [], tampered: false, jobScan: "failed", jobWalls: [{ kind: "other", text: "job j1: x" }] } },
 		{ type: "custom", customType: "pi-guard", data: { type: "job", event: "stopped", id: "j1", kind: "box", runId: "r1", command: "sleep 9 &", pids: [123], why: "session end", at: "2026-12-21T00:00:01Z" } },
 		{ type: "custom", customType: "pi-guard", data: { type: "jobs-end", reason: "quit", stopped: ["j1"], left: [], at: "2026-12-21T00:00:01Z" } },
+		// T24 P3.2: a door job's card, its start and its end (with why).
+		{ type: "custom", customType: "pi-guard", data: { type: "wall-card", toolCallId: "t-dj", cards: [{ key: 'door-job:["/opt/x/forker","60"]', text: "door job", answer: "once", kind: "door-job" }] } },
+		{ type: "custom", customType: "pi-guard", data: { type: "job", event: "start", id: "d1", kind: "door", runId: "r1", command: "/opt/x/forker 60", pids: [124], at: "2026-12-21T00:00:00Z" } },
+		{ type: "custom", customType: "pi-guard", data: { type: "job", event: "end", id: "d1", kind: "door", runId: "r1", command: "/opt/x/forker 60", pids: [], why: "pi-guard: forker cannot run under the allow-all profile (it puts itself in a sandbox); refused as a job", at: "2026-12-21T00:00:01Z" } },
 	);
 }
 const vol = path.join(home, "vol");

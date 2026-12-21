@@ -1235,7 +1235,7 @@ export const JOB_PROMPT_FORMS = ["X &", "nohup X &"] as const;
 export const JOB_PROMPT_REFUSED = ["setsid X", "daemonize X"] as const;
 export function jobsPromptLine(on: boolean, why?: string): string {
 	return on
-		? `Jobs: a command ending in & (${JOB_PROMPT_FORMS.join(", ")}) runs in the sandbox as a job; it is listed and stopped when the session ends. Redirect its output to a file. ${JOB_PROMPT_REFUSED.join(" and ")} stay refused.`
+		? `Jobs: a command ending in & (${JOB_PROMPT_FORMS.join(", ")}) runs in the sandbox as a job; it is listed and stopped when the session ends. Redirect its output to a file. ${JOB_PROMPT_REFUSED.join(" and ")} stay refused. A program that must keep running outside the sandbox starts with \`guard-door --job <program> <args>\`: the owner is asked each time; it is listed and stopped when the session ends.`
 		: `Jobs: off (${printable(why ?? "")}): commands that leave a process running are refused.`;
 }
 

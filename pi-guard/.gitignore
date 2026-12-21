@@ -1,3 +1,4 @@
 test/dafny/build/
 bench/results/replay.jsonl
 bench/results/private/
+test/fixtures/jobs/.build/

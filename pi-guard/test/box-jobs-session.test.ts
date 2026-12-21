@@ -14,6 +14,7 @@ import { type JobRun, jobRunOf } from "../src/box/jobs.ts";
 import { createSeatbeltBackend } from "../src/box/seatbelt.ts";
 import type { BoxBackend } from "../src/box/types.ts";
 import { CheckpointStore } from "../src/checkpoint/store.ts";
+import { buildFixture } from "./fixtures/jobs/build.ts";
 
 const compiler = process.platform === "darwin" && (() => {
 	try {
@@ -95,7 +96,7 @@ type Out = { content?: { type: string; text: string }[] } | undefined;
 const theme = { fg: (_c: string, s: string) => s, bold: (s: string) => s, bg: (_c: string, s: string) => s, inverse: (s: string) => s };
 
 /** One pi with the guard loaded (a second instance stands for another pi session's start in the same home). */
-async function instance(o: { backend?: BoxBackend; build?: () => Promise<{ ok: false; why: string }> } = {}) {
+async function instance(o: { backend?: BoxBackend; build?: () => Promise<{ ok: false; why: string }>; select?: (title: string) => string | undefined } = {}) {
 	const handlers = new Map<string, Handler>();
 	const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
 	const entries: { type: "custom"; customType: string; data: Record<string, unknown> }[] = [];
@@ -115,12 +116,13 @@ async function instance(o: { backend?: BoxBackend; build?: () => Promise<{ ok: f
 	const ctx = {
 		cwd: root,
 		hasUI: true,
-		mode: "tui",
+		// T24 P3.2: with select, cards are answered in rpc mode (ui.select), as a door-job card needs.
+		mode: o.select ? "rpc" : "tui",
 		isProjectTrusted: () => true,
 		sessionManager: { getBranch: () => entries, getSessionId: () => sid },
 		modelRegistry: { findOfType: () => undefined },
 		signal: undefined,
-		ui: { theme, notify: (m: string) => void notes.push(m), setStatus: (_k: string, v: string | undefined) => void (status = v ?? ""), input: async () => undefined, select: async () => undefined, confirm: async () => false, custom: async () => undefined },
+		ui: { theme, notify: (m: string) => void notes.push(m), setStatus: (_k: string, v: string | undefined) => void (status = v ?? ""), input: async () => undefined, select: async (title: string) => o.select?.(title), confirm: async () => false, custom: async () => undefined },
 	};
 	const guard = async (args: string, yes = false) => {
 		const before = notes.length;
@@ -149,6 +151,17 @@ async function instance(o: { backend?: BoxBackend; build?: () => Promise<{ ok: f
 		const res = (await handlers.get("tool_result")?.({ type: "tool_result", toolName: "bash", toolCallId: id, input: c.input, content: [{ type: "text", text: out + err }], isError: code !== 0 }, ctx)) as Out;
 		await handlers.get("tool_execution_end")?.({ toolCallId: id, toolName: "bash", durationMs: 1 }, ctx);
 		return (res?.content ?? []).map((x) => x.text).join("");
+	};
+	/** T24 P3.2: as run, but the command's own output too (stdout and stderr, then the result the guard returns). */
+	const runAll = async (command: string, id: string): Promise<string> => {
+		const c = { type: "tool_call", toolName: "bash", toolCallId: id, input: { command } };
+		const r = (await handlers.get("tool_call")?.(c, ctx)) as { block?: boolean; reason?: string } | undefined;
+		if (r?.block) throw new Error(`blocked: ${r.reason}`);
+		const p = Bun.spawn(["/bin/bash", "-c", c.input.command], { cwd: root, env: { PATH: "/usr/bin:/bin", HOME: home }, stdout: "pipe", stderr: "pipe" });
+		const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+		const res = (await handlers.get("tool_result")?.({ type: "tool_result", toolName: "bash", toolCallId: id, input: c.input, content: [{ type: "text", text: out + err }], isError: code !== 0 }, ctx)) as Out;
+		await handlers.get("tool_execution_end")?.({ toolCallId: id, toolName: "bash", durationMs: 1 }, ctx);
+		return `${out}${err}${(res?.content ?? []).map((x) => x.text).join("")}`;
 	};
 	/** A bash call through the gate only; its (wrapped) input, to run and deliver later. */
 	const call = async (command: string, id: string) => {
@@ -180,7 +193,7 @@ async function instance(o: { backend?: BoxBackend; build?: () => Promise<{ ok: f
 		await handlers.get("before_agent_start")?.({ type: "before_agent_start", systemPromptOptions: { promptGuidelines } }, { ...ctx, hasUI });
 		return promptGuidelines.join("\n");
 	};
-	return { begin, startRaw, end, run, esc, gate, call, deliver, guard, log, jobPids, notes, entries, prompt, status: () => status };
+	return { begin, startRaw, end, run, runAll, esc, gate, call, deliver, guard, log, jobPids, notes, entries, prompt, status: () => status };
 }
 
 const sDir = path.join(home, ".local/state/pi-guard/s");
@@ -689,4 +702,79 @@ describe("T24 Task 6, test 8: jobs off (a bwrap-named backend): session end call
 		expect(calls.length).toBe(n);
 		expect(a.log("jobs-end")).toEqual([]);
 	});
+});
+describe.if(!!compiler)("T24 P3.2 Task 11: door jobs through the extension (real guard-door, sandbox-exec, forker)", () => {
+	const forker = buildFixture("forker") ?? "";
+	const selfbox = buildFixture("selfbox") ?? "";
+	const once = (t: string) => (t.includes("as a job outside the box") ? "Once" : undefined);
+	/** The door job's processes, as its record lists them after a check. */
+	const recordPids = () => records().flatMap((n) => (JSON.parse(fs.readFileSync(path.join(sDir, n), "utf8")).jobs as { kind: string; procs: { pid: number }[] }[]).filter((j) => j.kind === "door").flatMap((j) => j.procs.map((p) => p.pid)));
+	test("7: one card, d1 started; /guard jobs and /guard boundary (outside the box) list it, /guard keep never does; session end stops it by its own control and logs it (V39)", async () => {
+		const a = await instance({ select: once });
+		const recBefore = records();
+		const dirsBefore = markerDirs();
+		await a.begin("sess-dj");
+		const out = await a.runAll(`guard-door --job ${forker} 60`, "dj1");
+		expect(out).toContain("pi-guard: door job d1 started (pid ");
+		expect(a.log("wall-card").flatMap((d) => d.cards as { kind?: string }[]).filter((c) => c.kind === "door-job").length).toBe(1);
+		await a.deliver("read", "dj2", { path: "a.txt" });
+		const p = recordPids();
+		for (const x of p) pids.add(x);
+		expect(p.length).toBeGreaterThan(0);
+		expect(await a.guard("jobs")).toMatch(/\n {2}d1 {2}\/\S+ {2}forker \d+ {2}since /);
+		expect(await a.guard("boundary")).toContain("outside the box: door jobs d1  ");
+		expect(await a.guard("keep")).not.toContain(forker);
+		// A second door job: its own card again (never a standing or session answer).
+		await a.runAll(`guard-door --job ${forker} 61`, "dj3");
+		expect(a.log("wall-card").flatMap((d) => d.cards as { kind?: string }[]).filter((c) => c.kind === "door-job").length).toBe(2);
+		await a.deliver("read", "dj4", { path: "a.txt" });
+		for (const x of recordPids()) pids.add(x);
+		await a.end("quit");
+		expect([...pids].filter(alive)).toEqual([]);
+		expect(a.log("job").filter((d) => d.event === "start").map((d) => [d.id, d.kind])).toEqual([["d1", "door"], ["d2", "door"]]);
+		expect(a.log("job").filter((d) => d.event === "stopped").map((d) => d.id).sort()).toEqual(["d1", "d2"]);
+		expect(a.log("jobs-end")).toMatchObject([{ reason: "shutdown", left: [] }]);
+		expect(records()).toEqual(recBefore);
+		expect(markerDirs()).toEqual(dirsBefore);
+		// Every door-job scan or stop named its own control, never the session's.
+		const control = path.join(home, ".local/state/pi-guard-run", "control");
+		expect(calls.filter((c) => (c[0] === "--scan" ? c[2] : c[0] === "--stop" ? c[3] : undefined)?.includes("/.dj-") && (c[0] === "--scan" ? c[1] : c[2]) === control)).toEqual([]);
+	}, 120_000);
+	test("V33: No refuses the door job and the same call again with no card; exit 71 of a self-sandboxing program is told at the next result and the job closed", async () => {
+		const a = await instance({ select: (t) => (t.includes("as a job outside the box") ? (t.includes("selfbox") ? "Once" : "No") : undefined) });
+		await a.begin("sess-dj-no");
+		expect(await a.runAll(`guard-door --job ${forker} 62`, "n1")).toContain("as a door job; it did not start");
+		expect(await a.runAll(`guard-door --job ${forker} 62`, "n2")).toContain("not asked again");
+		expect(a.log("wall-card").flatMap((d) => d.cards as { kind?: string }[]).filter((c) => c.kind === "door-job").length).toBe(1);
+		const n3 = await a.runAll(`guard-door --job ${selfbox}`, "n3");
+		await Bun.sleep(1200);
+		const n4 = await a.deliver("read", "n4", { path: "a.txt" });
+		expect(n3).toContain("door job d1 started");
+		// Told once, at the first result after its exit (here usually the call's own).
+		expect(`${n3}\n${n4}`.split("pi-guard: selfbox cannot run under the allow-all profile (it puts itself in a sandbox); refused as a job").length - 1).toBe(1);
+		expect(await a.guard("jobs")).not.toContain("  d1  ");
+		// Its end is logged once, by the exit-71 check or by the scan of its own result, whichever came first.
+		expect(a.log("job").filter((d) => d.id === "d1").map((d) => d.event)).toEqual(["start", "end"]);
+		await a.end("quit");
+	}, 120_000);
+	test("a gone owner's leftover door job is stopped at the next start and listed as <name>:d1", async () => {
+		const a = await instance({ select: once });
+		const b = await instance();
+		await a.begin("sess-dj-k9");
+		await a.runAll(`guard-door --job ${forker} 63`, "k1");
+		await a.deliver("read", "k2", { path: "a.txt" });
+		const p = recordPids();
+		for (const x of p) pids.add(x);
+		expect(p.length).toBeGreaterThan(0);
+		const [rec] = records().filter((n) => JSON.parse(fs.readFileSync(path.join(sDir, n), "utf8")).session === "sess-dj-k9");
+		const name = rec.slice(0, -".jobs".length);
+		const file = path.join(sDir, rec);
+		fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), owner: { pid: process.pid, start: "1.000001" } }));
+		await b.begin("sess-dj-next");
+		expect(p.filter(alive)).toEqual([]);
+		expect(await b.guard("jobs")).toContain(`    ${name}:d1  ${forker.slice(0, 60)}`);
+		expect(await b.guard("jobs")).toContain(`  ${name} (pi ${process.pid}, owner gone, stopped)`);
+		await a.end("quit");
+		await b.end("quit");
+	}, 120_000);
 });
