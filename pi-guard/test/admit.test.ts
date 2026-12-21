@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { ADMIT_READS_SETTINGS, type AdmitEntry, admitEntryFor, admitList, admittedBy, admitTool, BUILTIN_READERS, DEFAULT_ADMIT, lifetimeWhy, outlivesWhy, parseAdmitEntries, type ToolIdentity } from "../src/admit.ts";
+import { ADMIT_READS_SETTINGS, type AdmitEntry, admitEntryFor, admitList, admittedBy, admitTool, BUILTIN_READERS, DEFAULT_ADMIT, IN_BOX_STARTS, jobFormWhy, lifetimeWhy, outlivesWhy, parseAdmitEntries, remoteLifetimeWhy, type ToolIdentity } from "../src/admit.ts";
 import { prepare } from "../src/decide.ts";
 import { parseCommand } from "../src/parse.ts";
 
@@ -251,5 +251,25 @@ describe("/guard admit: the entry it would write (T23 P2.5)", () => {
 		expect(admitEntryFor("job_run", { name: "job_run", sourceInfo: { path: "/x/i.ts", source: "local", scope: "user", origin: "package" } }, AGENT)).toEqual({ why: expect.stringContaining("refused by name") });
 		expect(admitEntryFor("x", { name: "x", sourceInfo: { path: "/p/.pi/x.ts", source: "local", scope: "project", origin: "top-level" } }, AGENT)).toEqual({ why: expect.stringContaining("cannot be admitted") });
 		expect(admitEntryFor("x", { name: "x" }, AGENT)).toEqual({ why: expect.stringContaining("records no") });
+	});
+});
+
+describe("jobFormWhy: the lifetime forms whose processes stay in the box (T24 D4, review G1 F1)", () => {
+	const job = (cmd: string) => jobFormWhy(parseCommand(cmd, env.root, env));
+	test.each(["sleep 9 &", "(sleep 9 &)", "nohup make watch", "nohup make watch > /tmp/w.log 2>&1 &", "x & disown", "coproc cat", "diff <(a) <(b)", "sudo -b pnpm dev"])("%s is a job form, with the outlivesWhy text", (cmd) => {
+		const p = parseCommand(cmd, env.root, env);
+		expect(jobFormWhy(p)).toBe(outlivesWhy(p) as string);
+	});
+	test.each(["setsid x", "setsid rm -rf /", "daemonize x", "crontab f", "at now", "launchctl load x", "systemctl start x", "brew services start x", "git maintenance start", "tmux new -d", "screen -dm x", "sleep 9 & launchctl load x", "nohup setsid x &", "ls", "make"])("%s is not", (cmd) => {
+		expect(job(cmd)).toBeUndefined();
+	});
+	test("only disown of the service starts stays in the box", () => {
+		expect([...IN_BOX_STARTS]).toEqual(["disown"]);
+	});
+	test("remoteLifetimeWhy names the host; a local form is not remote", () => {
+		const prep = (command: string) => prepare({ tool: "bash", input: { command } }, { env, cwd: env.root });
+		expect(remoteLifetimeWhy(prep("ssh h 'sleep 9 &'"))).toBe("on h: starts a background job (`&`, `sudo -b` or a process substitution), which a trailing `wait` does not prove joined");
+		expect(remoteLifetimeWhy(prep("sleep 9 &"))).toBeUndefined();
+		expect(remoteLifetimeWhy(prep("sleep 1 & ssh h 'nohup x'"))).toBe("on h: runs a command under nohup");
 	});
 });

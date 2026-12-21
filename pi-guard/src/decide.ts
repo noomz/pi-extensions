@@ -15,7 +15,7 @@ import { buildRichState, editDiff, type GitInfo, redact, RICH_QUESTIONS, type Ri
 import { commitSource, hasBinaryPatch, type GitReview, patchPaths, reviewTarget } from "./git-review.ts";
 import { hardDenyBash, hardDenyFile } from "./harddeny.ts";
 import type { TraceMonitor } from "./monitor.ts";
-import { lifetimeWhy, serviceCardWhy } from "./admit.ts";
+import { hiddenStartHint, jobFormWhy, lifetimeWhy, remoteLifetimeWhy, serviceCardWhy } from "./admit.ts";
 import { offRisk, writableFile } from "./off.ts";
 import { commandGroups, type ParseResult, parseCommand, resolveToolPath } from "./parse.ts";
 import { bashSubjects, type Remote, REMOTE_ENV } from "./remote.ts";
@@ -85,6 +85,12 @@ export interface DecideDeps {
 	activeScripts?: ReadonlySet<string>;
 	/** True after an allowed non-readonly detached bash call ran in this session. */
 	detachedWriterTainted?: boolean;
+	/**
+	 * SPEC-boundary I.job, SPEC-decidable V23 (T24): the session runs jobs in the box (extensions/guard.ts jobsReady: macOS,
+	 * box on, doors ready, UI, not paused). Only then is a local lifetime form whose processes stay in the box not refused;
+	 * the decision carries job. Absent everywhere else (decidePaused, the ssh door, the shadow, decide-base): aeb7e07.
+	 */
+	jobs?: true;
 }
 
 export type Stage =
@@ -163,6 +169,8 @@ export interface Decision {
 	scriptChange?: ScriptChangeInfo;
 	/** True when a bash call executes inline code (eval flag, heredoc/stdin, or non-readonly nested shell -c). */
 	inlineCode?: boolean;
+	/** T24 (I.job): the lifetime form this call has, which runs in the box as a job (DecideDeps.jobs only); give-up 5. */
+	job?: string;
 }
 
 export const GATED_TOOLS = new Set(["bash", "edit", "write"]);
@@ -259,9 +267,17 @@ function hardDeny(call: Call, prep: Prepared, env: Env): Decision | undefined {
 }
 
 /** SPEC-decidable V23: a job pi-guard cannot supervise is refused, whatever the rules, the classifier, the box or /guard off say. */
-function unsupervised(prep: Prepared): Decision | undefined {
+function unsupervised(prep: Prepared, jobs?: true): Decision | undefined {
 	const why = lifetimeWhy(prep);
-	return why ? { decision: "deny", stage: "unsupervised", reason: why, parsed: prep.parsed, subjects: prep.subjects, envelope: false } : undefined;
+	if (!why || jobOf(prep, jobs)) return undefined;
+	const hint = jobs ? hiddenStartHint(prep.parsed) : undefined;
+	return { decision: "deny", stage: "unsupervised", reason: hint ? `${why}; ${hint}` : why, parsed: prep.parsed, subjects: prep.subjects, envelope: false };
+}
+
+/** T24 (D5): the job form of a call that runs as a job in the box: jobs on, no remote lifetime form, every local one a job form. */
+function jobOf(prep: Prepared, jobs?: true): string | undefined {
+	if (jobs !== true || !prep.parsed || remoteLifetimeWhy(prep)) return undefined;
+	return jobFormWhy(prep.parsed);
 }
 
 function denyRule(prep: Prepared, subjects: Subject[], rules: Rule[], env: Env): Decision | undefined {
@@ -385,11 +401,12 @@ export function analyse(call: Call, deps: DecideDeps): Analysis {
 	if (prep.unresolved !== undefined) return { final: { decision: "ask", stage: "fallback", reason: `cannot resolve path ${prep.unresolved}`, subjects, envelope: false } };
 	const own = withCodeBearingSnapshot(callEnv(parsed, deps.monitor.fileTrustEnv(env)));
 	const inline = parsed ? isInlineCodeCall(prep, own) : undefined;
-	const withInline = <T extends Decision>(d: T): T => (inline !== undefined ? { ...d, inlineCode: inline } : d);
+	const job = jobOf(prep, deps.jobs);
+	const withInline = <T extends Decision>(d: T): T => ({ ...d, ...(inline !== undefined ? { inlineCode: inline } : {}), ...(job ? { job } : {}) });
 
 	const hd = hardDeny(call, prep, env);
 	if (hd) return { final: withInline(hd) };
-	const life = unsupervised(prep);
+	const life = unsupervised(prep, deps.jobs);
 	if (life) return { final: withInline(life) };
 	// Saved rules: deny > ask > allow. A deny rule answers before the monitor, whose verdict a person may answer on a card
 	// (B23: under taint a deny-rule call got that card).

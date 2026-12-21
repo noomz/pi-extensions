@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import path from "node:path";
 import { analyse, prepare } from "../src/decide.ts";
 import { envelopeOf } from "../src/gate.ts";
 import { tagsOf } from "../src/effects.ts";
@@ -150,5 +152,16 @@ describe("scp/rsync to another machine: Allow once only", () => {
 		expect(tags("scp a.txt build-mac:/etc/x").has("net")).toBe(true);
 		const rule = parseRule("scp *", env, { pathGlob: `${ROOT}/**` }).rule as Rule;
 		expect(matches(rule, subj("scp a.txt build-mac:/etc/x"), env)).toBe(false);
+	});
+});
+
+describe("T24 (D5): the ssh door's decide never opts into jobs", () => {
+	test("builtin.ts calls analyse with no jobs key, and a remote lifetime form is unsupervised even with jobs on", () => {
+		const src = fs.readFileSync(path.join(import.meta.dir, "../src/door/builtin.ts"), "utf8");
+		const call = src.match(/const a = analyse\([^\n]*\);/)?.[0] ?? "";
+		expect(call).toContain("analyse(");
+		expect(call).not.toContain("jobs");
+		const a = analyse({ tool: "bash", input: { command: "ssh h 'sleep 9 &'" } }, { env, cwd: env.root, rules: [], monitor: new TraceMonitor(env), jobs: true });
+		expect([a.final?.decision, a.final?.stage, a.final?.job]).toEqual(["deny", "unsupervised", undefined]);
 	});
 });

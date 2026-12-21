@@ -59,7 +59,7 @@ describe("lifecycleOf in the env analyse() used", () => {
 });
 
 describe("bashRoute (T22, V34)", () => {
-	const base: RouteInput = { decision: "allow", stage: "rule", forcedAsk: false, hasUI: true, approved: false, outside: undefined, walled: false, backend: "seatbelt", paused: false, configured: true, enabled: true };
+	const base: RouteInput = { decision: "allow", stage: "rule", forcedAsk: false, hasUI: true, approved: false, outside: undefined, walled: false, backend: "seatbelt", paused: false, configured: true, enabled: true, job: false };
 	const at = (o: Partial<RouteInput>) => bashRoute({ ...base, ...o });
 	const ALLOWING: Stage[] = ["rule", "builtin", "jev", "fallback", "script-allow", "folder-trust", "host-trust"];
 	const OUTSIDE: Outside[] = ["net", "remote", "host-only", "publish"];
@@ -192,5 +192,28 @@ describe("T23 P2.2 (D5, V34): outsideReason with the built-in doors", () => {
 		expect(why("ssh omarchy-ts uname -a")).toBe("remote");
 		expect(why("git push origin main")).toBe("net");
 		expect(why("scp /a/b h:/tmp/")).toBe("remote");
+	});
+});
+
+describe("T24 (D5, review G1 F2): a job never takes the host route", () => {
+	const base: RouteInput = { decision: "allow", stage: "rule", forcedAsk: false, hasUI: true, approved: false, outside: undefined, walled: false, backend: "seatbelt", paused: false, configured: true, enabled: true, job: true };
+	const at = (o: Partial<RouteInput>) => bashRoute({ ...base, ...o });
+	test("every outside value, walled, bwrap, paused, not configured, box off, no UI: block, approved or not, whatever the verdict", () => {
+		for (const approved of [false, true])
+			for (const v of [{ decision: "allow", stage: "rule" }, { decision: "ask", stage: "fallback", forcedAsk: true }, { decision: "deny", stage: "monitor" }] as Partial<RouteInput>[])
+				for (const o of [...(["net", "remote", "host-only", "publish", "outside-root"] as Outside[]).map((outside) => ({ outside })), { walled: true }, { backend: "bwrap" }, { backend: undefined }, { paused: true }, { configured: false }, { enabled: false }, { hasUI: false }] as Partial<RouteInput>[])
+					expect([o, v, approved, at({ ...v, ...o, approved })]).toEqual([o, v, approved, "block"]);
+	});
+	test("a boxable allow is boxed; a card owed is a card and its yes is boxed; a monitor card's yes is boxed; other denials block", () => {
+		expect(at({})).toBe("box");
+		expect(at({ decision: "ask", stage: "fallback", forcedAsk: true })).toBe("card");
+		expect(at({ decision: "ask", stage: "fallback", forcedAsk: true, approved: true })).toBe("box");
+		expect(at({ decision: "deny", stage: "monitor" })).toBe("card");
+		expect(at({ decision: "deny", stage: "monitor", approved: true })).toBe("box");
+		expect(at({ decision: "deny", stage: "hard-deny" })).toBe("block");
+	});
+	test("job false: the T22 route unchanged", () => {
+		expect(at({ job: false, outside: "net" })).toBe("legacy");
+		expect(at({ job: false, backend: "bwrap" })).toBe("legacy");
 	});
 });

@@ -61,6 +61,8 @@ export interface RouteInput {
 	configured: boolean;
 	/** The box works this session: self-test and scratch attach passed, and no /guard box off. */
 	enabled: boolean;
+	/** T24 (I.job, D5): the call runs as a job (Decision.job): it runs in the box or not at all, never on the host. */
+	job: boolean;
 }
 /** box: run it boxed now; card: a person answers first; block: refused; legacy: the aeb7e07 route (planBox's own body). */
 export type BashRoute = "box" | "card" | "block" | "legacy";
@@ -74,6 +76,9 @@ const CLASSIFIER_ASK = new Set<Stage>(["fallback", "jev"]);
  * in the box. Linux, /guard off and a session whose box does not work keep the aeb7e07 route for every verdict.
  */
 export function bashRoute(i: RouteInput): BashRoute {
+	// T24 (D5, review G1 F2): a job's call runs in the box or is blocked: checked before the monitor card, whose yes on a
+	// call with an outside reason would run it on the host.
+	if (i.job && (i.backend !== "seatbelt" || i.paused || !i.configured || !i.enabled || !i.hasUI || i.outside !== undefined || i.walled)) return "block";
 	if (i.backend !== "seatbelt" || i.paused || !i.configured || !i.enabled) return "legacy";
 	const legacy = i.outside !== undefined || i.walled;
 	if (i.decision === "deny") return i.stage === "monitor" && i.hasUI ? (i.approved && !legacy ? "box" : "card") : "block";
