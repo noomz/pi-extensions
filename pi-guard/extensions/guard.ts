@@ -912,7 +912,17 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					ok = false;
 				}
 			}
-			if (stopped) for (const j of r.jobs) logJob(procs.length ? "left" : "stopped", { ...j, id: `${x.name}:${j.id}` });
+			// Review C1 M9: each job is logged by what still runs under its own marker after the stop (a failed scan: left).
+			if (stopped) {
+				let after: Map<string, JobProc[]> | undefined;
+				try {
+					after = procs.length ? await scanJobs(run, r.control, presentMarkers(r.jobs.map((j) => j.marker))) : new Map();
+				} catch {}
+				for (const j of r.jobs) {
+					const mine = after?.get(j.marker) ?? [];
+					logJob(!after || mine.length ? "left" : "stopped", { ...j, id: `${x.name}:${j.id}`, ...(mine.length ? { procs: mine } : {}) });
+				}
+			}
 			if (owner !== "gone" || !ok || procs.length) keep.add(x.name);
 			if (r.jobs.length || procs.length || stopped) found.push({ name: x.name, pid: r.owner.pid, owner: ok ? owner : "unknown", jobs: r.jobs, procs, stopped });
 		}
@@ -1770,10 +1780,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		const c = await checkJobs(boxDeps, { written: p ? [p] : [], sessions: sessionMarkers(), warn: (m) => ctx.hasUI && ctx.ui.notify(m, "warning") });
 		if (box.generation !== generation) return out;
 		for (const j of c.ended) logJob("end", j);
-		if (c.ended.length) {
-			saveJobRecord();
-			refreshStatus(ctx);
-		}
+		// Review C1 M9: the record follows every check (a confirmed or grown process list too), not only an ended job.
+		saveJobRecord();
+		if (c.ended.length) refreshStatus(ctx);
 		if (!c.walls.length) return out;
 		const byJob = new Map<string, string[]>();
 		for (const w of c.walls) {
