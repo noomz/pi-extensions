@@ -1143,8 +1143,9 @@ export function boundaryLines(b: Boundary): string[] {
 	out.push("reads: everything except the hidden list");
 	const paths = (n: number) => `${n} path${n === 1 ? "" : "s"}`;
 	out.push(`never written: ${paths(b.never.written.length)}; never read: ${paths(b.never.read.length)}`);
-	out.push(b.off ? "outside the box: everything (/guard off: on)" : b.boxOff ? `outside the box: every call (${b.boxOff})` : "outside the box: nothing");
-	const empty = REACH.filter((k) => !b[k].length);
+	out.push(b.off ? "outside the box: everything (/guard off: on)" : b.boxOff ? `outside the box: every call (${b.boxOff})` : b.doorJobs?.length ? `outside the box: door jobs ${b.doorJobs.map(printable).join(", ")}` : "outside the box: nothing");
+	if (b.jobsOff !== undefined) out.push(`jobs: off (${printable(b.jobsOff)})`);
+	const empty = REACH.filter((k) => !b[k].length && !(k === "jobs" && b.jobsOff !== undefined));
 	// V36 (T23 P2.5): an admitted tool runs in pi's process, outside the box.
 	for (const k of REACH) if (b[k].length) out.push(`${k === "tools" ? "tools outside the box" : k}: ${b[k].map(printable).join(", ")}`);
 	if (empty.length) out.push(`${empty.join(", ")}: none`);
@@ -1228,6 +1229,13 @@ export function keepLines(items: readonly KeepItem[]): string[] {
  * SPEC-boundary I.boundary: the boundary as system-prompt text. Built from the Boundary only (V36). Paths go through
  * printable, so a newline or control in a folder name cannot add lines to the prompt.
  */
+/** T24 (D3, V36, Review Focus 5): the boundary prompt's jobs line. */
+export function jobsPromptLine(on: boolean, why?: string): string {
+	return on
+		? "Jobs: a command with &, nohup or setsid runs in the sandbox as a job; it is listed and stopped when the session ends. Redirect its output to a file."
+		: `Jobs: off (${printable(why ?? "")}): commands that leave a process running are refused.`;
+}
+
 export function boundaryPrompt(b: Boundary): string {
 	const where = b.folders.length
 		? `This session may change files only in: ${b.folders.map((f) => printable(f.path)).join(", ")}.`
@@ -1241,7 +1249,9 @@ export function boundaryPrompt(b: Boundary): string {
 			: "";
 	// T23 (I.door): a ready door is named, with the client the box calls it through.
 	const doors = b.doors.length && !b.off && !b.boxOff && !b.doors.some((d) => d.startsWith("off") || d.endsWith(": starting")) ? ` Doors to this machine outside the sandbox: ${b.doors.join(", ")}; ps, pgrep, ssh and git reach it through \`guard-door <program> <args>\` (already first on PATH), and the owner is asked (a local git runs in the sandbox; scp and rsync to another machine go as their own command). herdr (first on PATH too) and any other program that must run on this machine go through \`guard-door <program> <args>\`: the owner is asked for each call.` : "";
-	return `pi-guard session boundary: ${where}${exact} Reads: everything except the hidden list.${off}${doors} When a task needs something outside the boundary, try the command anyway.${b.off ? "" : " The system enforces the boundary."} If the owner is asked, the owner's answer will be told to you.`;
+	// T24 (D3, V36): whether a command that leaves a process running runs as a job, from the boundary value only.
+	const jobs = b.jobsOff !== undefined ? ` ${jobsPromptLine(false, b.jobsOff)}` : b.jobsOn ? ` ${jobsPromptLine(true)}` : "";
+	return `pi-guard session boundary: ${where}${exact} Reads: everything except the hidden list.${off}${doors}${jobs} When a task needs something outside the boundary, try the command anyway.${b.off ? "" : " The system enforces the boundary."} If the owner is asked, the owner's answer will be told to you.`;
 }
 
 export function buildWallModel(i: WallInput): WallModel {
@@ -1598,10 +1608,12 @@ export interface Counters {
 	blocked: number;
 }
 
-export function statusText(c: Counters, tainted: boolean, t: ThemeLike, off = false): string {
-	if (off) return `${t.fg("warning", `○ guard off${tainted ? " · secret read" : ""}`)}  ${t.fg("muted", `downloads checked · /guard on resumes · ${c.auto} auto`)}`;
-	if (tainted) return `${t.fg("warning", "▲ guard · secret read")}  ${t.fg("muted", `network asks · ${c.auto} auto`)}`;
-	return `${t.fg("success", "●")} ${t.fg("muted", `guard  ${c.auto} auto · ${c.asking} asking · ${c.blocked} blocked`)}`;
+export function statusText(c: Counters, tainted: boolean, t: ThemeLike, off = false, jobs?: { mine: number; leftovers?: string }): string {
+	// T24 (I.job): the session's jobs and what other sessions left, after the rest; none: as at 9c73fae.
+	const j = jobs && (jobs.mine || jobs.leftovers) ? `  ${t.fg("muted", [jobs.mine ? `jobs ${jobs.mine}` : "", jobs.leftovers ? printable(jobs.leftovers) : ""].filter(Boolean).join(" · "))}` : "";
+	if (off) return `${t.fg("warning", `○ guard off${tainted ? " · secret read" : ""}`)}  ${t.fg("muted", `downloads checked · /guard on resumes · ${c.auto} auto`)}${j}`;
+	if (tainted) return `${t.fg("warning", "▲ guard · secret read")}  ${t.fg("muted", `network asks · ${c.auto} auto`)}${j}`;
+	return `${t.fg("success", "●")} ${t.fg("muted", `guard  ${c.auto} auto · ${c.asking} asking · ${c.blocked} blocked`)}${j}`;
 }
 
 /** Why a call was allowed, for the dim tag on its tool line. */

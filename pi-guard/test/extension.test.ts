@@ -2681,7 +2681,8 @@ describe("boundary at session start (I.boundary, V36, T22)", () => {
 	test("one info notice at session_start: the boundary view, listing the repo and its worktree", async () => {
 		const ctx = ctxIn();
 		await handlers.get("session_start")?.({}, ctx);
-		const text = mods.ui.boundaryLines(expected()).join("\n");
+		// T24 (V36): the start notice also says why jobs are off.
+		const text = mods.ui.boundaryLines({ ...expected(), jobsOff: "no sandbox this session" }).join("\n");
 		expect(ctx.notes.filter((n) => n.m === text)).toEqual([{ m: text, level: "info" }]);
 		expect(text).toContain(`  ${real(repo)} (undo)`);
 		expect(text).toContain(`  ${real(wt)} (undo)`);
@@ -2693,7 +2694,8 @@ describe("boundary at session start (I.boundary, V36, T22)", () => {
 		await handlers.get("session_start")?.({}, ctx);
 		const start = ctx.notes.find((n) => n.m.startsWith("pi-guard boundary"))?.m;
 		await guard().handler("boundary", ctx);
-		expect(ctx.notes.at(-1)).toEqual({ m: mods.ui.boundaryLines(expected()).join("\n"), level: "info" });
+		// T24 (V36): the view also says why jobs are off.
+		expect(ctx.notes.at(-1)).toEqual({ m: mods.ui.boundaryLines({ ...expected(), jobsOff: "no sandbox this session" }).join("\n"), level: "info" });
 		expect(ctx.notes.at(-1)?.m).toBe(start as string);
 		expect(guard().description).toContain("`boundary`");
 	});
@@ -2710,12 +2712,13 @@ describe("boundary at session start (I.boundary, V36, T22)", () => {
 			const turn = (list: string[]) => handlers.get("before_agent_start")?.({ type: "before_agent_start", systemPromptOptions: { promptGuidelines: list } }, ctx);
 			await turn(g);
 			await turn(g);
-			expect(g).toEqual([mods.ui.boundaryPrompt(expected())]);
+			// T24 (V36): the prompt says jobs are off, and why.
+			expect(g).toEqual([mods.ui.boundaryPrompt({ ...expected(), jobsOff: "no sandbox this session" })]);
 			await guard().handler("off", ctx);
 			try {
 				const gOff: string[] = [];
 				await turn(gOff);
-				expect(gOff).toEqual([mods.ui.boundaryPrompt(expected(true))]);
+				expect(gOff).toEqual([mods.ui.boundaryPrompt({ ...expected(true), jobsOff: "no sandbox this session" })]);
 				expect(gOff[0]).toContain("/guard off");
 			} finally {
 				await guard().handler("on", ctx);

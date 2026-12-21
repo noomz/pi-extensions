@@ -90,6 +90,7 @@ async function instance(o: { backend?: BoxBackend } = {}) {
 	mod.createGuard(pi as never, { home, box: o.backend ?? backend, scratch, checkpoints: new CheckpointStore(path.join(home, ".pi/agent/pi-guard/checkpoints"), { home }), jobRun: checkedRun });
 	let sid = "";
 	const notes: string[] = [];
+	let status = "";
 	const ctx = {
 		cwd: root,
 		hasUI: true,
@@ -98,11 +99,11 @@ async function instance(o: { backend?: BoxBackend } = {}) {
 		sessionManager: { getBranch: () => entries, getSessionId: () => sid },
 		modelRegistry: { findOfType: () => undefined },
 		signal: undefined,
-		ui: { theme, notify: (m: string) => void notes.push(m), setStatus: () => {}, input: async () => undefined, select: async () => undefined, confirm: async () => false, custom: async () => undefined },
+		ui: { theme, notify: (m: string) => void notes.push(m), setStatus: (_k: string, v: string | undefined) => void (status = v ?? ""), input: async () => undefined, select: async () => undefined, confirm: async () => false, custom: async () => undefined },
 	};
-	const guard = async (args: string) => {
+	const guard = async (args: string, yes = false) => {
 		const before = notes.length;
-		await commands.get("guard")?.handler(args, ctx);
+		await commands.get("guard")?.handler(args, yes ? { ...ctx, mode: "rpc", ui: { ...ctx.ui, confirm: async () => true } } : ctx);
 		return notes.slice(before).join("\n");
 	};
 	/** A session start; resolves once the door (and with it jobs) is ready. */
@@ -130,7 +131,16 @@ async function instance(o: { backend?: BoxBackend } = {}) {
 	};
 	const log = (type: string) => entries.map((e) => e.data).filter((d) => d.type === type);
 	const jobPids = () => log("job").filter((d) => d.event === "start" || d.event === "adopted").flatMap((d) => d.pids as number[]);
-	return { begin, startRaw, end, run, guard, log, jobPids, notes, entries };
+	/** A call stopped with Esc after its run started: tool_execution_end and no tool_result. */
+	const esc = async (command: string, id: string) => {
+		const c = { type: "tool_call", toolName: "bash", toolCallId: id, input: { command } };
+		const r = (await handlers.get("tool_call")?.(c, ctx)) as { block?: boolean; reason?: string } | undefined;
+		if (r?.block) throw new Error(`blocked: ${r.reason}`);
+		await Bun.spawn(["/bin/bash", "-c", c.input.command], { cwd: root, env: { PATH: "/usr/bin:/bin", HOME: home }, stdout: "ignore", stderr: "ignore" }).exited;
+		await handlers.get("tool_execution_end")?.({ toolCallId: id, toolName: "bash", durationMs: 1 }, ctx);
+	};
+	const gate = async (command: string, id: string, o: { hasUI?: boolean } = {}) => (await handlers.get("tool_call")?.({ type: "tool_call", toolName: "bash", toolCallId: id, input: { command } }, { ...ctx, hasUI: o.hasUI ?? true })) as { block?: boolean; reason?: string } | undefined;
+	return { begin, startRaw, end, run, esc, gate, guard, log, jobPids, notes, entries, status: () => status };
 }
 
 const sDir = path.join(home, ".local/state/pi-guard/s");
@@ -211,6 +221,71 @@ describe.if(!!compiler)("T24 Task 6: jobs end with the session (real guard-door 
 		expect(alive(p)).toBe(false);
 		expect(b.log("job").filter((d) => d.event === "stopped").map((d) => d.id)).toEqual([`${rec.slice(0, -".jobs".length)}:j1`]);
 		expect(b.notes.join("\n")).toContain("an ended session left jobs running in the sandbox (sleep 67 >/dev/null 2>&1 &); stopped.");
+		await a.end("quit");
+		await b.end("quit");
+	}, 120_000);
+
+	test("Task 7: /guard boundary and /guard jobs list j1, the status line counts it, /guard stop j1 stops it, an unknown id is refused; Esc after the call still lists its job", async () => {
+		const a = await instance();
+		await a.begin("sess-cmd");
+		expect(await a.guard("boundary")).toMatch(/\bjobs\b[^\n]*: none/);
+		await a.run("sleep 68 >/dev/null 2>&1 &", "m1");
+		const [p] = a.jobPids();
+		pids.add(p);
+		const view = await a.guard("boundary");
+		expect(view).toMatch(/jobs: j1 {2}sleep 68 >\/dev\/null 2>&1 & {2}sleep \d+ {2}since /);
+		expect(await a.guard("jobs")).toContain("  j1  sleep 68");
+		expect(a.status()).toContain("jobs 1");
+		expect(await a.guard("stop x9")).toBe("pi-guard: no such job: x9");
+		expect(await a.guard("stop j1")).toBe("pi-guard: stopped j1");
+		expect(alive(p)).toBe(false);
+		expect(await a.guard("jobs")).toContain("no job of this session runs in the sandbox");
+		expect(a.status()).not.toContain("jobs 1");
+		await a.esc("sleep 69 >/dev/null 2>&1 &", "m2");
+		expect(await a.guard("jobs")).toContain("  j2  sleep 69");
+		expect(a.log("job").filter((d) => d.event === "start").map((d) => d.id)).toEqual(["j1", "j2"]);
+		for (const q of a.jobPids()) pids.add(q);
+		await a.end("quit");
+		expect([...pids].filter(alive)).toEqual([]);
+	}, 120_000);
+
+	test("Task 7: jobs off paths keep the aeb7e07 refusal; a job that needs the host is refused as outside the sandbox; no UI is refused", async () => {
+		const a = await instance();
+		await a.begin("sess-off");
+		const aeb = "■ refused by pi-guard (unsupervised job): starts a background job";
+		// Needs the network: its route is the host, never a job.
+		expect((await a.gate("curl -s https://example.com/x >/dev/null &", "o1"))?.reason).toEndWith("(it would run outside the sandbox)");
+		// No UI: jobs are not ready, so decide() refuses as at aeb7e07 (no "why" suffix).
+		expect((await a.gate("sleep 5 &", "o2", { hasUI: false }))?.reason).toStartWith(aeb);
+		await a.guard("off", true);
+		const off = await a.gate("sleep 5 &", "o3");
+		expect(off?.block).toBe(true);
+		expect(off?.reason).toStartWith(aeb);
+		expect(await a.guard("boundary")).toContain("jobs: off (/guard off)");
+		await a.guard("on");
+		await a.end("quit");
+	}, 120_000);
+
+	test("Task 7, kill -9 case: a gone owner's leftover is stopped at session start, the status line names it, /guard jobs lists it; a live owner's leftover cannot be stopped from here", async () => {
+		const a = await instance();
+		const b = await instance();
+		await a.begin("sess-k9");
+		await a.run("sleep 70 >/dev/null 2>&1 &", "k1");
+		const [p] = a.jobPids();
+		pids.add(p);
+		const [rec] = records().filter((n) => JSON.parse(fs.readFileSync(path.join(sDir, n), "utf8")).session === "sess-k9");
+		const name = rec.slice(0, -".jobs".length);
+		await b.begin("sess-k9-live");
+		expect(await b.guard(`stop ${name}:j1`)).toBe(`pi-guard: ${name}:j1 belongs to a session that may still run (pi ${process.pid}); it stops when that session ends`);
+		expect(alive(p)).toBe(true);
+		const file = path.join(sDir, rec);
+		fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), owner: { pid: process.pid, start: "1.000001" } }));
+		await b.begin("sess-k9-next");
+		expect(alive(p)).toBe(false);
+		expect(b.status()).toContain("1 left by an ended session, stopped");
+		const jobs = await b.guard("jobs");
+		expect(jobs).toContain(`  ${name} (pi ${process.pid}, owner gone, stopped)`);
+		expect(jobs).toContain(`    ${name}:j1  sleep 70`);
 		await a.end("quit");
 		await b.end("quit");
 	}, 120_000);

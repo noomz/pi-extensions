@@ -40,7 +40,7 @@ import { buildPolicy, configuredHidden, configuredHiddenDirs, containsNever, fix
 import { filterReaderOutput, grepHits, type HiddenLists, NO_MATCH, READER_TOOLS, type ReaderTool, readerRefusal, readerRoot, readRefusal, unresolvedRefusal } from "../src/readers.ts";
 import { gitPreflight } from "../src/box/git-preflight.ts";
 import { runRoots } from "../src/box/roots.ts";
-import { blockedLine, type BoxDeps, checkJobs, describeWalls, finishBox, type PendingWall, planBox, reboxable, recordWall, type RouteCtx, routeOf, startBox } from "../src/box/run.ts";
+import { abortBox, blockedLine, type BoxDeps, checkJobs, describeWalls, finishBox, type PendingWall, planBox, reboxable, recordWall, type RouteCtx, routeOf, startBox } from "../src/box/run.ts";
 import { type Job, type JobProc, type JobRun, jobLine, jobRunOf, type Leftover, ownerAlive, presentMarkers, procsText, readJobRecord, scanJobs, startOf, stopJobs, writeJobRecord } from "../src/box/jobs.ts";
 import { ownerFile, pidAlive, sweepStale } from "../src/door/sweep.ts";
 import { measureBoxCost, PROBE_EVERY } from "../src/box/cost.ts";
@@ -396,9 +396,86 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	let leftoverList: Leftover[] = [];
 	/** D9, review G1 F4.5: adoption, leftovers and the sweep, done once the door is built; the pending walks wait for it. */
 	let jobsPrep: Promise<void> = Promise.resolve();
+	/** The session's ctx, for notices from handlers that get none (tool_execution_end). */
+	let uiCtx: ExtensionContext | undefined;
 	/** D3: jobs on, apart from the person being there (the call's ctx adds that). */
 	const jobsOn = () => boxDeps.backend?.name === "seatbelt" && box.configured && box.enabled && !paused && doorsReady() && jobAt !== undefined && jobRunner !== undefined && piStart !== undefined;
 	const jobsReady = (ctx: { hasUI: boolean }) => jobsOn() && ctx.hasUI;
+	/** T24 (D3, V36): why jobs are off this session, for the view and the prompt; undefined: on. */
+	const jobsOffWhy = (): string | undefined => {
+		if (boxDeps.backend?.name !== "seatbelt") return boxDeps.backend ? "no Seatbelt sandbox here (Linux until T27)" : "no sandbox this session";
+		if (paused) return "/guard off";
+		if (!box.configured || !box.enabled) return box.note ?? "the sandbox is off";
+		if (!doorsReady()) return doorView.find((d) => d.startsWith("off")) ?? "the door is not ready";
+		if (!jobAt || !jobRunner || !piStart) return "guard-door cannot scan for jobs";
+		return undefined;
+	};
+	/** The boundary value with the session's jobs and whether jobs are on (V36: the view and the prompt read only this). */
+	const withJobs = (b: Boundary): Boundary => {
+		const why = jobsOffWhy();
+		const { jobsOn: _on, jobsOff: _off, ...rest } = b;
+		return { ...rest, jobs: box.jobs.viewLines(), doorJobs: b.doorJobs ?? [], ...(why !== undefined ? { jobsOff: why } : { jobsOn: true as const }) };
+	};
+	/** The status line's leftover text: what other starts left in the sandbox. */
+	const leftoverText = (): string | undefined => {
+		const stopped = leftoverList.filter((l) => l.owner === "gone" && l.stopped && !l.procs.length).length;
+		const running = leftoverList.filter((l) => l.procs.length).length;
+		const s = [stopped ? `${stopped} left by an ended session, stopped` : "", running ? `${running} running in another session` : ""].filter(Boolean);
+		return s.length ? s.join(" · ") : undefined;
+	};
+	/** SPEC-boundary I.job (D9b): /guard jobs. */
+	function jobsLines(): string[] {
+		const out = ["pi-guard jobs"];
+		const mine = box.jobs.viewLines();
+		out.push(...(mine.length ? mine.map((l) => `  ${l}`) : ["  no job of this session runs in the sandbox"]));
+		const why = jobsOffWhy();
+		if (why !== undefined) out.push(`  jobs are off: ${printable(why)}`);
+		if (leftoverList.length) {
+			out.push("left by other sessions:");
+			for (const l of leftoverList) {
+				const state = l.owner === "alive" ? "owner running" : l.owner === "gone" ? (l.procs.length ? "owner gone, still running" : "owner gone, stopped") : "owner unknown";
+				out.push(`  ${l.name} (pi ${l.pid}, ${state})${l.procs.length ? `: ${procsText(l.procs)}` : ""}`);
+				for (const j of l.jobs) out.push(`    ${l.name}:${j.id}  ${printable((j.command.split("\n")[0] ?? "").slice(0, 80))}`);
+			}
+		}
+		out.push("/guard stop <id> stops one (a leftover by <name>:jN, only when its owner is gone).");
+		return out;
+	}
+	/** SPEC-boundary I.job (D9b, OQ6, OQ7): /guard stop <id>. */
+	async function stopJob(id: string): Promise<string> {
+		const run = jobRunner;
+		if (!run) return "pi-guard: jobs are not set up this session; nothing to stop";
+		const lo = /^([0-9a-f]{8}(?:-[0-9a-f]{8})?):(j\d+)$/.exec(id);
+		if (lo) {
+			const l = leftoverList.find((x) => x.name === lo[1]);
+			const j = l?.jobs.find((x) => x.id === lo[2]);
+			if (!l || !j) return `pi-guard: no such job: ${printable(id)}`;
+			if (l.owner !== "gone") return `pi-guard: ${printable(id)} belongs to a session that may still run (pi ${l.pid}); it stops when that session ends`;
+			const rec = readJobRecord(path.join(path.dirname(jobAt?.socket ?? ""), `${l.name}.jobs`));
+			const markers = presentMarkers([j.marker], rec?.sessionMarkers ?? []);
+			if (!markers.length) return `pi-guard: ${printable(id)} has nothing left to stop`;
+			try {
+				l.procs = await stopJobs(run, j.control, markers);
+			} catch (e) {
+				return `pi-guard: could not stop ${printable(id)} (${e instanceof Error ? e.message : String(e)})`;
+			}
+			logJob(l.procs.length ? "left" : "stopped", { ...j, id });
+			return l.procs.length ? `pi-guard: ${printable(id)} still runs after the stop: ${procsText(l.procs)}` : `pi-guard: stopped ${printable(id)}`;
+		}
+		const j = box.jobs.get(id);
+		if (!j) return `pi-guard: no such job: ${printable(id)}`;
+		const markers = presentMarkers([j.marker]);
+		let left: JobProc[] = [];
+		try {
+			left = markers.length ? await stopJobs(run, j.control, markers) : [];
+		} catch (e) {
+			return `pi-guard: could not stop ${j.id} (${e instanceof Error ? e.message : String(e)})`;
+		}
+		const c = await checkJobs(boxDeps, { sessions: sessionMarkers() });
+		for (const x of c.ended) logJob(x.id === j.id ? "stopped" : "end", x);
+		saveJobRecord();
+		return left.length ? `pi-guard: ${j.id} still runs after the stop: ${procsText(left)}` : `pi-guard: stopped ${j.id}`;
+	}
 	/** The session markers a scan or stop names: this start's and those of the starts it adopted. */
 	const sessionMarkers = () => (jobAt ? [jobMarkerOf(jobAt), ...adoptedPlaces.flatMap((a) => a.sessions)] : []);
 	function logJob(event: JobEntry["event"], j: Job, why?: string): void {
@@ -790,13 +867,14 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			}
 			if (stopped) for (const j of r.jobs) logJob(procs.length ? "left" : "stopped", { ...j, id: `${x.name}:${j.id}` });
 			if (owner !== "gone" || !ok || procs.length) keep.add(x.name);
-			if (r.jobs.length || procs.length || stopped) found.push({ name: x.name, owner: ok ? owner : "unknown", jobs: r.jobs, procs, stopped });
+			if (r.jobs.length || procs.length || stopped) found.push({ name: x.name, pid: r.owner.pid, owner: ok ? owner : "unknown", jobs: r.jobs, procs, stopped });
 		}
 		// An adopted start's places stay as long as the start that adopted them does.
 		for (const x of recs) if (x.rec?.adoptedBy !== undefined && (x.rec.adoptedBy === mine || keep.has(x.rec.adoptedBy))) keep.add(x.name);
 		if (box.generation !== generation) return;
 		leftoverList = found;
 		if (box.jobs.count()) saveJobRecord();
+		refreshStatus(ctx);
 		await sweepStale(places, { keep: (n) => keep.has(n) }).catch(() => []);
 		if (!ctx.hasUI) return;
 		for (const l of found) {
@@ -981,7 +1059,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 
 	function refreshStatus(ctx: ExtensionContext): void {
 		if (!ctx.hasUI) return;
-		const s = statusText(counters, Boolean(monitor?.taint), ctx.ui.theme, paused);
+		const lo = leftoverText();
+		const s = statusText(counters, Boolean(monitor?.taint), ctx.ui.theme, paused, box.jobs.count() || lo ? { mine: box.jobs.count(), ...(lo ? { leftovers: lo } : {}) } : undefined);
 		ctx.ui.setStatus("pi-guard", box.note ? `${s}  ${ctx.ui.theme.fg("warning", box.note)}` : s);
 	}
 
@@ -1389,7 +1468,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		if (!Array.isArray(guidelines)) return;
 		// I.boundary: the boundary goes into the prompt also when paused, so the prompt never hides that the guard is off.
 		const held = heldBoundary();
-		const boundaryText = held && boundaryPrompt(held);
+		const boundaryText = held && boundaryPrompt(withJobs(held));
 		if (boundaryText && !guidelines.includes(boundaryText)) guidelines.push(boundaryText);
 		if (paused) return;
 		const { store: st } = setup(ctx);
@@ -1408,6 +1487,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		askedInline.clear();
 		suggester.reset();
 		counters.auto = counters.asking = counters.blocked = 0;
+		uiCtx = ctx;
 		// T24 (D8): jobs of an earlier session of this pi that never got its session_shutdown end now, before the doors stop.
 		const ended = jobAt ? await endJobs("switch") : { clean: true };
 		box.reset();
@@ -1575,7 +1655,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		} catch {
 			// The entry is a record only: the view and the status still show.
 		}
-		if (ctx.hasUI) ctx.ui.notify(boundaryLines(held).join("\n"), "info");
+		if (ctx.hasUI) ctx.ui.notify(boundaryLines(withJobs(held)).join("\n"), "info");
 		// SPEC-boundary I.never (T22, G15): a settings file pi-guard cannot read leaves the paths pi loads code from off the list.
 		const piCodeWarning = piCodePaths(e).warning;
 		if (piCodeWarning && ctx.hasUI) ctx.ui.notify(piCodeWarning, "warning");
@@ -1605,9 +1685,14 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		if (run) {
 			doorRuns.delete(run.runId);
 			doorServer?.abortRun(run.runId);
-			// Ended without a tool_result (aborted before it ran).
-			run.wrappedRun.cleanup();
+			// Ended without a tool_result (Esc). T24 (review G1 F5.3): a job it forked is scanned before its files go, and listed.
 			box.boxed.delete(event.toolCallId);
+			const job = await abortBox(boxDeps, run, (m) => uiCtx?.hasUI && uiCtx.ui.notify(m, "warning"));
+			if (job) {
+				logJob("start", job, "the call was stopped (Esc) after it started the job");
+				saveJobRecord();
+				if (uiCtx) refreshStatus(uiCtx);
+			}
 		}
 		await box.finished(event.toolCallId);
 	});
@@ -2855,7 +2940,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	}
 
 	const command = {
-		description: "pi-guard rules: open the manager, or `scripts` / `untrust-script <path>` / `trust <path>` / `untrust <path>` / `reload` / `list` / `stats` / `rollback [diff] [n] [file]` / `box [on|off]` / `boundary` / `keep` (what cards granted this session) / `admit [tool]` (the admitted tools, or what pi records about one; the write waits for a confirm step), or `off` / `on` to pause it for this session",
+		description: "pi-guard rules: open the manager, or `scripts` / `untrust-script <path>` / `trust <path>` / `untrust <path>` / `reload` / `list` / `stats` / `rollback [diff] [n] [file]` / `box [on|off]` / `boundary` / `jobs` (jobs running in the sandbox) / `stop <id>` (stop one) / `keep` (what cards granted this session) / `admit [tool]` (the admitted tools, or what pi records about one; the write waits for a confirm step), or `off` / `on` to pause it for this session",
 		handler: async (args: string, ctx: ExtensionContext) => {
 			const { store: st, monitor: mon, env: e } = setup(ctx);
 			if (args.trim() === "scripts") {
@@ -2992,7 +3077,17 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				return;
 			}
 			if (args.trim() === "boundary") {
-				ctx.ui.notify(boundaryLines(heldBoundary() ?? buildBoundary(e, { paused, boxOff: boxOffWhy(), tools: toolsView() })).join("\n"), "info");
+				ctx.ui.notify(boundaryLines(withJobs(heldBoundary() ?? buildBoundary(e, { paused, boxOff: boxOffWhy(), tools: toolsView() }))).join("\n"), "info");
+				return;
+			}
+			if (args.trim() === "jobs") {
+				ctx.ui.notify(jobsLines().join("\n"), "info");
+				return;
+			}
+			const stopArg = /^stop(?:\s+(\S+))?$/u.exec(args.trim());
+			if (stopArg) {
+				ctx.ui.notify(stopArg[1] ? await stopJob(stopArg[1]) : "pi-guard: /guard stop <id> (see /guard jobs)", "info");
+				refreshStatus(ctx);
 				return;
 			}
 			if (args.trim() === "reload") {
