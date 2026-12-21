@@ -273,6 +273,8 @@ async function scanRun(deps: BoxDeps, run: BoxedRun, warn: (m: string) => void):
 		run.jobScan = "failed";
 		warn(`pi-guard: could not check whether the call left a job running in the sandbox (${message(e)}); it is checked again after the next call`);
 	}
+	// Review C1 H6: a session reset during the scan: the new session's table takes nothing from the old one's run.
+	if (deps.state.generation !== run.generation) return;
 	if (procs && !procs.length) return;
 	run.keepMarker?.();
 	run.job = deps.state.jobs.add({ kind: "box", runId: run.runId, command: run.original, startedAt: new Date().toISOString(), marker: run.jobs.marker, control: run.jobs.control, procs: procs ?? [], walkFile: walkFile(deps.boxDir, run.runId), ...(procs ? {} : { unconfirmed: true as const }) });
@@ -284,7 +286,12 @@ async function scanRun(deps: BoxDeps, run: BoxedRun, warn: (m: string) => void):
  */
 export async function abortBox(deps: BoxDeps, run: BoxedRun, warn: (m: string) => void): Promise<Job | undefined> {
 	try {
+		// Review C1 M8: the run's walk, as at a tool_result (the scan after it, G1 F5.1); with no job it closes now, never
+		// left for a later start that skips a walk whose owner (this pi) still runs.
+		const a = run.wrappedRun.mode === "in-place" && run.policy.scratch && deps.state.generation === run.generation ? await afterRun(run, deps) : undefined;
+		if (a?.walls.length) warn(`pi-guard: after the stopped call: ${describeWalls(a.walls)}`);
 		await scanRun(deps, run, warn);
+		if (a && !run.job) closeWalk(walkFile(deps.boxDir, run.runId), a.stuckRoots);
 	} finally {
 		run.wrappedRun.cleanup();
 	}
@@ -308,6 +315,7 @@ export async function checkJobs(deps: BoxDeps, o: { written?: readonly string[];
 	const live = deps.state.jobs.live().filter((j) => j.kind === "box");
 	if (!live.length || !deps.jobRun) return { ended: [], walls: [] };
 	const found = new Map<string, JobProc[]>();
+	let failed = false;
 	try {
 		for (const control of new Set(live.map((j) => j.control))) {
 			const session = o.sessions ?? [sessionMarkerOf(deps)].filter((m): m is string => m !== undefined);
@@ -323,9 +331,10 @@ export async function checkJobs(deps: BoxDeps, o: { written?: readonly string[];
 		}
 	} catch (e) {
 		o.warn?.(`pi-guard: could not check the sandbox's jobs (${message(e)}); checked again after the next call`);
-		return { ended: [], walls: [], failed: true };
+		failed = true;
 	}
-	const ended = deps.state.jobs.update(found);
+	// Review C1 H7: a failed scan ends no job, and every job's walk still runs (the checks after a call never wait on a scan).
+	const ended = failed ? [] : deps.state.jobs.update(found);
 	const walls: Wall[] = [];
 	for (const j of [...deps.state.jobs.live().filter((x) => x.kind === "box"), ...ended]) {
 		const r = await settleJob(deps, j, o.written ?? []);
@@ -337,7 +346,7 @@ export async function checkJobs(deps: BoxDeps, o: { written?: readonly string[];
 			fs.rmSync(path.dirname(j.marker), { recursive: true, force: true });
 		}
 	}
-	return { ended, walls };
+	return { ended, walls, ...(failed ? { failed: true as const } : {}) };
 }
 
 /** One job's walk over its window: settle, then stamp its roots again (review G1 F5.2). A walk record that is gone is skipped. */
