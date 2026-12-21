@@ -26,7 +26,7 @@ import { denialEvidence, logWalls, networkDenied, recordedOf, verifiedTargets, w
 import { markOf, RECORD_SETTLE_MS, wallDenial } from "./seatbelt.ts";
 import { relatedKeys } from "./related.ts";
 import { type DoorPlaces, jobMarkerOf, markerOf } from "../door/places.ts";
-import { type Job, type JobProc, type JobRun, jobLine, scanJobs } from "./jobs.ts";
+import { type Job, type JobProc, type JobRun, jobLine, presentMarkers, scanJobs } from "./jobs.ts";
 
 export interface BoxDeps {
 	backend: BoxBackend | undefined;
@@ -50,6 +50,8 @@ export interface BoxDeps {
 	jobs?: () => { places: Pick<DoorPlaces, "markers" | "control"> } | undefined;
 	/** T24 (D2): runs the compiled guard-door's host modes (scan, stop); without it no job is looked for. */
 	jobRun?: JobRun;
+	/** T24 (D6, D9): this pi by pid and kernel start time, written into every pending walk (a later session leaves it alone). */
+	owner?: () => { pid: number; start: string } | undefined;
 	/** SPEC-decidable I.shadow (T21): the session's seen set for the boundary shadow, read and replaced by finishBox. Log only. */
 	boundary?: { seen(): ReadonlySet<string>; next(seen: Set<string>): void };
 }
@@ -239,8 +241,9 @@ function walkOf(run: BoxedRun): Walk {
 }
 
 /** Records (or updates) the run's settle record on disk, for the next session start if pi dies before the run ends. */
-function recordWalk(boxDir: string, run: BoxedRun): void {
-	pendingWalk(boxDir, run.runId, walkOf(run));
+function recordWalk(deps: BoxDeps, run: BoxedRun): void {
+	const owner = deps.owner?.();
+	pendingWalk(deps.boxDir, run.runId, { ...walkOf(run), ...(owner ? { owner } : {}) });
 }
 
 /**
@@ -301,16 +304,22 @@ const sessionMarkerOf = (deps: BoxDeps) => {
  * (written) may change, and after the check the walk's stamps are taken again from disk. Walls are what the walks did.
  * A scan that fails ends nothing and checks again next time (failed).
  */
-export async function checkJobs(deps: BoxDeps, o: { written?: readonly string[]; warn?: (m: string) => void } = {}): Promise<{ ended: Job[]; walls: Wall[]; failed?: true }> {
+export async function checkJobs(deps: BoxDeps, o: { written?: readonly string[]; warn?: (m: string) => void; sessions?: readonly string[] } = {}): Promise<{ ended: Job[]; walls: Wall[]; failed?: true }> {
 	const live = deps.state.jobs.live().filter((j) => j.kind === "box");
 	if (!live.length || !deps.jobRun) return { ended: [], walls: [] };
 	const found = new Map<string, JobProc[]>();
 	try {
 		for (const control of new Set(live.map((j) => j.control))) {
-			const session = sessionMarkerOf(deps);
+			const session = o.sessions ?? [sessionMarkerOf(deps)].filter((m): m is string => m !== undefined);
 			// guard-door names each pid once, by the first marker that flags it: the jobs' own markers first, the session's last.
-			const markers = [...new Set([...live.filter((j) => j.control === control).map((j) => j.marker), ...(session ? [session] : [])])];
-			for (const [m, procs] of await scanJobs(deps.jobRun, control, markers)) found.set(m, procs);
+			// A job marker that is gone is left out (one missing marker makes guard-door scan nothing).
+			const mine = live.filter((j) => j.control === control);
+			const markers = presentMarkers(mine.map((j) => j.marker), session);
+			const hits = markers.length ? await scanJobs(deps.jobRun, control, markers) : new Map<string, JobProc[]>();
+			for (const [m, procs] of hits) found.set(m, procs);
+			// A job whose marker is gone can only be found by a session marker: ended once none flags anything.
+			const sessionHits = session.flatMap((m) => hits.get(m) ?? []);
+			for (const j of mine) if (!hits.has(j.marker)) found.set(j.marker, sessionHits.length ? j.procs : []);
 		}
 	} catch (e) {
 		o.warn?.(`pi-guard: could not check the sandbox's jobs (${message(e)}); checked again after the next call`);
@@ -497,7 +506,7 @@ export async function startBox(
 					run.baseline = s.baseline;
 					run.present = s.present;
 					run.onDisk = s.onDisk;
-					if (policy.scratch && w.mode === "in-place") recordWalk(deps.boxDir, run);
+					if (policy.scratch && w.mode === "in-place") recordWalk(deps, run);
 					writeGo(go, "go");
 					run.released = true;
 				} else {
@@ -511,7 +520,7 @@ export async function startBox(
 		});
 	}
 	// Before the command runs: if pi dies before finishBox, the next session start finishes this walk (links.ts).
-	if (policy.scratch && w.mode === "in-place") recordWalk(deps.boxDir, run);
+	if (policy.scratch && w.mode === "in-place") recordWalk(deps, run);
 	return { ok: true, run };
 }
 

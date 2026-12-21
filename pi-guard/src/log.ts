@@ -238,6 +238,28 @@ export interface BoxResultEntry {
 	jobWalls?: Wall[];
 }
 
+/** SPEC-boundary I.job, V39 (T24): a job's life, for T26's report. Has no `v`; logEntries and stats skip it. */
+export interface JobEntry {
+	type: "job";
+	event: "start" | "end" | "stopped" | "left" | "adopted";
+	id: string;
+	kind: "box" | "door";
+	runId: string;
+	command: string;
+	pids: number[];
+	why?: string;
+	at: string;
+}
+
+/** SPEC-boundary V39 (T24): the jobs a session end stopped, and the pids still running after it (empty when all ended). */
+export interface JobsEndEntry {
+	type: "jobs-end";
+	reason: string;
+	stopped: string[];
+	left: number[];
+	at: string;
+}
+
 /**
  * SPEC-boundary T21: logged after the tool_result of a sampled host bash call. What a box start and a checkpoint check
  * would have cost it (cost.ts), or why the probe skipped. Has no `v`; logEntries and stats skip it.

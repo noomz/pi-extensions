@@ -5,6 +5,7 @@
  * until it ends.
  */
 import { execFile } from "node:child_process";
+import fs from "node:fs";
 import { printable } from "../ui.ts";
 
 export interface JobProc {
@@ -121,6 +122,64 @@ export const jobLine = (j: Job) =>
 		: `pi-guard: this call left a job running in the sandbox: ${j.id} (${procsText(j.procs)}). /guard jobs lists it; it stops when the session ends.`;
 
 export const procsText = (procs: readonly JobProc[]) => procs.map((p) => `${printable(p.comm)} ${p.pid}`).join(", ");
+
+/**
+ * The markers a scan or stop may name (traps of Task 5): one marker guard-door cannot lstat makes it exit 2 and scan or
+ * stop nothing, so a job marker that is gone is left out; the session markers stay last (guard-door names a pid by the first
+ * marker that flags it), each once, and only when it exists.
+ */
+export function presentMarkers(job: readonly string[], session: readonly string[] = []): string[] {
+	const exists = (m: string) => fs.lstatSync(m, { throwIfNoEntry: false })?.isFile() === true;
+	const s = [...new Set(session)].filter(exists);
+	return [...new Set(job)].filter((m) => !s.includes(m) && exists(m)).concat(s);
+}
+
+/**
+ * SPEC-boundary I.job (T24, D8, D9): DOOR_HOME/s/<name>.jobs, beside the door owner record: what a later session needs to
+ * name, stop or adopt this session's jobs. sessionMarkers: this start's session marker and those of the starts it adopted.
+ */
+export interface JobRecord {
+	session: string;
+	name: string;
+	owner: { pid: number; start: string };
+	markers: string;
+	control: string;
+	sessionMarkers: string[];
+	jobs: Job[];
+	at: string;
+	/** Set on an old start's record once a reload of the same pi took its jobs over (D8). */
+	adoptedBy?: string;
+}
+
+/** A job record read back; undefined when it is not one (a hand-edited or partial file is never trusted as one). */
+export function readJobRecord(file: string): JobRecord | undefined {
+	try {
+		const r = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<JobRecord>;
+		const str = (x: unknown): x is string => typeof x === "string";
+		if (!str(r.session) || !str(r.name) || !str(r.markers) || !str(r.control) || !Array.isArray(r.jobs) || !Array.isArray(r.sessionMarkers)) return undefined;
+		if (!r.owner || !Number.isSafeInteger(r.owner.pid) || !str(r.owner.start) || !r.sessionMarkers.every(str)) return undefined;
+		const jobs = r.jobs.filter((j): j is Job => !!j && str(j.id) && str(j.marker) && str(j.control) && str(j.walkFile) && str(j.command) && str(j.runId) && Array.isArray(j.procs));
+		return { ...(r as JobRecord), jobs };
+	} catch {
+		return undefined;
+	}
+}
+
+/** Written whole (temp file, then rename), mode 0600. */
+export function writeJobRecord(file: string, r: JobRecord): void {
+	fs.writeFileSync(`${file}.tmp`, JSON.stringify(r), { mode: 0o600 });
+	fs.renameSync(`${file}.tmp`, file);
+}
+
+/** D9: another start's jobs found at session start. owner "unknown" is never stopped and never swept. */
+export interface Leftover {
+	name: string;
+	owner: Liveness;
+	jobs: Job[];
+	/** What still runs under its markers after any stop. */
+	procs: JobProc[];
+	stopped: boolean;
+}
 
 /** The session's jobs. */
 export class JobTable {

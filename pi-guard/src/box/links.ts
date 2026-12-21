@@ -360,7 +360,7 @@ export function closeWalk(file: string, stuckRoots: string[]): void {
 }
 
 /** Session start: settles every walk a dead session left. The roots of one that cannot settle stay refused, session after session. */
-export async function finishPendingWalks(boxDir: string, restore: Restore): Promise<{ walls: string[]; stuckRoots: string[] }> {
+export async function finishPendingWalks(boxDir: string, restore: Restore, o: { skip?: (w: Walk) => boolean | Promise<boolean> } = {}): Promise<{ walls: string[]; stuckRoots: string[] }> {
 	let names: string[] = [];
 	try {
 		names = fs.readdirSync(boxDir).filter((n) => n.endsWith(WALK));
@@ -375,6 +375,8 @@ export async function finishPendingWalks(boxDir: string, restore: Restore): Prom
 		} catch {
 			continue;
 		}
+		// T24 (D9): a walk whose owner still runs (or may: unknown) is that owner's; a job of it may still write.
+		if (await o.skip?.(w)) continue;
 		const r = await settleOrStuck(w, { restore, aside: path.join(boxDir, `${n.slice(0, -WALK.length)}.planted`) });
 		walls.push(...r.walls);
 		stuckRoots.push(...r.stuckRoots);

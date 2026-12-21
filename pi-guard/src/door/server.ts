@@ -8,8 +8,8 @@ import { type ChildProcess, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { Readable, Writable } from "node:stream";
-import type { DoorPlaces } from "./places.ts";
-import { ownerFile, sweepStale } from "./sweep.ts";
+import { type DoorPlaces, jobRecordOf } from "./places.ts";
+import { ownerFile } from "./sweep.ts";
 import { HELPER_ARGV, helperView } from "./ps.ts";
 import { boxCanWrite, type DoorCall, type DoorCtx, type DoorKind, type DoorVerdict, doorVerdict, helperName } from "./verdict.ts";
 import { BUILTIN_PROGRAMS, type BuiltinCtx, type BuiltinOffer, type BuiltinProgram, builtinVerdict } from "./builtin.ts";
@@ -209,6 +209,10 @@ export class DoorServer {
 			readyMs?: number;
 			/** Review 2, finding 7: the relay exited on its own (not by stop): the server has stopped itself. */
 			onExit?: () => void;
+			/** T24 (D8, review G1 F5.3): when the relay exits on its own, keep the markers, owner and job record (jobs may live). */
+			keepMarkers?: () => boolean;
+			/** T24 (D9, review G1 F4.1): pi's kernel start time, written into the owner record beside its pid. */
+			ownerStart?: string;
 			/** Is this pid alive (the sweep of stale door places; tests pass a fake). */
 			alive?: (pid: number) => boolean;
 		},
@@ -245,11 +249,12 @@ export class DoorServer {
 		try {
 			// The owner record first, so another start's sweep never takes this start's places for stale ones.
 			fs.mkdirSync(path.dirname(p.socket), { recursive: true, mode: 0o700 });
-			fs.writeFileSync(ownerFile(p), JSON.stringify({ pid: process.pid }), { mode: 0o600 });
+			fs.writeFileSync(ownerFile(p), JSON.stringify(this.owner()), { mode: 0o600 });
 		} catch {
 			return false;
 		}
-		await sweepStale(p, this.o.alive ? { alive: this.o.alive } : {}).catch(() => []);
+		// T24 (review G1 F4.5): no sweep here any more. The session start sweeps once the leftover check has run, so a dead
+		// session's markers are scanned (and its jobs stopped) before its places go.
 		if (this.stopped) return false;
 		try {
 			for (const d of [path.dirname(p.socket), p.markers]) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
@@ -277,7 +282,7 @@ export class DoorServer {
 		this.relay = relay;
 		const relayPid = (relay as { pid?: number }).pid;
 		if (relayPid) try {
-			fs.writeFileSync(ownerFile(p), JSON.stringify({ pid: process.pid, relay: relayPid }), { mode: 0o600 });
+			fs.writeFileSync(ownerFile(p), JSON.stringify(this.owner(relayPid)), { mode: 0o600 });
 		} catch {}
 		relay.stdout.setEncoding?.("utf8");
 		relay.stdout.on("data", (d: string | Buffer) => this.feed(String(d)));
@@ -286,7 +291,7 @@ export class DoorServer {
 			this.abortAll();
 			// Review 2, finding 7: a relay that dies leaves no door behind that the session still routes to.
 			if (this.stopped) return;
-			this.stop();
+			this.stop({ keepMarkers: this.o.keepMarkers?.() === true });
 			this.o.onExit?.();
 		});
 		(relay.stdin as Writable & { on?: Writable["on"] }).on?.("error", () => undefined);
@@ -316,8 +321,16 @@ export class DoorServer {
 		}
 	}
 
-	/** Closes the relay's stdin (it removes the socket and exits), aborts every open door call, and removes the links. */
-	stop(): void {
+	/** The owner record: pi's pid (the field stays "pid", review G1 F4.3), its start time when known, the relay's pid. */
+	private owner(relay?: number): { pid: number; start?: string; relay?: number } {
+		return { pid: process.pid, ...(this.o.ownerStart ? { start: this.o.ownerStart } : {}), ...(relay ? { relay } : {}) };
+	}
+
+	/**
+	 * Closes the relay's stdin (it removes the socket and exits), aborts every open door call, and removes the links. T24
+	 * (D8): keepMarkers keeps the markers folder, the owner record and the job record, for jobs that still run.
+	 */
+	stop(o: { keepMarkers?: boolean } = {}): void {
 		if (this.stopped) return;
 		this.stopped = true;
 		this.abortAll();
@@ -328,8 +341,10 @@ export class DoorServer {
 		if (relay) setTimeout(() => relay.kill("SIGKILL"), 1_000).unref?.();
 		try {
 			fs.rmSync(this.o.places.shims, { recursive: true, force: true });
+			if (o.keepMarkers) return;
 			fs.rmSync(this.o.places.markers, { recursive: true, force: true });
 			fs.rmSync(ownerFile(this.o.places), { force: true });
+			fs.rmSync(jobRecordOf(this.o.places), { force: true });
 		} catch {}
 	}
 

@@ -58,7 +58,7 @@ const names = (dir: string, strip?: RegExp) => {
 const mtime = (p: string) => fs.lstatSync(p, { throwIfNoEntry: false })?.mtimeMs;
 
 /** Removes the places of other door starts whose owner is gone; returns the names removed. */
-export async function sweepStale(own: DoorPlaces, o: { alive?: (pid: number) => boolean; graceMs?: number; now?: number; probe?: (sock: string) => Promise<Probe> } = {}): Promise<string[]> {
+export async function sweepStale(own: DoorPlaces, o: { alive?: (pid: number) => boolean; graceMs?: number; now?: number; probe?: (sock: string) => Promise<Probe>; keep?: (name: string) => boolean } = {}): Promise<string[]> {
 	const probe = o.probe ?? probeSocket;
 	const alive = o.alive ?? pidAlive;
 	const grace = o.graceMs ?? SWEEP_GRACE_MS;
@@ -67,12 +67,17 @@ export async function sweepStale(own: DoorPlaces, o: { alive?: (pid: number) => 
 	const pDir = path.dirname(own.shims);
 	const mDir = path.dirname(own.markers);
 	const mine = path.basename(own.shims);
-	const all = new Set([...names(sDir, /\.(sock|owner)$/), ...names(pDir), ...names(mDir)].filter((n) => NAME.test(n) && n !== mine));
+	const jDir = path.join(own.home, "j");
+	const all = new Set([...names(sDir, /\.(sock|owner|jobs)$/), ...names(pDir), ...names(mDir), ...names(jDir)].filter((n) => NAME.test(n) && n !== mine));
 	const removed: string[] = [];
 	for (const n of [...all].sort()) {
 		const sock = path.join(sDir, `${n}.sock`);
 		const owner = path.join(sDir, `${n}.owner`);
 		const parts = [sock, path.join(pDir, n), path.join(mDir, n)];
+		// T24 (D9): a start with a job record keeps its places unless the session start's leftover check let it go (its owner
+		// gone and nothing left under its markers); with no such check (no guard-door to scan with) it is always kept.
+		const jobs = path.join(sDir, `${n}.jobs`);
+		if (o.keep ? o.keep(n) : fs.existsSync(jobs)) continue;
 		const ownerGone = (): boolean | undefined => {
 			let rec: { pid?: unknown; relay?: unknown } | undefined;
 			try {
@@ -93,7 +98,7 @@ export async function sweepStale(own: DoorPlaces, o: { alive?: (pid: number) => 
 			if (stale && fs.existsSync(owner)) stale = ownerGone() === true;
 		}
 		if (!stale) continue;
-		for (const p of [...parts, owner]) fs.rmSync(p, { recursive: true, force: true });
+		for (const p of [...parts, owner, jobs, path.join(jDir, n)]) fs.rmSync(p, { recursive: true, force: true });
 		removed.push(n);
 	}
 	return removed;
