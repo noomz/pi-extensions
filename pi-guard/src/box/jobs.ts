@@ -211,14 +211,32 @@ export function jobGroups(jobs: readonly Job[], sessionControl: string, sessionM
 /** One scan per group, merged by marker. Throws when any scan did not run cleanly. */
 export async function scanGroups(run: JobRun, groups: readonly ScanGroup[]): Promise<Map<string, JobProc[]>> {
 	const found = new Map<string, JobProc[]>();
-	for (const g of groups) for (const [m, procs] of await scanJobs(run, g.control, g.markers)) found.set(m, procs);
+	// Gemini review #6: every group is scanned; a failure throws only after all of them ran.
+	let error: unknown;
+	for (const g of groups) {
+		try {
+			for (const [m, procs] of await scanJobs(run, g.control, g.markers)) found.set(m, procs);
+		} catch (e) {
+			error ??= e;
+		}
+	}
+	if (error !== undefined) throw error;
 	return found;
 }
 
 /** One stop per group: what is left over all of them. Throws when any stop did not run. */
 export async function stopGroups(run: JobRun, groups: readonly ScanGroup[], graceMs = JOB_STOP_GRACE_MS): Promise<JobProc[]> {
 	const left: JobProc[] = [];
-	for (const g of groups) left.push(...(await stopJobs(run, g.control, g.markers, graceMs)));
+	// Gemini review #6: one group that cannot be stopped never keeps the others running.
+	let error: unknown;
+	for (const g of groups) {
+		try {
+			left.push(...(await stopJobs(run, g.control, g.markers, graceMs)));
+		} catch (e) {
+			error ??= e;
+		}
+	}
+	if (error !== undefined) throw error;
 	return left;
 }
 
@@ -250,7 +268,9 @@ export function checkJobRecord(raw: unknown, name: string, own: Pick<DoorPlaces,
 	const r = raw as Partial<JobRecord>;
 	const str = (x: unknown): x is string => typeof x === "string";
 	if (r.name !== name || !str(r.session) || session8(r.session) !== name.slice(0, 8) || r.control !== own.control || r.markers !== np.markers || !str(r.at)) return undefined;
-	if (!r.owner || !Number.isSafeInteger(r.owner.pid) || !str(r.owner.start) || (r.adoptedBy !== undefined && !PLACE_NAME.test(String(r.adoptedBy)))) return undefined;
+	if (!r.owner || !Number.isSafeInteger(r.owner.pid) || !str(r.owner.start)) return undefined;
+	// Gemini review #10: an adopter is another start of the same session, never the record itself.
+	if (r.adoptedBy !== undefined && (!PLACE_NAME.test(String(r.adoptedBy)) || r.adoptedBy === name || String(r.adoptedBy).slice(0, 8) !== name.slice(0, 8))) return undefined;
 	/** A start of the same session: its folder's name has this record's prefix. */
 	const sameSession = (startDir: string) => {
 		const n = path.basename(startDir);
@@ -260,13 +280,35 @@ export function checkJobRecord(raw: unknown, name: string, own: Pick<DoorPlaces,
 	if (!Array.isArray(r.jobs)) return undefined;
 	for (const j of r.jobs as unknown[]) {
 		const x = j as Job;
-		if (!x || typeof x !== "object" || !str(x.id) || !/^[jd]\d+$/.test(x.id) || (x.kind !== "box" && x.kind !== "door") || !str(x.command) || !str(x.startedAt) || !str(x.runId)) return undefined;
+		// Gemini review #14: the id fits the kind (jN for a box job, dN for a door job).
+		if (!x || typeof x !== "object" || !str(x.id) || (x.kind !== "box" && x.kind !== "door") || !(x.kind === "box" ? /^j[1-9]\d{0,8}$/ : /^d[1-9]\d{0,8}$/).test(x.id) || !str(x.command) || !str(x.startedAt) || !str(x.runId)) return undefined;
 		if (!str(x.marker) || !str(x.walkFile) || !sameSession(path.dirname(path.dirname(x.marker)))) return undefined;
 		// T24 P3.2: a door job has its own derived control and no walk; a box job the session's control and its run's walk.
 		if (x.kind === "door" ? !doorJobPathsOk(x) : x.control !== own.control || !jobPathsOk(x, boxDir)) return undefined;
 		if (!Array.isArray(x.procs) || !x.procs.every(isProc)) return undefined;
 	}
 	return r as JobRecord;
+}
+
+/**
+ * D8, review C1 H5, Gemini review #10: the start that adopted record name: its adoptedBy names a record that is there and
+ * lists name's session marker, and following adoptedBy from there never comes back (a cycle adopts nothing, so each of its
+ * records is checked as a leftover instead: fail closed).
+ */
+export function adopterOf(name: string, recs: ReadonlyMap<string, Pick<JobRecord, "adoptedBy" | "sessionMarkers"> | undefined>, sessionMarkerOf: (name: string) => string | undefined): string | undefined {
+	const direct = (n: string) => {
+		const by = recs.get(n)?.adoptedBy;
+		if (by === undefined || by === n) return undefined;
+		const m = sessionMarkerOf(n);
+		return m !== undefined && recs.get(by)?.sessionMarkers.includes(m) ? by : undefined;
+	};
+	const first = direct(name);
+	const seen = new Set([name]);
+	for (let cur = first; cur !== undefined; cur = direct(cur)) {
+		if (seen.has(cur)) return undefined;
+		seen.add(cur);
+	}
+	return first;
 }
 
 /** A job record read back and checked (checkJobRecord); undefined when it cannot be read or is not one. */

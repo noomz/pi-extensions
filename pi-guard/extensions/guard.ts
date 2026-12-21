@@ -41,7 +41,7 @@ import { filterReaderOutput, grepHits, type HiddenLists, NO_MATCH, READER_TOOLS,
 import { gitPreflight } from "../src/box/git-preflight.ts";
 import { runRoots } from "../src/box/roots.ts";
 import { abortBox, blockedLine, type BoxDeps, checkJobs, describeWalls, finishBox, type PendingWall, planBox, reboxable, recordWall, type RouteCtx, routeOf, startBox } from "../src/box/run.ts";
-import { type Job, jobGroups, type JobProc, type JobRun, jobLine, jobRunOf, type Leftover, ownPathsOk, scanGroups, stopGroups, type NamedPlaces, namedPlaces, ownerAlive, presentMarkers, procsText, readJobRecord, scanJobs, startOf, stopJobs, writeJobRecord } from "../src/box/jobs.ts";
+import { adopterOf, type Job, jobGroups, type JobProc, type JobRun, jobLine, jobRunOf, type Leftover, ownPathsOk, scanGroups, stopGroups, type NamedPlaces, namedPlaces, ownerAlive, presentMarkers, procsText, readJobRecord, scanJobs, startOf, stopJobs, writeJobRecord } from "../src/box/jobs.ts";
 import { ownerFile, pidAlive, sweepStale } from "../src/door/sweep.ts";
 import { measureBoxCost, PROBE_EVERY } from "../src/box/cost.ts";
 import { pickBackend } from "../src/box/select.ts";
@@ -396,6 +396,24 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	let leftoverList: Leftover[] = [];
 	/** T24 P3.2 (review G1 F10.2): door-job notices (exit 71) waiting for the next tool_result. */
 	let pendingJobNotices: string[] = [];
+	/** Gemini review #1, #3: each door job's first process, while this load runs (alive: not exited; stop: kill its group). */
+	let doorJobLeaders = new Map<string, { alive: () => boolean; stop: () => void }>();
+	/** Gemini review #2: why a door job could not run, logged when its scan ends it. */
+	let doorJobWhy = new Map<string, string>();
+	/** A door job not yet confirmed whose first process is still there may not be in its sandbox yet (Gemini review #1). */
+	const doorJobStarting = (j: Job) => j.kind === "door" && doorJobLeaders.get(j.id)?.alive() === true;
+	/** Gemini review #14: one job check at a time, whoever runs it (a tool_result, /guard stop, the session end). */
+	async function onJobChain<T>(fn: () => Promise<T>): Promise<T> {
+		const before = jobCheckChain;
+		let done = () => {};
+		jobCheckChain = new Promise<void>((r) => (done = r));
+		try {
+			await before;
+			return await fn();
+		} finally {
+			done();
+		}
+	}
 	/** Review C1 M4: gone owners (pid:start, by record name) whose jobs may still run (the stop left some, or the scan failed): their walks stay pending. */
 	let heldOwners = new Map<string, string>();
 	/** Review C1 H4: this start's job record was written at setup; jobs stay off without it. */
@@ -490,14 +508,16 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		// Review C1 M7: with its marker gone nothing singles this job out; it is never reported stopped.
 		const markers = presentMarkers([j.marker]);
 		if (!markers.length) return `pi-guard: ${j.id} cannot be stopped by itself (its marker is gone); it stops when the session ends`;
+		// Gemini review #1: a door job's first process, if still there, may not be in its sandbox yet: stopped by its group.
+		doorJobLeaders.get(j.id)?.stop();
 		let left: JobProc[] = [];
 		try {
 			left = await stopJobs(run, j.control, markers);
 		} catch (e) {
 			return `pi-guard: could not stop ${j.id} (${e instanceof Error ? e.message : String(e)})`;
 		}
-		const c = await checkJobs(boxDeps, { sessions: sessionMarkers() });
-		for (const x of c.ended) logJob(x.id === j.id ? "stopped" : "end", x);
+		const c = await onJobChain(() => checkJobs(boxDeps, { sessions: sessionMarkers(), starting: doorJobStarting }));
+		for (const x of c.ended) logJob(x.id === j.id ? "stopped" : "end", x, doorJobWhy.get(x.id));
 		saveJobRecord();
 		const still = box.jobs.get(j.id);
 		if (left.length || still) return `pi-guard: ${j.id} still runs after the stop: ${procsText(left.length ? left : (still?.procs ?? []))}`;
@@ -534,6 +554,10 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		adoptedPlaces = [];
 	}
 	function forgetJobPlaces(): void {
+		// Gemini review #11: nothing of the last session's door jobs reaches the next one.
+		pendingJobNotices = [];
+		doorJobLeaders = new Map();
+		doorJobWhy = new Map();
 		jobAt = undefined;
 		jobRunner = undefined;
 		jobSessionId = undefined;
@@ -560,6 +584,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		const groups = jobGroups(live, at.control, sessions);
 		let left: JobProc[] = [];
 		let failed = false;
+		// Gemini review #1: door jobs' first processes that may not be in their sandbox yet are stopped by their group first.
+		for (const j of live) if (j.kind === "door") doorJobLeaders.get(j.id)?.stop();
 		if (groups.length) {
 			try {
 				await stopGroups(run, groups);
@@ -573,7 +599,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			}
 		}
 		// Review C1 H7: the walks run whatever the stop or the scan did; a scan that fails ends nothing and the end is not clean.
-		const c = live.length ? await checkJobs(boxDeps, { sessions }) : { ended: [] as Job[] };
+		const c = live.length ? await onJobChain(() => checkJobs(boxDeps, { sessions, starting: doorJobStarting })) : { ended: [] as Job[] };
 		if ("failed" in c && c.failed) failed = true;
 		for (const j of c.ended) logJob("stopped", j);
 		const still = box.jobs.live();
@@ -782,23 +808,21 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 							return { id, dir: doorJobDir(places, Number(id.slice(1))), markerRoot: path.dirname(places.markers), log: jobLogOf(places, id) };
 						},
 						started: (req, j) => {
-							if (box.generation !== generation) return;
+							// Gemini review #3: a session that ended meanwhile records nothing; the server stops the job.
+							if (box.generation !== generation || jobAt !== places) return false;
+							doorJobLeaders.set(j.id, { alive: j.alive, stop: j.stop });
 							const job = box.jobs.add({ kind: "door", runId: req.run, command: j.argv.map(shellQuote).join(" "), startedAt: new Date().toISOString(), marker: j.marker, control: j.control, procs: [], walkFile: "", unconfirmed: true }, j.id);
 							logJob("start", { ...job, procs: [{ pid: j.pid, ppid: process.pid, pgid: j.pid, start: "0.000000", comm: path.basename(j.program) }] });
 							saveJobRecord();
 							refreshStatus(ctx);
+							return true;
 						},
 						failed: (id, why) => {
 							if (box.generation !== generation) return;
-							// The call's own result may have scanned it already and closed it as ended: the notice is told either way.
+							// Told at the next result either way. Gemini review #2: the job stays in the table until a scan of its own
+							// marker finds nothing (a process it forked first may run on); the scan ends it and logs why.
 							pendingJobNotices.push(why);
-							const j = box.jobs.get(id);
-							if (!j) return;
-							box.jobs.remove(id);
-							logJob("end", j, why);
-							if (ownPathsOk(j, boxDir)) fs.rmSync(path.dirname(j.marker), { recursive: true, force: true });
-							saveJobRecord();
-							refreshStatus(ctx);
+							doorJobWhy.set(id, why);
 						},
 					},
 					hooks: {
@@ -922,11 +946,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					if (x.rec) writeJobRecord(x.file, { ...x.rec, adoptedBy: mine });
 				} catch {}
 		/** Review C1 H5: an adoption counts only when the adopter's record is there, checked, and names the adopted start. */
-		const adopter = (r: { adoptedBy?: string; name: string }) => {
-			const by = r.adoptedBy === undefined ? undefined : recs.find((y) => y.name === r.adoptedBy)?.rec;
-			const np = namedPlaces(places, r.name);
-			return by && np && by.sessionMarkers.includes(np.sessionMarker) ? by.name : undefined;
-		};
+		/** Gemini review #10: following adoptedBy never loops (a cycle adopts nothing: each record is a leftover then). */
+		const recMap = new Map(recs.map((y) => [y.name, y.rec] as const));
+		const adopter = (r: { name: string }) => adopterOf(r.name, recMap, (n) => namedPlaces(places, n)?.sessionMarker);
 		for (const x of recs) {
 			const r = x.rec;
 			// A record that cannot be read proves nothing: its places stay (fail closed).
@@ -1835,9 +1857,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		try {
 			await before;
 			if (!box.jobs.count() || !jobRunner || box.generation !== generation) return notices.length ? notices.join("\n") : undefined;
-			const c = await checkJobs(boxDeps, { written, sessions: sessionMarkers(), warn: (m) => ctx.hasUI && ctx.ui.notify(m, "warning") });
+			const c = await checkJobs(boxDeps, { written, sessions: sessionMarkers(), warn: (m) => ctx.hasUI && ctx.ui.notify(m, "warning"), starting: doorJobStarting });
 			if (box.generation !== generation) return undefined;
-			for (const j of c.ended) logJob("end", j);
+			for (const j of c.ended) logJob("end", j, doorJobWhy.get(j.id));
 			// Review C1 M9: the record follows every check (a confirmed or grown process list too), not only an ended job.
 			saveJobRecord();
 			if (c.ended.length) refreshStatus(ctx);

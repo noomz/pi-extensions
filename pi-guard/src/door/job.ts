@@ -63,11 +63,14 @@ export function doorJobFromFacts(f: DoorJobFacts, tartOk: boolean = TART_RUN_JOB
 
 /** Review G1 F6.3: tart's run, in any spelling: the folded name of the real path or argv0 is tart, and the first word that is not an option is run or a verb not known to only read. */
 const TART_READ_ONLY = new Set(["list", "ip", "get"]);
+/** Gemini review #5: the verb is the first word; an option before it (which may take a value) makes it a tart run. */
 export function tartRunOf(argv: readonly string[], real: string | undefined): boolean {
 	const base = (p: string) => p.slice(p.lastIndexOf("/") + 1).toLowerCase();
 	if (base(argv[0] ?? "") !== "tart" && (real === undefined || base(real) !== "tart")) return false;
-	const verb = argv.slice(1).find((a) => !a.startsWith("-"));
-	return verb !== undefined && !TART_READ_ONLY.has(verb.toLowerCase());
+	const rest = argv.slice(1).map((a) => a.toLowerCase());
+	if (!rest.length) return false;
+	if (rest.length === 1 && ["--version", "-h", "--help"].includes(rest[0])) return false;
+	return !TART_READ_ONLY.has(rest[0]);
 }
 
 /** The door-job crossing key (V33: refused for the session after No). */
@@ -151,9 +154,11 @@ export async function programFacts(real: string, codesign: (p: string) => Promis
 		s.on("error", reject);
 		s.on("end", () => resolve());
 	});
+	const appSandbox = await codesign(real);
+	// Gemini review #8: checked after codesign too, with every field sameProgram compares.
 	const after = fs.lstatSync(real);
-	if (after.ino !== l.ino || after.size !== l.size || after.mtimeMs !== l.mtimeMs) throw new Error(`${real} changed while it was read`);
-	return { real, dev: l.dev, ino: l.ino, size: l.size, mtimeMs: l.mtimeMs, mode: l.mode, sha256: hash.digest("hex"), appSandbox: await codesign(real) };
+	if (!after.isFile() || after.dev !== l.dev || after.ino !== l.ino || after.size !== l.size || after.mtimeMs !== l.mtimeMs || after.mode !== l.mode) throw new Error(`${real} changed while it was read`);
+	return { real, dev: l.dev, ino: l.ino, size: l.size, mtimeMs: l.mtimeMs, mode: l.mode, sha256: hash.digest("hex"), appSandbox };
 }
 
 /** V40: the program right before spawn is the one the card showed. */
@@ -168,10 +173,14 @@ const sbStr = (s: string) => `"${s.replace(/[\\"]/g, (c) => `\\${c}`)}"`;
  * its own control among them), with a message naming the job; then file-write-data on its own marker only.
  */
 export function doorJobProfile(markerRoot: string, mark: string, id: string): string {
+	// Gemini review #4: each folder above the marker root as a literal, so none can be renamed or removed (files in them can still be made).
+	const above: string[] = [];
+	for (let d = path.dirname(markerRoot); d !== path.dirname(d); d = path.dirname(d)) above.push(d);
 	return [
 		"(version 1)",
 		"(allow default)",
 		`(deny file-write* (subpath ${sbStr(markerRoot)}) (with message ${sbStr(`PG-${id}`)}))`,
+		...above.map((d) => `(deny file-write* (literal ${sbStr(d)}) (with message ${sbStr(`PG-${id}`)}))`),
 		`(allow file-write-data (literal ${sbStr(mark)}))`,
 		"",
 	].join("\n");

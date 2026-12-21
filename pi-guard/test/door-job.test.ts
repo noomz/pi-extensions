@@ -210,7 +210,10 @@ describe.if(!!compiler)("the allow-all profile under real sandbox-exec (D10, rev
 
 	test("6: the profile text: allow default, one deny on the whole marker root with the job's mark, file-write-data on its own marker only", () => {
 		const f = doorJobFiles(doorJobDir(places, 7));
-		expect(doorJobProfile(markerRoot, f.marker, "d7")).toBe(`(version 1)\n(allow default)\n(deny file-write* (subpath "${markerRoot}") (with message "PG-d7"))\n(allow file-write-data (literal "${f.marker}"))\n`);
+		// Gemini review #4: each folder above the marker root, up to and without /, as a literal deny.
+		const above: string[] = [];
+		for (let d = path.dirname(markerRoot); d !== "/"; d = path.dirname(d)) above.push(`(deny file-write* (literal "${d}") (with message "PG-d7"))\n`);
+		expect(doorJobProfile(markerRoot, f.marker, "d7")).toBe(`(version 1)\n(allow default)\n(deny file-write* (subpath "${markerRoot}") (with message "PG-d7"))\n${above.join("")}(allow file-write-data (literal "${f.marker}"))\n`);
 	});
 	test("6: under it /bin/ps (setuid) fails, a nested sandbox-exec exits 71, the session and own controls and other markers cannot be written, the own marker can, elsewhere can, and the own marker cannot be removed", () => {
 		const f = mkPlace(1);
@@ -321,7 +324,7 @@ describe.if(!!compiler)("door jobs at the door server (Task 11: card every time,
 					n++;
 					return { id: `d${n}`, dir: doorJobDir(places, n), markerRoot, log: path.join(h3, "j", `d${n}.log`) };
 				},
-				started: (req, j) => void started.push({ id: j.id, pid: j.pid, marker: j.marker, control: j.control, log: j.log, runId: req.run }),
+				started: (req, j) => (started.push({ id: j.id, pid: j.pid, marker: j.marker, control: j.control, log: j.log, runId: req.run }), true),
 				failed: (id, why) => void failed.push({ id, why }),
 			},
 		});
@@ -448,6 +451,85 @@ describe.if(!!compiler)("door jobs at the door server (Task 11: card every time,
 		expect(x.r.text(1)).toContain("could not start");
 		x.server.stop();
 	});
+	test("Gemini #7, #12: a plain-door refusal is refused before the program is read (no hash, no codesign); a run not in flight gets the V38 line naming /guard jobs even when the session hook has no such run", async () => {
+		let reads = 0;
+		const r = relay();
+		const server = new DoorServer({
+			binary: bin,
+			places,
+			spawnRelay: () => r.proc,
+			penv: { PATH: "/usr/bin:/bin", HOME: home },
+			programFacts: async (real) => (reads++, programFacts(real)),
+			hooks: { ctx: () => ctxOf(), ask: async () => "once", live: (req) => (req.run === RUN ? { hasUI: true, marked: false } : undefined) },
+			jobs: { ready: () => true, place: () => undefined, started: () => true, failed: () => {} },
+		});
+		const s = server.start();
+		r.ready();
+		expect(await s).toBe(true);
+		r.request(1, ["bash", "-c", "echo hi"]);
+		await until(() => r.exit(1));
+		expect([r.exit(1), reads]).toEqual(["1 x 126", 0]);
+		r.request(2, [forker, "30"], "toolu_gone-0000");
+		await until(() => r.exit(2));
+		expect(r.exit(2)).toBe("2 x 126");
+		expect(r.text(2)).toContain("/guard jobs");
+		server.stop();
+	});
+	test("Gemini #8: the state read after the program's facts (not before) decides: a person gone while the program is read again refuses", async () => {
+		let reads = 0;
+		let ui = true;
+		const r = relay();
+		const server = new DoorServer({
+			binary: bin,
+			places,
+			spawnRelay: () => r.proc,
+			penv: { PATH: "/usr/bin:/bin", HOME: home },
+			programFacts: async (real) => {
+				reads++;
+				const f = await programFacts(real);
+				if (reads === 2) ui = false;
+				return f;
+			},
+			hooks: { ctx: () => ctxOf(), ask: async () => "once", live: () => ({ hasUI: ui, marked: false }) },
+			jobs: { ready: () => true, place: () => ({ id: "d9", dir: doorJobDir(places, 9), markerRoot, log: path.join(h3, "j", "d9.log") }), started: () => true, failed: () => {} },
+		});
+		const s = server.start();
+		r.ready();
+		expect(await s).toBe(true);
+		r.request(1, [forker, "30"]);
+		await until(() => r.exit(1));
+		expect([r.exit(1), reads, fs.existsSync(doorJobDir(places, 9))]).toEqual(["1 x 126", 2, false]);
+		server.stop();
+	});
+	test("Gemini #3: a session that ended while the door job started (started says no): the child is stopped, its folder removed, the call refused", async () => {
+		let pid = 0;
+		const r = relay();
+		const server = new DoorServer({
+			binary: bin,
+			places,
+			spawnRelay: () => r.proc,
+			penv: { PATH: "/usr/bin:/bin", HOME: home },
+			hooks: { ctx: () => ctxOf(), ask: async () => "once", live: () => ({ hasUI: true, marked: false }) },
+			jobs: { ready: () => true, place: () => ({ id: "d8", dir: doorJobDir(places, 8), markerRoot, log: path.join(h3, "j", "d8.log") }), started: (_req, j) => ((pid = j.pid), false), failed: () => {} },
+		});
+		const s = server.start();
+		r.ready();
+		expect(await s).toBe(true);
+		r.request(1, [forker, "30"]);
+		await until(() => r.exit(1));
+		expect(r.exit(1)).toBe("1 x 126");
+		expect(r.text(1)).toContain("the session ended while it started");
+		expect(fs.existsSync(doorJobDir(places, 8))).toBe(false);
+		await Bun.sleep(200);
+		let alive = true;
+		try {
+			process.kill(pid, 0);
+		} catch {
+			alive = false;
+		}
+		expect(alive).toBe(false);
+		server.stop();
+	});
 	test("review G1 F6.6: the exit-71 log read takes a regular file only, at most 64 KiB", () => {
 		const f = path.join(binDir, "big.log");
 		fs.writeFileSync(f, `${"x".repeat(70 << 10)}sandbox_apply`);
@@ -474,5 +556,100 @@ describe("the job record with a door job (review G1 F6.6, H2, H3)", () => {
 		expect(checkJobRecord(rec([dj]), name, places, boxDir)).toBeDefined();
 		for (const bad of [{ control: places.control }, { walkFile: path.join(boxDir, "toolu_x-1.walk") }, { id: "d3" }, { marker: path.join(places.markers, ".dj-2", "other") }, { kind: "box" }])
 			expect([bad, checkJobRecord(rec([{ ...dj, ...bad }]), name, places, boxDir)]).toEqual([bad, undefined]);
+	});
+});
+
+describe.if(!!compiler)("Gemini review of P3.2 (door job): fixes", () => {
+	test("#4: the profile also denies writes to each folder above the marker root: renaming or removing one fails, files inside them can still be made", () => {
+		const h5 = fs.realpathSync(fs.mkdtempSync(path.join(top, "anc-")));
+		const places = doorPlaces({ home: h5 }, "door-job-anc");
+		const markerRoot = path.dirname(places.markers);
+		const f = doorJobFiles(doorJobDir(places, 1));
+		fs.mkdirSync(f.dir, { recursive: true });
+		fs.writeFileSync(f.marker, "", { mode: 0o400 });
+		fs.writeFileSync(f.control, "");
+		fs.writeFileSync(f.profile, doorJobProfile(markerRoot, f.marker, "d1"));
+		const sh = (cmd: string) => Bun.spawnSync(["/usr/bin/sandbox-exec", "-f", f.profile, "/bin/sh", "-c", cmd], { stdout: "pipe", stderr: "pipe" }).exitCode;
+		const state = path.dirname(markerRoot);
+		expect(sh(`mv '${state}' '${state}.bak'`)).not.toBe(0);
+		expect(sh(`mv '${path.dirname(state)}' '${path.dirname(state)}.bak'`)).not.toBe(0);
+		expect(sh(`mv '${h5}' '${h5}.bak'`)).not.toBe(0);
+		expect(fs.existsSync(f.marker)).toBe(true);
+		expect(sh(`printf x > '${path.join(state, "other-file")}'`)).toBe(0);
+		expect(sh(`printf x > '${path.join(h5, "x")}'`)).toBe(0);
+	});
+	test("#5: tart with an option before its verb is a tart run (the option may take a value); tart alone, --version and the read verbs are not", () => {
+		expect(tartRunOf(["tart", "--dir", "list", "run", "mac_jr"], undefined)).toBe(true);
+		expect(tartRunOf(["tart", "-x", "ip"], undefined)).toBe(true);
+		expect(tartRunOf(["tart"], undefined)).toBe(false);
+		expect(tartRunOf(["tart", "--version"], undefined)).toBe(false);
+		expect(tartRunOf(["tart", "LIST"], undefined)).toBe(false);
+		expect(tartRunOf(["tart", "ip", "mac_jr"], undefined)).toBe(false);
+	});
+	test("#13: the exit-71 log read never blocks on a FIFO and reads a regular file only", () => {
+		const fifo = path.join(binDir, "fifo.log");
+		Bun.spawnSync(["/usr/bin/mkfifo", fifo]);
+		const t = performance.now();
+		expect(readJobLog(fifo)).toBeUndefined();
+		expect(performance.now() - t).toBeLessThan(1000);
+	});
+});
+
+describe("Gemini review of P3.2 (jobs): fixes", () => {
+	test("#1: a door job not yet confirmed whose first process has not exited stays listed through an empty scan (it may not be in its sandbox yet); once it exited, an empty scan ends it", async () => {
+		const { checkJobs } = await import("../src/box/run.ts");
+		const { JobTable } = await import("../src/box/jobs.ts");
+		const places = doorPlaces({ home: path.join(top, "h6") }, "door-job-start", "0000aaaa");
+		const f = doorJobFiles(doorJobDir(places, 1));
+		fs.mkdirSync(f.dir, { recursive: true });
+		for (const p of [f.marker, f.control]) fs.writeFileSync(p, "");
+		const table = new JobTable();
+		table.add({ kind: "door", runId: "toolu_x-1", command: "x", startedAt: "t", marker: f.marker, control: f.control, procs: [], walkFile: "", unconfirmed: true }, "d1");
+		const deps = { state: { jobs: table, unchecked: new Set<string>() }, jobRun: async () => ({ code: 0, stdout: "" }), boxDir: path.join(top, "bd6") } as never;
+		let leader = true;
+		const a = await checkJobs(deps, { starting: () => leader });
+		expect([a.ended.length, table.count()]).toEqual([0, 1]);
+		leader = false;
+		const b = await checkJobs(deps, { starting: () => leader });
+		expect([b.ended.map((j) => j.id), table.count(), fs.existsSync(f.dir)]).toEqual([["d1"], 0, false]);
+	});
+	test("#6: a stop or scan that fails for one control group still runs for every other group, then fails", async () => {
+		const { stopGroups, scanGroups } = await import("../src/box/jobs.ts");
+		const seen: string[] = [];
+		const run = async (args: string[]) => {
+			seen.push(args[0] === "--stop" ? args[2] : args[1]);
+			return { code: (args[0] === "--stop" ? args[2] : args[1]) === "c1" ? 2 : 0, stdout: "" };
+		};
+		const groups = [{ control: "c1", markers: ["m1"] }, { control: "c2", markers: ["m2"] }];
+		await expect(stopGroups(run, groups, 10)).rejects.toThrow();
+		expect(seen).toEqual(["c1", "c2"]);
+		seen.length = 0;
+		await expect(scanGroups(run, groups)).rejects.toThrow();
+		expect(seen).toEqual(["c1", "c2"]);
+	});
+	test("#9: a job's window: paths written in it join its exact allows for the check only; its own exact allows stay after", async () => {
+		const { jobWindowAllow } = await import("../src/box/run.ts");
+		const w = jobWindowAllow(["/r/Makefile"], ["/r/Makefile", "/r/b"]);
+		expect(w.during.sort()).toEqual(["/r/Makefile", "/r/b"]);
+		expect(w.after).toEqual(["/r/Makefile"]);
+	});
+	test("#10, #14: a record adopted by itself, by another session, or with a box job named dN is no record; an adoption cycle adopts nothing", async () => {
+		const { adopterOf, checkJobRecord } = await import("../src/box/jobs.ts");
+		const places = doorPlaces({ home: path.join(top, "h7") }, "rec2", "0000abcd");
+		const name = path.basename(places.shims);
+		const base = { session: "rec2", name, owner: { pid: 1, start: "1.000001" }, markers: places.markers, control: places.control, sessionMarkers: [jobMarkerOf(places)], jobs: [], at: "t" };
+		expect(checkJobRecord(base, name, places, path.join(top, "bd7"))).toBeDefined();
+		expect(checkJobRecord({ ...base, adoptedBy: name }, name, places, path.join(top, "bd7"))).toBeUndefined();
+		expect(checkJobRecord({ ...base, adoptedBy: "ffffffff-00000001" }, name, places, path.join(top, "bd7"))).toBeUndefined();
+		const boxAsD = { id: "d1", kind: "box", runId: "toolu_x-1", command: "x", startedAt: "t", marker: path.join(places.markers, "toolu_x-1", "probe"), control: places.control, procs: [], walkFile: path.join(top, "bd7", "toolu_x-1.walk") };
+		expect(checkJobRecord({ ...base, jobs: [boxAsD] }, name, places, path.join(top, "bd7"))).toBeUndefined();
+		expect(checkJobRecord({ ...base, jobs: [{ ...boxAsD, id: "j1" }] }, name, places, path.join(top, "bd7"))).toBeDefined();
+		// A <-> B: each names the other's session marker, but neither chain reaches a live start: no adopter.
+		const rec = (n: string, by: string | undefined, markers: string[]) => ({ name: n, adoptedBy: by, sessionMarkers: markers }) as never;
+		const recs = new Map([["aaaaaaaa-00000001", rec("aaaaaaaa-00000001", "aaaaaaaa-00000002", ["mA", "mB"])], ["aaaaaaaa-00000002", rec("aaaaaaaa-00000002", "aaaaaaaa-00000001", ["mA", "mB"])], ["aaaaaaaa-00000003", rec("aaaaaaaa-00000003", undefined, ["mC", "mD"])], ["aaaaaaaa-00000004", rec("aaaaaaaa-00000004", "aaaaaaaa-00000003", ["mD"])]]);
+		const markerOfName = (n: string) => ({ "aaaaaaaa-00000001": "mA", "aaaaaaaa-00000002": "mB", "aaaaaaaa-00000003": "mC", "aaaaaaaa-00000004": "mD" })[n];
+		expect(adopterOf("aaaaaaaa-00000001", recs, markerOfName)).toBeUndefined();
+		expect(adopterOf("aaaaaaaa-00000002", recs, markerOfName)).toBeUndefined();
+		expect(adopterOf("aaaaaaaa-00000004", recs, markerOfName)).toBe("aaaaaaaa-00000003");
 	});
 });

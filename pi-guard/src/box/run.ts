@@ -311,18 +311,31 @@ const sessionMarkerOf = (deps: BoxDeps) => {
  * (written) may change, and after the check the walk's stamps are taken again from disk. Walls are what the walks did.
  * A scan that fails ends nothing and checks again next time (failed).
  */
-export async function checkJobs(deps: BoxDeps, o: { written?: readonly string[]; warn?: (m: string) => void; sessions?: readonly string[] } = {}): Promise<{ ended: Job[]; walls: Wall[]; failed?: true }> {
+/** Gemini review #9: during a job's check, the paths written in its window join its exact allows; after it, its own stay. */
+export const jobWindowAllow = (base: readonly string[], written: readonly string[]) => ({ during: [...new Set([...base, ...written])], after: [...base] });
+
+/** starting (Gemini review #1): a door job's first process has not exited, so it may not be in its sandbox yet. */
+export async function checkJobs(deps: BoxDeps, o: { written?: readonly string[]; warn?: (m: string) => void; sessions?: readonly string[]; starting?: (j: Job) => boolean } = {}): Promise<{ ended: Job[]; walls: Wall[]; failed?: true }> {
 	const live = deps.state.jobs.live().filter((j) => j.kind === "box");
 	// T24 P3.2 (review G1 F6.6): door jobs are scanned each alone with its own control; they have no walk.
 	const doors = deps.state.jobs.live().filter((j) => j.kind === "door");
 	if ((!live.length && !doors.length) || !deps.jobRun) return { ended: [], walls: [] };
 	const found = new Map<string, JobProc[]>();
 	let failed = false;
-	try {
-		for (const j of doors) {
+	// Gemini review #6: each scan in its own try; a failure is the whole check's, after every other scan ran.
+	for (const j of doors) {
+		try {
 			const ms = presentMarkers([j.marker]);
-			found.set(j.marker, ms.length ? ((await scanJobs(deps.jobRun, j.control, ms)).get(j.marker) ?? []) : []);
+			const procs = ms.length ? ((await scanJobs(deps.jobRun, j.control, ms)).get(j.marker) ?? []) : [];
+			// Gemini review #1: not yet confirmed, its first process still there: it may not have entered its sandbox yet.
+			if (!procs.length && j.unconfirmed && o.starting?.(j)) continue;
+			found.set(j.marker, procs);
+		} catch (e) {
+			if (!failed) o.warn?.(`pi-guard: could not check the door job ${j.id} (${message(e)}); checked again after the next call`);
+			failed = true;
 		}
+	}
+	try {
 		for (const control of new Set(live.map((j) => j.control))) {
 			const session = o.sessions ?? [sessionMarkerOf(deps)].filter((m): m is string => m !== undefined);
 			// guard-door names each pid once, by the first marker that flags it: the jobs' own markers first, the session's last.
@@ -365,14 +378,15 @@ async function settleJob(deps: BoxDeps, j: Job, written: readonly string[]): Pro
 	} catch {
 		return { walls: [], stuckRoots: [] };
 	}
-	w.allowExact = [...new Set([...(w.allowExact ?? []), ...written])];
+	const allow = jobWindowAllow(w.allowExact ?? [], written);
+	w.allowExact = allow.during;
 	const r = await settleOrStuck(w, { restore: (root, id, rels) => restoreMissing(deps.store, root, id, rels), aside: path.join(deps.boxDir, `${j.runId}.planted`) });
 	for (const root of r.stuckRoots) deps.state.unchecked.add(root);
 	if (!r.stuckRoots.length) {
 		try {
 			const now = walkRoots(w.roots, w.places).protectedPaths;
 			w.before = [...now].map(([root, rels]) => ({ root, rels }));
-			w.allowExact = w.allowExact.filter((p) => !written.includes(p));
+			w.allowExact = allow.after;
 			pendingWalk(deps.boxDir, j.runId, w);
 		} catch {}
 	}

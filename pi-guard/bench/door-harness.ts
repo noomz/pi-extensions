@@ -383,7 +383,7 @@ try {
 			jobs: {
 				ready: () => true,
 				place: () => ((n += 1), { id: `d${n}`, dir: doorJobDir(jp, n), markerRoot: path.dirname(jp.markers), log: jobLogOf(jp, `d${n}`) }),
-				started: (_req, j) => void startedJobs.push({ id: j.id, marker: j.marker, control: j.control }),
+				started: (_req, j) => (startedJobs.push({ id: j.id, marker: j.marker, control: j.control }), true),
 				failed: () => {},
 			},
 		});
