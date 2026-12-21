@@ -6,6 +6,8 @@
  */
 import { execFile } from "node:child_process";
 import fs from "node:fs";
+import path from "node:path";
+import { type DoorPlaces, jobMarkerOf, markerOf, RUN_ID, session8 } from "../door/places.ts";
 import { printable } from "../ui.ts";
 
 export interface JobProc {
@@ -151,15 +153,76 @@ export interface JobRecord {
 	adoptedBy?: string;
 }
 
-/** A job record read back; undefined when it is not one (a hand-edited or partial file is never trusted as one). */
-export function readJobRecord(file: string): JobRecord | undefined {
+/** A door place name: <session8> or <session8>-<instance> (src/door/sweep.ts NAME). */
+export const PLACE_NAME = /^[0-9a-f]{8}(?:-[0-9a-f]{8})?$/;
+
+/** Review C1 H2, H3: one start's places, derived from DOOR_HOME and a checked name only (never read from a record). */
+export interface NamedPlaces {
+	name: string;
+	markers: string;
+	record: string;
+	owner: string;
+	sessionMarker: string;
+}
+export function namedPlaces(own: Pick<DoorPlaces, "socket" | "markers">, name: string): NamedPlaces | undefined {
+	if (!PLACE_NAME.test(name)) return undefined;
+	const sDir = path.dirname(own.socket);
+	const markers = path.join(path.dirname(own.markers), name);
+	return { name, markers, record: path.join(sDir, `${name}.jobs`), owner: path.join(sDir, `${name}.owner`), sessionMarker: jobMarkerOf({ markers }) };
+}
+
+/** The walk file of run runId (run.ts walkFile). */
+export const jobWalkOf = (boxDir: string, runId: string) => path.join(boxDir, `${runId}.walk`);
+
+/**
+ * Review C1 H3: a job's marker and walk are the ones derived from its run id (a marker under some start's markers folder,
+ * the walk in boxDir); only then may its marker folder be removed or its walk closed.
+ */
+export function jobPathsOk(j: Pick<Job, "runId" | "marker" | "walkFile">, boxDir: string): boolean {
+	if (!RUN_ID.test(j.runId) || j.walkFile !== jobWalkOf(boxDir, j.runId)) return false;
+	const start = path.dirname(path.dirname(j.marker));
+	return PLACE_NAME.test(path.basename(start)) && j.marker === markerOf({ markers: start }, j.runId);
+}
+
+const isProc = (p: unknown): p is JobProc => {
+	const x = p as JobProc;
+	return !!x && [x.pid, x.ppid, x.pgid].every(Number.isSafeInteger) && typeof x.start === "string" && START.test(x.start) && typeof x.comm === "string";
+};
+
+/**
+ * Review C1 H2, H3 (D9): a job record read back is one only when every path it names is derived: its name is the file's,
+ * its session's hash starts that name, its control is this home's, its session markers are of starts of the same session
+ * (a reload it adopted shares the prefix; another session never does), and each job's marker, control and walk are those
+ * of its run id under such a start. Anything else (a hand-edited, partial or crossed file) is not a record: undefined,
+ * and the caller keeps its places and never stops or sweeps by it (fail closed).
+ */
+export function checkJobRecord(raw: unknown, name: string, own: Pick<DoorPlaces, "socket" | "markers" | "control">, boxDir: string): JobRecord | undefined {
+	const np = namedPlaces(own, name);
+	if (!np || !raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	const r = raw as Partial<JobRecord>;
+	const str = (x: unknown): x is string => typeof x === "string";
+	if (r.name !== name || !str(r.session) || session8(r.session) !== name.slice(0, 8) || r.control !== own.control || r.markers !== np.markers || !str(r.at)) return undefined;
+	if (!r.owner || !Number.isSafeInteger(r.owner.pid) || !str(r.owner.start) || (r.adoptedBy !== undefined && !PLACE_NAME.test(String(r.adoptedBy)))) return undefined;
+	/** A start of the same session: its folder's name has this record's prefix. */
+	const sameSession = (startDir: string) => {
+		const n = path.basename(startDir);
+		return PLACE_NAME.test(n) && n.slice(0, 8) === name.slice(0, 8) && startDir === namedPlaces(own, n)?.markers;
+	};
+	if (!Array.isArray(r.sessionMarkers) || !r.sessionMarkers.every((m) => str(m) && sameSession(path.dirname(path.dirname(m))) && m === jobMarkerOf({ markers: path.dirname(path.dirname(m)) }))) return undefined;
+	if (!Array.isArray(r.jobs)) return undefined;
+	for (const j of r.jobs as unknown[]) {
+		const x = j as Job;
+		if (!x || typeof x !== "object" || !str(x.id) || !/^[jd]\d+$/.test(x.id) || (x.kind !== "box" && x.kind !== "door") || !str(x.command) || !str(x.startedAt) || !str(x.runId)) return undefined;
+		if (!str(x.marker) || !str(x.walkFile) || x.control !== own.control || !jobPathsOk(x, boxDir) || !sameSession(path.dirname(path.dirname(x.marker)))) return undefined;
+		if (!Array.isArray(x.procs) || !x.procs.every(isProc)) return undefined;
+	}
+	return r as JobRecord;
+}
+
+/** A job record read back and checked (checkJobRecord); undefined when it cannot be read or is not one. */
+export function readJobRecord(file: string, own: Pick<DoorPlaces, "socket" | "markers" | "control">, boxDir: string): JobRecord | undefined {
 	try {
-		const r = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<JobRecord>;
-		const str = (x: unknown): x is string => typeof x === "string";
-		if (!str(r.session) || !str(r.name) || !str(r.markers) || !str(r.control) || !Array.isArray(r.jobs) || !Array.isArray(r.sessionMarkers)) return undefined;
-		if (!r.owner || !Number.isSafeInteger(r.owner.pid) || !str(r.owner.start) || !r.sessionMarkers.every(str)) return undefined;
-		const jobs = r.jobs.filter((j): j is Job => !!j && str(j.id) && str(j.marker) && str(j.control) && str(j.walkFile) && str(j.command) && str(j.runId) && Array.isArray(j.procs));
-		return { ...(r as JobRecord), jobs };
+		return checkJobRecord(JSON.parse(fs.readFileSync(file, "utf8")), path.basename(file).replace(/\.jobs$/, ""), own, boxDir);
 	} catch {
 		return undefined;
 	}
