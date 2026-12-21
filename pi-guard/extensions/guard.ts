@@ -807,18 +807,23 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					},
 				});
 				const ok = await server.start();
-				if (box.generation !== generation) return void server.stop();
+				// Review C1 M3: a server that does not go live keeps the markers and the job record while this start has job
+				// places (endJobs decides about them, never the door).
+				const drop = () => server.stop({ keepMarkers: jobAt === places || jobAt === undefined });
+				if (box.generation !== generation) return void drop();
 				if (!ok) {
-					server.stop();
+					drop();
 					return void off("the door relay did not start");
 				}
 				// Review 2, finding 12b: a box that cannot start (no scratch volume, a failed self-test) never calls a door.
 				const boxOk = await box.ready.catch(() => false);
-				if (box.generation !== generation) return void server.stop();
+				if (box.generation !== generation) return void drop();
 				if (!boxOk) {
-					server.stop();
+					drop();
 					return void off("the sandbox did not start");
 				}
+				// Review C1 M3: the relay exited while the box got ready (its onExit saw no published server): never published.
+				if (server.stopped) return void off("the door relay exited");
 				doorServer = server;
 				doorAt = places;
 				setDoorView(["process list (helper)", "ssh, git (built-in)", "herdr and other programs (plain: a card for each call)"]);
@@ -1496,6 +1501,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	pi.on("session_shutdown", async (event) => {
 		// T24 (I.job, D8): jobs first (the doors' stop would take the markers they are found by). A reload leaves them running
 		// for the next start of this session in this pi, which adopts them from the record; the table is cleared either way.
+		// Review C1 M1: a door build still running is waited for (bounded), so a reload's jobs it is about to adopt are ended
+		// here, not left running after a quit.
+		await Promise.race([jobsPrep, new Promise<void>((r) => setTimeout(r, 15_000).unref?.())]);
 		let keepMarkers = false;
 		if ((event as { reason?: string }).reason === "reload") {
 			saveJobRecord();
