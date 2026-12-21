@@ -26,7 +26,7 @@ import { denialEvidence, logWalls, networkDenied, recordedOf, verifiedTargets, w
 import { markOf, RECORD_SETTLE_MS, wallDenial } from "./seatbelt.ts";
 import { relatedKeys } from "./related.ts";
 import { type DoorPlaces, jobMarkerOf, markerOf } from "../door/places.ts";
-import { type Job, type JobProc, type JobRun, jobLine, presentMarkers, scanJobs } from "./jobs.ts";
+import { type Job, type JobProc, type JobRun, jobLine, jobPathsOk, presentMarkers, scanJobs } from "./jobs.ts";
 
 export interface BoxDeps {
 	backend: BoxBackend | undefined;
@@ -331,6 +331,8 @@ export async function checkJobs(deps: BoxDeps, o: { written?: readonly string[];
 		const r = await settleJob(deps, j, o.written ?? []);
 		walls.push(...r.walls);
 		if (ended.includes(j)) {
+			// Review C1 H3: only a job's own derived walk and marker folder (a job that names any other path leaves them be).
+			if (!jobPathsOk(j, deps.boxDir)) continue;
 			closeWalk(j.walkFile, r.stuckRoots);
 			fs.rmSync(path.dirname(j.marker), { recursive: true, force: true });
 		}

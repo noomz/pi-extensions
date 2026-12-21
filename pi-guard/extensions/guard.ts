@@ -41,7 +41,7 @@ import { filterReaderOutput, grepHits, type HiddenLists, NO_MATCH, READER_TOOLS,
 import { gitPreflight } from "../src/box/git-preflight.ts";
 import { runRoots } from "../src/box/roots.ts";
 import { abortBox, blockedLine, type BoxDeps, checkJobs, describeWalls, finishBox, type PendingWall, planBox, reboxable, recordWall, type RouteCtx, routeOf, startBox } from "../src/box/run.ts";
-import { type Job, type JobProc, type JobRun, jobLine, jobRunOf, type Leftover, ownerAlive, presentMarkers, procsText, readJobRecord, scanJobs, startOf, stopJobs, writeJobRecord } from "../src/box/jobs.ts";
+import { type Job, type JobProc, type JobRun, jobLine, jobRunOf, type Leftover, type NamedPlaces, namedPlaces, ownerAlive, presentMarkers, procsText, readJobRecord, scanJobs, startOf, stopJobs, writeJobRecord } from "../src/box/jobs.ts";
 import { ownerFile, pidAlive, sweepStale } from "../src/door/sweep.ts";
 import { measureBoxCost, PROBE_EVERY } from "../src/box/cost.ts";
 import { pickBackend } from "../src/box/select.ts";
@@ -391,7 +391,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	let jobSessionId: string | undefined;
 	let piStart: string | undefined;
 	/** D8: older starts of this session a reload adopted; their folders and records go at the session end. */
-	let adoptedPlaces: { name: string; markers: string; record: string; owner: string; sessions: string[] }[] = [];
+	let adoptedPlaces: NamedPlaces[] = [];
 	/** D9: other starts' jobs found at this session's start. */
 	let leftoverList: Leftover[] = [];
 	/** D9, review G1 F4.5: adoption, leftovers and the sweep, done once the door is built; the pending walks wait for it. */
@@ -451,7 +451,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			const j = l?.jobs.find((x) => x.id === lo[2]);
 			if (!l || !j) return `pi-guard: no such job: ${printable(id)}`;
 			if (l.owner !== "gone") return `pi-guard: ${printable(id)} belongs to a session that may still run (pi ${l.pid}); it stops when that session ends`;
-			const rec = readJobRecord(path.join(path.dirname(jobAt?.socket ?? ""), `${l.name}.jobs`));
+			const rec = jobAt && readJobRecord(path.join(path.dirname(jobAt.socket), `${l.name}.jobs`), jobAt, boxDir);
 			const markers = presentMarkers([j.marker], rec?.sessionMarkers ?? []);
 			if (!markers.length) return `pi-guard: ${printable(id)} has nothing left to stop`;
 			try {
@@ -477,7 +477,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		return left.length ? `pi-guard: ${j.id} still runs after the stop: ${procsText(left)}` : `pi-guard: stopped ${j.id}`;
 	}
 	/** The session markers a scan or stop names: this start's and those of the starts it adopted. */
-	const sessionMarkers = () => (jobAt ? [jobMarkerOf(jobAt), ...adoptedPlaces.flatMap((a) => a.sessions)] : []);
+	const sessionMarkers = () => (jobAt ? [jobMarkerOf(jobAt), ...adoptedPlaces.map((a) => a.sessionMarker)] : []);
 	function logJob(event: JobEntry["event"], j: Job, why?: string): void {
 		try {
 			pi.appendEntry(LOG_TYPE, { type: "job", event, id: j.id, kind: j.kind, runId: j.runId, command: j.command, pids: j.procs.map((p) => p.pid), ...(why ? { why } : {}), at: new Date().toISOString() } satisfies JobEntry);
@@ -822,7 +822,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		try {
 			names = fs.readdirSync(sDir).filter((n) => /^[0-9a-f]{8}(?:-[0-9a-f]{8})?\.jobs$/.test(n)).map((n) => n.slice(0, -".jobs".length));
 		} catch {}
-		const recs = names.filter((n) => n !== mine).map((name) => ({ name, file: path.join(sDir, `${name}.jobs`), rec: readJobRecord(path.join(sDir, `${name}.jobs`)) }));
+		const recs = names.filter((n) => n !== mine).map((name) => ({ name, file: path.join(sDir, `${name}.jobs`), rec: readJobRecord(path.join(sDir, `${name}.jobs`), places, boxDir) }));
 		const keep = new Set<string>();
 		const found: Leftover[] = [];
 		for (const x of recs) {
@@ -839,7 +839,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					box.jobs.adopt(j);
 					logJob("adopted", j);
 				}
-				adoptedPlaces.push({ name: x.name, markers: r.markers, record: x.file, owner: path.join(sDir, `${x.name}.owner`), sessions: r.sessionMarkers });
+				// Review C1 H3: its places are derived from its checked name, never taken from the record.
+				const np = namedPlaces(places, x.name);
+				if (np) adoptedPlaces.push(np);
 				try {
 					writeJobRecord(x.file, { ...r, adoptedBy: mine });
 				} catch {}
