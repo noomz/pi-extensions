@@ -530,6 +530,40 @@ describe.if(!!compiler)("door jobs at the door server (Task 11: card every time,
 		expect(alive).toBe(false);
 		server.stop();
 	});
+	test("Gemini #3 (advisor follow-up): a door job whose children already left its process group when started says no: they are stopped by its own marker before its folder goes", async () => {
+		const r = relay();
+		const server = new DoorServer({
+			binary: bin,
+			places,
+			spawnRelay: () => r.proc,
+			penv: { PATH: "/usr/bin:/bin", HOME: home },
+			hooks: { ctx: () => ctxOf(), ask: async () => "once", live: () => ({ hasUI: true, marked: false }) },
+			jobs: {
+				ready: () => true,
+				place: () => ({ id: "d7", dir: doorJobDir(places, 7), markerRoot, log: path.join(h3, "j", "d7.log") }),
+				started: () => {
+					// A busy session: forker double-forks and calls setsid before the answer comes.
+					const until = Date.now() + 300;
+					while (Date.now() < until) {}
+					return false;
+				},
+				failed: () => {},
+			},
+		});
+		const s = server.start();
+		r.ready();
+		expect(await s).toBe(true);
+		r.request(1, [forker, "37"]);
+		await until(() => r.exit(1), 5000);
+		expect(r.exit(1)).toBe("1 x 126");
+		expect(r.text(1)).toContain("the session ended while it started");
+		await Bun.sleep(300);
+		const left = Bun.spawnSync(["/usr/bin/pgrep", "-f", `${forker} 37`]).stdout.toString().trim().split("\n").filter(Boolean).map(Number);
+		for (const p of left) pids.add(p);
+		expect(left).toEqual([]);
+		expect(fs.existsSync(doorJobDir(places, 7))).toBe(false);
+		server.stop();
+	}, 20_000);
 	test("review G1 F6.6: the exit-71 log read takes a regular file only, at most 64 KiB", () => {
 		const f = path.join(binDir, "big.log");
 		fs.writeFileSync(f, `${"x".repeat(70 << 10)}sandbox_apply`);

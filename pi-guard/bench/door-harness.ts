@@ -411,7 +411,9 @@ try {
 			const bySession = (await scanJobs(scan, jp.control, [session])).get(session) ?? [];
 			if (want("door-job-once")) results.push(["door-job-once", once.code === 0 && once.out.includes("door job d1 started") && jobCards.length === 1 && flagged.length > 0 && !bySession.length, `exit ${once.code}, cards ${jobCards.length}, flagged by its own scan ${JSON.stringify(flagged)}, by the session scan ${bySession.length}`]);
 			const cardsBefore = jobCards.length;
-			const suid = await jrun(["/bin/ps", "-p", "1"]);
+			// /usr/bin/quota (setuid root): passes every plain-door check, so the setuid check is what refuses it (/bin/ps is the
+			// process-list helper, refused before its program is read since Gemini review #7).
+			const suid = await jrun(["/usr/bin/quota"]);
 			if (want("door-job-setuid-refused")) results.push(["door-job-setuid-refused", suid.code === 126 && suid.err.includes("setuid or setgid") && jobCards.length === cardsBefore, `exit ${suid.code}: ${suid.err.trim()}; cards ${jobCards.length - cardsBefore}`]);
 			const left = j ? await stopJobs(scan, j.control, [j.marker], 500) : [{ pid: -1 }];
 			const after = j ? ((await scanJobs(scan, j.control, [j.marker])).get(j.marker) ?? []) : [];
