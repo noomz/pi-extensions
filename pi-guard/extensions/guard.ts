@@ -394,6 +394,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	let adoptedPlaces: NamedPlaces[] = [];
 	/** D9: other starts' jobs found at this session's start. */
 	let leftoverList: Leftover[] = [];
+	/** Review C1 M4: gone owners (pid:start, by record name) whose jobs may still run (the stop left some, or the scan failed): their walks stay pending. */
+	let heldOwners = new Map<string, string>();
 	/** Review C1 H4: this start's job record was written at setup; jobs stay off without it. */
 	let jobRecordOk = false;
 	/** D9, review G1 F4.5: adoption, leftovers and the sweep, done once the door is built; the pending walks wait for it. */
@@ -447,7 +449,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		return out;
 	}
 	/** SPEC-boundary I.job (D9b, OQ6, OQ7): /guard stop <id>. */
-	async function stopJob(id: string): Promise<string> {
+	async function stopJob(id: string, ctx?: ExtensionContext): Promise<string> {
 		const run = jobRunner;
 		if (!run) return "pi-guard: jobs are not set up this session; nothing to stop";
 		const lo = /^([0-9a-f]{8}(?:-[0-9a-f]{8})?):(j\d+)$/.exec(id);
@@ -470,11 +472,15 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			if (!left.length) l.jobs = l.jobs.filter((x) => x !== j);
 			// What still runs under the leftover's markers, for the view; a failed scan keeps what was known.
 			const rec = jobAt && readJobRecord(path.join(path.dirname(jobAt.socket), `${l.name}.jobs`), jobAt, boxDir);
+			let scanned = false;
 			if (rec) {
 				try {
 					l.procs = [...(await scanJobs(run, rec.control, presentMarkers(rec.jobs.map((x) => x.marker), rec.sessionMarkers))).values()].flat();
+					scanned = true;
 				} catch {}
 			}
+			// Review C1 M4: nothing of that owner runs any more: its walks are no longer held, and settle now.
+			if (scanned && !l.procs.length && heldOwners.delete(l.name) && ctx) await finishWalks(ctx, box.generation);
 			return left.length ? `pi-guard: ${printable(id)} still runs after the stop: ${procsText(left)}` : `pi-guard: stopped ${printable(id)}`;
 		}
 		const j = box.jobs.get(id);
@@ -532,6 +538,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		piStart = undefined;
 		adoptedPlaces = [];
 		leftoverList = [];
+		heldOwners = new Map();
 		jobRecordOk = false;
 		delete boxDeps.jobRun;
 		box.jobs.clear();
@@ -856,6 +863,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		const recs = names.filter((n) => n !== mine).map((name) => ({ name, file: path.join(sDir, `${name}.jobs`), rec: readJobRecord(path.join(sDir, `${name}.jobs`), places, boxDir) }));
 		const keep = new Set<string>();
 		const found: Leftover[] = [];
+		const held = new Map<string, string>();
 		// D8: every record of this session in this pi (pid and start time) is an earlier load of it: a reload. All of them are
 		// adopted, newest first (review C1 M2: A, B, then C takes both A's and B's places; a job is adopted once, by id, and
 		// only while its marker is there: a job that ended took its marker with it).
@@ -924,6 +932,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				}
 			}
 			if (owner !== "gone" || !ok || procs.length) keep.add(x.name);
+			if (owner === "gone" && (!ok || procs.length)) held.set(x.name, `${r.owner.pid}:${r.owner.start}`);
 			if (r.jobs.length || procs.length || stopped) found.push({ name: x.name, pid: r.owner.pid, owner: ok ? owner : "unknown", jobs: r.jobs, procs, stopped });
 		}
 		// An adopted start's places stay as long as the start that adopted them does (to a fixed point: review C1 M2).
@@ -939,6 +948,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		}
 		if (box.generation !== generation) return;
 		leftoverList = found;
+		heldOwners = held;
 		refreshStatus(ctx);
 		await sweepStale(places, { keep: (n) => keep.has(n) }).catch(() => []);
 		if (!ctx.hasUI) return;
@@ -967,6 +977,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			const o = w.owner;
 			if (!o) return false;
 			const k = `${o.pid}:${o.start}`;
+			// Review C1 M4: a gone owner whose jobs the stop left running (or could not scan): they may still write.
+			if ([...heldOwners.values()].includes(k)) return true;
 			if (!seen.has(k)) seen.set(k, jobRunner ? ownerAlive(jobRunner, o).then((l) => l !== "gone") : Promise.resolve(pidAlive(o.pid)));
 			return seen.get(k) as Promise<boolean>;
 		};
@@ -1772,27 +1784,44 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	 * its window. Paths an approved edit or write wrote in that window may change; what the walks did is one line on this
 	 * result, and logged. Runs whatever /guard off or the relay say (review G1 F5.3).
 	 */
-	async function jobChecksAt<R extends { content?: never; structuredContent?: never; details?: never }>(event: { toolCallId: string; toolName: string; input: unknown; content: unknown; isError?: boolean }, ctx: ExtensionContext, out: R | undefined): Promise<R | undefined> {
-		if (!box.jobs.count() || !jobRunner) return out;
+	/** Review C1 M6: one job check at a time (two results never walk the same jobs' files at once). */
+	let jobCheckChain: Promise<void> = Promise.resolve();
+	async function jobChecksAt(event: { toolCallId: string; toolName: string; input: unknown; isError?: boolean }, ctx: ExtensionContext, exact: readonly string[] = []): Promise<string | undefined> {
+		if (!box.jobs.count() || !jobRunner) return undefined;
 		const input = (event.input ?? {}) as Record<string, unknown>;
 		const p = (event.toolName === "edit" || event.toolName === "write") && !event.isError && typeof input.path === "string" ? resolveToolPath(input.path, ctx.cwd, home) : undefined;
+		// Review C1 M5: the exact paths a boxed call was granted (a session answer given after the job started among them).
+		const written = [...new Set([...(p ? [p] : []), ...exact])];
 		const generation = box.generation;
-		const c = await checkJobs(boxDeps, { written: p ? [p] : [], sessions: sessionMarkers(), warn: (m) => ctx.hasUI && ctx.ui.notify(m, "warning") });
-		if (box.generation !== generation) return out;
-		for (const j of c.ended) logJob("end", j);
-		// Review C1 M9: the record follows every check (a confirmed or grown process list too), not only an ended job.
-		saveJobRecord();
-		if (c.ended.length) refreshStatus(ctx);
-		if (!c.walls.length) return out;
-		const byJob = new Map<string, string[]>();
-		for (const w of c.walls) {
-			const m = /^job (\S+): ([\s\S]*)$/.exec(w.kind === "other" ? w.text : "");
-			if (m) byJob.set(m[1], [...(byJob.get(m[1]) ?? []), m[2]]);
-		}
-		const line = [...byJob].map(([id, t]) => `pi-guard: while job ${id} ran: ${t.join("; ")}`).join("\n");
+		const before = jobCheckChain;
+		let done = () => {};
+		jobCheckChain = new Promise<void>((r) => (done = r));
 		try {
-			pi.appendEntry(LOG_TYPE, { type: "box-result", toolCallId: event.toolCallId, walls: [], held: [], conflicts: [], tampered: false, jobWalls: c.walls } satisfies BoxResultEntry);
-		} catch {}
+			await before;
+			if (!box.jobs.count() || !jobRunner || box.generation !== generation) return undefined;
+			const c = await checkJobs(boxDeps, { written, sessions: sessionMarkers(), warn: (m) => ctx.hasUI && ctx.ui.notify(m, "warning") });
+			if (box.generation !== generation) return undefined;
+			for (const j of c.ended) logJob("end", j);
+			// Review C1 M9: the record follows every check (a confirmed or grown process list too), not only an ended job.
+			saveJobRecord();
+			if (c.ended.length) refreshStatus(ctx);
+			if (!c.walls.length) return undefined;
+			const byJob = new Map<string, string[]>();
+			for (const w of c.walls) {
+				const m = /^job (\S+): ([\s\S]*)$/.exec(w.kind === "other" ? w.text : "");
+				if (m) byJob.set(m[1], [...(byJob.get(m[1]) ?? []), m[2]]);
+			}
+			try {
+				pi.appendEntry(LOG_TYPE, { type: "box-result", toolCallId: event.toolCallId, walls: [], held: [], conflicts: [], tampered: false, jobWalls: c.walls } satisfies BoxResultEntry);
+			} catch {}
+			return [...byJob].map(([id, t]) => `pi-guard: while job ${id} ran: ${t.join("; ")}`).join("\n");
+		} finally {
+			done();
+		}
+	}
+	/** The job checks' line, last on the result. */
+	function withJobLine<R extends { content?: never; structuredContent?: never; details?: never }>(event: { content: unknown }, out: R | undefined, line: string | undefined): R | undefined {
+		if (line === undefined) return out;
 		const base = (out?.content ?? event.content) as unknown;
 		const items = Array.isArray(base) ? (base as { type?: string; text?: string }[]) : [];
 		const last = items.at(-1);
@@ -1940,6 +1969,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			pi.appendEntry(LOG_TYPE, runEndEntry(event.toolCallId, status, run?.aborted, kept.written));
 			if (kept.written.length) refreshStatus(ctx);
 		}
+		// Review C1 M6: the job checks run before the batch's waiting runs are released (their checkpoint and go-file), so a
+		// released run never starts on, or checkpoints, what a job wrote before the job's walk put it right.
+		const jobsLine = stale() ? undefined : await jobChecksAt(event, ctx, run && !notRun ? run.policy.allowExact : []);
 		await box.finished(event.toolCallId);
 		// SPEC-boundary T21: after the call's own work, a sampled host bash call gets the box-cost probe. Not awaited: the
 		// result is returned unchanged and on time.
@@ -1948,7 +1980,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			return out;
 		}
 		if (allowedGated && event.toolName === "bash" && !run && !notRun && !ctx.signal?.aborted) sampleBoxCost(event.toolCallId, ctx, hostCommands, rescanned);
-		if (!ran.delete(event.toolCallId)) return jobChecksAt(event, ctx, out);
+		if (!ran.delete(event.toolCallId)) return withJobLine(event, out, jobsLine);
 		const { store: st, monitor: mon, env: e } = setup(ctx);
 		if (GATED_TOOLS.has(event.toolName)) mon.noteWrote(event.toolCallId, observationOf(event.toolName, input, ctx.cwd, e));
 		observeResult(st, mon, e, ctx.cwd, event.toolName, input, resultText ?? textOf(event.content), () => recentUserMessages(ctx, 50));
@@ -1964,7 +1996,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				...(structuredContent !== undefined ? { structuredContent: structuredContent as never } : {}),
 			};
 		}
-		return jobChecksAt(event, ctx, out);
+		return withJobLine(event, out, jobsLine);
 	});
 
 	pi.on("tool_call", async (event, ctx) => {
@@ -3155,7 +3187,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			}
 			const stopArg = /^stop(?:\s+(\S+))?$/u.exec(args.trim());
 			if (stopArg) {
-				ctx.ui.notify(stopArg[1] ? await stopJob(stopArg[1]) : "pi-guard: /guard stop <id> (see /guard jobs)", "info");
+				ctx.ui.notify(stopArg[1] ? await stopJob(stopArg[1], ctx) : "pi-guard: /guard stop <id> (see /guard jobs)", "info");
 				refreshStatus(ctx);
 				return;
 			}

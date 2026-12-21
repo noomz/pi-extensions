@@ -55,8 +55,11 @@ afterAll(() => {
 const missing: string[] = [];
 /** guard-door modes called, by instance. */
 const calls: string[][] = [];
-/** Faults a test turns on: a --stop that leaves everything running (exit 3, what a scan finds), an --alive that exits 2. */
-const fault: { stopLeaves?: boolean; aliveCode?: number } = {};
+/** Faults a test turns on: a --stop that leaves everything running (exit 3, what a scan finds), an --alive that exits 2,
+ * a slow --scan; onScan sees each --scan as it starts. */
+const fault: { stopLeaves?: boolean; aliveCode?: number; scanDelay?: number; onScan?: () => void } = {};
+/** --scan calls running now, and the most at once. */
+const scans = { now: 0, most: 0 };
 const checkedRun = (bin: string): JobRun => {
 	const real = jobRunOf(bin);
 	return async (args) => {
@@ -64,12 +67,22 @@ const checkedRun = (bin: string): JobRun => {
 		if (args[0] === "--scan" || args[0] === "--stop") for (const m of args.slice(args[0] === "--stop" ? 3 : 2)) if (!fs.existsSync(m)) missing.push(m);
 		if (args[0] === "--stop" && fault.stopLeaves) return { code: 3, stdout: (await real(["--scan", ...args.slice(2)])).stdout };
 		if (args[0] === "--alive" && fault.aliveCode !== undefined) return { code: fault.aliveCode, stdout: "" };
-		return real(args);
+		if (args[0] !== "--scan") return real(args);
+		fault.onScan?.();
+		scans.most = Math.max(scans.most, ++scans.now);
+		try {
+			if (fault.scanDelay) await Bun.sleep(fault.scanDelay);
+			return await real(args);
+		} finally {
+			scans.now--;
+		}
 	};
 };
 afterEach(() => {
 	delete fault.stopLeaves;
 	delete fault.aliveCode;
+	delete fault.scanDelay;
+	delete fault.onScan;
 });
 const backend: BoxBackend = { ...createSeatbeltBackend({ profileDir: path.join(top, "profiles") }), selfTest: async () => ({ ok: true, detail: "" }) };
 const scratch = async () => ({ mount: vol, dev: fs.statSync(vol).dev, writable: vol, tmp: vol, cache: vol, bin: vol });
@@ -137,6 +150,19 @@ async function instance(o: { backend?: BoxBackend; build?: () => Promise<{ ok: f
 		await handlers.get("tool_execution_end")?.({ toolCallId: id, toolName: "bash", durationMs: 1 }, ctx);
 		return (res?.content ?? []).map((x) => x.text).join("");
 	};
+	/** A bash call through the gate only; its (wrapped) input, to run and deliver later. */
+	const call = async (command: string, id: string) => {
+		const c = { type: "tool_call", toolName: "bash", toolCallId: id, input: { command } };
+		const r = (await handlers.get("tool_call")?.(c, ctx)) as { block?: boolean; reason?: string } | undefined;
+		if (r?.block) throw new Error(`blocked: ${r.reason}`);
+		return c;
+	};
+	/** A tool_result (and its tool_execution_end) for any tool. */
+	const deliver = async (toolName: string, id: string, input: unknown, text = "") => {
+		const res = (await handlers.get("tool_result")?.({ type: "tool_result", toolName, toolCallId: id, input, content: [{ type: "text", text }], isError: false }, ctx)) as Out;
+		await handlers.get("tool_execution_end")?.({ toolCallId: id, toolName, durationMs: 1 }, ctx);
+		return (res?.content ?? []).map((x) => x.text).join("");
+	};
 	const log = (type: string) => entries.map((e) => e.data).filter((d) => d.type === type);
 	const jobPids = () => log("job").filter((d) => d.event === "start" || d.event === "adopted").flatMap((d) => d.pids as number[]);
 	/** A call stopped with Esc after its run started: tool_execution_end and no tool_result. */
@@ -154,7 +180,7 @@ async function instance(o: { backend?: BoxBackend; build?: () => Promise<{ ok: f
 		await handlers.get("before_agent_start")?.({ type: "before_agent_start", systemPromptOptions: { promptGuidelines } }, { ...ctx, hasUI });
 		return promptGuidelines.join("\n");
 	};
-	return { begin, startRaw, end, run, esc, gate, guard, log, jobPids, notes, entries, prompt, status: () => status };
+	return { begin, startRaw, end, run, esc, gate, call, deliver, guard, log, jobPids, notes, entries, prompt, status: () => status };
 }
 
 const sDir = path.join(home, ".local/state/pi-guard/s");
@@ -508,6 +534,104 @@ describe.if(!!compiler)("T24 Task 6: jobs end with the session (real guard-door 
 		expect(await a.guard("jobs")).toContain("  j1  sleep 73");
 		await a.end("quit");
 		expect(alive(p)).toBe(false);
+	}, 120_000);
+
+
+	/** The walk of the job a call left (its run id starts with the call id); its roots include the repo. */
+	const jobWalk = (callId: string) => {
+		const d = path.join(home, ".pi/agent/pi-guard/box");
+		const n = fs.readdirSync(d).find((f) => f.startsWith(`${callId}-`) && f.endsWith(".walk"));
+		if (!n) throw new Error(`no walk for ${callId}`);
+		const file = path.join(d, n);
+		expect((JSON.parse(fs.readFileSync(file, "utf8")) as { roots: string[] }).roots).toContain(root);
+		return file;
+	};
+
+	test("review C1 M4: a gone owner whose job survived the stop keeps its walk pending; once /guard stop ends that job the walk settles", async () => {
+		const a = await instance();
+		const b = await instance();
+		await a.begin("sess-m4");
+		await a.run("touch a.txt; sleep 83 >/dev/null 2>&1 &", "m4a");
+		const [p] = a.jobPids();
+		pids.add(p);
+		const walk = jobWalk("m4a");
+		const [rec] = records().filter((n) => JSON.parse(fs.readFileSync(path.join(sDir, n), "utf8")).session === "sess-m4");
+		const name = rec.slice(0, -".jobs".length);
+		const gone = { pid: process.pid, start: "1.000001" };
+		const file = path.join(sDir, rec);
+		fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), owner: gone }));
+		fs.writeFileSync(walk, JSON.stringify({ ...JSON.parse(fs.readFileSync(walk, "utf8")), owner: gone }));
+		fault.stopLeaves = true;
+		await b.begin("sess-m4-b");
+		delete fault.stopLeaves;
+		expect(alive(p)).toBe(true);
+		for (let i = 0; i < 40 && !b.notes.join("\n").includes("could not be stopped"); i++) await Bun.sleep(50);
+		await Bun.sleep(500);
+		// The job still runs and may still write: its walk is not settled and closed under it.
+		expect(fs.existsSync(walk)).toBe(true);
+		const planted = path.join(root, "setup.py");
+		fs.writeFileSync(planted, "x\n");
+		const said = await b.guard(`stop ${name}:j1`);
+		expect(said).toContain(`pi-guard: stopped ${name}:j1`);
+		expect(said).toContain("an earlier sandboxed run did not finish; settled what it left: put");
+		for (let i = 0; i < 40 && fs.existsSync(walk); i++) await Bun.sleep(50);
+		expect(alive(p)).toBe(false);
+		expect(fs.existsSync(walk)).toBe(false);
+		expect(fs.existsSync(planted)).toBe(false);
+		await a.end("quit");
+		await b.end("quit");
+	}, 120_000);
+
+	test("review C1 M5: a session answer for an exact path given after the job started is in the job's window: the granted file a later boxed call writes stays", async () => {
+		const granted = path.join(root, "Makefile");
+		try {
+			const a = await instance();
+			await a.begin("sess-m5");
+			await a.run("touch a.txt; sleep 85 >/dev/null 2>&1 &", "m5a");
+			pids.add(a.jobPids()[0]);
+			const walk = jobWalk("m5a");
+			expect((JSON.parse(fs.readFileSync(walk, "utf8")) as { allowExact?: string[] }).allowExact ?? []).not.toContain(granted);
+			// A card's session answer for the exact path, given after the job started; a reload replays it (and adopts j1).
+			a.entries.push({ type: "custom", customType: "pi-guard", data: { type: "answer", key: `protected:${granted}`, kind: "protected", path: granted, scope: "session", undo: true, root, at: new Date().toISOString() } });
+			await a.end("reload");
+			await a.begin("sess-m5");
+			expect(await a.guard("jobs")).toContain("  j1  ");
+			expect(await a.guard("boundary")).toContain(granted);
+			const out = await a.run("echo all: > Makefile", "m5b");
+			expect(out).not.toContain("while job j1 ran");
+			expect(fs.readFileSync(granted, "utf8")).toBe("all:\n");
+			await a.end("quit");
+		} finally {
+			fs.rmSync(granted, { force: true });
+		}
+	}, 120_000);
+
+	test("review C1 M6: the job checks at a result finish before a waiting sibling is released; two results never check at once", async () => {
+		const a = await instance();
+		await a.begin("sess-m6");
+		await a.run("touch a.txt; sleep 86 >/dev/null 2>&1 &", "m6a");
+		pids.add(a.jobPids()[0]);
+		jobWalk("m6a");
+		const box = path.join(home, ".pi/agent/pi-guard/box");
+		const goNow = () => fs.readdirSync(box).some((f) => f.endsWith(".go"));
+		const c1 = await a.call("touch a.txt", "m6c1");
+		const c2 = await a.call("touch a.txt", "m6c2");
+		expect(goNow()).toBe(false);
+		await Bun.spawn(["/bin/bash", "-c", c1.input.command], { cwd: root, env: { PATH: "/usr/bin:/bin", HOME: home }, stdout: "ignore", stderr: "ignore" }).exited;
+		const seen: boolean[] = [];
+		fault.onScan = () => seen.push(goNow());
+		await a.deliver("bash", "m6c1", c1.input);
+		delete fault.onScan;
+		expect(seen.length).toBeGreaterThan(0);
+		expect(seen).not.toContain(true);
+		expect(goNow()).toBe(true);
+		await Bun.spawn(["/bin/bash", "-c", c2.input.command], { cwd: root, env: { PATH: "/usr/bin:/bin", HOME: home }, stdout: "ignore", stderr: "ignore" }).exited;
+		await a.deliver("bash", "m6c2", c2.input);
+		fault.scanDelay = 200;
+		scans.most = 0;
+		await Promise.all([a.deliver("read", "m6r1", { path: "a.txt" }), a.deliver("read", "m6r2", { path: "a.txt" })]);
+		expect(scans.most).toBe(1);
+		await a.end("quit");
 	}, 120_000);
 
 	test("no scan or stop ever named a marker that did not exist", () => {
