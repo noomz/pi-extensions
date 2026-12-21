@@ -304,7 +304,7 @@ test("V19 (SPEC-decidable): a call Z3 finds in both an allow rule and a deny or 
 	expect(failures.slice(0, 8)).toEqual([]);
 }, TIMEOUT);
 
-test("V23 (SPEC-decidable): a call Z3 finds inside an allow rule is refused once it leaves a job running", async () => {
+test("V23 (SPEC-decidable), jobs off: a call Z3 finds inside an allow rule is refused once it leaves a job running", async () => {
 	let witnessed = 0;
 	let allowedPlain = 0;
 	const failures: string[] = [];
@@ -431,12 +431,65 @@ test("V37 (SPEC-boundary): an edit or write Z3 finds inside an allow rule is nev
 	expect(failures.slice(0, 8)).toEqual([]);
 }, TIMEOUT);
 
+test("V23 (SPEC-decidable) at T24, jobs on: a Z3 witness inside an allow rule wrapped as `<cmd> &` keeps its verdict with job set and routes box; in ssh h '<cmd> &' it is refused", async () => {
+	let witnessed = 0;
+	let boxed = 0;
+	let remote = 0;
+	const failures: string[] = [];
+	const allow = rule.filter((r) => r.tool !== "edit" && r.tool !== "write").map((r) => ({ ...r, effect: "allow" }) as Rule);
+	await fc.assert(
+		fc.asyncProperty(allow, async (a) => {
+			const enc = boundsFor([a]);
+			const m = await solve(enc, [enc.flagDomain(), enc.matches(a)]);
+			if (!m) return;
+			for (const call of replayCalls(m)) {
+				if (call.tool !== "bash") continue;
+				const c = String(call.input.command);
+				const deps = { env, cwd: env.root, rules: [a], monitor: new TraceMonitor(env), jobs: true as const };
+				const pa = analyse(call, deps);
+				const plain = (pa.final ?? pa.pending) as Decision;
+				if (plain.stage === "hard-deny") continue;
+				witnessed++;
+				const bg = { tool: "bash", input: { command: `${c} &` } };
+				const r = analyse(bg, deps);
+				const d = (r.final ?? r.pending) as Decision;
+				if (d.decision !== plain.decision || d.stage !== plain.stage || d.job === undefined) failures.push(`${JSON.stringify(c)} &: ${d.decision} ${d.stage} job ${d.job}, plain ${plain.decision} ${plain.stage}`);
+				const prep = prepare(bg, deps);
+				if (d.decision === "allow" && outsideReason(d, prep, env, env.root) === undefined) {
+					boxed++;
+					const route = bashRoute({ decision: d.decision, stage: d.stage, forcedAsk: !!d.forcedAsk, hasUI: true, approved: false, outside: undefined, walled: false, backend: "seatbelt", paused: false, configured: true, enabled: true, job: true });
+					if (route !== "box") failures.push(`${JSON.stringify(c)} &: routed ${route}`);
+				}
+				// The command inside the remote script's single quotes, its own quotes escaped as '\''.
+				const rcall = { tool: "bash", input: { command: `ssh h '${c.replace(/'/g, "'\\''")} &'` } };
+				// An opaque remote script (not expanded) is asked as at aeb7e07, never a job: not this test's.
+				if (!prepare(rcall, deps).remotes?.length) continue;
+				const rr = analyse(rcall, deps);
+				const rd = (rr.final ?? rr.pending) as Decision;
+				if (rd.stage !== "hard-deny" && (rd.decision !== "deny" || rd.stage !== "unsupervised" || rd.job !== undefined)) failures.push(`ssh h '${c} &': ${rd.decision} ${rd.stage}`);
+				remote++;
+			}
+		}),
+		{ numRuns: Math.ceil(runs / 4) },
+	);
+	console.log("jobs on: " + witnessed + " Z3 witnesses wrapped, " + boxed + " allowed and boxed, " + remote + " in a remote script");
+	expect(witnessed).toBeGreaterThan(0);
+	expect(boxed).toBeGreaterThan(0);
+	expect(remote).toBeGreaterThan(0);
+	expect(failures.slice(0, 8)).toEqual([]);
+}, TIMEOUT);
+
 test("V34 (SPEC-boundary): a call Z3 finds inside an allow rule is never routed to the host on Seatbelt unless it needs the network or a host program", async () => {
 	const on = "(assert seatbelt)(assert (not paused))(assert configured)(assert enabled)";
 	// Universal: no allowed call with no outside reason and no earlier wall leaves the box on Seatbelt.
-	expect(await run(`(reset)${ROUTE_SMT}${on}(assert (= verdict 0))(assert (not outside))(assert (not walled))(assert (not (= route 0)))(check-sat)`)).toBe("unsat");
+	expect(await run(`(reset)${ROUTE_SMT}${on}(assert (not job))(assert (= verdict 0))(assert (not outside))(assert (not walled))(assert (not (= route 0)))(check-sat)`)).toBe("unsat");
 	// Linux, or a box that does not work: every verdict keeps the aeb7e07 route.
-	expect(await run(`(reset)${ROUTE_SMT}(assert (or (not seatbelt) (not enabled)))(assert (not (= route 3)))(check-sat)`)).toBe("unsat");
+	expect(await run(`(reset)${ROUTE_SMT}(assert (not job))(assert (or (not seatbelt) (not enabled)))(assert (not (= route 3)))(check-sat)`)).toBe("unsat");
+	// T24 (I.job, review G1 F2): a job's call never takes the aeb7e07 route, is blocked wherever it could not run in the
+	// box, and a yes on its card runs it boxed or nowhere.
+	expect(await run(`(reset)${ROUTE_SMT}(assert job)(assert (= route 3))(check-sat)`)).toBe("unsat");
+	expect(await run(`(reset)${ROUTE_SMT}(assert job)(assert (or (not seatbelt) paused (not configured) (not enabled) (not hasUI) outside walled))(assert (not (= route 2)))(check-sat)`)).toBe("unsat");
+	expect(await run(`(reset)${ROUTE_SMT}(assert job)(assert approved)(assert (not (= route 0)))(assert (not (= route 2)))(check-sat)`)).toBe("unsat");
 	// Each call Z3 finds inside an allow rule, replayed: the TS route is the SMT route at its own facts.
 	let witnessed = 0;
 	let allowed = 0;
@@ -458,7 +511,7 @@ test("V34 (SPEC-boundary): a call Z3 finds inside an allow rule is never routed 
 					allowed++;
 					const out = outsideReason(d, prep, env, env.root);
 					const f = prep.subjects.length ? features(prep.subjects[0], env) : undefined;
-					const facts: Record<string, boolean> = { monitorStage: false, classifierAsk: d.stage === "fallback" || d.stage === "jev", forcedAsk: !!d.forcedAsk, hasUI: true, approved: false, net: !!f?.net || out === "net", remote: f?.host !== undefined || out === "remote", hostOnly: out === "host-only", publish: out === "publish", walled: false, seatbelt: true, paused: false, configured: true, enabled: true };
+					const facts: Record<string, boolean> = { monitorStage: false, classifierAsk: d.stage === "fallback" || d.stage === "jev", forcedAsk: !!d.forcedAsk, hasUI: true, approved: false, net: !!f?.net || out === "net", remote: f?.host !== undefined || out === "remote", hostOnly: out === "host-only", publish: out === "publish", walled: false, seatbelt: true, paused: false, configured: true, enabled: true, job: false };
 					const pin = Object.entries(facts).map(([k, v]) => (v ? `(assert ${k})` : `(assert (not ${k}))`)).join("");
 					if ((await run(`(reset)${ROUTE_SMT}(assert (= verdict 0))${pin}(check-sat)`)) !== "sat") throw new Error("facts unsat");
 					const got = await run("(get-value (route))");

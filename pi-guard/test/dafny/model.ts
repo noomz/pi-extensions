@@ -49,8 +49,12 @@ export interface ModelReq {
 	monitorDenied: boolean;
 	parseOk: boolean;
 	provenance: boolean;
-	/** SPEC-decidable V23: admit.ts lifetimeWhy names a job the call leaves running. */
-	outlives: boolean;
+	/** SPEC-decidable V23 at T24: every lifetime form is local and stays in the box (admit.ts jobFormWhy, no remote one). */
+	outlivesJob: boolean;
+	/** Any other lifetime form (lifetimeWhy and not outlivesJob): refused whatever jobsOn says. */
+	outlivesOther: boolean;
+	/** DecideDeps.jobs === true. */
+	jobsOn: boolean;
 }
 
 export type Verdict = "Allowed" | "Asked" | "Denied";
@@ -140,7 +144,9 @@ export function loadModel() {
 			q.monitorDenied,
 			q.parseOk,
 			q.provenance,
-			q.outlives,
+			q.outlivesJob,
+			q.outlivesOther,
+			q.jobsOn,
 		);
 
 	return {
@@ -160,7 +166,7 @@ export function loadModel() {
 		/** SPEC-boundary V34 (T22): Decide.BashRoute for route.ts bashRoute's input. */
 		bashRoute: (i: RouteInput): BashRoute => {
 			const v = i.decision === "allow" ? Decide.Decision.create_Allowed() : i.decision === "deny" ? Decide.Decision.create_Denied() : Decide.Decision.create_Asked();
-			const r = D.BashRoute(v, i.stage === "monitor", i.stage === "fallback" || i.stage === "jev", i.forcedAsk, i.hasUI, i.approved, i.outside !== undefined, i.walled, i.backend === "seatbelt", i.paused, i.configured, i.enabled);
+			const r = D.BashRoute(v, i.stage === "monitor", i.stage === "fallback" || i.stage === "jev", i.forcedAsk, i.hasUI, i.approved, i.outside !== undefined, i.walled, i.backend === "seatbelt", i.paused, i.configured, i.enabled, i.job === true);
 			return r.is_Box ? "box" : r.is_Card ? "card" : r.is_Block ? "block" : "legacy";
 		},
 		/** SPEC-boundary I.wall, V32 (T22): Decide.WallAsk for walls.ts askFromFacts's facts, as "told", "protected", "protected-once" or "folder-<n>". */

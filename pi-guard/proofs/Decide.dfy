@@ -17,11 +17,15 @@ module Decide {
   // analyse() refuses it (neverListReason), after the deny rules and before the monitor and provenance.
   datatype Subj = Subj(c: Call, builtin: bool, onlySetsDir: bool, legacyUnseen: bool, neverW: bool)
 
-  // outlives (SPEC-decidable V23, admit.ts lifetimeWhy): the call starts a job pi-guard cannot supervise. Never with
-  // unresolved, which is an edit or write.
+  // SPEC-decidable V23, admit.ts lifetimeWhy: the call starts a job that outlives it. Never with unresolved, which is
+  // an edit or write. T24 (SPEC-boundary I.job) splits it: outlivesJob, every lifetime form is local and stays in the box
+  // (admit.ts jobFormWhy, no remote one); outlivesOther, any other (a remote script's, a service start, setsid). jobsOn:
+  // the session runs jobs in the box (DecideDeps.jobs). A job form is refused only with jobs off (give-up 5).
   datatype Req = Req(
     subjects: seq<Subj>, unresolved: bool, hardDenied: bool, monitorDenied: bool,
-    parseOk: bool, provenance: bool, outlives: bool)
+    parseOk: bool, provenance: bool, outlivesJob: bool, outlivesOther: bool, jobsOn: bool)
+
+  predicate LifeRefused(q: Req) { q.outlivesOther || (q.outlivesJob && !q.jobsOn) }
 
   predicate HostCd(rules: seq<Rule>, s: Subj) {
     s.c.tool == Bash && s.c.host.Some? && s.onlySetsDir &&
@@ -42,7 +46,7 @@ module Decide {
   // then coverage and ask rules (B23: deny rules before the monitor; all deny, so this order of the model is unchanged).
   function Decide(rules: seq<Rule>, q: Req): Decision {
     if q.unresolved then Asked
-    else if q.hardDenied || q.outlives || q.monitorDenied then Denied
+    else if q.hardDenied || LifeRefused(q) || q.monitorDenied then Denied
     else if HitBy(rules, q, Deny) || NeverHit(q) then Denied
     else if q.provenance then Asked
     else if |q.subjects| > 0 && q.parseOk && (forall s :: s in q.subjects ==> Covered(rules, s)) && !HitBy(rules, q, Ask) then Allowed
@@ -151,7 +155,7 @@ module Decide {
 
   function OwedOf(rules: seq<Rule>, q: Req): Owed {
     if q.unresolved then Owed(false, true)
-    else if q.hardDenied || q.outlives || HitBy(rules, q, Deny) || NeverHit(q) then Owed(true, false)
+    else if q.hardDenied || LifeRefused(q) || HitBy(rules, q, Deny) || NeverHit(q) then Owed(true, false)
     else if q.monitorDenied then Owed(false, true)
     else Owed(false, Decide(rules, q) != Allowed)
   }
@@ -216,7 +220,7 @@ module Decide {
 
   function DecideN(grants: map<Rule, Call>, rules: seq<Rule>, q: Req): Decision {
     if q.unresolved then Asked
-    else if q.hardDenied || q.outlives || q.monitorDenied then Denied
+    else if q.hardDenied || LifeRefused(q) || q.monitorDenied then Denied
     else if HitBy(rules, q, Deny) || NeverHit(q) then Denied
     else if q.provenance then Asked
     else if |q.subjects| > 0 && q.parseOk && (forall s :: s in q.subjects ==> CoveredN(grants, rules, s)) && !HitBy(rules, q, Ask) then Allowed
@@ -225,7 +229,7 @@ module Decide {
 
   function OwedOfN(grants: map<Rule, Call>, rules: seq<Rule>, q: Req): Owed {
     if q.unresolved then Owed(false, true)
-    else if q.hardDenied || q.outlives || HitBy(rules, q, Deny) || NeverHit(q) then Owed(true, false)
+    else if q.hardDenied || LifeRefused(q) || HitBy(rules, q, Deny) || NeverHit(q) then Owed(true, false)
     else if q.monitorDenied then Owed(false, true)
     else Owed(false, DecideN(grants, rules, q) != Allowed)
   }
@@ -289,9 +293,30 @@ module Decide {
   // name, and whose facts all match what pi records (source, scope, origin, path; abstracted here as one value).
 
   lemma UnsupervisedRefused(grants: map<Rule, Call>, rules: seq<Rule>, q: Req)
-    requires q.outlives && !q.unresolved
+    requires LifeRefused(q) && !q.unresolved
     ensures Decide(rules, q) == Denied && DecideN(grants, rules, q) == Denied
     ensures OwedOf(rules, q) == Owed(true, false) && OwedOfN(grants, rules, q) == Owed(true, false)
+  {}
+
+  // T24 (V23 staging): a lifetime form in a remote script, a service start or setsid is refused whatever jobsOn says.
+  lemma RemoteLifetimeRefused(grants: map<Rule, Call>, rules: seq<Rule>, q: Req)
+    requires q.outlivesOther && !q.unresolved
+    ensures DecideN(grants, rules, q) == Denied && OwedOfN(grants, rules, q) == Owed(true, false)
+  {}
+
+  // T24: with jobs off a job form is refused exactly as the 9c73fae model refused every lifetime form.
+  lemma JobsOffAsBase(grants: map<Rule, Call>, rules: seq<Rule>, q: Req)
+    requires !q.jobsOn
+    ensures DecideN(grants, rules, q) == DecideN(grants, rules, q.(outlivesOther := q.outlivesOther || q.outlivesJob, outlivesJob := false))
+    ensures OwedOfN(grants, rules, q) == OwedOfN(grants, rules, q.(outlivesOther := q.outlivesOther || q.outlivesJob, outlivesJob := false))
+  {}
+
+  // T24, give-up 5: with jobs on, a call whose only lifetime forms stay in the box gets its foreground verdict; nothing
+  // but its lifetime moves.
+  lemma JobFormForegroundVerdict(grants: map<Rule, Call>, rules: seq<Rule>, q: Req)
+    requires q.jobsOn && !q.outlivesOther
+    ensures DecideN(grants, rules, q) == DecideN(grants, rules, q.(outlivesJob := false))
+    ensures OwedOfN(grants, rules, q) == OwedOfN(grants, rules, q.(outlivesJob := false))
   {}
 
   datatype ToolId = ToolId(name: string, builtinPath: bool, facts: string)
@@ -517,8 +542,10 @@ module Decide {
   datatype Route = Box | Card | Block | Legacy
 
   function BashRoute(v: Decision, monitorStage: bool, classifierAsk: bool, forcedAsk: bool, hasUI: bool, approved: bool,
-                     outside: bool, walled: bool, seatbelt: bool, paused: bool, configured: bool, enabled: bool): Route {
-    if !seatbelt || paused || !configured || !enabled then Legacy
+                     outside: bool, walled: bool, seatbelt: bool, paused: bool, configured: bool, enabled: bool, job: bool): Route {
+    // T24 (review G1 F2): a job's call runs in the box or is blocked, checked before the monitor card.
+    if job && (!seatbelt || paused || !configured || !enabled || !hasUI || outside || walled) then Block
+    else if !seatbelt || paused || !configured || !enabled then Legacy
     else if v == Denied then (if monitorStage && hasUI then (if approved && !outside && !walled then Box else Card) else Block)
     else if outside || walled then Legacy
     else if v == Allowed then Box
@@ -528,14 +555,23 @@ module Decide {
 
   // An allowed call that needs neither the network nor a host program, and never hit a wall, runs boxed on Seatbelt.
   lemma AllowBoxableNeverHost(monitorStage: bool, classifierAsk: bool, forcedAsk: bool, hasUI: bool, approved: bool)
-    ensures BashRoute(Allowed, monitorStage, classifierAsk, forcedAsk, hasUI, approved, false, false, true, false, true, true) == Box
+    ensures BashRoute(Allowed, monitorStage, classifierAsk, forcedAsk, hasUI, approved, false, false, true, false, true, true, false) == Box
   {}
 
   // Linux (no Seatbelt), /guard off, sandbox not set up, and a session whose box does not work keep the aeb7e07 route
   // for every verdict (finding 13 of the Gemini review of P1.2: paused and not configured too).
   lemma LinuxLegacy(v: Decision, monitorStage: bool, classifierAsk: bool, forcedAsk: bool, hasUI: bool, approved: bool,
                     outside: bool, walled: bool, seatbelt: bool, paused: bool, configured: bool, enabled: bool)
-    ensures !seatbelt || paused || !configured || !enabled ==> BashRoute(v, monitorStage, classifierAsk, forcedAsk, hasUI, approved, outside, walled, seatbelt, paused, configured, enabled) == Legacy
+    ensures !seatbelt || paused || !configured || !enabled ==> BashRoute(v, monitorStage, classifierAsk, forcedAsk, hasUI, approved, outside, walled, seatbelt, paused, configured, enabled, false) == Legacy
+  {}
+
+  // T24 (I.job, D5, review G1 F2): a job's call never takes the aeb7e07 route; where it could not run in the box it is
+  // blocked; a yes on its card runs it in the box or nowhere.
+  lemma JobNeverLegacy(v: Decision, monitorStage: bool, classifierAsk: bool, forcedAsk: bool, hasUI: bool, approved: bool,
+                       outside: bool, walled: bool, seatbelt: bool, paused: bool, configured: bool, enabled: bool)
+    ensures BashRoute(v, monitorStage, classifierAsk, forcedAsk, hasUI, approved, outside, walled, seatbelt, paused, configured, enabled, true) != Legacy
+    ensures (!seatbelt || paused || !configured || !enabled || !hasUI || outside || walled) ==> BashRoute(v, monitorStage, classifierAsk, forcedAsk, hasUI, approved, outside, walled, seatbelt, paused, configured, enabled, true) == Block
+    ensures approved ==> BashRoute(v, monitorStage, classifierAsk, forcedAsk, hasUI, approved, outside, walled, seatbelt, paused, configured, enabled, true) in {Box, Block}
   {}
 
   // SPEC-boundary I.wall, V32, V37 (T22): box/walls.ts askFromFacts over the facts wallFacts computes, each a free
@@ -599,15 +635,15 @@ module Decide {
   // Gemini review of P1.2, finding 13 (V34): on Seatbelt with the box working and the guard on, an approved card never
   // sends a boxable call to the host: it runs boxed, or a denial blocks it.
   lemma ApprovedNeverHost(v: Decision, monitorStage: bool, classifierAsk: bool, forcedAsk: bool, hasUI: bool)
-    ensures BashRoute(v, monitorStage, classifierAsk, forcedAsk, hasUI, true, false, false, true, false, true, true) in {Box, Block}
-    ensures v != Denied ==> BashRoute(v, monitorStage, classifierAsk, forcedAsk, hasUI, true, false, false, true, false, true, true) == Box
+    ensures BashRoute(v, monitorStage, classifierAsk, forcedAsk, hasUI, true, false, false, true, false, true, true, false) in {Box, Block}
+    ensures v != Denied ==> BashRoute(v, monitorStage, classifierAsk, forcedAsk, hasUI, true, false, false, true, false, true, true, false) == Box
   {}
 
   // Finding 13: a denial that is not the monitor's (a person cannot answer it) is blocked, never boxed or sent to the
   // host; no denial takes the aeb7e07 route while the box works.
   lemma DeniedNeverHost(monitorStage: bool, classifierAsk: bool, forcedAsk: bool, hasUI: bool, approved: bool, outside: bool, walled: bool)
-    ensures !monitorStage ==> BashRoute(Denied, monitorStage, classifierAsk, forcedAsk, hasUI, approved, outside, walled, true, false, true, true) == Block
-    ensures BashRoute(Denied, monitorStage, classifierAsk, forcedAsk, hasUI, approved, outside, walled, true, false, true, true) != Legacy
+    ensures !monitorStage ==> BashRoute(Denied, monitorStage, classifierAsk, forcedAsk, hasUI, approved, outside, walled, true, false, true, true, false) == Block
+    ensures BashRoute(Denied, monitorStage, classifierAsk, forcedAsk, hasUI, approved, outside, walled, true, false, true, true, false) != Legacy
   {}
 
   // SPEC-boundary I.door, V19 (T23): door/verdict.ts doorFromFacts over its facts, each a free boolean, in its order:

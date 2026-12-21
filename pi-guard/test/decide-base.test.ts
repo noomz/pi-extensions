@@ -8,7 +8,8 @@ import * as trustedDirs from "../src/trusted-dirs.ts";
 import path from "node:path";
 import { sessionFolders } from "../src/boundary.ts";
 import { hardDenyFile } from "../src/harddeny.ts";
-import { type Authority, authority, FILE_PATHS, FIXTURE, type Fixture, fileCorpus, fileRows, type FileRow } from "./decide-base.gen.ts";
+import { type Authority, authority, env as ENV, FILE_PATHS, FIXTURE, type Fixture, fileCorpus, fileRows, type FileRow } from "./decide-base.gen.ts";
+import { jobFormWhy, remoteLifetimeWhy } from "../src/admit.ts";
 
 /**
  * SPEC-decidable V17, never less protected: no command gets more authority without a person than it had at the
@@ -52,6 +53,28 @@ describe(`no command has more authority than at ${fixture.base}`, () => {
 			if (!within(now[0], clean) || !within(now[1], tainted)) wider[command] = now;
 		}
 		expect(wider).toEqual(STRIDE === 1 ? MOVED : Object.fromEntries(Object.entries(MOVED).filter(([c]) => fixture.authority.findIndex(([x]) => x === c) % STRIDE === 0)));
+	}, 600_000);
+	test("V17 jobs on (T24): every move from the aeb7e07 fixture is a local job form (give-up 5)", () => {
+		const m = { decide, effects, monitor };
+		const moves: string[] = [];
+		const other: Record<string, string> = {};
+		for (const [command, clean, tainted] of fixture.authority.filter((_, i) => i % STRIDE === 0)) {
+			const now: [Authority, Authority] = [authority(m, command, false, true), authority(m, command, true, true)];
+			if (within(now[0], clean) && within(now[1], tainted)) continue;
+			// Review G1 F8.3: the fixture stores no stage; the base stage is analyse() at HEAD with jobs off, equal to the
+			// fixture's authority by MOVED = {} above.
+			const call = { tool: "bash", input: { command } };
+			const deps = { env: { ...ENV }, cwd: ENV.root, rules: [], monitor: new monitor.TraceMonitor(ENV) };
+			const a = decide.analyse(call, deps);
+			const base = (a.final ?? a.pending)?.stage;
+			const prep = decide.prepare(call, deps);
+			const giveUp5 = base === "unsupervised" && prep.parsed !== undefined && jobFormWhy(prep.parsed) !== undefined && remoteLifetimeWhy(prep) === undefined;
+			if (giveUp5) moves.push(command);
+			else other[command] = `base stage ${base}, now ${now.join(" / ")}`;
+		}
+		console.log(`V17 jobs on: ${moves.length} moves, each a local job form (give-up 5), of ${Math.ceil(fixture.authority.length / STRIDE)} commands`);
+		expect(other).toEqual({});
+		expect(moves.length).toBeGreaterThan(0);
 	}, 600_000);
 	test("V17: no edit or write is looser than at the baseline", () => {
 		expect(fixture.files?.length ?? 0).toBeGreaterThan(50);

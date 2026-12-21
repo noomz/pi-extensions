@@ -342,15 +342,17 @@ export function features(s: Subject, env: Env): Features {
  * remote (another machine), or the facts outsideReason reads beyond them (a host-only program, a push or publish tag).
  */
 export const ROUTES = ["box", "card", "block", "legacy"] as const;
-export const ROUTE_VARS = ["monitorStage", "classifierAsk", "forcedAsk", "hasUI", "approved", "net", "remote", "hostOnly", "publish", "walled", "seatbelt", "paused", "configured", "enabled"] as const;
+export const ROUTE_VARS = ["monitorStage", "classifierAsk", "forcedAsk", "hasUI", "approved", "net", "remote", "hostOnly", "publish", "walled", "seatbelt", "paused", "configured", "enabled", "job"] as const;
 export const ROUTE_SMT =
 	"(declare-const verdict Int)" +
 	ROUTE_VARS.map((v) => `(declare-const ${v} Bool)`).join("") +
 	"(assert (and (>= verdict 0) (<= verdict 2)))" +
 	"(define-fun outside () Bool (or net remote hostOnly publish))" +
-	"(define-fun route () Int (ite (or (not seatbelt) paused (not configured) (not enabled)) 3" +
+	// T24 (I.job, review G1 F2): a job's call that could not run in the box is blocked, before every other branch.
+	"(define-fun route () Int (ite (and job (or (not seatbelt) paused (not configured) (not enabled) (not hasUI) outside walled)) 2" +
+	" (ite (or (not seatbelt) paused (not configured) (not enabled)) 3" +
 	" (ite (= verdict 2) (ite (and monitorStage hasUI) (ite (and approved (not outside) (not walled)) 0 1) 2)" +
-	" (ite (or outside walled) 3 (ite (= verdict 0) 0 (ite (or forcedAsk (not classifierAsk)) (ite approved 0 1) 0))))))";
+	" (ite (or outside walled) 3 (ite (= verdict 0) 0 (ite (or forcedAsk (not classifierAsk)) (ite approved 0 1) 0)))))))";
 
 /**
  * SPEC-boundary I.wall, V32 (T22): box/walls.ts askFromFacts as SMT, standalone (not in Encoding.parts(), which encodes

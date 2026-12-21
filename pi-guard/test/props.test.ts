@@ -30,7 +30,7 @@ import { checkS3, hardDenyBash } from "../src/harddeny.ts";
 import { TraceMonitor } from "../src/monitor.ts";
 import { commitKeeps, type Keep } from "../src/keep.ts";
 import { type AnswerEntry, answerEntries, answerEntry } from "../src/log.ts";
-import { admitList, admitTool, parseAdmitEntries } from "../src/admit.ts";
+import { admitList, admitTool, parseAdmitEntries, remoteLifetimeWhy, serviceKind } from "../src/admit.ts";
 import type { RunStatus } from "../src/log.ts";
 import { planOffers } from "../src/offers.ts";
 import { parseCommand, type SimpleCommand } from "../src/parse.ts";
@@ -477,10 +477,10 @@ describe("sandbox (box) invariants", () => {
 
 describe("decidable requests (SPEC-decidable V18, V19)", () => {
 	const bash = (cmd: string) => ({ tool: "bash", input: { command: cmd } });
-	const verdictOf = (cmd: string, rules: Rule[] = [], taint = false) => {
+	const verdictOf = (cmd: string, rules: Rule[] = [], taint = false, jobs = false) => {
 		const monitor = new TraceMonitor(env);
 		if (taint) monitor.observe({ tool: "read", path: `${env.home}/.ssh/id_ed25519` });
-		const deps = { env, cwd: env.root, rules, monitor };
+		const deps = { env, cwd: env.root, rules, monitor, ...(jobs ? { jobs: true as const } : {}) };
 		const a = analyse(bash(cmd), deps);
 		const prep = prepare(bash(cmd), deps);
 		const d = (a.final ?? a.pending) as Decision;
@@ -572,7 +572,7 @@ describe("decidable requests (SPEC-decidable V18, V19)", () => {
 		);
 	}, TIMEOUT);
 
-test("V23: a job that outlives the call is refused whatever the rules, the taint, the box or /guard off say", () => {
+test("V23, jobs off (default deps): a job that outlives the call is refused whatever the rules, the taint, the box or /guard off say", () => {
 		const seen = { refused: 0, coveredAlone: 0 };
 		const forms = (c: string) => [`${c} &`, `${c} & wait`, `nohup ${c}`, `setsid ${c}`, `${c}; sleep 1 & exit 0; wait`, `${c} & disown`, `cd src && ${c} &`];
 		fc.assert(
@@ -597,7 +597,37 @@ test("V23: a job that outlives the call is refused whatever the rules, the taint
 		expect(seen.coveredAlone).toBeGreaterThan(0);
 	}, TIMEOUT);
 
-	test("V23: the refusal and the record read one predicate: stage unsupervised exactly when the request outlives the call", () => {
+	test("V23 at T24: with jobs on, a command and the same command with ` &` appended get the same decision and stage, unless the command has a remote script or a service start (then unsupervised)", () => {
+		const seen = { same: 0, refused: 0 };
+		fc.assert(
+			fc.property(calls, fc.constantFrom(...WHATS), fc.boolean(), fc.constantFrom("bg", "remote", "service"), (c, what, taint, form) => {
+				const rules = rulesFor(c, what);
+				const fg = verdictOf(c, rules, taint, true).d;
+				// A command that already has a lifetime form (the generator's `… &`) is not a foreground command.
+				if (fg.job !== undefined || fg.stage === "unsupervised") return true;
+				const cmd = form === "bg" ? `${c} &` : form === "remote" ? `ssh build-mac '${c.replace(/'/g, "'\\''")} &'` : `${c} & crontab f`;
+				const { d, prep } = verdictOf(cmd, rules, taint, true);
+				if (fg.stage === "hard-deny" || d.stage === "hard-deny") return true;
+				const other = remoteLifetimeWhy(prep) !== undefined || (prep.parsed?.commands ?? []).some((x) => serviceKind(x) === "start" && x.program !== "disown");
+				// An opaque remote script (not expanded: prep.remotes empty) is asked as at aeb7e07, never a job: not this property's.
+				if (form === "remote" && !prep.remotes?.length) return true;
+				if (form !== "bg" && !other) throw new Error(explain(cmd, d, "the remote or service form was not read as one"));
+				if (other) {
+					if (d.decision !== "deny" || d.stage !== "unsupervised" || d.job !== undefined) throw new Error(explain(cmd, d, "remote or service start not refused"));
+					seen.refused++;
+				} else {
+					if (d.decision !== fg.decision || d.stage !== fg.stage || d.job === undefined) throw new Error(explain(cmd, d, `foreground ${fg.decision} ${fg.stage}`));
+					seen.same++;
+				}
+				return true;
+			}),
+			{ ...opts, numRuns: Math.max(200, (opts as { numRuns?: number }).numRuns ?? 0) },
+		);
+		expect(seen.same).toBeGreaterThan(0);
+		expect(seen.refused).toBeGreaterThan(0);
+	}, TIMEOUT);
+
+	test("V23, jobs off (default deps): the refusal and the record read one predicate: stage unsupervised exactly when the request outlives the call", () => {
 		const seen = { outlives: 0, returns: 0 };
 		fc.assert(
 			fc.property(calls, fc.constantFrom(...WHATS), (cmd, what) => {
