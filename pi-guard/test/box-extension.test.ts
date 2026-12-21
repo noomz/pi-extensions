@@ -2954,7 +2954,7 @@ describe("T22: the wall card at the walled run's tool_result (I.wall, V19, V20, 
 
 
 describe("T23 (I.door): startBox gives a Seatbelt run its door and marker", () => {
-	test("with a door: the marker exists 0600 before the run, the policy names socket, marker and shims, and the run's cleanup removes it; bwrap and no door: none", async () => {
+	test("with a door: the marker exists 0400 before the run, the policy names socket, marker and shims, and the run's cleanup removes it; bwrap and no door: none", async () => {
 		const { startBox } = await import("../src/box/run.ts");
 		const { BoxState } = await import("../src/box/state.ts");
 		const { CheckpointStore } = await import("../src/checkpoint/store.ts");
@@ -2989,7 +2989,8 @@ describe("T23 (I.door): startBox gives a Seatbelt run its door and marker", () =
 			expect(r.ok).toBe(true);
 			if (!r.ok) return;
 			const marker = markerOf(places, r.run.runId);
-			expect(fs.statSync(marker).mode & 0o777).toBe(0o600);
+			// T24 review G1 F7: the probe is 0400 (the box cannot grow it; the relay reads the profile, not the mode).
+			expect(fs.statSync(marker).mode & 0o777).toBe(0o400);
 			expect(seen.at(-1)?.door).toEqual({ socket: places.socket, marker, markerRoot: path.dirname(places.markers), shims: places.shims, waitMs: 1234 });
 			r.run.wrappedRun.cleanup();
 			expect(fs.existsSync(path.dirname(marker))).toBe(false);

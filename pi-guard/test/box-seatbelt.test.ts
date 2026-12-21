@@ -1298,3 +1298,37 @@ describe("T23 P2.4: socket allows in the profile (I.door, V20, Open question 4)"
 		}
 	});
 });
+
+describe("T24 (I.job, D1): the session job marker in the profile", () => {
+	const door = { socket: "/h/.local/state/pi-guard/s/abcd1234.sock", marker: "/h/.local/state/pi-guard-run/abcd1234/r1/probe", markerRoot: "/h/.local/state/pi-guard-run", shims: "/h/.local/state/pi-guard/p/abcd1234", waitMs: 130000 };
+	const jobs = { marker: door.marker, session: "/h/.local/state/pi-guard-run/abcd1234/.job/probe", markerRoot: door.markerRoot };
+	const base: BoxPolicy = { ...empty, roots: ["/w"], writable: ["/w"], never: ["/h/.zshrc", "/h/.local/state/pi-guard"], readOnly: ["/h/.zshrc", "/h/.local/state/pi-guard"], hidden: ["/h/.ssh"] };
+	const runAllow = `(allow file-write-data (literal "${jobs.marker}"))`;
+	const sessionAllow = `(allow file-write-data (literal "${jobs.session}"))`;
+	const rootWrite = `(deny file-write* (subpath "${jobs.markerRoot}") (with message "PG-r1"))`;
+	const rootRead = `(deny file-read* (subpath "${jobs.markerRoot}") (with message "PG-r1"))`;
+	for (const [name, p] of [
+		["with a door", { ...base, door, jobs }],
+		["without a door", { ...base, jobs }],
+		["a read-only run (no roots) without a door", { ...base, roots: [], writable: [], jobs }],
+	] as const) {
+		test(`${name}: one deny on the marker root, then file-write-data on both markers and nothing else; the read deny stays`, () => {
+			const lines = seatbeltProfile(p as BoxPolicy, "PG-r1").split("\n");
+			const at = lines.indexOf(rootWrite);
+			expect(at).toBeGreaterThan(0);
+			expect(lines.filter((l) => l === rootWrite).length).toBe(1);
+			expect(lines.slice(at + 1, at + 3)).toEqual([runAllow, sessionAllow]);
+			expect(lines.filter((l) => l.includes("pi-guard-run") && l.startsWith("(allow")).length).toBe(2);
+			expect(lines.filter((l) => l === rootRead).length).toBe(1);
+			const neverStart = lines.findIndex((l) => l.startsWith("; Never lists"));
+			expect(at).toBeLessThan(neverStart);
+		});
+	}
+	test("jobs off: the profile is what it was without jobs, with and without a door", () => {
+		const withDoor = seatbeltProfile({ ...base, door }, "PG-r1");
+		const withJobs = seatbeltProfile({ ...base, door, jobs }, "PG-r1");
+		expect(withJobs.split("\n").filter((l) => l !== sessionAllow).join("\n")).toBe(withDoor);
+		const plain = seatbeltProfile(base, "PG-r1");
+		expect(plain.includes("pi-guard-run") || plain.includes("file-write-data")).toBe(false);
+	});
+});
