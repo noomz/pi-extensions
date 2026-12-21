@@ -7,7 +7,8 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { type DoorPlaces, jobMarkerOf, markerOf, RUN_ID, session8 } from "../door/places.ts";
+import { doorJobFiles } from "../door/job.ts";
+import { type DoorPlaces, doorJobDir, jobMarkerOf, markerOf, RUN_ID, session8 } from "../door/places.ts";
 import { printable } from "../ui.ts";
 
 export interface JobProc {
@@ -175,6 +176,53 @@ export function namedPlaces(own: Pick<DoorPlaces, "socket" | "markers">, name: s
 export const jobWalkOf = (boxDir: string, runId: string) => path.join(boxDir, `${runId}.walk`);
 
 /**
+ * T24 P3.2 (D10, review G1 F6.6): a door job's marker and control are those of its id dN under some start's markers folder
+ * (<start>/.dj-N/probe and /control), and it has no walk (walkFile ""); only then may its folder be removed.
+ */
+export function doorJobPathsOk(j: Pick<Job, "id" | "kind" | "marker" | "control" | "walkFile" | "runId">): boolean {
+	const m = /^d([1-9]\d{0,8})$/.exec(j.id);
+	if (!m || j.kind !== "door" || j.walkFile !== "" || !RUN_ID.test(j.runId)) return false;
+	const start = path.dirname(path.dirname(j.marker));
+	if (!PLACE_NAME.test(path.basename(start))) return false;
+	const f = doorJobFiles(doorJobDir({ markers: start }, Number(m[1])));
+	return j.marker === f.marker && j.control === f.control;
+}
+
+/** A job's own paths are derived ones, by its kind. */
+export const ownPathsOk = (j: Job, boxDir: string) => (j.kind === "door" ? doorJobPathsOk(j) : jobPathsOk(j, boxDir));
+
+/** T24 P3.2 (review G1 F6.6): one scan or stop: a control and the markers scanned with it. */
+export interface ScanGroup {
+	control: string;
+	markers: string[];
+}
+
+/**
+ * Scans and stops grouped by control: the box jobs and the session markers with the session's control, each door job alone
+ * with its own control (never the session's). Groups with no marker left are dropped (one missing marker makes guard-door
+ * scan nothing).
+ */
+export function jobGroups(jobs: readonly Job[], sessionControl: string, sessionMarkers: readonly string[] = []): ScanGroup[] {
+	const out: ScanGroup[] = [{ control: sessionControl, markers: presentMarkers(jobs.filter((j) => j.kind === "box").map((j) => j.marker), sessionMarkers) }];
+	for (const j of jobs) if (j.kind === "door") out.push({ control: j.control, markers: presentMarkers([j.marker]) });
+	return out.filter((g) => g.markers.length);
+}
+
+/** One scan per group, merged by marker. Throws when any scan did not run cleanly. */
+export async function scanGroups(run: JobRun, groups: readonly ScanGroup[]): Promise<Map<string, JobProc[]>> {
+	const found = new Map<string, JobProc[]>();
+	for (const g of groups) for (const [m, procs] of await scanJobs(run, g.control, g.markers)) found.set(m, procs);
+	return found;
+}
+
+/** One stop per group: what is left over all of them. Throws when any stop did not run. */
+export async function stopGroups(run: JobRun, groups: readonly ScanGroup[], graceMs = JOB_STOP_GRACE_MS): Promise<JobProc[]> {
+	const left: JobProc[] = [];
+	for (const g of groups) left.push(...(await stopJobs(run, g.control, g.markers, graceMs)));
+	return left;
+}
+
+/**
  * Review C1 H3: a job's marker and walk are the ones derived from its run id (a marker under some start's markers folder,
  * the walk in boxDir); only then may its marker folder be removed or its walk closed.
  */
@@ -213,7 +261,9 @@ export function checkJobRecord(raw: unknown, name: string, own: Pick<DoorPlaces,
 	for (const j of r.jobs as unknown[]) {
 		const x = j as Job;
 		if (!x || typeof x !== "object" || !str(x.id) || !/^[jd]\d+$/.test(x.id) || (x.kind !== "box" && x.kind !== "door") || !str(x.command) || !str(x.startedAt) || !str(x.runId)) return undefined;
-		if (!str(x.marker) || !str(x.walkFile) || x.control !== own.control || !jobPathsOk(x, boxDir) || !sameSession(path.dirname(path.dirname(x.marker)))) return undefined;
+		if (!str(x.marker) || !str(x.walkFile) || !sameSession(path.dirname(path.dirname(x.marker)))) return undefined;
+		// T24 P3.2: a door job has its own derived control and no walk; a box job the session's control and its run's walk.
+		if (x.kind === "door" ? !doorJobPathsOk(x) : x.control !== own.control || !jobPathsOk(x, boxDir)) return undefined;
 		if (!Array.isArray(x.procs) || !x.procs.every(isProc)) return undefined;
 	}
 	return r as JobRecord;
@@ -251,8 +301,13 @@ export class JobTable {
 	private jobs = new Map<string, Job>();
 	private next = { box: 1, door: 1 };
 
-	add(j: Omit<Job, "id">): Job {
-		const id = j.kind === "box" ? `j${this.next.box++}` : `d${this.next.door++}`;
+	/** T24 P3.2: the next id of a kind, taken now (a door job's folder is named after it before it starts). */
+	reserve(kind: Job["kind"]): string {
+		return kind === "box" ? `j${this.next.box++}` : `d${this.next.door++}`;
+	}
+
+	add(j: Omit<Job, "id">, reserved?: string): Job {
+		const id = reserved ?? this.reserve(j.kind);
 		const job = { ...j, id };
 		this.jobs.set(id, job);
 		return job;
@@ -307,7 +362,7 @@ export class JobTable {
 	}
 
 	/** One line per job: id, command first line (80 chars at most), pid and name of each process, start time. */
-	viewLines(): string[] {
-		return this.live().map((j) => `${j.id}  ${printable(firstLine(j.command))}  ${j.unconfirmed ? "(not checked yet)" : procsText(j.procs)}  since ${j.startedAt}`);
+	viewLines(kind?: Job["kind"]): string[] {
+		return this.live().filter((j) => kind === undefined || j.kind === kind).map((j) => `${j.id}  ${printable(firstLine(j.command))}  ${j.unconfirmed ? "(not checked yet)" : procsText(j.procs)}  since ${j.startedAt}`);
 	}
 }

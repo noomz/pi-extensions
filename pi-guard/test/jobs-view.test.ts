@@ -48,7 +48,7 @@ describe("T24 Task 7: boundary view and prompt", () => {
 		expect(boundaryLines(b)).toContain("outside the box: nothing");
 	});
 	test("the prompt's jobs line: on, off with why, and none when the boundary says nothing about jobs", () => {
-		expect(jobsPromptLine(true)).toBe("Jobs: a command ending in & (X &, nohup X &) runs in the sandbox as a job; it is listed and stopped when the session ends. Redirect its output to a file. setsid X and daemonize X stay refused.");
+		expect(jobsPromptLine(true)).toBe("Jobs: a command ending in & (X &, nohup X &) runs in the sandbox as a job; it is listed and stopped when the session ends. Redirect its output to a file. setsid X and daemonize X stay refused. A program that must keep running outside the sandbox starts with `guard-door --job <program> <args>`: the owner is asked each time; it is listed and stopped when the session ends.");
 		expect(jobsPromptLine(false, "/guard off")).toBe("Jobs: off (/guard off): commands that leave a process running are refused.");
 		expect(boundaryPrompt({ ...b, jobsOn: true })).toContain(jobsPromptLine(true));
 		expect(boundaryPrompt({ ...b, jobsOff: "/guard off" })).toContain(jobsPromptLine(false, "/guard off"));

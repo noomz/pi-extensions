@@ -26,7 +26,7 @@ import { denialEvidence, logWalls, networkDenied, recordedOf, verifiedTargets, w
 import { markOf, RECORD_SETTLE_MS, wallDenial } from "./seatbelt.ts";
 import { relatedKeys } from "./related.ts";
 import { type DoorPlaces, jobMarkerOf, markerOf } from "../door/places.ts";
-import { type Job, type JobProc, type JobRun, jobLine, jobPathsOk, presentMarkers, scanJobs } from "./jobs.ts";
+import { doorJobPathsOk, type Job, type JobProc, type JobRun, jobLine, jobPathsOk, presentMarkers, scanJobs } from "./jobs.ts";
 
 export interface BoxDeps {
 	backend: BoxBackend | undefined;
@@ -313,10 +313,16 @@ const sessionMarkerOf = (deps: BoxDeps) => {
  */
 export async function checkJobs(deps: BoxDeps, o: { written?: readonly string[]; warn?: (m: string) => void; sessions?: readonly string[] } = {}): Promise<{ ended: Job[]; walls: Wall[]; failed?: true }> {
 	const live = deps.state.jobs.live().filter((j) => j.kind === "box");
-	if (!live.length || !deps.jobRun) return { ended: [], walls: [] };
+	// T24 P3.2 (review G1 F6.6): door jobs are scanned each alone with its own control; they have no walk.
+	const doors = deps.state.jobs.live().filter((j) => j.kind === "door");
+	if ((!live.length && !doors.length) || !deps.jobRun) return { ended: [], walls: [] };
 	const found = new Map<string, JobProc[]>();
 	let failed = false;
 	try {
+		for (const j of doors) {
+			const ms = presentMarkers([j.marker]);
+			found.set(j.marker, ms.length ? ((await scanJobs(deps.jobRun, j.control, ms)).get(j.marker) ?? []) : []);
+		}
 		for (const control of new Set(live.map((j) => j.control))) {
 			const session = o.sessions ?? [sessionMarkerOf(deps)].filter((m): m is string => m !== undefined);
 			// guard-door names each pid once, by the first marker that flags it: the jobs' own markers first, the session's last.
@@ -346,6 +352,8 @@ export async function checkJobs(deps: BoxDeps, o: { written?: readonly string[];
 			fs.rmSync(path.dirname(j.marker), { recursive: true, force: true });
 		}
 	}
+	// A door job that ended: its own derived folder goes (marker, control, profile).
+	for (const j of ended) if (j.kind === "door" && doorJobPathsOk(j)) fs.rmSync(path.dirname(j.marker), { recursive: true, force: true });
 	return { ended, walls, ...(failed ? { failed: true as const } : {}) };
 }
 

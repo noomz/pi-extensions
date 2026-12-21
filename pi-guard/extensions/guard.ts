@@ -41,7 +41,7 @@ import { filterReaderOutput, grepHits, type HiddenLists, NO_MATCH, READER_TOOLS,
 import { gitPreflight } from "../src/box/git-preflight.ts";
 import { runRoots } from "../src/box/roots.ts";
 import { abortBox, blockedLine, type BoxDeps, checkJobs, describeWalls, finishBox, type PendingWall, planBox, reboxable, recordWall, type RouteCtx, routeOf, startBox } from "../src/box/run.ts";
-import { type Job, type JobProc, type JobRun, jobLine, jobRunOf, jobPathsOk, type Leftover, type NamedPlaces, namedPlaces, ownerAlive, presentMarkers, procsText, readJobRecord, scanJobs, startOf, stopJobs, writeJobRecord } from "../src/box/jobs.ts";
+import { type Job, jobGroups, type JobProc, type JobRun, jobLine, jobRunOf, type Leftover, ownPathsOk, scanGroups, stopGroups, type NamedPlaces, namedPlaces, ownerAlive, presentMarkers, procsText, readJobRecord, scanJobs, startOf, stopJobs, writeJobRecord } from "../src/box/jobs.ts";
 import { ownerFile, pidAlive, sweepStale } from "../src/door/sweep.ts";
 import { measureBoxCost, PROBE_EVERY } from "../src/box/cost.ts";
 import { pickBackend } from "../src/box/select.ts";
@@ -56,7 +56,7 @@ import { type DenialRecord, type Wall, type BoxBackend, type BoxPolicy, type Box
 import { CheckpointStore } from "../src/checkpoint/store.ts";
 import { randomBytes } from "node:crypto";
 import { buildDoor, type Built } from "../src/door/build.ts";
-import { doorPlaces, type DoorPlaces, jobMarkerOf, jobRecordOf, SUN_PATH_MAX } from "../src/door/places.ts";
+import { doorJobDir, doorPlaces, type DoorPlaces, jobLogOf, jobMarkerOf, jobRecordOf, SUN_PATH_MAX } from "../src/door/places.ts";
 import { type DoorAnswer, type DoorCard, type DoorOut, type DoorRecord, type DoorRequest, DoorServer, type HelperRun, type RelayProc, resolveOnHost, SHIM_PROGRAMS } from "../src/door/server.ts";
 import { boxCanWrite, type DoorCtx, HELPER_PROGRAMS } from "../src/door/verdict.ts";
 import { type BuiltinCtx, readGitConfig, replayableDoorAnswer } from "../src/door/builtin.ts";
@@ -394,6 +394,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	let adoptedPlaces: NamedPlaces[] = [];
 	/** D9: other starts' jobs found at this session's start. */
 	let leftoverList: Leftover[] = [];
+	/** T24 P3.2 (review G1 F10.2): door-job notices (exit 71) waiting for the next tool_result. */
+	let pendingJobNotices: string[] = [];
 	/** Review C1 M4: gone owners (pid:start, by record name) whose jobs may still run (the stop left some, or the scan failed): their walks stay pending. */
 	let heldOwners = new Map<string, string>();
 	/** Review C1 H4: this start's job record was written at setup; jobs stay off without it. */
@@ -421,7 +423,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	const withJobs = (b: Boundary, ctx?: { hasUI: boolean }): Boundary => {
 		const why = jobsOffWhy(ctx);
 		const { jobsOn: _on, jobsOff: _off, ...rest } = b;
-		return { ...rest, jobs: box.jobs.viewLines(), doorJobs: b.doorJobs ?? [], ...(why !== undefined ? { jobsOff: why } : { jobsOn: true as const }) };
+		return { ...rest, jobs: box.jobs.viewLines("box"), doorJobs: box.jobs.viewLines("door"), ...(why !== undefined ? { jobsOff: why } : { jobsOn: true as const }) };
 	};
 	/** The status line's leftover text: what other starts left in the sandbox. */
 	const leftoverText = (): string | undefined => {
@@ -445,14 +447,14 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				for (const j of l.jobs) out.push(`    ${l.name}:${j.id}  ${printable((j.command.split("\n")[0] ?? "").slice(0, 80))}`);
 			}
 		}
-		out.push("/guard stop <id> stops one (a leftover by <name>:jN, only when its owner is gone).");
+		out.push("/guard stop <id> stops one (a leftover by <name>:jN or <name>:dN, only when its owner is gone).");
 		return out;
 	}
 	/** SPEC-boundary I.job (D9b, OQ6, OQ7): /guard stop <id>. */
 	async function stopJob(id: string, ctx?: ExtensionContext): Promise<string> {
 		const run = jobRunner;
 		if (!run) return "pi-guard: jobs are not set up this session; nothing to stop";
-		const lo = /^([0-9a-f]{8}(?:-[0-9a-f]{8})?):(j\d+)$/.exec(id);
+		const lo = /^([0-9a-f]{8}(?:-[0-9a-f]{8})?):([jd]\d+)$/.exec(id);
 		if (lo) {
 			const l = leftoverList.find((x) => x.name === lo[1]);
 			const j = l?.jobs.find((x) => x.id === lo[2]);
@@ -460,7 +462,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			if (l.owner !== "gone") return `pi-guard: ${printable(id)} belongs to a session that may still run (pi ${l.pid}); it stops when that session ends`;
 			// Review C1 H1: only this job's own run marker (checked when its record was read). A session marker flags every job
 			// of that session, so it never singles one out.
-			const markers = jobPathsOk(j, boxDir) ? presentMarkers([j.marker]) : [];
+			const markers = ownPathsOk(j, boxDir) ? presentMarkers([j.marker]) : [];
 			if (!markers.length) return `pi-guard: ${printable(id)} cannot be stopped by itself (its marker is gone)`;
 			let left: JobProc[];
 			try {
@@ -475,7 +477,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			let scanned = false;
 			if (rec) {
 				try {
-					l.procs = [...(await scanJobs(run, rec.control, presentMarkers(rec.jobs.map((x) => x.marker), rec.sessionMarkers))).values()].flat();
+					l.procs = [...(await scanGroups(run, jobGroups(rec.jobs, rec.control, rec.sessionMarkers))).values()].flat();
 					scanned = true;
 				} catch {}
 			}
@@ -554,17 +556,18 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		if (!run || !at) return { stopped: [], left: [], clean: true };
 		const live = box.jobs.live();
 		const sessions = sessionMarkers();
-		const markers = presentMarkers(live.map((j) => j.marker), sessions);
+		// T24 P3.2 (review G1 F6.6): grouped by control: box jobs and the session markers with the session's, each door job with its own.
+		const groups = jobGroups(live, at.control, sessions);
 		let left: JobProc[] = [];
 		let failed = false;
-		if (markers.length) {
+		if (groups.length) {
 			try {
-				await stopJobs(run, at.control, markers);
+				await stopGroups(run, groups);
 			} catch {
 				failed = true;
 			}
 			try {
-				left = [...(await scanJobs(run, at.control, markers)).values()].flat();
+				left = [...(await scanGroups(run, groups)).values()].flat();
 			} catch {
 				failed = true;
 			}
@@ -767,6 +770,37 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 						setDoorView(["off (the door relay exited)"]);
 						refreshStatus(ctx);
 					},
+					// T24 P3.2 (I.job, D10): door jobs, recorded in this session's table and record.
+					jobs: {
+						ready: (req) => {
+							const run = doorRuns.get(req.run);
+							return !!run && run.generation === generation && box.generation === generation && jobAt === places && jobsReady(run.ctx);
+						},
+						place: () => {
+							if (jobAt !== places || box.generation !== generation) return undefined;
+							const id = box.jobs.reserve("door");
+							return { id, dir: doorJobDir(places, Number(id.slice(1))), markerRoot: path.dirname(places.markers), log: jobLogOf(places, id) };
+						},
+						started: (req, j) => {
+							if (box.generation !== generation) return;
+							const job = box.jobs.add({ kind: "door", runId: req.run, command: j.argv.map(shellQuote).join(" "), startedAt: new Date().toISOString(), marker: j.marker, control: j.control, procs: [], walkFile: "", unconfirmed: true }, j.id);
+							logJob("start", { ...job, procs: [{ pid: j.pid, ppid: process.pid, pgid: j.pid, start: "0.000000", comm: path.basename(j.program) }] });
+							saveJobRecord();
+							refreshStatus(ctx);
+						},
+						failed: (id, why) => {
+							if (box.generation !== generation) return;
+							// The call's own result may have scanned it already and closed it as ended: the notice is told either way.
+							pendingJobNotices.push(why);
+							const j = box.jobs.get(id);
+							if (!j) return;
+							box.jobs.remove(id);
+							logJob("end", j, why);
+							if (ownPathsOk(j, boxDir)) fs.rmSync(path.dirname(j.marker), { recursive: true, force: true });
+							saveJobRecord();
+							refreshStatus(ctx);
+						},
+					},
 					hooks: {
 						ctx: (req) => doorCtxOf(req, generation),
 						ask: (card, req, signal) => askDoor(card, req, signal, generation),
@@ -792,7 +826,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 						started: (card, answer) => {
 							if (box.generation !== generation) return;
 							// P2.3 (I.keep): a plain call or the helper run on a Once, listed by /guard keep (never kept, Override 5).
-							if (card.door !== "builtin" && answer === "once") box.doorOnce.push({ key: card.key, kind: card.door === "helper" ? "helper" : "plain", argv: [...card.argv] });
+							if (card.door !== "builtin" && card.door !== "door-job" && answer === "once") box.doorOnce.push({ key: card.key, kind: card.door === "helper" ? "helper" : "plain", argv: [...card.argv] });
 							if (card.door !== "builtin" || answer !== "session" || !card.offers?.includes("session")) return;
 							const where = card.where !== undefined ? { where: card.where } : {};
 							box.doorAnswer({ key: card.key, kind: "builtin", argv: [...card.argv], ...where });
@@ -902,11 +936,11 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			}
 			if (reloads.includes(x) || adopter(r) !== undefined) continue;
 			const owner = await ownerAlive(run, r.owner);
-			const markers = presentMarkers(r.jobs.map((j) => j.marker), r.sessionMarkers);
+			const groups = jobGroups(r.jobs, r.control, r.sessionMarkers);
 			let procs: JobProc[] = [];
 			let ok = true;
 			try {
-				procs = markers.length ? [...(await scanJobs(run, r.control, markers)).values()].flat() : [];
+				procs = groups.length ? [...(await scanGroups(run, groups)).values()].flat() : [];
 			} catch {
 				ok = false;
 			}
@@ -914,7 +948,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			// Stopped only when guard-door says the owner is gone (exit 1); alive or unknown: named, never stopped.
 			if (ok && owner === "gone" && procs.length) {
 				try {
-					procs = await stopJobs(run, r.control, markers);
+					procs = await stopGroups(run, groups);
 					stopped = true;
 				} catch {
 					ok = false;
@@ -924,7 +958,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			if (stopped) {
 				let after: Map<string, JobProc[]> | undefined;
 				try {
-					after = procs.length ? await scanJobs(run, r.control, presentMarkers(r.jobs.map((j) => j.marker))) : new Map();
+					after = procs.length ? await scanGroups(run, jobGroups(r.jobs, r.control)) : new Map();
 				} catch {}
 				for (const j of r.jobs) {
 					const mine = after?.get(j.marker) ?? [];
@@ -1787,7 +1821,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	/** Review C1 M6: one job check at a time (two results never walk the same jobs' files at once). */
 	let jobCheckChain: Promise<void> = Promise.resolve();
 	async function jobChecksAt(event: { toolCallId: string; toolName: string; input: unknown; isError?: boolean }, ctx: ExtensionContext, exact: readonly string[] = []): Promise<string | undefined> {
-		if (!box.jobs.count() || !jobRunner) return undefined;
+		// T24 P3.2 (review G1 F10.2): a door job that could not run is told at the next result of any tool.
+		const notices = pendingJobNotices.splice(0);
+		if (!box.jobs.count() || !jobRunner) return notices.length ? notices.join("\n") : undefined;
 		const input = (event.input ?? {}) as Record<string, unknown>;
 		const p = (event.toolName === "edit" || event.toolName === "write") && !event.isError && typeof input.path === "string" ? resolveToolPath(input.path, ctx.cwd, home) : undefined;
 		// Review C1 M5: the exact paths a boxed call was granted (a session answer given after the job started among them).
@@ -1798,14 +1834,14 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		jobCheckChain = new Promise<void>((r) => (done = r));
 		try {
 			await before;
-			if (!box.jobs.count() || !jobRunner || box.generation !== generation) return undefined;
+			if (!box.jobs.count() || !jobRunner || box.generation !== generation) return notices.length ? notices.join("\n") : undefined;
 			const c = await checkJobs(boxDeps, { written, sessions: sessionMarkers(), warn: (m) => ctx.hasUI && ctx.ui.notify(m, "warning") });
 			if (box.generation !== generation) return undefined;
 			for (const j of c.ended) logJob("end", j);
 			// Review C1 M9: the record follows every check (a confirmed or grown process list too), not only an ended job.
 			saveJobRecord();
 			if (c.ended.length) refreshStatus(ctx);
-			if (!c.walls.length) return undefined;
+			if (!c.walls.length) return notices.length ? notices.join("\n") : undefined;
 			const byJob = new Map<string, string[]>();
 			for (const w of c.walls) {
 				const m = /^job (\S+): ([\s\S]*)$/.exec(w.kind === "other" ? w.text : "");
@@ -1814,7 +1850,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			try {
 				pi.appendEntry(LOG_TYPE, { type: "box-result", toolCallId: event.toolCallId, walls: [], held: [], conflicts: [], tampered: false, jobWalls: c.walls } satisfies BoxResultEntry);
 			} catch {}
-			return [...byJob].map(([id, t]) => `pi-guard: while job ${id} ran: ${t.join("; ")}`).join("\n");
+			return [...notices, ...[...byJob].map(([id, t]) => `pi-guard: while job ${id} ran: ${t.join("; ")}`)].join("\n");
 		} finally {
 			done();
 		}
