@@ -530,7 +530,14 @@ describe.if(!!compiler)("a boxed call that leaves a job (T24 Task 5, D6, D7; rea
 		const live = deps.state.jobs.live();
 		const j2 = live.find((j) => j.id === "j2");
 		expect(j2).toBeDefined();
-		for (const q of j2?.procs ?? []) process.kill(q.pid, "SIGKILL");
+		// The file's afterEach already killed the pids the earlier test registered: a pid that is gone is the point here.
+		for (const q of j2?.procs ?? []) {
+			try {
+				process.kill(q.pid, "SIGKILL");
+			} catch (e) {
+				if ((e as { code?: string }).code !== "ESRCH") throw e;
+			}
+		}
 		await Bun.sleep(200);
 		const c = await checkJobs(deps);
 		expect(c.ended.map((j) => j.id)).toContain("j2");
