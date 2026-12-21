@@ -10,6 +10,13 @@ import { buildPolicy } from "../src/box/policy.ts";
 import { seatbeltProfile } from "../src/box/seatbelt.ts";
 import { buildDoor, execRunner, findCompiler } from "../src/door/build.ts";
 import type { BoxBackend, BoxPolicy } from "../src/box/types.ts";
+import { abortBox, type BoxDeps, checkJobs, finishBox, startBox } from "../src/box/run.ts";
+import { JobTable, type JobRun, jobRunOf, ownerAlive, parseScan, scanJobs, stopJobs } from "../src/box/jobs.ts";
+import { BoxState } from "../src/box/state.ts";
+import { createSeatbeltBackend } from "../src/box/seatbelt.ts";
+import { CheckpointStore } from "../src/checkpoint/store.ts";
+// pi's own bash executor (createLocalBashOperations), loaded by path: the package exports no subpath for it.
+const { createLocalBashOperations } = (await import(path.join(import.meta.dir, "../node_modules/@earendil-works/pi-coding-agent/dist/core/tools/bash.js"))) as { createLocalBashOperations: (o: object) => unknown };
 import { doorPlaces, jobMarkerOf, markerOf } from "../src/door/places.ts";
 
 const compiler = process.platform === "darwin" ? await findCompiler(execRunner) : undefined;
@@ -401,4 +408,203 @@ describe("T24 Task 2: startBox makes the session marker once and a run marker fo
 			fs.rmSync(top, { recursive: true, force: true });
 		}
 	});
+});
+
+describe("the job table and the scan lines (T24 Task 5)", () => {
+	test("parseScan reads tab lines and skips malformed ones", () => {
+		const b = (s: string) => Buffer.from(s).toString("base64");
+		const out = [`0\t123\t1\t123\t1797836173.311374\t${b("python3")}`, "garbage", `1\t1\t1\t1\t1.000000\t${b("launchd")}`, `x\t5\t1\t5\t1.000000\t${b("a")}`, `2\t77\t1\t77\t1.5\t${b("a")}`, `3\t88\t1\t88\t2.000001\t${b("a\nb")}`].join("\n");
+		expect(parseScan(out)).toEqual([
+			{ index: 0, proc: { pid: 123, ppid: 1, pgid: 123, start: "1797836173.311374", comm: "python3" } },
+			{ index: 3, proc: { pid: 88, ppid: 1, pgid: 88, start: "2.000001", comm: "a\nb" } },
+		]);
+	});
+	test("JobTable: ids in order, update ends a job whose marker no longer scans, viewLines", () => {
+		const t = new JobTable();
+		const p = (pid: number, comm = "sleep") => ({ pid, ppid: 1, pgid: pid, start: "1.000000", comm });
+		const a = t.add({ kind: "box", runId: "r1", command: `python3 -m http.server 8765 ${"x".repeat(100)}\nsecond line`, startedAt: "2026-12-21T00:00:00.000Z", marker: "/m/r1/probe", control: "/m/control", procs: [p(10, "python3")], walkFile: "/b/r1.walk" });
+		const b = t.add({ kind: "box", runId: "r2", command: "sleep 9 &", startedAt: "2026-12-21T00:00:01.000Z", marker: "/m/r2/probe", control: "/m/control", procs: [p(11)], walkFile: "/b/r2.walk" });
+		expect([a.id, b.id]).toEqual(["j1", "j2"]);
+		const v = t.viewLines()[0];
+		expect(v).toStartWith("j1  python3 -m http.server 8765 x");
+		expect(v).toContain("…  python3 10  since 2026-12-21T00:00:00.000Z");
+		expect(v).not.toContain("second line");
+		const ended = t.update(new Map([["/m/r1/probe", []], ["/m/r2/probe", [p(11), p(12)]]]));
+		expect(ended.map((j) => j.id)).toEqual(["j1"]);
+		expect(t.live().map((j) => [j.id, j.procs.length])).toEqual([["j2", 2]]);
+		expect(t.add({ kind: "box", runId: "r3", command: "x &", startedAt: "", marker: "/m/r3/probe", control: "/m/control", procs: [], walkFile: "" }).id).toBe("j3");
+	});
+	test("scanJobs and stopJobs fail closed: a scan that did not exit 0 throws, a stop that left processes says which", async () => {
+		const fake = (code: number, stdout = ""): JobRun => async () => ({ code, stdout });
+		await expect(scanJobs(fake(2), "/c", ["/m"])).rejects.toThrow("exited 2");
+		await expect(scanJobs(fake(77), "/c", ["/m"])).rejects.toThrow("exited 77");
+		expect((await scanJobs(fake(0, `0\t9\t1\t9\t1.000000\t${Buffer.from("x").toString("base64")}`), "/c", ["/m"])).get("/m")?.map((p) => p.pid)).toEqual([9]);
+		expect(await stopJobs(fake(0), "/c", ["/m"])).toEqual([]);
+		expect((await stopJobs(fake(3, `0\t9\t1\t9\t1.000000\t${Buffer.from("x").toString("base64")}`), "/c", ["/m"])).map((p) => p.pid)).toEqual([9]);
+		await expect(stopJobs(fake(4), "/c", ["/m"])).rejects.toThrow();
+		expect(await ownerAlive(fake(0), { pid: 5, start: "1.000000" })).toBe("alive");
+		expect(await ownerAlive(fake(1), { pid: 5, start: "1.000000" })).toBe("gone");
+		for (const c of [2, 4, 77, -1]) expect(await ownerAlive(fake(c), { pid: 5, start: "1.000000" })).toBe("unknown");
+		expect(await ownerAlive(async () => { throw new Error("x"); }, { pid: 5, start: "1.000000" })).toBe("unknown");
+	});
+});
+
+describe.if(!!compiler)("a boxed call that leaves a job (T24 Task 5, D6, D7; real sandbox-exec)", () => {
+	const top = fs.realpathSync(fs.mkdtempSync("/private/tmp/pgjb-"));
+	afterAll(() => fs.rmSync(top, { recursive: true, force: true }));
+	const home = path.join(top, "h");
+	const root = path.join(home, "proj");
+	const vol = path.join(top, "vol");
+	for (const d of [root, vol, path.join(root, ".git", "hooks")]) fs.mkdirSync(d, { recursive: true });
+	fs.writeFileSync(path.join(root, "a.txt"), "a\n");
+	const env = { root, home, cdpath: false };
+	const places = doorPlaces({ home }, "jobs-run");
+	let deps: BoxDeps;
+	let n = 0;
+	test("setup: build, state and deps", async () => {
+		const built = await buildDoor(places);
+		expect(built.ok).toBe(true);
+		if (!built.ok) return;
+		fs.mkdirSync(path.dirname(places.markers), { recursive: true });
+		fs.writeFileSync(places.control, "");
+		const state = new BoxState();
+		state.enabled = true;
+		state.configured = true;
+		state.ready = Promise.resolve(true);
+		state.shell = { ...state.shell, path: "/bin/bash" };
+		state.scratch = { mount: vol, dev: fs.statSync(vol).dev, writable: vol, tmp: vol, cache: vol, bin: vol };
+		const base = path.join(home, ".pi/agent/pi-guard/checkpoints");
+		deps = { backend: createSeatbeltBackend({ profileDir: path.join(top, "profiles") }), store: new CheckpointStore(base, { home }), lockBase: base, boxDir: path.join(top, "box"), state, jobs: () => ({ places }), jobRun: jobRunOf(built.path) };
+	}, 60_000);
+	/** One boxed bash call through startBox, a real run and finishBox. */
+	const call = async (command: string, roots: string[] = []) => {
+		const id = `call_${n++}`;
+		const s = await startBox(deps, { d: { decision: "allow", stage: "builtin", subjects: [] } as never, command, cwd: root, env, toolCallId: id, follows: false, roots });
+		if (!s.ok) throw new Error(s.why);
+		const p = Bun.spawn(["/bin/bash", "-c", s.run.wrapped], { cwd: root, env: { PATH: "/usr/bin:/bin", HOME: home }, stdout: "pipe", stderr: "pipe" });
+		const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+		const content = [{ type: "text", text: `${out}${err}${code ? `\nCommand exited with code ${code}` : ""}` }];
+		const r = await finishBox(deps, id, s.run, { input: { command: s.run.wrapped }, content }, () => {});
+		for (const j of deps.state.jobs.live()) for (const q of j.procs) pids.add(q.pid);
+		return { r, run: s.run };
+	};
+	test("python3 -m http.server 0 & leaves a job: listed with its python3, the line ends the result, the run marker stays, the profile goes", async () => {
+		const { r, run } = await call("python3 -m http.server 0 >/dev/null 2>&1 &");
+		expect(r.job?.id).toBe("j1");
+		expect(r.job?.procs.some((q) => /python/i.test(q.comm))).toBe(true);
+		const text = (r.content as { text: string }[]).map((c) => c.text).join("");
+		expect(text).toMatch(/pi-guard: this call left a job running in the sandbox: j1 \(Python \d+|pi-guard: this call left a job running in the sandbox: j1 \(python3? \d+/);
+		expect(text).toEndWith("/guard jobs lists it; it stops when the session ends.");
+		expect(r.entry.job).toBe("j1");
+		expect(fs.existsSync(run.jobs?.marker ?? "")).toBe(true);
+		expect(fs.readdirSync(path.join(top, "profiles")).filter((f) => f.includes(run.runId))).toEqual([]);
+	});
+	test("a run with no leftover has no job and drops its marker", async () => {
+		const { r, run } = await call("echo hi");
+		expect(r.job).toBeUndefined();
+		expect(r.entry.job).toBeUndefined();
+		expect(fs.existsSync(path.dirname(run.jobs?.marker ?? "/nonexistent/x"))).toBe(false);
+	});
+	test("checkJobs while the job runs: a protected name and a link out of the root written after its call are put right and named; an approved write in the window stays", async () => {
+		const { r } = await call("sleep 30 >/dev/null 2>&1 &", [root]);
+		expect(r.job?.id).toBe("j2");
+		// What the job would write between calls, written here (the walk cannot tell who wrote it).
+		const hook = path.join(root, "setup.py");
+		fs.writeFileSync(hook, "#!/bin/sh\n", { mode: 0o755 });
+		const approved = path.join(root, "Makefile");
+		fs.writeFileSync(approved, "all:\n");
+		const link = path.join(root, "out");
+		fs.symlinkSync(vol, link);
+		const c = await checkJobs(deps, { written: [approved] });
+		const texts = c.walls.map((w) => (w.kind === "other" ? w.text : ""));
+		expect(texts.some((t) => t.includes("setup.py"))).toBe(true);
+		expect(texts.some((t) => t.includes(link))).toBe(true);
+		expect(fs.existsSync(hook)).toBe(false);
+		expect(fs.lstatSync(link, { throwIfNoEntry: false })).toBeUndefined();
+		expect(fs.readFileSync(approved, "utf8")).toBe("all:\n");
+		// The window moved on: the approved file is now part of the walk's stamps, so the next check leaves it.
+		expect((await checkJobs(deps)).walls).toEqual([]);
+		expect(fs.existsSync(approved)).toBe(true);
+	}, 60_000);
+	test("checkJobs after the job exited: the job ends, its marker folder and walk record go", async () => {
+		const live = deps.state.jobs.live();
+		const j2 = live.find((j) => j.id === "j2");
+		expect(j2).toBeDefined();
+		for (const q of j2?.procs ?? []) process.kill(q.pid, "SIGKILL");
+		await Bun.sleep(200);
+		const c = await checkJobs(deps);
+		expect(c.ended.map((j) => j.id)).toContain("j2");
+		expect(fs.existsSync(path.dirname(j2?.marker ?? ""))).toBe(false);
+		expect(fs.existsSync(j2?.walkFile ?? "")).toBe(false);
+		expect(deps.state.jobs.get("j2")).toBeUndefined();
+	});
+	test("Esc after the call forked a job: abortBox scans and lists it before cleanup", async () => {
+		const s = await startBox(deps, { d: { decision: "allow", stage: "builtin", subjects: [] } as never, command: "sleep 30 &", cwd: root, env, toolCallId: "call_esc", follows: false, roots: [] });
+		if (!s.ok) throw new Error(s.why);
+		await Bun.spawn(["/bin/bash", "-c", s.run.wrapped], { cwd: root, env: { PATH: "/usr/bin:/bin", HOME: home }, stdout: "ignore", stderr: "ignore" }).exited;
+		const j = await abortBox(deps, s.run, () => {});
+		for (const q of j?.procs ?? []) pids.add(q.pid);
+		expect(j?.procs.length).toBe(1);
+		expect(deps.state.jobs.get(j?.id ?? "")).toBeDefined();
+		expect(fs.existsSync(s.run.jobs?.marker ?? "")).toBe(true);
+	});
+	test("a scan failure warns, keeps the marker, lists the run unconfirmed; a later checkJobs finds the job", async () => {
+		const real = deps.jobRun;
+		let fail = true;
+		deps.jobRun = async (args) => (fail && args[0] === "--scan" ? { code: 4, stdout: "" } : (real as JobRun)(args));
+		const warned: string[] = [];
+		const s = await startBox(deps, { d: { decision: "allow", stage: "builtin", subjects: [] } as never, command: "sleep 30 &", cwd: root, env, toolCallId: "call_fail", follows: false, roots: [] });
+		if (!s.ok) throw new Error(s.why);
+		await Bun.spawn(["/bin/bash", "-c", s.run.wrapped], { cwd: root, env: { PATH: "/usr/bin:/bin", HOME: home }, stdout: "ignore", stderr: "ignore" }).exited;
+		const r = await finishBox(deps, "call_fail", s.run, { input: { command: s.run.wrapped }, content: [] }, (m) => warned.push(m));
+		expect(r.entry.jobScan).toBe("failed");
+		expect(warned.join("")).toContain("could not check whether the call left a job running");
+		expect(r.job?.unconfirmed).toBe(true);
+		expect(fs.existsSync(s.run.jobs?.marker ?? "")).toBe(true);
+		fail = false;
+		const c = await checkJobs(deps);
+		expect(c.failed).toBeUndefined();
+		const j = deps.state.jobs.get(r.job?.id ?? "");
+		for (const q of j?.procs ?? []) pids.add(q.pid);
+		expect(j?.unconfirmed).toBeUndefined();
+		expect(j?.procs.length).toBe(1);
+		deps.jobRun = real;
+	});
+	test("pi's own bash executor (Review Focus 5): a job that writes to the call's pipe all the time holds the call until its timeout, whose group kill ends it; a job that writes now and then does not hold it, and whether it survives a write after the call is recorded", async () => {
+		type Ops = { exec(c: string, cwd: string, o: { onData(b: Buffer): void; timeout?: number }): Promise<{ exitCode: number }> };
+		const ops = createLocalBashOperations({}) as Ops;
+		const run = async (command: string, timeout: number) => {
+			const s = await startBox(deps, { d: { decision: "allow", stage: "builtin", subjects: [] } as never, command, cwd: root, env, toolCallId: `call_x${n++}`, follows: false, roots: [] });
+			if (!s.ok) throw new Error(s.why);
+			const t = performance.now();
+			const r = await ops.exec(s.run.wrapped, root, { onData: () => {}, timeout }).then((x) => `exit ${x.exitCode}`, (e: Error) => e.message);
+			const ms = performance.now() - t;
+			const f = await finishBox(deps, "x", s.run, { input: { command: s.run.wrapped }, content: [] }, () => {});
+			for (const q of f.job?.procs ?? []) pids.add(q.pid);
+			return { r, ms, job: f.job };
+		};
+		const yes = await run("yes &", 3);
+		expect(yes.r).toContain("timeout");
+		expect(yes.ms).toBeGreaterThan(2_500);
+		// pi's timeout kills the call's process group, the job with it: nothing is left to list.
+		expect(yes.job).toBeUndefined();
+		// A job that writes now and then (every second): the call returns after pi's 100 ms quiet grace; its next write
+		// after the call goes to a pipe pi has closed.
+		const tick = await run("(while :; do echo tick; sleep 1; done) &", 20);
+		expect(tick.r).toBe("exit 0");
+		expect(tick.ms).toBeLessThan(5_000);
+		expect(tick.job?.procs.length).toBeGreaterThan(0);
+		const next = await call("echo next");
+		expect(next.r.job).toBeUndefined();
+		await Bun.sleep(2_500);
+		const alive = (tick.job?.procs ?? []).filter((q) => {
+			try {
+				process.kill(q.pid, 0);
+				return true;
+			} catch {
+				return false;
+			}
+		});
+		console.log(`note: a boxed job that echoes every second, after its call returned: ${alive.length ? `${alive.length} of its processes still run after its next writes` : "gone: it died on its next write to the closed pipe (SIGPIPE)"}`);
+	}, 60_000);
 });

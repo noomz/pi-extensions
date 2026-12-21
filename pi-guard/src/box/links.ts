@@ -208,6 +208,8 @@ export interface Walk {
 	before?: { root: string; rels: Stamp[] }[];
 	/** The run's exact grants (BoxPolicy.allowExact): a granted path may change. Paths inside a granted dir are still checked. */
 	allowExact?: string[];
+	/** T24 (D6, D9): the pi that owns the run, by pid and kernel start time; a later session leaves the walk to a live owner. */
+	owner?: { pid: number; start: string };
 }
 
 /** Restores the gone ones of rels in root from checkpoint id; returns what it restored and what it could not. */

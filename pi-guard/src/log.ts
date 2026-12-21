@@ -230,6 +230,12 @@ export interface BoxResultEntry {
 	boundary?: BoundaryShadow;
 	/** SPEC-boundary T21: how long the run's buildPolicy took (ms). Its cost is measured here, never by the box-cost probe. */
 	policyMs?: number;
+	/** SPEC-boundary I.job (T24): the job this run left running (its id). */
+	job?: string;
+	/** T24 (review G1 F5.4): the scan at the call's end failed. */
+	jobScan?: "failed";
+	/** T24 (D7): what the walks of running jobs did after this call (logged on the call whose tool_result checked them). */
+	jobWalls?: Wall[];
 }
 
 /**

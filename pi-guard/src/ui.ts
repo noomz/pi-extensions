@@ -219,7 +219,7 @@ export function tilde(p: string, env: Env): string {
 }
 
 /** Make terminal controls, invisible format characters and line or paragraph separators visible before passing command-derived text to the theme (review P2.3 #6). */
-function printable(text: string): string {
+export function printable(text: string): string {
 	return text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (ch) => {
 		const escaped = JSON.stringify(ch).slice(1, -1);
 		if (escaped !== ch && !/[\p{Cf}\p{Zl}\p{Zp}]/u.test(escaped)) return escaped;

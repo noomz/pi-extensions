@@ -26,6 +26,7 @@ import { denialEvidence, logWalls, networkDenied, recordedOf, verifiedTargets, w
 import { markOf, RECORD_SETTLE_MS, wallDenial } from "./seatbelt.ts";
 import { relatedKeys } from "./related.ts";
 import { type DoorPlaces, jobMarkerOf, markerOf } from "../door/places.ts";
+import { type Job, type JobProc, type JobRun, jobLine, scanJobs } from "./jobs.ts";
 
 export interface BoxDeps {
 	backend: BoxBackend | undefined;
@@ -46,7 +47,9 @@ export interface BoxDeps {
 	 * SPEC-boundary I.job (T24, D1, Seatbelt only): the session's job places while jobs are on. startBox makes the session
 	 * marker once and the run's marker for every run (also with no door), and the profile lets the run write both.
 	 */
-	jobs?: () => { places: Pick<DoorPlaces, "markers"> } | undefined;
+	jobs?: () => { places: Pick<DoorPlaces, "markers" | "control"> } | undefined;
+	/** T24 (D2): runs the compiled guard-door's host modes (scan, stop); without it no job is looked for. */
+	jobRun?: JobRun;
 	/** SPEC-decidable I.shadow (T21): the session's seen set for the boundary shadow, read and replaced by finishBox. Log only. */
 	boundary?: { seen(): ReadonlySet<string>; next(seen: Set<string>): void };
 }
@@ -246,11 +249,106 @@ function recordWalk(boxDir: string, run: BoxedRun): void {
  * kept a link or lost a file that could not be put back, stays out of the box (fail closed): for this session, and for
  * later ones through the walk's record, which then stays.
  */
-async function afterRun(run: BoxedRun, deps: BoxDeps): Promise<Wall[]> {
+async function afterRun(run: BoxedRun, deps: BoxDeps): Promise<{ walls: Wall[]; stuckRoots: string[] }> {
 	const r = await settleOrStuck(walkOf(run), { restore: (root, id, rels) => restoreMissing(deps.store, root, id, rels), aside: path.join(deps.boxDir, `${run.runId}.planted`) });
 	for (const root of r.stuckRoots) deps.state.unchecked.add(root);
-	closeWalk(walkFile(deps.boxDir, run.runId), r.stuckRoots);
-	return r.walls.map((text): Wall => ({ kind: "other", text }));
+	return { walls: r.walls.map((text): Wall => ({ kind: "other", text })), stuckRoots: r.stuckRoots };
+}
+
+/**
+ * SPEC-boundary I.job (T24, D6): after the run's walk, one scan of the run's marker. Processes it flags are a job this
+ * call started (a lifetime form, or a program that daemonized itself): the job keeps the run's marker and its pending walk
+ * until it ends. Review G1 F5.4: a scan that fails warns and lists the run as an unconfirmed job, marker and walk kept,
+ * so the next check decides; a session-marker hit is never put on this run.
+ */
+async function scanRun(deps: BoxDeps, run: BoxedRun, warn: (m: string) => void): Promise<void> {
+	if (!run.jobs || !deps.jobRun || run.job) return;
+	let procs: JobProc[] | undefined;
+	try {
+		procs = (await scanJobs(deps.jobRun, run.jobs.control, [run.jobs.marker])).get(run.jobs.marker) ?? [];
+	} catch (e) {
+		run.jobScan = "failed";
+		warn(`pi-guard: could not check whether the call left a job running in the sandbox (${message(e)}); it is checked again after the next call`);
+	}
+	if (procs && !procs.length) return;
+	run.keepMarker?.();
+	run.job = deps.state.jobs.add({ kind: "box", runId: run.runId, command: run.original, startedAt: new Date().toISOString(), marker: run.jobs.marker, control: run.jobs.control, procs: procs ?? [], walkFile: walkFile(deps.boxDir, run.runId), ...(procs ? {} : { unconfirmed: true as const }) });
+}
+
+/**
+ * SPEC-boundary I.job (T24, D6, review G1 F5.3): a call that ends without a tool_result (Esc) is scanned too, before its
+ * files go, so a job it forked is listed and stopped with the session.
+ */
+export async function abortBox(deps: BoxDeps, run: BoxedRun, warn: (m: string) => void): Promise<Job | undefined> {
+	try {
+		await scanRun(deps, run, warn);
+	} finally {
+		run.wrappedRun.cleanup();
+	}
+	return run.job;
+}
+
+/** The session marker this session's box jobs may write, when jobs are on. */
+const sessionMarkerOf = (deps: BoxDeps) => {
+	const j = deps.backend?.name === "seatbelt" ? deps.jobs?.() : undefined;
+	return j ? jobMarkerOf(j.places) : undefined;
+};
+
+/**
+ * SPEC-boundary I.job (T24, D7): the check after every tool_result while a job runs. One scan of the session marker and
+ * every live job's marker; a job none of whose processes is flagged has ended (its marker and walk go). Each job's walk
+ * runs again over its roots as a window (review G1 F5.2): paths an approved edit, write or exact grant wrote in the window
+ * (written) may change, and after the check the walk's stamps are taken again from disk. Walls are what the walks did.
+ * A scan that fails ends nothing and checks again next time (failed).
+ */
+export async function checkJobs(deps: BoxDeps, o: { written?: readonly string[]; warn?: (m: string) => void } = {}): Promise<{ ended: Job[]; walls: Wall[]; failed?: true }> {
+	const live = deps.state.jobs.live().filter((j) => j.kind === "box");
+	if (!live.length || !deps.jobRun) return { ended: [], walls: [] };
+	const found = new Map<string, JobProc[]>();
+	try {
+		for (const control of new Set(live.map((j) => j.control))) {
+			const session = sessionMarkerOf(deps);
+			// guard-door names each pid once, by the first marker that flags it: the jobs' own markers first, the session's last.
+			const markers = [...new Set([...live.filter((j) => j.control === control).map((j) => j.marker), ...(session ? [session] : [])])];
+			for (const [m, procs] of await scanJobs(deps.jobRun, control, markers)) found.set(m, procs);
+		}
+	} catch (e) {
+		o.warn?.(`pi-guard: could not check the sandbox's jobs (${message(e)}); checked again after the next call`);
+		return { ended: [], walls: [], failed: true };
+	}
+	const ended = deps.state.jobs.update(found);
+	const walls: Wall[] = [];
+	for (const j of [...deps.state.jobs.live().filter((x) => x.kind === "box"), ...ended]) {
+		const r = await settleJob(deps, j, o.written ?? []);
+		walls.push(...r.walls);
+		if (ended.includes(j)) {
+			closeWalk(j.walkFile, r.stuckRoots);
+			fs.rmSync(path.dirname(j.marker), { recursive: true, force: true });
+		}
+	}
+	return { ended, walls };
+}
+
+/** One job's walk over its window: settle, then stamp its roots again (review G1 F5.2). A walk record that is gone is skipped. */
+async function settleJob(deps: BoxDeps, j: Job, written: readonly string[]): Promise<{ walls: Wall[]; stuckRoots: string[] }> {
+	let w: Walk;
+	try {
+		w = JSON.parse(fs.readFileSync(j.walkFile, "utf8")) as Walk;
+	} catch {
+		return { walls: [], stuckRoots: [] };
+	}
+	w.allowExact = [...new Set([...(w.allowExact ?? []), ...written])];
+	const r = await settleOrStuck(w, { restore: (root, id, rels) => restoreMissing(deps.store, root, id, rels), aside: path.join(deps.boxDir, `${j.runId}.planted`) });
+	for (const root of r.stuckRoots) deps.state.unchecked.add(root);
+	if (!r.stuckRoots.length) {
+		try {
+			const now = walkRoots(w.roots, w.places).protectedPaths;
+			w.before = [...now].map(([root, rels]) => ({ root, rels }));
+			w.allowExact = w.allowExact.filter((p) => !written.includes(p));
+			pendingWalk(deps.boxDir, j.runId, w);
+		} catch {}
+	}
+	return { walls: r.walls.map((text): Wall => ({ kind: "other", text: `job ${j.id}: ${text}` })), stuckRoots: r.stuckRoots };
 }
 
 /**
@@ -343,7 +441,8 @@ export async function startBox(
 			delete policy.jobs;
 		}
 	}
-	const dropMarker = () => markerDir && fs.rmSync(markerDir, { recursive: true, force: true });
+	let keepMarker = false;
+	const dropMarker = () => !keepMarker && markerDir && fs.rmSync(markerDir, { recursive: true, force: true });
 	let w: BoxedRun["wrappedRun"];
 	try {
 		w = backend.wrap(a.command, a.cwd, policy, { shell: state.shell.path, runId });
@@ -381,6 +480,7 @@ export async function startBox(
 		generation,
 		policyMs,
 		...(before.size ? { waits: true } : {}),
+		...(policy.jobs && jobs ? { jobs: { marker: policy.jobs.marker, control: jobs.places.control }, keepMarker: () => (keepMarker = true) } : {}),
 	};
 	if (before.size) {
 		state.waitFor(a.toolCallId, before, async () => {
@@ -549,7 +649,25 @@ export function recordWall(state: BoxState, w: PendingWall, walls: Wall[] = w.re
 
 const policyMsOf = (run: BoxedRun) => (run.policyMs === undefined ? {} : { policyMs: run.policyMs });
 
+/** finishBox, then (T24, D6) the job line and the job fields of the log entry when the run left a job. */
 export async function finishBox(
+	deps: BoxDeps,
+	toolCallId: string,
+	run: BoxedRun,
+	event: { input: Record<string, unknown>; content: unknown; structuredContent?: unknown },
+	warn: (m: string) => void,
+): Promise<Awaited<ReturnType<typeof finishRun>> & { job?: Job }> {
+	const r = await finishRun(deps, toolCallId, run, event, warn);
+	if (run.jobScan) r.entry.jobScan = run.jobScan;
+	if (!run.job) return r;
+	r.entry.job = run.job.id;
+	const base = r.content ?? (Array.isArray(event.content) ? event.content : []);
+	const text = textOf(base);
+	const sep = text && !text.endsWith("\n") ? "\n" : "";
+	return { ...r, content: [...base, { type: "text", text: sep + jobLine(run.job) }], job: run.job };
+}
+
+async function finishRun(
 	deps: BoxDeps,
 	toolCallId: string,
 	run: BoxedRun,
@@ -572,7 +690,14 @@ export async function finishBox(
 	try {
 		// Every in-place run with a scratch volume is walked, whatever its output says: a run could print another run's
 		// "waited" marker to look as if it never ran (review 9). First: the check below opens folders the run locked.
-		if (run.wrappedRun.mode === "in-place" && run.policy.scratch) held.push(...(await afterRun(run, deps)));
+		if (run.wrappedRun.mode === "in-place" && run.policy.scratch) {
+			const a = await afterRun(run, deps);
+			held.push(...a.walls);
+			// T24 (D6, review G1 F5.1): the scan comes after the walk and before the walk record closes; a run that left a
+			// job keeps its record (the job's walk) until the job ends.
+			await scanRun(deps, run, warn);
+			if (!run.job) closeWalk(walkFile(deps.boxDir, run.runId), a.stuckRoots);
+		} else await scanRun(deps, run, warn);
 		if (run.aborted) notRun = run.aborted;
 		else if (output.includes(waitedMarker(run.runId)) && exitCodeOf(event, output) === STOPPED_EXIT) notRun = "waited for earlier calls";
 		// Stopped (Esc) while it waited: with no go-file the wrapper cannot have started the command.
