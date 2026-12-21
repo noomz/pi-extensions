@@ -55,14 +55,22 @@ afterAll(() => {
 const missing: string[] = [];
 /** guard-door modes called, by instance. */
 const calls: string[][] = [];
+/** Faults a test turns on: a --stop that leaves everything running (exit 3, what a scan finds), an --alive that exits 2. */
+const fault: { stopLeaves?: boolean; aliveCode?: number } = {};
 const checkedRun = (bin: string): JobRun => {
 	const real = jobRunOf(bin);
 	return async (args) => {
 		calls.push(args);
 		if (args[0] === "--scan" || args[0] === "--stop") for (const m of args.slice(args[0] === "--stop" ? 3 : 2)) if (!fs.existsSync(m)) missing.push(m);
+		if (args[0] === "--stop" && fault.stopLeaves) return { code: 3, stdout: (await real(["--scan", ...args.slice(2)])).stdout };
+		if (args[0] === "--alive" && fault.aliveCode !== undefined) return { code: fault.aliveCode, stdout: "" };
 		return real(args);
 	};
 };
+afterEach(() => {
+	delete fault.stopLeaves;
+	delete fault.aliveCode;
+});
 const backend: BoxBackend = { ...createSeatbeltBackend({ profileDir: path.join(top, "profiles") }), selfTest: async () => ({ ok: true, detail: "" }) };
 const scratch = async () => ({ mount: vol, dev: fs.statSync(vol).dev, writable: vol, tmp: vol, cache: vol, bin: vol });
 const configFile = path.join(home, ".pi", "agent", "pi-guard.json");
@@ -288,6 +296,50 @@ describe.if(!!compiler)("T24 Task 6: jobs end with the session (real guard-door 
 		expect(jobs).toContain(`    ${name}:j1  sleep 70`);
 		await a.end("quit");
 		await b.end("quit");
+	}, 120_000);
+
+	test("review C1 H1 (plan Task 7 G1): /guard stop <name>:j1 of a gone owner's leftover the automatic stop left running stops j1 only; its sibling j2 runs on", async () => {
+		const a = await instance();
+		const b = await instance();
+		await a.begin("sess-h1");
+		await a.run("sleep 71 >/dev/null 2>&1 &", "h1");
+		await a.run("sleep 72 >/dev/null 2>&1 &", "h2");
+		const [p1, p2] = a.jobPids();
+		pids.add(p1);
+		pids.add(p2);
+		const [rec] = records().filter((n) => JSON.parse(fs.readFileSync(path.join(sDir, n), "utf8")).session === "sess-h1");
+		const name = rec.slice(0, -".jobs".length);
+		const file = path.join(sDir, rec);
+		fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), owner: { pid: process.pid, start: "1.000001" } }));
+		fault.stopLeaves = true;
+		await b.begin("sess-h1-b");
+		delete fault.stopLeaves;
+		expect([p1, p2].filter(alive)).toEqual([p1, p2]);
+		expect(await b.guard("jobs")).toContain(`${name} (pi ${process.pid}, owner gone, still running)`);
+		expect(await b.guard(`stop ${name}:j1`)).toBe(`pi-guard: stopped ${name}:j1`);
+		for (let i = 0; i < 40 && alive(p1); i++) await Bun.sleep(50);
+		expect(alive(p1)).toBe(false);
+		expect(alive(p2)).toBe(true);
+		expect(await b.guard(`stop ${name}:j2`)).toBe(`pi-guard: stopped ${name}:j2`);
+		for (let i = 0; i < 40 && alive(p2); i++) await Bun.sleep(50);
+		expect(alive(p2)).toBe(false);
+		await b.end("quit");
+	}, 120_000);
+
+	test("review C1 M7: /guard stop j1 whose marker is gone never says stopped; it names why and the job stays listed", async () => {
+		const a = await instance();
+		await a.begin("sess-m7");
+		await a.run("sleep 73 >/dev/null 2>&1 &", "n1");
+		const [p] = a.jobPids();
+		pids.add(p);
+		const d = path.join(home, ".local/state/pi-guard-run");
+		const marker = fs.readdirSync(d).flatMap((s) => (s === "control" ? [] : fs.readdirSync(path.join(d, s)).filter((r) => r.startsWith("n1-")).map((r) => path.join(d, s, r))))[0];
+		fs.rmSync(marker, { recursive: true, force: true });
+		expect(await a.guard("stop j1")).toBe("pi-guard: j1 cannot be stopped by itself (its marker is gone); it stops when the session ends");
+		expect(alive(p)).toBe(true);
+		expect(await a.guard("jobs")).toContain("  j1  sleep 73");
+		await a.end("quit");
+		expect(alive(p)).toBe(false);
 	}, 120_000);
 
 	test("no scan or stop ever named a marker that did not exist", () => {
