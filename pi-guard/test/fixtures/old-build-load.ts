@@ -48,6 +48,10 @@ if (mode === "with") {
 	for (const d of [".local/state/pi-guard/bin/0123456789abcdef", ".local/state/pi-guard/s", ".local/state/pi-guard/p/abcd1234", ".local/state/pi-guard-run/abcd1234/r1"]) fs.mkdirSync(path.join(home, d), { recursive: true });
 	fs.writeFileSync(path.join(home, ".local/state/pi-guard-run/control"), "");
 	fs.writeFileSync(path.join(home, ".local/state/pi-guard/s/abcd1234-00000000.owner"), JSON.stringify({ pid: 1 }));
+	// T24 (D9, review G1 F9.1): an owner record with a start time, a job record and the session's job marker folder.
+	fs.writeFileSync(path.join(home, ".local/state/pi-guard/s/abcd1234-11111111.owner"), JSON.stringify({ pid: 1, start: "1700000000.000001", relay: 2 }));
+	fs.writeFileSync(path.join(home, ".local/state/pi-guard/s/abcd1234-11111111.jobs"), JSON.stringify({ session: "s", name: "abcd1234-11111111", owner: { pid: 1, start: "1700000000.000001" }, markers: path.join(home, ".local/state/pi-guard-run/abcd1234-11111111"), control: path.join(home, ".local/state/pi-guard-run/control"), sessionMarkers: [], jobs: [{ id: "j1", kind: "box", runId: "r1", command: "sleep 9 &", startedAt: "2026-12-21T00:00:00Z", marker: "/nonexistent/probe", control: "/nonexistent/control", procs: [], walkFile: "/nonexistent.walk" }], at: "2026-12-21T00:00:00Z" }));
+	fs.mkdirSync(path.join(home, ".local/state/pi-guard-run/abcd1234-11111111/.job"), { recursive: true });
 }
 const vol = path.join(home, "vol");
 const scratch = { mount: vol, dev: fs.statSync(home).dev, writable: path.join(vol, "w"), tmp: path.join(vol, "w/tmp"), cache: path.join(vol, "w/cache"), bin: path.join(vol, "bin") };

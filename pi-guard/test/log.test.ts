@@ -144,6 +144,12 @@ describe("run-end (SPEC-decidable V22)", () => {
 		const [a] = logEntries([custom(allowed("c")), custom(runEndEntry("c", "aborted"))]);
 		expect(a).toMatchObject({ outcome: "block", status: "aborted" });
 	});
+	test("T24 (V39): job and jobs-end entries have no v: logEntries and stats skip them", () => {
+		const e = allowed("j");
+		const job = { type: "job", event: "start", id: "j1", kind: "box", runId: "r1", command: "sleep 9 &", pids: [42], at: "2026-12-21T00:00:00Z" };
+		const end = { type: "jobs-end", reason: "shutdown", stopped: ["j1"], left: [], at: "2026-12-21T00:00:01Z" };
+		expect(logEntries([custom(e), custom(job as never), custom(end as never)])).toEqual([e]);
+	});
 	test("an entry with no run-end is unchanged; run-end has no v, so it is not a gated call", () => {
 		const e = allowed("d");
 		expect(logEntries([custom(e), custom(runEndEntry("zz", "ran"))])).toEqual([e]);

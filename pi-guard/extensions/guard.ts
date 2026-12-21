@@ -18,7 +18,7 @@ import { describe, matches, parseRule, type Rule, tildePath } from "../src/rules
 import { ADMIT_READS_SETTINGS, type AdmitEntry, admitList, admittedBy, admitTool, type ToolIdentity, toolSource } from "../src/admit.ts";
 import { commitKeeps, type Keep } from "../src/keep.ts";
 import { type Boundary, type BoundaryShadow, buildBoundary, cardsFor, KEEP, fileCrossings, predictedCrossings, sessionFolders } from "../src/boundary.ts";
-import { answerEntries, answerEntry, type BoundaryEntry, type DoorEntry, type BoxCostEntry, type WallCardEntry, type WallCardRecord, LOG_TYPE, type LogEntry, logEntries, logEntry, retryId, type Route, runEndEntry, statsText, type UserChoice, userChoice } from "../src/log.ts";
+import { answerEntries, answerEntry, type BoundaryEntry, type DoorEntry, type BoxCostEntry, type BoxResultEntry, type WallCardEntry, type WallCardRecord, LOG_TYPE, type LogEntry, logEntries, logEntry, retryId, type Route, runEndEntry, statsText, type UserChoice, userChoice } from "../src/log.ts";
 import { boxable } from "../src/box/boxable.ts";
 import { type ParseResult, parseCommand, resolveIn, resolveToolPath, type SimpleCommand } from "../src/parse.ts";
 import {
@@ -40,7 +40,9 @@ import { buildPolicy, configuredHidden, configuredHiddenDirs, containsNever, fix
 import { filterReaderOutput, grepHits, type HiddenLists, NO_MATCH, READER_TOOLS, type ReaderTool, readerRefusal, readerRoot, readRefusal, unresolvedRefusal } from "../src/readers.ts";
 import { gitPreflight } from "../src/box/git-preflight.ts";
 import { runRoots } from "../src/box/roots.ts";
-import { blockedLine, type BoxDeps, describeWalls, finishBox, type PendingWall, planBox, reboxable, recordWall, type RouteCtx, routeOf, startBox } from "../src/box/run.ts";
+import { blockedLine, type BoxDeps, checkJobs, describeWalls, finishBox, type PendingWall, planBox, reboxable, recordWall, type RouteCtx, routeOf, startBox } from "../src/box/run.ts";
+import { type Job, type JobProc, type JobRun, jobLine, jobRunOf, type Leftover, ownerAlive, presentMarkers, procsText, readJobRecord, scanJobs, startOf, stopJobs, writeJobRecord } from "../src/box/jobs.ts";
+import { ownerFile, pidAlive, sweepStale } from "../src/door/sweep.ts";
 import { measureBoxCost, PROBE_EVERY } from "../src/box/cost.ts";
 import { pickBackend } from "../src/box/select.ts";
 import { BoxState, sweepBox, type WallRecord } from "../src/box/state.ts";
@@ -54,11 +56,11 @@ import { type DenialRecord, type Wall, type BoxBackend, type BoxPolicy, type Box
 import { CheckpointStore } from "../src/checkpoint/store.ts";
 import { randomBytes } from "node:crypto";
 import { buildDoor, type Built } from "../src/door/build.ts";
-import { doorPlaces, type DoorPlaces, SUN_PATH_MAX } from "../src/door/places.ts";
+import { doorPlaces, type DoorPlaces, jobMarkerOf, jobRecordOf, SUN_PATH_MAX } from "../src/door/places.ts";
 import { type DoorAnswer, type DoorCard, type DoorOut, type DoorRecord, type DoorRequest, DoorServer, type HelperRun, type RelayProc, resolveOnHost, SHIM_PROGRAMS } from "../src/door/server.ts";
 import { boxCanWrite, type DoorCtx, HELPER_PROGRAMS } from "../src/door/verdict.ts";
 import { type BuiltinCtx, readGitConfig, replayableDoorAnswer } from "../src/door/builtin.ts";
-import { doorAnswerEntries, type DoorAnswerEntry, type DoorAnswerWhat } from "../src/log.ts";
+import { doorAnswerEntries, type DoorAnswerEntry, type DoorAnswerWhat, type JobEntry, type JobsEndEntry } from "../src/log.ts";
 import { crossingKey } from "../src/boundary.ts";
 import { q as shellQuote } from "../src/box/seatbelt.ts";
 
@@ -81,6 +83,7 @@ import {
 	askScreen,
 	boundaryLines,
 	boundaryPrompt,
+	printable,
 	doorCardModel,
 	buildAskModel,
 	type Counters,
@@ -284,6 +287,8 @@ export interface GuardOptions {
 	 * T23 (I.door): the door's parts. build: the door binary (default buildDoor); spawnRelay and helper: the relay process
 	 * and the process-list helper (tests pass fakes); off: no doors at all (the f432068 route).
 	 */
+	/** T24 (I.job): runs guard-door's host modes for jobs (default: the built binary through jobRunOf). Tests pass a fake. */
+	jobRun?: (binary: string) => JobRun;
 	door?: { build?: (places: DoorPlaces) => Promise<Built>; spawnRelay?: (binary: string, args: string[]) => RelayProc; helper?: (cwd: string, signal: AbortSignal) => Promise<HelperRun>; program?: (program: string, args: string[], cwd: string, signal: AbortSignal, out: DoorOut, onStart: () => void, env?: Record<string, string>, reap?: boolean) => Promise<number>; off?: boolean; penv?: NodeJS.ProcessEnv };
 }
 
@@ -377,6 +382,100 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	/** T23 (D7): the boxed calls in flight that may call a door, by run id: the card's ctx, the call and its signal. */
 	const doorRuns = new Map<string, { ctx: ExtensionContext; toolCallId: string; command: string; generation: number }>();
 	const doorsReady = () => doorServer !== undefined && boxDeps.backend?.name === "seatbelt";
+	/**
+	 * SPEC-boundary I.job (T24): the session's job places, guard-door and this pi's start time, held apart from the door
+	 * (doorAt goes when the relay exits; the jobs it left must still be checked and stopped). Set once the door is built.
+	 */
+	let jobAt: DoorPlaces | undefined;
+	let jobRunner: JobRun | undefined;
+	let jobSessionId: string | undefined;
+	let piStart: string | undefined;
+	/** D8: older starts of this session a reload adopted; their folders and records go at the session end. */
+	let adoptedPlaces: { name: string; markers: string; record: string; owner: string; sessions: string[] }[] = [];
+	/** D9: other starts' jobs found at this session's start. */
+	let leftoverList: Leftover[] = [];
+	/** D9, review G1 F4.5: adoption, leftovers and the sweep, done once the door is built; the pending walks wait for it. */
+	let jobsPrep: Promise<void> = Promise.resolve();
+	/** D3: jobs on, apart from the person being there (the call's ctx adds that). */
+	const jobsOn = () => boxDeps.backend?.name === "seatbelt" && box.configured && box.enabled && !paused && doorsReady() && jobAt !== undefined && jobRunner !== undefined && piStart !== undefined;
+	const jobsReady = (ctx: { hasUI: boolean }) => jobsOn() && ctx.hasUI;
+	/** The session markers a scan or stop names: this start's and those of the starts it adopted. */
+	const sessionMarkers = () => (jobAt ? [jobMarkerOf(jobAt), ...adoptedPlaces.flatMap((a) => a.sessions)] : []);
+	function logJob(event: JobEntry["event"], j: Job, why?: string): void {
+		try {
+			pi.appendEntry(LOG_TYPE, { type: "job", event, id: j.id, kind: j.kind, runId: j.runId, command: j.command, pids: j.procs.map((p) => p.pid), ...(why ? { why } : {}), at: new Date().toISOString() } satisfies JobEntry);
+		} catch {}
+	}
+	/** D9: the job record beside the owner record, rewritten after each change of the table. */
+	function saveJobRecord(): void {
+		if (!jobAt || !piStart || jobSessionId === undefined) return;
+		try {
+			writeJobRecord(jobRecordOf(jobAt), { session: jobSessionId, name: path.basename(jobAt.shims), owner: { pid: process.pid, start: piStart }, markers: jobAt.markers, control: jobAt.control, sessionMarkers: sessionMarkers(), jobs: box.jobs.live(), at: new Date().toISOString() });
+		} catch {}
+	}
+	/** Nothing runs under the session's markers any more: its markers folders and records go (those of adopted starts too). */
+	function dropJobPlaces(): void {
+		const at = jobAt;
+		if (!at) return;
+		const own = doorServer ? [] : [ownerFile(at)];
+		for (const p of [at.markers, jobRecordOf(at), ...own, ...adoptedPlaces.flatMap((a) => [a.markers, a.record, a.owner])]) {
+			try {
+				fs.rmSync(p, { recursive: true, force: true });
+			} catch {}
+		}
+		adoptedPlaces = [];
+	}
+	function forgetJobPlaces(): void {
+		jobAt = undefined;
+		jobRunner = undefined;
+		jobSessionId = undefined;
+		piStart = undefined;
+		adoptedPlaces = [];
+		leftoverList = [];
+		delete boxDeps.jobRun;
+		box.jobs.clear();
+	}
+	/**
+	 * SPEC-boundary I.job, V39 (T24, D8): stops every job of the session (its markers and the session markers), scans again,
+	 * runs each job's walk once more and logs jobs-end. clean: nothing is left, and the markers and record are gone; else
+	 * they stay for a later session. Runs whatever /guard off, /guard box off or the relay say (review G1 F5.3).
+	 */
+	async function endJobs(reason: "shutdown" | "switch"): Promise<{ stopped: Job[]; left: JobProc[]; clean: boolean }> {
+		const run = jobRunner;
+		const at = jobAt;
+		if (!run || !at) return { stopped: [], left: [], clean: true };
+		const live = box.jobs.live();
+		const sessions = sessionMarkers();
+		const markers = presentMarkers(live.map((j) => j.marker), sessions);
+		let left: JobProc[] = [];
+		let failed = false;
+		if (markers.length) {
+			try {
+				await stopJobs(run, at.control, markers);
+			} catch {
+				failed = true;
+			}
+			try {
+				left = [...(await scanJobs(run, at.control, markers)).values()].flat();
+			} catch {
+				failed = true;
+			}
+		}
+		const c = live.length && !failed ? await checkJobs(boxDeps, { sessions }) : { ended: [] as Job[] };
+		for (const j of c.ended) logJob("stopped", j);
+		const still = box.jobs.live();
+		for (const j of still) logJob("left", j, failed ? "the stop or the scan after it failed" : undefined);
+		const pids = [...new Set([...left.map((p) => p.pid), ...still.flatMap((j) => j.procs.map((p) => p.pid))])];
+		try {
+			pi.appendEntry(LOG_TYPE, { type: "jobs-end", reason, stopped: c.ended.map((j) => j.id), left: pids, at: new Date().toISOString() } satisfies JobsEndEntry);
+		} catch {}
+		const clean = !failed && !pids.length && !still.length;
+		if (clean) {
+			box.jobs.clear();
+			dropJobPlaces();
+		} else saveJobRecord();
+		return { stopped: c.ended, left, clean };
+	}
 	/** SPEC-boundary V34 (T22): what bashRoute reads beyond the box state; T23: the programs a ready door serves. */
 	/** T23 (D5): the programs a ready door serves: the process-list helper (P2.1), ssh and git (P2.2; no scp or rsync, owner decision 2026-12-20). */
 	const DOOR_SERVED: ReadonlySet<string> = new Set([...HELPER_PROGRAMS, "ssh", "git", "herdr"]);
@@ -421,11 +520,14 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		state: box,
 		boundary: { seen: () => boundarySeen, next: (s) => void (boundarySeen = s) },
 		door: () => (doorsReady() && doorAt ? { places: doorAt, waitMs: cardTimeoutMs + 10_000 } : undefined),
+		// T24 (I.job, D3): every boxed run gets its markers while jobs are on, so a job it leaves is found at its end.
+		jobs: () => (jobsOn() && jobAt ? { places: jobAt } : undefined),
+		owner: () => (piStart ? { pid: process.pid, start: piStart } : undefined),
 	};
 
 	/** T23 (D1): stops the session's door: the relay exits, open door cards close, nothing more runs at it. */
-	function stopDoors(): void {
-		doorServer?.stop();
+	function stopDoors(o: { keepMarkers?: boolean } = {}): void {
+		doorServer?.stop(o);
 		doorServer = undefined;
 		doorAt = undefined;
 		doorView = [];
@@ -518,21 +620,31 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	 * T23 (I.door, D3): builds the door and starts its relay, without holding session_start. Until it is ready, and when it
 	 * cannot be (no compiler, a failed build, a socket path too long), calls keep the f432068 route; the view says why.
 	 */
-	function startDoors(ctx: ExtensionContext, e: Env, generation: number): void {
+	function startDoors(ctx: ExtensionContext, e: Env, generation: number, prepDone: () => void = () => {}): void {
 		const sessionId = (ctx.sessionManager as { getSessionId?: () => string }).getSessionId?.() ?? `${process.pid}-${Date.now()}`;
 		// Review 2, finding 4: this start's own places; a late stop of an earlier start of this session leaves them alone.
 		const places = doorPlaces(e, sessionId, randomBytes(4).toString("hex"));
 		const off = (why: string) => box.generation === generation && setDoorView([`off (${why})`]);
-		if (Buffer.byteLength(places.socket) >= SUN_PATH_MAX) return void off(`the socket path is too long: ${places.socket}`);
+		if (Buffer.byteLength(places.socket) >= SUN_PATH_MAX) return void (off(`the socket path is too long: ${places.socket}`), prepDone());
 		// Until the relay listens, calls keep the f432068 route; the view says the door is on its way.
 		setDoorView(["process list (helper): starting"]);
 		void (opts.door?.build ?? ((p: DoorPlaces) => buildDoor(p)))(places)
 			.then(async (built) => {
+				// T24 (I.job): job places and guard-door before the relay, and apart from it (trap: doorAt goes when it exits).
+				if (built.ok && box.generation === generation) {
+					try {
+						await setupJobs(ctx, places, built.path, sessionId, generation);
+					} catch {}
+				}
+				prepDone();
 				if (box.generation !== generation) return;
 				if (!built.ok) return void off(built.why);
 				const server = new DoorServer({
 					binary: built.path,
 					places,
+					...(piStart ? { ownerStart: piStart } : {}),
+					// T24 (D8): a relay that exits keeps the markers while the session has job places (endJobs clears them).
+					keepMarkers: () => jobAt === places,
 					...(opts.door?.spawnRelay ? { spawnRelay: opts.door.spawnRelay } : {}),
 					...(opts.door?.helper ? { helper: opts.door.helper } : {}),
 					...(opts.door?.program ? { program: opts.door.program } : {}),
@@ -609,12 +721,113 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				setDoorView(["process list (helper)", "ssh, git (built-in)", "herdr and other programs (plain: a card for each call)"]);
 				refreshStatus(ctx);
 			})
-			.catch((err) => off(`the door could not start: ${err instanceof Error ? err.message : String(err)}`));
+			.catch((err) => off(`the door could not start: ${err instanceof Error ? err.message : String(err)}`))
+			.finally(prepDone);
+	}
+
+	/**
+	 * T24 (I.job, D8, D9; review G1 F4.5): once the door is built: this pi's start time, the job places and guard-door; then
+	 * adopt this session's jobs from an earlier start in this pi (reload), name or stop other starts' jobs (stopped only when
+	 * their owner is gone), and sweep stale door places, keeping every place a leftover still needs.
+	 */
+	async function setupJobs(ctx: ExtensionContext, places: DoorPlaces, binary: string, sessionId: string, generation: number): Promise<void> {
+		const run = opts.jobRun?.(binary) ?? jobRunOf(binary);
+		const start = await startOf(run, process.pid);
+		if (box.generation !== generation) return;
+		jobAt = places;
+		jobRunner = run;
+		boxDeps.jobRun = run;
+		jobSessionId = sessionId;
+		piStart = start;
+		const sDir = path.dirname(places.socket);
+		const mine = path.basename(places.shims);
+		let names: string[] = [];
+		try {
+			names = fs.readdirSync(sDir).filter((n) => /^[0-9a-f]{8}(?:-[0-9a-f]{8})?\.jobs$/.test(n)).map((n) => n.slice(0, -".jobs".length));
+		} catch {}
+		const recs = names.filter((n) => n !== mine).map((name) => ({ name, file: path.join(sDir, `${name}.jobs`), rec: readJobRecord(path.join(sDir, `${name}.jobs`)) }));
+		const keep = new Set<string>();
+		const found: Leftover[] = [];
+		for (const x of recs) {
+			const r = x.rec;
+			// A record that cannot be read proves nothing: its places stay (fail closed).
+			if (!r) {
+				keep.add(x.name);
+				continue;
+			}
+			if (r.adoptedBy !== undefined) continue;
+			// D8: this session in this pi (pid and start time): a reload. Its jobs are this start's now.
+			if (start && r.session === sessionId && r.owner.pid === process.pid && r.owner.start === start) {
+				for (const j of r.jobs) {
+					box.jobs.adopt(j);
+					logJob("adopted", j);
+				}
+				adoptedPlaces.push({ name: x.name, markers: r.markers, record: x.file, owner: path.join(sDir, `${x.name}.owner`), sessions: r.sessionMarkers });
+				try {
+					writeJobRecord(x.file, { ...r, adoptedBy: mine });
+				} catch {}
+				keep.add(x.name);
+				continue;
+			}
+			const owner = await ownerAlive(run, r.owner);
+			const markers = presentMarkers(r.jobs.map((j) => j.marker), r.sessionMarkers);
+			let procs: JobProc[] = [];
+			let ok = true;
+			try {
+				procs = markers.length ? [...(await scanJobs(run, r.control, markers)).values()].flat() : [];
+			} catch {
+				ok = false;
+			}
+			let stopped = false;
+			// Stopped only when guard-door says the owner is gone (exit 1); alive or unknown: named, never stopped.
+			if (ok && owner === "gone" && procs.length) {
+				try {
+					procs = await stopJobs(run, r.control, markers);
+					stopped = true;
+				} catch {
+					ok = false;
+				}
+			}
+			if (stopped) for (const j of r.jobs) logJob(procs.length ? "left" : "stopped", { ...j, id: `${x.name}:${j.id}` });
+			if (owner !== "gone" || !ok || procs.length) keep.add(x.name);
+			if (r.jobs.length || procs.length || stopped) found.push({ name: x.name, owner: ok ? owner : "unknown", jobs: r.jobs, procs, stopped });
+		}
+		// An adopted start's places stay as long as the start that adopted them does.
+		for (const x of recs) if (x.rec?.adoptedBy !== undefined && (x.rec.adoptedBy === mine || keep.has(x.rec.adoptedBy))) keep.add(x.name);
+		if (box.generation !== generation) return;
+		leftoverList = found;
+		if (box.jobs.count()) saveJobRecord();
+		await sweepStale(places, { keep: (n) => keep.has(n) }).catch(() => []);
+		if (!ctx.hasUI) return;
+		for (const l of found) {
+			const what = l.procs.length ? procsText(l.procs) : l.jobs.map((j) => j.id).join(", ");
+			if (l.owner === "gone") ctx.ui.notify(l.procs.length ? `pi-guard: an ended session left jobs in the sandbox that could not be stopped: ${what}. /guard jobs lists them.` : `pi-guard: an ended session left jobs running in the sandbox (${l.jobs.map((j) => printable(j.command.split("\n")[0] ?? "")).join(", ")}); stopped.`, "warning");
+			else ctx.ui.notify(`pi-guard: another pi session still runs jobs in the sandbox: ${what}. They stop when that session ends.`, "info");
+		}
 	}
 
 	/** Spec 2026-12-10 §7: walks a session that died left behind (links.ts). A root one cannot finish stays out of the box. */
 	async function finishWalks(ctx: ExtensionContext, generation: number): Promise<void> {
-		const r = await finishPendingWalks(boxDir, (root, id, rels) => restoreMissing(checkpoints, root, id, rels));
+		// T24 (review G1 F4.5): a walk with an owner (a pi that ran jobs) waits for adoption, the leftover stop and the sweep,
+		// and is left to its owner while that runs. Walks with no owner settle at once, as before (no wait for the door build).
+		const owned = (() => {
+			try {
+				return fs.readdirSync(boxDir).some((n) => n.endsWith(".walk") && /"owner":/.test(fs.readFileSync(path.join(boxDir, n), "utf8")));
+			} catch {
+				return false;
+			}
+		})();
+		if (owned) await jobsPrep;
+		if (box.generation !== generation) return;
+		const seen = new Map<string, Promise<boolean>>();
+		const skip = (w: { owner?: { pid: number; start: string } }) => {
+			const o = w.owner;
+			if (!o) return false;
+			const k = `${o.pid}:${o.start}`;
+			if (!seen.has(k)) seen.set(k, jobRunner ? ownerAlive(jobRunner, o).then((l) => l !== "gone") : Promise.resolve(pidAlive(o.pid)));
+			return seen.get(k) as Promise<boolean>;
+		};
+		const r = await finishPendingWalks(boxDir, (root, id, rels) => restoreMissing(checkpoints, root, id, rels), { skip });
 		// P1.1 review finding 2: a session that started since changes nothing of the new one.
 		if (box.generation !== generation) return;
 		for (const root of r.stuckRoots) box.unchecked.add(root);
@@ -1151,9 +1364,17 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 
 	// Spec 2026-12-11 warm-up §D5: a checkpoint still being made in the background stops with the session (its git is
 	// killed); run.ts stops it at process exit.
-	pi.on("session_shutdown", async () => {
+	pi.on("session_shutdown", async (event) => {
+		// T24 (I.job, D8): jobs first (the doors' stop would take the markers they are found by). A reload leaves them running
+		// for the next start of this session in this pi, which adopts them from the record; the table is cleared either way.
+		let keepMarkers = false;
+		if ((event as { reason?: string }).reason === "reload") {
+			saveJobRecord();
+			keepMarkers = jobAt !== undefined;
+		} else keepMarkers = !(await endJobs("shutdown")).clean;
 		// T23 (D1): the relay also exits on its own when pi's end of its stdin closes (rpc mode may skip this event).
-		stopDoors();
+		stopDoors({ keepMarkers });
+		forgetJobPlaces();
 		box.warming?.abort();
 		// Gemini review G10: the box-cost probe's children stop with the session, and it logs nothing after it.
 		box.generation++;
@@ -1187,8 +1408,11 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		askedInline.clear();
 		suggester.reset();
 		counters.auto = counters.asking = counters.blocked = 0;
+		// T24 (D8): jobs of an earlier session of this pi that never got its session_shutdown end now, before the doors stop.
+		const ended = jobAt ? await endJobs("switch") : { clean: true };
 		box.reset();
-		stopDoors();
+		stopDoors({ keepMarkers: !ended.clean });
+		forgetJobPlaces();
 		// Gemini review of P1.3, finding 7: nothing of the last session reaches this one. setup() copies the held boundary's
 		// folders into a new env when the backend is Seatbelt, and a card of the last session is never this one's answer.
 		sessionBoundary = undefined;
@@ -1199,6 +1423,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		cardChain = Promise.resolve();
 		// P1.1 review finding 2: the box set-up below changes box state only while this session is the current one.
 		const generation = box.generation;
+		// T24 (review G1 F4.5): the pending walks wait for the door build's job set-up (adopt, leftovers, sweep), if any.
+		let prepDone = () => {};
+		jobsPrep = new Promise<void>((r) => (prepDone = r));
 		// Gemini review 2, G2-3: a call of the old session that ends now is not this session's to log or observe.
 		ran.clear();
 		sweepBox(boxDir);
@@ -1237,9 +1464,10 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					? Promise.all([finishWalks(ctx, generation), attachScratch(ctx, generation)]).then(([, ok]) => ok && selfTest(ctx, backend, setup(ctx).env, generation))
 					: selfTest(ctx, backend, e, generation);
 				// T23 (I.door): Seatbelt only; built in the background, so session_start does not wait for the compiler.
-				if (backend.name === "seatbelt" && !opts.door?.off) startDoors(ctx, e, generation);
+				if (backend.name === "seatbelt" && !opts.door?.off) startDoors(ctx, e, generation, prepDone);
 			}
 		}
+		if (!(boxDeps.backend?.name === "seatbelt" && !opts.door?.off)) prepDone();
 		// After the box set-up, so the view says when no call runs in the box, and so a repo pi-guard cannot read never
 		// stops the box from being set up (Gemini review of P1.1, G-P1.1-3).
 		// Open question 5 (G18): the old saved box grants, filtered by the never lists, personOnly and the git-control rule.
@@ -1384,6 +1612,40 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		await box.finished(event.toolCallId);
 	});
 
+	/**
+	 * SPEC-boundary I.job (T24, D7): at every tool_result while the session has a job, one scan and each job's walk over
+	 * its window. Paths an approved edit or write wrote in that window may change; what the walks did is one line on this
+	 * result, and logged. Runs whatever /guard off or the relay say (review G1 F5.3).
+	 */
+	async function jobChecksAt<R extends { content?: never; structuredContent?: never; details?: never }>(event: { toolCallId: string; toolName: string; input: unknown; content: unknown; isError?: boolean }, ctx: ExtensionContext, out: R | undefined): Promise<R | undefined> {
+		if (!box.jobs.count() || !jobRunner) return out;
+		const input = (event.input ?? {}) as Record<string, unknown>;
+		const p = (event.toolName === "edit" || event.toolName === "write") && !event.isError && typeof input.path === "string" ? resolveToolPath(input.path, ctx.cwd, home) : undefined;
+		const generation = box.generation;
+		const c = await checkJobs(boxDeps, { written: p ? [p] : [], sessions: sessionMarkers(), warn: (m) => ctx.hasUI && ctx.ui.notify(m, "warning") });
+		if (box.generation !== generation) return out;
+		for (const j of c.ended) logJob("end", j);
+		if (c.ended.length) {
+			saveJobRecord();
+			refreshStatus(ctx);
+		}
+		if (!c.walls.length) return out;
+		const byJob = new Map<string, string[]>();
+		for (const w of c.walls) {
+			const m = /^job (\S+): ([\s\S]*)$/.exec(w.kind === "other" ? w.text : "");
+			if (m) byJob.set(m[1], [...(byJob.get(m[1]) ?? []), m[2]]);
+		}
+		const line = [...byJob].map(([id, t]) => `pi-guard: while job ${id} ran: ${t.join("; ")}`).join("\n");
+		try {
+			pi.appendEntry(LOG_TYPE, { type: "box-result", toolCallId: event.toolCallId, walls: [], held: [], conflicts: [], tampered: false, jobWalls: c.walls } satisfies BoxResultEntry);
+		} catch {}
+		const base = (out?.content ?? event.content) as unknown;
+		const items = Array.isArray(base) ? (base as { type?: string; text?: string }[]) : [];
+		const last = items.at(-1);
+		const sep = last?.type === "text" && last.text && !last.text.endsWith("\n") ? "\n" : "";
+		return { ...(out ?? ({} as R)), content: [...items, { type: "text", text: sep + line }] as never };
+	}
+
 	pi.on("tool_result", async (event, ctx) => {
 		pendingMutations.delete(event.toolCallId);
 		activeScriptRuns.delete(event.toolCallId);
@@ -1412,6 +1674,12 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			const res = await finishBox(boxDeps, event.toolCallId, run, { input, content: event.content, structuredContent: (event as { structuredContent?: unknown }).structuredContent }, (m) => ctx.hasUI && ctx.ui.notify(m, "warning"));
 			// Codex review 2, C9: a run that finished after a session reset logs nothing into the new session.
 			if (!res.stale) pi.appendEntry(LOG_TYPE, res.entry);
+			// T24 (I.job, V39): the call left a job: logged and written into the job record.
+			if (res.job && !res.stale) {
+				logJob("start", res.job);
+				saveJobRecord();
+				refreshStatus(ctx);
+			}
 			notRun = res.notRun;
 			let content = res.content;
 			if (!res.stale && !res.notRun) {
@@ -1429,7 +1697,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 					if (c.text !== undefined) {
 						const output = res.output ?? "";
 						const sep = output && !output.endsWith("\n") ? "\n" : "";
-						content = [...(Array.isArray(event.content) ? event.content : []), { type: "text", text: sep + c.text }];
+						content = [...(Array.isArray(event.content) ? event.content : []), { type: "text", text: sep + c.text }, ...(res.job ? [{ type: "text", text: `\n${jobLine(res.job)}` }] : [])];
 					}
 				} else if (res.wall) recordWall(box, res.wall);
 			}
@@ -1526,7 +1794,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			return out;
 		}
 		if (allowedGated && event.toolName === "bash" && !run && !notRun && !ctx.signal?.aborted) sampleBoxCost(event.toolCallId, ctx, hostCommands, rescanned);
-		if (!ran.delete(event.toolCallId)) return out;
+		if (!ran.delete(event.toolCallId)) return jobChecksAt(event, ctx, out);
 		const { store: st, monitor: mon, env: e } = setup(ctx);
 		if (GATED_TOOLS.has(event.toolName)) mon.noteWrote(event.toolCallId, observationOf(event.toolName, input, ctx.cwd, e));
 		observeResult(st, mon, e, ctx.cwd, event.toolName, input, resultText ?? textOf(event.content), () => recentUserMessages(ctx, 50));
@@ -1542,7 +1810,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				...(structuredContent !== undefined ? { structuredContent: structuredContent as never } : {}),
 			};
 		}
-		return out;
+		return jobChecksAt(event, ctx, out);
 	});
 
 	pi.on("tool_call", async (event, ctx) => {
@@ -2291,6 +2559,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				readFile: readText,
 				readGitDiff,
 				signal: ctx.signal ?? undefined,
+				// T24 (I.job, D3): the local lifetime forms run boxed as jobs only while jobs are ready (V17 give-up 5).
+				...(jobsReady(ctx) ? { jobs: true as const } : {}),
 			},
 		));
 		log.d = d;
@@ -2312,6 +2582,14 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		if (d.stage === "hard-deny") return block(`■ blocked by pi-guard (hard rule): ${d.reason}. Hard rules never prompt; do this another way.`, false);
 		// SPEC-decidable V23: before the wall and the box, which would otherwise take it. No card: no answer makes it supervised.
 		if (d.stage === "unsupervised") return block(`■ refused by pi-guard (unsupervised job): ${d.reason}. pi-guard cannot supervise a job that outlives the call, and no answer changes that. Run it in the foreground, or ask the person to start a long-lived job`, false);
+		// T24 (D5 (2), review G1 F2, OQ17): a job runs only in the box, and only while jobs are still ready right now; else the
+		// aeb7e07 refusal, with why. Deny rules and hard rules keep their own text (they answer first).
+		const jobBlock = (why: string) => block(`■ refused by pi-guard (unsupervised job): ${d.job}. pi-guard cannot supervise a job that outlives the call, and no answer changes that. Run it in the foreground, or ask the person to start a long-lived job (${why})`, false);
+		if (d.job !== undefined && !(d.decision === "deny" && d.stage !== "monitor")) {
+			if (!jobsReady(ctx)) return jobBlock("jobs are off right now");
+			const rt = routeOf(d, originalPrep, box, e, ctx.cwd, routeCtx(ctx));
+			if (rt !== "box" && rt !== "card") return jobBlock("it would run outside the sandbox");
+		}
 		const targets = wallRec && reboxable(d, originalPrep, box, e, ctx.cwd, routeCtx(ctx)) ? verifiedTargets(wallRec, e) : undefined;
 		if (wallRec && targets) {
 			log.route = "wall";
@@ -2335,6 +2613,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		const shown: Decision = !boxed ? d : d.decision === "allow" ? { ...d, decision: "ask", reason: `${boxed}. ${d.reason}` } : { ...d, reason: `${d.reason} (${boxed})` };
 		// SPEC-boundary V34 (T22, G21): a card whose yes runs the call in the box says so, and its yes never runs it on the host.
 		const boxOnYes = !boxed && tool === "bash" && !paused && box.configured && typeof input.command === "string" && routeOf(d, originalPrep, box, e, ctx.cwd, routeCtx(ctx), true) === "box";
+		// T24 (D5 (2)): a job whose box did not start, or whose card's yes would not run it in the box, never runs on the host.
+		if (d.job !== undefined && !(d.decision === "deny" && d.stage !== "monitor") && !(boxOnYes && !boxed)) return jobBlock(boxed ? `the sandbox could not start it: ${boxed}` : "it would run outside the sandbox");
 		if (shown.decision === "ask" || (d.stage === "monitor" && ctx.hasUI)) {
 			if (!ctx.hasUI) return block(`pi-guard: needs approval and no UI is available (${shown.reason})`);
 			log.route = "card";
