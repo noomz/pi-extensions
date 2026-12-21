@@ -326,3 +326,22 @@ The "no job" and "one job" rows are sums of measured parts (bench/job-scan.ts me
 --boxed mode was documented in the Task 5 bench header but never implemented, and the header now says so).
 bench/job-harness.ts: daemon-found ok (701 ms), foreground-none ok (601 ms), job-ends-itself ok (1900 ms),
 writes-between-calls ok (594 ms), other-session-ignored ok (322 ms), session-end ok.
+
+### End to end (review C1 follow-up, 2026-12-21, after 91ddce3)
+
+`bench/job-cost.ts` times a whole call through the guard on a stub pi: `tool_call`, the sandboxed run, `tool_result`,
+`tool_execution_end`. Real Seatbelt, real door build and guard-door, a temp git repo. The calls are `true`, boxed because
+an earlier boxed call tainted the session, so each one also pays the checkpoint every boxed call pays. The same script
+loads the base tree (`/tmp/pg-base-t24/pi-guard`, `git archive 9c73fae`) and this tree. n=40 after 5 warm-ups, two
+rounds in alternating order. Load average 38-40 (other programs), 859 user pids.
+
+| Measure | Base 9c73fae | P3.1 | Delta | Gate (proposed, OQ12) |
+|---|---|---|---|---|
+| boxed `true` per call, no job | median 372.41 / 375.45 ms | median 391.40 / 388.77 ms | +19.0 / +13.3 ms | ≤ base + 30 ms: pass |
+| boxed `true` per call, one job running (its walk covers the repo) | as above | median 403.69 / 398.92 ms | +31.3 / +23.5 ms | ≤ base + 150 ms: pass |
+| `guard-door --scan`, 1 marker (bench/job-scan.ts, n=20) | n/a | median 7.49 ms, p95 14.80 ms | | |
+| `guard-door --scan`, 10 markers (n=20) | n/a | median 30.45 ms, p95 31.70 ms | | ≤ 100 ms: pass |
+| boxed `/usr/bin/true` alone (bench/door-rtt.ts, n=40, this run) | 12.03 ms (Task 0) | median 9.90 ms | | |
+
+The 12.03 ms of Task 0 is `sandbox-exec` alone; a call through the guard costs about 370 ms here, most of it the
+checkpoint. The rows above replace the summed "no job" and "one job" estimates.
