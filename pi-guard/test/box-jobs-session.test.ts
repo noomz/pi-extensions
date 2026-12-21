@@ -380,6 +380,20 @@ describe.if(!!compiler)("T24 Task 6: jobs end with the session (real guard-door 
 		await a.end("quit");
 	}, 120_000);
 
+	test("review C1 M1: a quit right after a reload's session_start (before adoption ran) still stops the adopted job", async () => {
+		const a = await instance();
+		await a.begin("sess-m1");
+		await a.run("sleep 82 >/dev/null 2>&1 &", "q1");
+		const [p] = a.jobPids();
+		pids.add(p);
+		await a.end("reload");
+		await a.startRaw("sess-m1");
+		await a.end("quit");
+		for (let i = 0; i < 40 && alive(p); i++) await Bun.sleep(50);
+		expect(alive(p)).toBe(false);
+		expect(markerDirs()).toEqual([]);
+	}, 120_000);
+
 	test("G1 test 10: /guard off while a job runs, then session end: the job stops", async () => {
 		const a = await instance();
 		await a.begin("sess-10");
