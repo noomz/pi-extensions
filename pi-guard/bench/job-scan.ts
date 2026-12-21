@@ -1,7 +1,7 @@
 /**
  * Job scan cost (T24, SPEC-boundary I.job, OQ12). Prints the user pid count, then the median and p95 ms of 20 runs of
  * `guard-door --scan <control> <marker>...` with 1 and with 10 markers (regular 0400 files in a temp folder, no process
- * flagged), and, with --boxed, of a boxed /usr/bin/true followed by one scan (what every boxed call pays with jobs on).
+ * flagged). What every boxed call pays with jobs on is the 1-marker scan on top of bench/door-rtt.ts's boxed /usr/bin/true.
  * A build with no --scan (the step 3 base) prints that and the pid count only.
  *   bun bench/job-scan.ts
  */

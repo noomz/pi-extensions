@@ -309,3 +309,20 @@ Measured 2026-12-21 on this Mac, machine idle, against the extracted base `/tmp/
 | `bench/job-scan.ts` | base has no `--scan`; with the Task 1 build (under load from a parallel test run, 910 user pids): 1 marker median 10.13 ms, p95 10.89; 10 markers median 37.98, p95 40.56 |
 | Tests (step 2 gate, `9c73fae` code = `5b4454c`) | 3792 pass / 33 skip / 0 fail (STATE-step2). A run of the extracted copy fails 11 tests that need a git checkout or the old-build fixtures (repo path checks, `bench/results` guards, `old-build-load`); not a code baseline |
 | Dafny on oma (scratch copy at `8f14aba`) | Glob 13, Rules 19, Decide 66 verified, 0 errors; `test/dafny.test.ts` 18 pass |
+## Step 3 P3.1 (T24 Task 8, 2026-12-21)
+
+Load average during the runs: 14.6 / 10.8 / 11.3 (other programs). User pids: 871 (base 837).
+
+| Measure | Base 9c73fae (Task 0) | P3.1 | Gate (proposed, OQ12) |
+|---|---|---|---|
+| `guard-door --scan`, 1 marker (bench/job-scan.ts, n=20) | n/a (no --scan) | median 9.29 ms, p95 10.28 ms | |
+| `guard-door --scan`, 10 markers (n=20) | n/a | median 35.50 ms, p95 47.49 ms | ≤ 100 ms: pass |
+| boxed `/usr/bin/true` (bench/door-rtt.ts, n=40) | median 12.03 ms | median 12.13 ms | |
+| boxed call with no job, jobs on (boxed true + one 1-marker scan at its end) | 12.03 ms | ≈ 21.4 ms (12.13 + 9.29) | ≤ base + 30 ms: pass |
+| boxed call while one job runs (+ checkJobs at its tool_result: one 2-marker scan and the job's walk) | 12.03 ms | ≈ 33 ms + the walk (one more scan ≈ 9-12 ms) | ≤ base + 150 ms: pass for a small root (the walk scales with the root, as after a run) |
+| door minus base (door-rtt) | 1.79 ms | 1.81 ms | < 10 ms: pass |
+
+The "no job" and "one job" rows are sums of measured parts (bench/job-scan.ts measures the scan alone; a combined
+--boxed mode was documented in the Task 5 bench header but never implemented, and the header now says so).
+bench/job-harness.ts: daemon-found ok (701 ms), foreground-none ok (601 ms), job-ends-itself ok (1900 ms),
+writes-between-calls ok (594 ms), other-session-ignored ok (322 ms), session-end ok.
