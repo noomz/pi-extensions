@@ -298,6 +298,79 @@ describe.if(!!compiler)("T24 Task 6: jobs end with the session (real guard-door 
 		await b.end("quit");
 	}, 120_000);
 
+	test("G1 test 9, review C1 M2: two reloads in a row: each job listed once, ids never collide, and the end stops all and removes every start's places", async () => {
+		const a = await instance();
+		await a.begin("sess-2r");
+		await a.run("sleep 74 >/dev/null 2>&1 &", "t1");
+		await a.end("reload");
+		await a.begin("sess-2r");
+		expect(await a.run("sleep 75 >/dev/null 2>&1 &", "t2")).toContain("j2 (sleep ");
+		await a.end("reload");
+		await a.begin("sess-2r");
+		for (const p of a.jobPids()) pids.add(p);
+		const jobs = await a.guard("jobs");
+		expect(jobs.match(/^ {2}j\d+ /gm)).toEqual(["  j1 ", "  j2 "]);
+		expect(await a.run("sleep 76 >/dev/null 2>&1 &", "t3")).toContain("j3 (sleep ");
+		for (const p of a.jobPids()) pids.add(p);
+		expect(records().length).toBe(3);
+		await a.end("quit");
+		expect([...pids].filter(alive)).toEqual([]);
+		expect(a.log("jobs-end").at(-1)).toMatchObject({ stopped: ["j1", "j2", "j3"], left: [] });
+		expect(records()).toEqual([]);
+		expect(markerDirs()).toEqual([]);
+	}, 120_000);
+
+	test("G1 test 13: a reloaded session's old place survives another session's sweep past SWEEP_GRACE_MS", async () => {
+		const a = await instance();
+		const b = await instance();
+		await a.begin("sess-13");
+		await a.run("sleep 77 >/dev/null 2>&1 &", "g1");
+		const [p] = a.jobPids();
+		pids.add(p);
+		const [old] = records().filter((n) => JSON.parse(fs.readFileSync(path.join(sDir, n), "utf8")).session === "sess-13");
+		const name = old.slice(0, -".jobs".length);
+		await a.end("reload");
+		await a.begin("sess-13");
+		const past = new Date(Date.now() - 10 * 60_000);
+		const runs = path.join(home, ".local/state/pi-guard-run", name);
+		for (const f of [path.join(sDir, old), path.join(sDir, `${name}.owner`), runs]) if (fs.existsSync(f)) fs.utimesSync(f, past, past);
+		await b.begin("sess-13-other");
+		expect(fs.existsSync(path.join(sDir, old))).toBe(true);
+		expect(fs.existsSync(runs)).toBe(true);
+		expect(alive(p)).toBe(true);
+		await b.end("quit");
+		await a.end("quit");
+		expect(alive(p)).toBe(false);
+		expect(fs.existsSync(runs)).toBe(false);
+	}, 120_000);
+
+	test("review C1 H4: the session's job record exists from the session's start, before any call (a crash before a job's record write leaves it findable)", async () => {
+		const a = await instance();
+		await a.begin("sess-h4");
+		const mine = records().filter((n) => JSON.parse(fs.readFileSync(path.join(sDir, n), "utf8")).session === "sess-h4");
+		expect(mine.length).toBe(1);
+		expect(JSON.parse(fs.readFileSync(path.join(sDir, mine[0]), "utf8"))).toMatchObject({ session: "sess-h4", jobs: [] });
+		await a.end("quit");
+		expect(records().filter((n) => n === mine[0])).toEqual([]);
+	}, 120_000);
+
+	test("review C1 H5: a record marked adoptedBy a start with no record (pi died between the writes) is checked as a leftover: its gone owner's job is stopped", async () => {
+		const a = await instance();
+		const b = await instance();
+		await a.begin("sess-h5");
+		await a.run("sleep 78 >/dev/null 2>&1 &", "f1");
+		const [p] = a.jobPids();
+		pids.add(p);
+		const [rec] = records().filter((n) => JSON.parse(fs.readFileSync(path.join(sDir, n), "utf8")).session === "sess-h5");
+		const file = path.join(sDir, rec);
+		fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), owner: { pid: process.pid, start: "1.000001" }, adoptedBy: `${rec.slice(0, 8)}-deadbeef` }));
+		await b.begin("sess-h5-b");
+		for (let i = 0; i < 40 && alive(p); i++) await Bun.sleep(50);
+		expect(alive(p)).toBe(false);
+		await b.end("quit");
+		await a.end("quit");
+	}, 120_000);
+
 	test("review C1 H1 (plan Task 7 G1): /guard stop <name>:j1 of a gone owner's leftover the automatic stop left running stops j1 only; its sibling j2 runs on", async () => {
 		const a = await instance();
 		const b = await instance();
