@@ -16,6 +16,7 @@ import { BUILTIN_PROGRAMS, type BuiltinCtx, type BuiltinOffer, type BuiltinProgr
 import { doorEnv, hostPath } from "./env.ts";
 import { gitHostArgs, gitHostEnv } from "./git-host.ts";
 import { doorJobFiles, doorJobProfile, doorJobVerdict, type ProgramFacts, programFacts, sameProgram } from "./job.ts";
+import { type JobProc, jobRunOf, stopJobs } from "../box/jobs.ts";
 import { doorFacts } from "./verdict.ts";
 
 export { doorEnv };
@@ -733,10 +734,21 @@ export class DoorServer {
 		child.unref();
 		const kept = !this.stopped && jobs.started(req, { id: place.id, pid: child.pid, program: v.program, argv: [...v.argv], marker: f.marker, control: f.control, log: place.log, alive: () => !exited(), stop });
 		if (!kept) {
-			// Gemini review #3: the session ended (or the doors stopped) while it started: nothing may run unlisted.
+			// Gemini review #3: the session ended (or the doors stopped) while it started: nothing may run unlisted. Its group
+			// first, then (advisor follow-up) by its own marker, which finds what it forked into another session; the folder
+			// goes only when nothing is left, else it stays for the next session's leftover scan.
 			stop();
-			undo();
-			return this.refuse(req, `pi-guard: ${name}: the session ended while it started; it was stopped`, "aborted", t0);
+			let left: JobProc[] | undefined;
+			try {
+				left = await stopJobs(jobRunOf(this.o.binary), f.control, [f.marker], 500);
+			} catch {
+				left = undefined;
+			}
+			if (left?.length === 0) {
+				undo();
+				return this.refuse(req, `pi-guard: ${name}: the session ended while it started; it was stopped`, "aborted", t0);
+			}
+			return this.refuse(req, `pi-guard: ${name}: the session ended while it started; it was stopped, but ${left ? `pids ${left.map((p) => p.pid).join(", ")} still run` : "the check after the stop failed"}; its marker stays at ${f.marker}`, "aborted", t0);
 		}
 		this.write(`${req.id} s\n`);
 		this.send(req.id, "o", `pi-guard: door job ${place.id} started (pid ${child.pid}); output: ${place.log}. /guard jobs lists it; it stops when the session ends.\n`);
