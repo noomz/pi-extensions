@@ -57,6 +57,24 @@ export function doorPlaces(env: Pick<Env, "home">, sessionId: string, instance?:
 /** The probe file whose write the relay checks for a call of run runId. */
 export const markerOf = (places: Pick<DoorPlaces, "markers">, runId: string) => path.join(places.markers, runId, "probe");
 
+/** T24 D1: the session's job marker folder under markers; it fails RUN_ID, so no client can name it at the relay. */
+export const JOB_DIR = ".job";
+
+/** The session marker every boxed run of the session may write (file-write-data only): a session-wide scan finds any job. */
+export const jobMarkerOf = (places: Pick<DoorPlaces, "markers">) => path.join(places.markers, JOB_DIR, "probe");
+
+/** The control file no box may write (prototype 1). */
+export const controlOf = (places: Pick<DoorPlaces, "control">) => places.control;
+
+/** Door job n's own folder (its marker and control, P3.2); ".dj-" fails RUN_ID. */
+export const doorJobDir = (places: Pick<DoorPlaces, "markers">, n: number) => path.join(places.markers, `.dj-${n}`);
+
+/** The session's job record, beside its socket and owner record under DOOR_HOME (T24 D9). */
+export const jobRecordOf = (places: Pick<DoorPlaces, "socket">) => places.socket.replace(/\.sock$/, ".jobs");
+
+/** A door job's output log, DOOR_HOME/j/<name>/<id>.log (the box can read it, never write it). */
+export const jobLogOf = (places: Pick<DoorPlaces, "home" | "shims">, id: string) => path.join(places.home, "j", path.basename(places.shims), `${id}.log`);
+
 /** The relay's run-id shape (guard-door.c run_ok): one path component, never "." or "..". */
 export const RUN_ID = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,79}$/;
 

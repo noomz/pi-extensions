@@ -6,8 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { buildPolicy, containsNever, neverWritten } from "../src/box/policy.ts";
 import { runIdOf } from "../src/box/run.ts";
-import { buildDoor, execRunner, findCompiler, NO_COMPILER, type Runner } from "../src/door/build.ts";
-import { DOOR_HOME_REL, doorPlaces, MARKER_HOME_REL, markerOf, RUN_ID, SUN_PATH_MAX } from "../src/door/places.ts";
+import { buildDoor, DOOR_SOURCE, execRunner, findCompiler, NO_COMPILER, type Runner } from "../src/door/build.ts";
+import { controlOf, DOOR_HOME_REL, doorJobDir, doorPlaces, JOB_DIR, jobLogOf, jobMarkerOf, jobRecordOf, MARKER_HOME_REL, markerOf, RUN_ID, SUN_PATH_MAX } from "../src/door/places.ts";
 import { within } from "../src/effects.ts";
 
 const top = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "door-build-")));
@@ -157,5 +157,40 @@ describe.if(!!realCompiler)("the real door build", () => {
 			expect([id, spawnSync(bin, ["--check-run", run]).status]).toEqual([id, 0]);
 		}
 		for (const bad of [".", "..", "a/b", "", "-x", "a b", "x".repeat(81)]) expect([bad, spawnSync(bin, ["--check-run", bad]).status]).toEqual([bad, 1]);
+	});
+});
+
+describe("job places (T24 Task 1, D1, D9)", () => {
+	const home = "/Users/someone";
+	const env = { root: path.join(home, "proj"), home, cdpath: false };
+	const p = doorPlaces(env, "019b3c4e-7d2a-7c11-9a0f-0123456789ab", "abcd");
+	test("the session marker is <markers>/.job/probe; its folder and a door job's folder can never be a run id", () => {
+		expect(jobMarkerOf(p)).toBe(path.join(p.markers, JOB_DIR, "probe"));
+		expect(within(jobMarkerOf(p), p.markers)).toBe(true);
+		expect(RUN_ID.test(JOB_DIR)).toBe(false);
+		expect(path.dirname(doorJobDir(p, 1))).toBe(p.markers);
+		expect(RUN_ID.test(path.basename(doorJobDir(p, 1)))).toBe(false);
+		expect(controlOf(p)).toBe(p.control);
+	});
+	test("the job record and job logs are under DOOR_HOME, which no box writes", () => {
+		for (const f of [jobRecordOf(p), jobLogOf(p, "j1")]) {
+			expect(within(f, p.home)).toBe(true);
+			expect(neverWritten(f, env)).toBe(true);
+		}
+		expect(jobRecordOf(p)).toBe(p.socket.replace(/\.sock$/, ".jobs"));
+		expect(jobLogOf(p, "d1")).toBe(path.join(p.home, "j", path.basename(p.shims), "d1.log"));
+	});
+});
+
+describe("guard-door's kill loop (T24 Task 1, D2: pid reuse)", () => {
+	const src = fs.readFileSync(DOOR_SOURCE, "utf8");
+	test("the one kill() re-checks the start time and the predicate right before it, and never signals a group", () => {
+		expect(src.match(/\bkill\((?!pid, 0\))/g)?.length).toBe(1);
+		expect(src).toMatch(/if \(start_of\(h->pid\) != h->start\) return 0;\s*if \(!flagged_any\([^;]*\)\) return 0;\s*if \(start_of\(h->pid\) != h->start\) return 0;\s*return kill\(h->pid, sig\) == 0;/);
+		expect(src).not.toMatch(/killpg|kill\(-/);
+	});
+	test("flagged() and the relay's member() read an error on the control as not denied (review G1 F3.1)", () => {
+		expect(src).toMatch(/"file-write-data", SANDBOX_FILTER_PATH \| SANDBOX_CHECK_NO_REPORT, control\) != 1\) return 0;/);
+		expect(src).not.toMatch(/control\) == 0\) return 0;/);
 	});
 });
