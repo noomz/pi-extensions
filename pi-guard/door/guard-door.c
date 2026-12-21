@@ -69,6 +69,20 @@ static unsigned long long start_of(pid_t pid) {
 	return (unsigned long long)bi.pbi_start_tvsec * 1000000ull + bi.pbi_start_tvusec;
 }
 
+/* T24 D2: a control or marker path the scan may trust: a regular file, not a link, owned by us. */
+static int place_ok(const char *p) {
+	struct stat st;
+	return lstat(p, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == getuid();
+}
+
+/* Prototype 1's predicate (T24 D2, review G1 F3.1): sandboxed, may write marker, may not write control. Any error (-1) is
+ * a no: an error on the control is never read as denied. */
+static int flagged(pid_t pid, const char *marker, const char *control) {
+	if (sandbox_check(pid, NULL, SANDBOX_FILTER_NONE) != 1) return 0;
+	if (sandbox_check(pid, "file-write-data", SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, control) != 1) return 0;
+	return sandbox_check(pid, "file-write-data", SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, marker) == 0;
+}
+
 #define MAX_REQ (1 << 20)
 #define MAX_CONN 64
 /* Review F8b: a connection must send its request line within IDLE_MS; a peer pid holds at most MAX_UNASKED connections
@@ -279,19 +293,21 @@ static void refuse(struct conn *c, const char *why) {
 static int member(const struct conn *c, const char *markers, const char *control, const char *run, size_t runlen) {
 	char probe[PATH_MAX];
 	if (snprintf(probe, sizeof probe, "%s/%.*s/probe", markers, (int)runlen, run) >= (int)sizeof probe) return 0;
+	/* T24 review G1 F3.1: the control and the marker must be there (regular files of ours), or no answer means anything. */
+	if (!place_ok(control) || !place_ok(probe)) return 0;
 	/* Review 2, finding 11a: with the token check in use, a caller whose token could not be read is refused, never checked
 	 * by its pid instead. */
 	if (check_token && !c->has_token) return 0;
 	if (check_token) {
 		if (check_token(c->token, NULL, SANDBOX_FILTER_NONE) != 1) return 0;
 		if (check_token(c->token, "file-write-data", SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, probe) != 0) return 0;
-		if (check_token(c->token, "file-write-data", SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, control) == 0) return 0;
+		if (check_token(c->token, "file-write-data", SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, control) != 1) return 0;
 		return 1;
 	}
 	pid_t pid = c->pid;
 	if (sandbox_check(pid, NULL, SANDBOX_FILTER_NONE) != 1) return 0;
 	if (sandbox_check(pid, "file-write-data", SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, probe) != 0) return 0;
-	if (sandbox_check(pid, "file-write-data", SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, control) == 0) return 0;
+	if (sandbox_check(pid, "file-write-data", SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, control) != 1) return 0;
 	return 1;
 }
 
@@ -533,6 +549,190 @@ static int relay(const char *path, const char *markers, const char *control, int
 	}
 }
 
+/* ---------- jobs (T24, D2): host only ---------- */
+struct hit {
+	int index;
+	pid_t pid, ppid, pgid;
+	unsigned long long start;
+	char comm[2 * MAXCOMLEN + 1];
+};
+
+/* Exits 77 when guard-door itself runs in a sandbox (an error counts as sandboxed): a boxed caller never scans or kills. */
+static void host_only(void) {
+	if (sandbox_check(getpid(), NULL, SANDBOX_FILTER_NONE) != 0) exit(77);
+}
+
+/* Every user pid, sized with headroom and retried until the count fits. NULL on failure. */
+static pid_t *all_pids(int *n) {
+	for (int tries = 0; tries < 8; tries++) {
+		int count = proc_listallpids(NULL, 0);
+		if (count <= 0) return NULL;
+		size_t cap = (size_t)count * 2 + 256;
+		pid_t *p = calloc(cap, sizeof *p);
+		if (!p) return NULL;
+		int got = proc_listallpids(p, (int)(cap * sizeof *p));
+		if (got > 0 && (size_t)got < cap) {
+			*n = got;
+			return p;
+		}
+		free(p);
+	}
+	return NULL;
+}
+
+/* The pids flagged by any marker, each with the first marker's index. -1 on failure. */
+static int scan(const char *control, char **markers, int nm, struct hit **out) {
+	int n = 0, k = 0;
+	pid_t *pids = all_pids(&n);
+	if (!pids) return -1;
+	struct hit *h = calloc((size_t)n + 1, sizeof *h);
+	if (!h) {
+		free(pids);
+		return -1;
+	}
+	uid_t me = getuid();
+	pid_t self = getpid();
+	for (int i = 0; i < n; i++) {
+		pid_t pid = pids[i];
+		if (pid <= 1 || pid == self) continue;
+		struct proc_bsdinfo bi;
+		if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, sizeof bi) != (int)sizeof bi) continue;
+		if (bi.pbi_uid != me || bi.pbi_ruid != me) continue;
+		if (sandbox_check(pid, NULL, SANDBOX_FILTER_NONE) != 1) continue;
+		if (sandbox_check(pid, "file-write-data", SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, control) != 1) continue;
+		for (int m = 0; m < nm; m++) {
+			if (sandbox_check(pid, "file-write-data", SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, markers[m]) != 0) continue;
+			struct hit *x = &h[k++];
+			x->index = m;
+			x->pid = pid;
+			x->ppid = (pid_t)bi.pbi_ppid;
+			x->pgid = (pid_t)bi.pbi_pgid;
+			x->start = (unsigned long long)bi.pbi_start_tvsec * 1000000ull + bi.pbi_start_tvusec;
+			const char *name = bi.pbi_name[0] ? bi.pbi_name : bi.pbi_comm;
+			snprintf(x->comm, sizeof x->comm, "%s", name);
+			break;
+		}
+	}
+	free(pids);
+	*out = h;
+	return k;
+}
+
+static void print_hits(const struct hit *h, int k) {
+	for (int i = 0; i < k; i++) {
+		char *c = b64enc((const unsigned char *)h[i].comm, strlen(h[i].comm));
+		printf("%d\t%d\t%d\t%d\t%llu.%06llu\t%s\n", h[i].index, (int)h[i].pid, (int)h[i].ppid, (int)h[i].pgid, h[i].start / 1000000ull, h[i].start % 1000000ull, c ? c : "");
+		free(c);
+	}
+	fflush(stdout);
+}
+
+static int flagged_any(pid_t pid, const char *control, char **markers, int nm) {
+	for (int m = 0; m < nm; m++)
+		if (flagged(pid, markers[m], control)) return 1;
+	return 0;
+}
+
+/* One signal to one pid (never a group), only when that pid still names the process the scan found and still meets the
+ * predicate: the start time is read before and after the predicate, right before the kill (pid reuse). */
+static int signal_hit(const struct hit *h, int sig, const char *control, char **markers, int nm) {
+	if (start_of(h->pid) != h->start) return 0;
+	if (!flagged_any(h->pid, control, markers, nm)) return 0;
+	if (start_of(h->pid) != h->start) return 0;
+	return kill(h->pid, sig) == 0;
+}
+
+/* Exit 2 when the control or a marker is not a regular file of ours. */
+static void places_ok(const char *control, char **markers, int nm) {
+	if (!place_ok(control)) exit(2);
+	for (int m = 0; m < nm; m++)
+		if (!place_ok(markers[m])) exit(2);
+}
+
+static int scan_mode(const char *control, char **markers, int nm) {
+	places_ok(control, markers, nm);
+	struct hit *h = NULL;
+	int k = scan(control, markers, nm, &h);
+	if (k < 0) return 4;
+	print_hits(h, k);
+	free(h);
+	return 0;
+}
+
+static void nap_ms(long ms) {
+	struct timespec t = {ms / 1000, (ms % 1000) * 1000000L};
+	while (nanosleep(&t, &t) != 0 && errno == EINTR) {}
+}
+
+/* SIGTERM, the grace (polled every 50 ms), then up to 5 rounds of SIGKILL and a rescan. Prints what is still flagged;
+ * 0 when nothing is, 3 when something is left, 4 when a scan failed. */
+static int stop_mode(long grace, const char *control, char **markers, int nm) {
+	places_ok(control, markers, nm);
+	struct hit *h = NULL;
+	int k = scan(control, markers, nm, &h);
+	if (k < 0) return 4;
+	for (int i = 0; i < k; i++) signal_hit(&h[i], SIGTERM, control, markers, nm);
+	for (long waited = 0; k > 0 && waited < grace; waited += 50) {
+		nap_ms(50);
+		free(h);
+		if ((k = scan(control, markers, nm, &h)) < 0) return 4;
+	}
+	for (int round = 0; k > 0 && round < 5; round++) {
+		for (int i = 0; i < k; i++) signal_hit(&h[i], SIGKILL, control, markers, nm);
+		nap_ms(100);
+		free(h);
+		if ((k = scan(control, markers, nm, &h)) < 0) return 4;
+	}
+	print_hits(h, k);
+	free(h);
+	return k ? 3 : 0;
+}
+
+/* "<sec>.<usec>" to microseconds; 0 when malformed. */
+static unsigned long long parse_start(const char *s) {
+	char *e;
+	unsigned long long sec = strtoull(s, &e, 10);
+	if (e == s || *e != '.' || strlen(e + 1) != 6) return 0;
+	char *e2;
+	unsigned long long usec = strtoull(e + 1, &e2, 10);
+	if (*e2 || usec >= 1000000ull) return 0;
+	return sec * 1000000ull + usec;
+}
+
+static pid_t parse_pid(const char *s) {
+	char *e;
+	long v = strtol(s, &e, 10);
+	return (e == s || *e || v <= 1 || v > INT_MAX) ? 0 : (pid_t)v;
+}
+
+/* 0: that pid exists, has that start time and is not sandboxed. 1: gone (no such process, another start time, or
+ * sandboxed). 4: unknown (any other error), never read as gone (review G1 F4.2). */
+static int alive_mode(const char *spid, const char *sstart) {
+	pid_t pid = parse_pid(spid);
+	unsigned long long want = parse_start(sstart);
+	if (!pid || !want) return 2;
+	struct proc_bsdinfo bi;
+	if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, sizeof bi) != (int)sizeof bi) {
+		if (kill(pid, 0) != 0 && errno == ESRCH) return 1;
+		return 4;
+	}
+	unsigned long long got = (unsigned long long)bi.pbi_start_tvsec * 1000000ull + bi.pbi_start_tvusec;
+	if (got != want) return 1;
+	int sb = sandbox_check(pid, NULL, SANDBOX_FILTER_NONE);
+	if (sb == 0) return 0;
+	if (sb == 1) return 1;
+	return 4;
+}
+
+static int start_mode(const char *spid) {
+	pid_t pid = parse_pid(spid);
+	if (!pid) return 2;
+	unsigned long long s = start_of(pid);
+	if (!s) return 1;
+	printf("%llu.%06llu\n", s / 1000000ull, s % 1000000ull);
+	return 0;
+}
+
 /* ---------- client ---------- */
 static int client(const char *prog, int argc, char **argv) {
 	const char *sock = getenv("PI_GUARD_DOOR"), *run = getenv("PI_GUARD_RUN"), *wait = getenv("PI_GUARD_DOOR_WAIT_MS");
@@ -640,6 +840,16 @@ int main(int argc, char **argv) {
 		printf("%s\n", check_token ? "token" : "pid");
 		return 0;
 	}
+	if (argc >= 4 && strcmp(argv[1], "--scan") == 0) return host_only(), scan_mode(argv[2], argv + 3, argc - 3);
+	if (argc >= 5 && strcmp(argv[1], "--stop") == 0) {
+		host_only();
+		char *e;
+		long grace = strtol(argv[2], &e, 10);
+		if (e == argv[2] || *e || grace < 0 || grace > 600000) return 2;
+		return stop_mode(grace, argv[3], argv + 4, argc - 4);
+	}
+	if (argc == 4 && strcmp(argv[1], "--alive") == 0) return host_only(), alive_mode(argv[2], argv[3]);
+	if (argc == 3 && strcmp(argv[1], "--start") == 0) return host_only(), start_mode(argv[2]);
 	/* A sixth word "pid" forces the pid check (tests of the fallback); pi-guard never passes it. */
 	if ((argc == 5 || (argc == 6 && strcmp(argv[5], "pid") == 0)) && strcmp(argv[1], "--relay") == 0) return relay(argv[2], argv[3], argv[4], argc == 6);
 	if (argc < 2 || argv[1][0] == '-') {
