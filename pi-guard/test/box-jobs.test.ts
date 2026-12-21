@@ -9,7 +9,8 @@ import path from "node:path";
 import { buildPolicy } from "../src/box/policy.ts";
 import { seatbeltProfile } from "../src/box/seatbelt.ts";
 import { buildDoor, execRunner, findCompiler } from "../src/door/build.ts";
-import { doorPlaces, markerOf } from "../src/door/places.ts";
+import type { BoxBackend, BoxPolicy } from "../src/box/types.ts";
+import { doorPlaces, jobMarkerOf, markerOf } from "../src/door/places.ts";
 
 const compiler = process.platform === "darwin" ? await findCompiler(execRunner) : undefined;
 if (!compiler) console.log(`note: job scan tests skipped (${process.platform !== "darwin" ? "not macOS" : "no C compiler"})`);
@@ -276,3 +277,128 @@ describe.if(!!compiler)("the relay refuses a caller when the control file is mis
 	}, 30_000);
 });
 
+describe.if(!!compiler)("every boxed run carries the session marker (T24 Task 2, D1; real sandbox-exec)", () => {
+	const top = fs.realpathSync(fs.mkdtempSync("/private/tmp/pgjm-"));
+	afterAll(() => fs.rmSync(top, { recursive: true, force: true }));
+	const home = path.join(top, "h");
+	const root = path.join(home, "proj");
+	fs.mkdirSync(root, { recursive: true });
+	const env = { root, home, cdpath: false, scratch: [] as string[] };
+	const places = doorPlaces(env, "jobs-session");
+	const session = jobMarkerOf(places);
+	let bin = "";
+	const markerRoot = path.dirname(places.markers);
+	const mkProbe = (f: string) => {
+		fs.mkdirSync(path.dirname(f), { recursive: true, mode: 0o700 });
+		if (!fs.existsSync(f)) fs.writeFileSync(f, "", { mode: 0o400 });
+	};
+	const profileFor = (run: string) => {
+		const marker = markerOf(places, run);
+		mkProbe(marker);
+		const f = path.join(top, `${run}.sb`);
+		fs.writeFileSync(f, seatbeltProfile({ ...buildPolicy(env, { caches: false, processEnv: {} }), jobs: { marker, session, markerRoot } }, `PG-${run}`));
+		return { f, marker };
+	};
+	const sh = (sb: string, script: string) => {
+		const r = Bun.spawnSync(["/usr/bin/sandbox-exec", "-f", sb, "/bin/bash", "-c", script], { cwd: root, env: { PATH: "/usr/bin:/bin" }, stdout: "pipe", stderr: "pipe" });
+		return { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() };
+	};
+	const scan = (...markers: string[]) => Bun.spawnSync([bin, "--scan", places.control, ...markers], { stdout: "pipe" }).stdout.toString();
+	const waitScan = async (marker: string) => {
+		const until = Date.now() + 3000;
+		let out = "";
+		while (!(out = scan(marker)) && Date.now() < until) await Bun.sleep(25);
+		for (const l of out.split("\n").filter(Boolean)) pids.add(Number(l.split("\t")[1]));
+		return out;
+	};
+
+	test("setup: build; the control and the session marker (0400) exist", async () => {
+		const built = await buildDoor(places);
+		expect(built.ok).toBe(true);
+		if (built.ok) bin = built.path;
+		fs.mkdirSync(markerRoot, { recursive: true });
+		fs.writeFileSync(places.control, "");
+		mkProbe(session);
+		expect(fs.statSync(session).mode & 0o777).toBe(0o400);
+	}, 60_000);
+
+	test("from the box no marker or its folder can be removed, moved, replaced or joined; a write to a 0400 probe fails with EACCES; the scan still flags the box", async () => {
+		const { f } = profileFor("run-a");
+		const job = path.dirname(session);
+		for (const cmd of [`rm -f ${session}`, `mv ${session} ${session}.x`, `ln -sf /etc/hosts ${session}`, `rm -rf ${job}`, `mv ${job} ${job}.x`, `touch ${job}/other`, `: > ${job}/other`]) {
+			sh(f, cmd);
+			// rm -f reads a path it may not stat as already gone and exits 0: the state on disk is the check.
+			const st = fs.lstatSync(session, { throwIfNoEntry: false });
+			expect([cmd, st?.isFile(), st?.size, fs.readdirSync(job), fs.readdirSync(path.dirname(job)).filter((n) => n.startsWith(".job"))]).toEqual([cmd, true, 0, ["probe"], [".job"]]);
+		}
+		const w = sh(f, `printf x >> ${session}`);
+		expect(w.code).not.toBe(0);
+		expect(w.err).toContain("Permission denied");
+		expect(fs.statSync(session).isFile() && fs.statSync(session).size).toBe(0);
+		const p = Bun.spawn(["/usr/bin/sandbox-exec", "-f", f, "/bin/sleep", "60"], { stdout: "ignore", stderr: "ignore" });
+		procs.push(p);
+		expect(await waitScan(session)).toContain(`\t${p.pid}\t`);
+	});
+
+	test("the marker root reads as denied from the box with jobs and no door", () => {
+		const { f, marker } = profileFor("run-r");
+		for (const cmd of [`cat ${marker}`, `ls ${places.markers}`, `cat ${places.control}`]) expect([cmd, sh(f, cmd).code === 0]).toEqual([cmd, false]);
+	});
+
+	test("two runs of one session: run A's sleeper is flagged by the session marker after run A's marker is gone", async () => {
+		const a = profileFor("run-1");
+		profileFor("run-2");
+		const p = Bun.spawn(["/usr/bin/sandbox-exec", "-f", a.f, "/bin/sleep", "60"], { stdout: "ignore", stderr: "ignore" });
+		procs.push(p);
+		expect(await waitScan(a.marker)).toContain(`\t${p.pid}\t`);
+		fs.rmSync(path.dirname(a.marker), { recursive: true, force: true });
+		expect(scan(session)).toContain(`\t${p.pid}\t`);
+	});
+});
+
+describe("T24 Task 2: startBox makes the session marker once and a run marker for every run when jobs are on", () => {
+	test("jobs on with no door: both probes exist 0400, the policy names them; cleanup drops the run marker only; jobs off: no jobs in the policy", async () => {
+		const { startBox } = await import("../src/box/run.ts");
+		const { BoxState } = await import("../src/box/state.ts");
+		const { CheckpointStore } = await import("../src/checkpoint/store.ts");
+		const top = fs.realpathSync(fs.mkdtempSync("/private/tmp/pgjs-"));
+		try {
+			const home = path.join(top, "home");
+			const root = path.join(home, "proj");
+			fs.mkdirSync(root, { recursive: true });
+			const vol = path.join(top, "vol");
+			fs.mkdirSync(vol);
+			const places = doorPlaces({ home }, "sess");
+			const seen: (BoxPolicy | undefined)[] = [];
+			const backend: BoxBackend = { name: "seatbelt", available: () => true, wrap: (command, _cwd, policy) => (seen.push(policy), { command, cleanup: () => {}, mode: "in-place" }), walls: () => [], selfTest: async () => ({ ok: true, detail: "" }) };
+			const run = (jobs: boolean, id: string) => {
+				const state = new BoxState();
+				state.enabled = true;
+				state.ready = Promise.resolve(true);
+				state.scratch = { mount: vol, dev: fs.statSync(vol).dev, writable: vol, tmp: vol, cache: vol, bin: vol };
+				const base = path.join(home, ".pi/agent/pi-guard/checkpoints");
+				const deps = { backend, store: new CheckpointStore(base, { home }), lockBase: base, boxDir: path.join(top, "box"), state, ...(jobs ? { jobs: () => ({ places }) } : {}) };
+				return startBox(deps, { d: { decision: "ask", stage: "fallback", subjects: [] } as never, command: "true", cwd: root, env: { root, home, cdpath: false }, toolCallId: id, follows: false, roots: [] });
+			};
+			const r = await run(true, "call_1");
+			expect(r.ok).toBe(true);
+			if (!r.ok) return;
+			const marker = markerOf(places, r.run.runId);
+			const session = jobMarkerOf(places);
+			expect(fs.statSync(marker).mode & 0o777).toBe(0o400);
+			expect(fs.statSync(session).mode & 0o777).toBe(0o400);
+			expect(fs.statSync(path.dirname(session)).mode & 0o777).toBe(0o700);
+			expect(seen.at(-1)?.jobs).toEqual({ marker, session, markerRoot: path.dirname(places.markers) });
+			expect(seen.at(-1)?.door).toBeUndefined();
+			r.run.wrappedRun.cleanup();
+			expect(fs.existsSync(path.dirname(marker))).toBe(false);
+			expect(fs.existsSync(session)).toBe(true);
+			const r2 = await run(true, "call_2");
+			expect(r2.ok && fs.existsSync(markerOf(places, r2.run.runId))).toBe(true);
+			const n = await run(false, "call_3");
+			expect(n.ok && seen.at(-1)?.jobs).toBeUndefined();
+		} finally {
+			fs.rmSync(top, { recursive: true, force: true });
+		}
+	});
+});

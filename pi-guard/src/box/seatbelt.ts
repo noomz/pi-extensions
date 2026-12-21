@@ -245,7 +245,8 @@ export function seatbeltProfile(policy: BoxPolicy, mark?: string): string {
 		...rule("allow file-write*", lit(policy.allowExact)),
 		// The run's marker: the door relay lets in a caller whose sandbox may write it (and not the control file). Nothing
 		// else under the marker root is written (review F3): the deny comes just before the allow, which wins over it.
-		...(policy.door ? [deny("file-write*", [`(subpath ${str(policy.door.markerRoot)})`]), `(allow file-write-data (literal ${str(policy.door.marker)}))`] : []),
+		// T24 (I.job, D1): with jobs on, every run also writes the session's job marker; one deny on the marker root either way.
+		...markerRules(policy, deny),
 		"; Secrets and hidden paths are never written either: checkpoints exclude them, so a change could not be undone.",
 		// Each deny is paired with its own dir's allows only, so the rule grows with the dirs, not their square.
 		...denyRule("file-write*", perDir.flatMap((s) => s.deny.map((d) => (s.allow.length ? `(require-all (regex ${str(d)}) ${s.allow.map((a) => `(require-not (regex ${str(a)}))`).join(" ")})` : `(regex ${str(d)})`)))),
@@ -271,9 +272,20 @@ export function seatbeltProfile(policy: BoxPolicy, mark?: string): string {
 		...denyRule("file-write*", [...sub(policy.never), ...lit(readOnlyAncestors(policy, policy.never)), ...lit([policy.home]), ...sub(hidden)]),
 		...denyRule("file-read*", sub(hidden)),
 		// Review F3: no session's markers are read, its own included (the relay checks a write, never a read).
-		...(policy.door ? [deny("file-read*", [`(subpath ${str(policy.door.markerRoot)})`])] : []),
+		...(markerRootOf(policy) ? [deny("file-read*", [`(subpath ${str(markerRootOf(policy) as string)})`])] : []),
 		"",
 	].join("\n");
+}
+
+/** The folder of every session's markers, when the run has a door or jobs (T23, T24). */
+const markerRootOf = (policy: BoxPolicy) => policy.jobs?.markerRoot ?? policy.door?.markerRoot;
+
+/** The deny on the marker root, then file-write-data on the run's marker and, with jobs on, the session's job marker. */
+function markerRules(policy: BoxPolicy, deny: (op: string, filters?: string[]) => string): string[] {
+	const root = markerRootOf(policy);
+	if (!root) return [];
+	const literals = [...new Set([policy.door?.marker, policy.jobs?.marker, policy.jobs?.session].filter((m): m is string => !!m))];
+	return [deny("file-write*", [`(subpath ${str(root)})`]), ...literals.map((m) => `(allow file-write-data (literal ${str(m)}))`)];
 }
 
 /** A word bash reads back as s. */

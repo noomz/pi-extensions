@@ -25,7 +25,7 @@ import type { BoxBackend, BoxPolicy, DenialRecord, Wall } from "./types.ts";
 import { denialEvidence, logWalls, networkDenied, recordedOf, verifiedTargets, wallTarget } from "./walls.ts";
 import { markOf, RECORD_SETTLE_MS, wallDenial } from "./seatbelt.ts";
 import { relatedKeys } from "./related.ts";
-import { type DoorPlaces, markerOf } from "../door/places.ts";
+import { type DoorPlaces, jobMarkerOf, markerOf } from "../door/places.ts";
 
 export interface BoxDeps {
 	backend: BoxBackend | undefined;
@@ -42,6 +42,11 @@ export interface BoxDeps {
 	 * marker and lets the run reach the socket; the marker goes with the run's files.
 	 */
 	door?: () => { places: Pick<DoorPlaces, "socket" | "markers" | "shims">; waitMs: number } | undefined;
+	/**
+	 * SPEC-boundary I.job (T24, D1, Seatbelt only): the session's job places while jobs are on. startBox makes the session
+	 * marker once and the run's marker for every run (also with no door), and the profile lets the run write both.
+	 */
+	jobs?: () => { places: Pick<DoorPlaces, "markers"> } | undefined;
 	/** SPEC-decidable I.shadow (T21): the session's seen set for the boundary shadow, read and replaced by finishBox. Log only. */
 	boundary?: { seen(): ReadonlySet<string>; next(seen: Set<string>): void };
 }
@@ -258,6 +263,18 @@ function wallPath(run: BoxedRun, rel: string): string {
 	return at(dirs.find((d) => fs.existsSync(at(d))) ?? dirs.find((d) => fs.existsSync(path.dirname(at(d)))) ?? dirs[0]);
 }
 
+/** A probe file the relay or the job scan checks: made 0400 in a 0700 folder; one already there is kept (the session marker). */
+function makeProbe(file: string): void {
+	fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+	try {
+		fs.writeFileSync(file, "", { mode: 0o400, flag: "wx" });
+	} catch (e) {
+		if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+		const st = fs.lstatSync(file);
+		if (!st.isFile()) throw new Error(`${file} is not a file`);
+	}
+}
+
 /** A run id: one path component starting with a word char (the door relay checks that shape, src/door/places.ts RUN_ID). */
 export const runIdOf = (toolCallId: string) => `${toolCallId.replace(/[^\w.-]/g, "_").replace(/^[.-]/, "_").slice(0, 64)}-${randomBytes(4).toString("hex")}`;
 
@@ -303,19 +320,27 @@ export async function startBox(
 	}
 	for (const r of policy.checkpointRoots) state.boxedRoots.add(r);
 	// T23 (I.door): the run's marker exists before the run (a missing one reads as denied: the relay refuses, fail closed).
+	// T24 (I.job, D1): with jobs on, the run's marker and the session's job marker, door or not. Both probes are 0400 (review
+	// G1 F7, measured: the box's write fails with EACCES, the scan still flags it); the box can neither remove nor grow them.
 	const door = backend.name === "seatbelt" ? deps.door?.() : undefined;
+	const jobs = backend.name === "seatbelt" ? deps.jobs?.() : undefined;
 	let markerDir: string | undefined;
-	if (door) {
+	if (door || jobs) {
 		try {
-			const marker = markerOf(door.places, runId);
+			const marker = markerOf((door ?? jobs)!.places, runId);
 			markerDir = path.dirname(marker);
-			fs.mkdirSync(markerDir, { recursive: true, mode: 0o700 });
-			fs.writeFileSync(marker, "", { mode: 0o600 });
-			policy.door = { socket: door.places.socket, marker, markerRoot: path.dirname(door.places.markers), shims: door.places.shims, waitMs: door.waitMs };
+			makeProbe(marker);
+			if (jobs) {
+				const session = jobMarkerOf(jobs.places);
+				makeProbe(session);
+				policy.jobs = { marker, session, markerRoot: path.dirname(jobs.places.markers) };
+			}
+			if (door) policy.door = { socket: door.places.socket, marker, markerRoot: path.dirname(door.places.markers), shims: door.places.shims, waitMs: door.waitMs };
 		} catch {
-			// No marker, no door for this run: the client is refused at the relay; the run itself goes on.
+			// No marker, no door and no job marker for this run: the client is refused at the relay; the run itself goes on.
 			if (markerDir) fs.rmSync(markerDir, { recursive: true, force: true });
 			markerDir = undefined;
+			delete policy.jobs;
 		}
 	}
 	const dropMarker = () => markerDir && fs.rmSync(markerDir, { recursive: true, force: true });

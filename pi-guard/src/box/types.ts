@@ -64,6 +64,14 @@ export interface BoxPolicy {
 	 */
 	door?: { socket: string; marker: string; markerRoot: string; shims: string; waitMs: number };
 	/**
+	 * SPEC-boundary I.job (T24, D1, Seatbelt only): the run's marker and the session's job marker, both file-write-data only
+	 * (pre-created 0400: the write itself fails by file mode, while sandbox_check, which reads the profile, still says
+	 * writable), and the folder of every session's markers (no read, no other write). guard-door --scan finds a process
+	 * left by any run of the session by the session marker, and by the run's own marker which call started it. Absent:
+	 * jobs off, and the profile is as before T24.
+	 */
+	jobs?: { marker: string; session: string; markerRoot: string };
+	/**
 	 * SPEC-boundary I.door, V20 (T23 P2.4, Seatbelt only): unix sockets the person let the box talk to for the session, one
 	 * path-literal allow each after both network denies. Never a door-only socket (socketAllows, src/box/sockets.ts).
 	 */
