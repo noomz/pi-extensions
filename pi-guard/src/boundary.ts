@@ -131,7 +131,14 @@ export interface Boundary {
 	sockets: string[];
 	machines: string[];
 	doors: string[];
+	/** T24 (I.job): this session's jobs as /guard jobs lists them. */
 	jobs: string[];
+	/** T24 (V36): door jobs, outside the box (P3.2; empty until then). */
+	doorJobs?: string[];
+	/** T24 (D3, V36): jobs are on this session (the prompt says so). */
+	jobsOn?: true;
+	/** T24 (D3, V36): why jobs are off (the prompt says commands that leave a process running are refused). */
+	jobsOff?: string;
 	tools: string[];
 	/** /guard off. */
 	off: boolean;
@@ -153,6 +160,13 @@ export interface BoundaryInput {
 	machines?: readonly string[];
 	/** T23 P2.4 (V36): the sockets answered for this session, as the view lists them ("/tmp/s.sock (session)"). */
 	sockets?: readonly string[];
+	/** T24 (I.job): the session's jobs, as /guard jobs lists them. */
+	jobs?: readonly string[];
+	/** T24 (V36): door jobs (P3.2). */
+	doorJobs?: readonly string[];
+	/** T24 (D3): jobs on, or why not; neither: the boundary says nothing about jobs. */
+	jobsOn?: boolean;
+	jobsOff?: string;
 }
 
 /**
@@ -183,7 +197,9 @@ export function buildBoundary(env: Env, i: BoundaryInput): Boundary {
 		sockets: [...new Set(i.sockets ?? [])],
 		machines: [...new Set(i.machines ?? [])],
 		doors: [...(i.doors ?? [])],
-		jobs: [],
+		jobs: [...(i.jobs ?? [])],
+		doorJobs: [...(i.doorJobs ?? [])],
+		...(i.jobsOff !== undefined ? { jobsOff: i.jobsOff } : i.jobsOn ? { jobsOn: true as const } : {}),
 		tools: [...(i.tools ?? [])],
 		off: i.paused === true,
 		...(i.boxOff ? { boxOff: i.boxOff } : {}),

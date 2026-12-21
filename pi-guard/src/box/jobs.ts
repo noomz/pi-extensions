@@ -174,6 +174,8 @@ export function writeJobRecord(file: string, r: JobRecord): void {
 /** D9: another start's jobs found at session start. owner "unknown" is never stopped and never swept. */
 export interface Leftover {
 	name: string;
+	/** The owner pi's pid, as its record names it. */
+	pid: number;
 	owner: Liveness;
 	jobs: Job[];
 	/** What still runs under its markers after any stop. */
