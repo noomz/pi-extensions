@@ -684,7 +684,8 @@ describe("the f432068 route without ready doors", () => {
 		await h.start();
 		await h.call("ps aux | grep tart", "o1", h.mkCtx(["n"]));
 		expect(h.wrapped.length).toBe(0);
-		expect(await h.view()).toMatch(/machines, doors, jobs, tools: none/);
+		// T24 (V36): jobs say why they are off on their own line.
+		expect(await h.view()).toMatch(/\njobs: off \([^\n]+\)\nhosts, ports, sockets, machines, doors, tools: none/);
 		await h.shutdown();
 	});
 	test("no compiler: the view says doors: off (no C compiler...), and ps is not boxed", async () => {
@@ -700,7 +701,8 @@ describe("the f432068 route without ready doors", () => {
 		const h = harness({ name: "bwrap" });
 		await h.start();
 		await settle();
-		expect(await h.view()).toMatch(/machines, doors, jobs, tools: none/);
+		// T24 (V36): jobs say why they are off on their own line.
+		expect(await h.view()).toMatch(/\njobs: off \([^\n]+\)\nhosts, ports, sockets, machines, doors, tools: none/);
 		await h.call("ps aux", "o3", h.mkCtx(["n"]));
 		expect(h.wrapped.every((w) => w.door === undefined)).toBe(true);
 		await h.shutdown();
