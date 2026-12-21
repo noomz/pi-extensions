@@ -75,7 +75,12 @@ export interface DoorJobHooks {
 	/** Reserves the next door job's id and its own folder (<markers>/.dj-<n>) and log; undefined: no job places. */
 	place(): { id: string; dir: string; markerRoot: string; log: string } | undefined;
 	/** The job's program runs: record it (table, record, log) before the client is answered. */
-	started(req: DoorRequest, job: { id: string; pid: number; program: string; argv: string[]; marker: string; control: string; log: string }): void;
+	/**
+	 * The job's program runs: record it (table, record, log) before the client is answered. alive: its first process has not
+	 * exited (it may not be in its sandbox yet, Gemini review #1); stop: kill its process group while it has not. False: not
+	 * recorded (the session ended meanwhile, Gemini review #3): the server stops it.
+	 */
+	started(req: DoorRequest, job: { id: string; pid: number; program: string; argv: string[]; marker: string; control: string; log: string; alive: () => boolean; stop: () => void }): boolean;
 	/** Its program exited 71 within 1 s with sandbox_apply in its log: it cannot run under the allow-all profile. */
 	failed(id: string, why: string): void;
 }
@@ -85,8 +90,10 @@ export function readJobLog(file: string): string | undefined {
 	try {
 		const st = fs.lstatSync(file);
 		if (!st.isFile()) return undefined;
-		const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+		// Gemini review #13: never blocks (a FIFO swapped in after the lstat) and reads only what fstat says is a regular file.
+		const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
 		try {
+			if (!fs.fstatSync(fd).isFile()) return undefined;
 			const buf = Buffer.alloc(Math.min(st.size, 64 << 10));
 			const n = fs.readSync(fd, buf, 0, buf.length, 0);
 			return buf.subarray(0, n).toString("utf8");
@@ -614,6 +621,16 @@ export class DoorServer {
 			}
 		};
 		const live = this.o.hooks.live ? this.o.hooks.live(req) : { hasUI: true, marked: false };
+		// Gemini review #7, #12: every check that needs no read of the program first (a run not in flight gets its own line,
+		// a box-writable or refused program is never hashed), the program taken as fine here; its own checks follow.
+		const assumed: ProgramFacts = { real: "", dev: 0, ino: 0, size: 0, mtimeMs: 0, mode: 0o100755, sha256: "", appSandbox: false };
+		let pre: ReturnType<typeof doorJobVerdict>;
+		try {
+			pre = doorJobVerdict(req, ctx, { program: assumed, jobsReady: jobs.ready(req), hasUI: live?.hasUI ?? false });
+		} catch (e) {
+			return this.refuse(req, `pi-guard: ${name}: the door could not check this door job (${e instanceof Error ? e.message : String(e)})`, "refused", t0);
+		}
+		if (pre.kind === "refuse") return this.refuse(req, pre.why, "refused", t0);
 		if (!live) return this.refuse(req, "pi-guard: the door is closed (the call or the session ended)", "refused", t0);
 		const program = await read(ctx);
 		let v: ReturnType<typeof doorJobVerdict>;
@@ -636,11 +653,14 @@ export class DoorServer {
 		if (answer === "waiting") return this.refuse(req, WAITING_LINE, "waiting", t0, WAITING_EXIT);
 		if (answer === "no-ui") return this.refuse(req, noUi(name), "no-ui", t0);
 		if (answer !== "once") return this.refuse(req, `pi-guard: the card about ${what(card)} was closed (stopped); ${name} did not start`, "aborted", t0);
-		// V40: everything again, right before spawn.
+		// V40: everything again, right before spawn. Gemini review #8: the program is read first; the session state is read
+		// after that await, and from there to the spawn nothing waits.
+		const before = this.o.hooks.ctx(req);
+		if (!before) return this.refuse(req, "pi-guard: the door is closed (the call or the session ended)", "refused", t0);
+		const program2 = await read(before);
 		const now = this.o.hooks.ctx(req);
 		const live2 = this.o.hooks.live ? this.o.hooks.live(req) : { hasUI: true, marked: false };
 		if (!now || !live2) return this.refuse(req, "pi-guard: the door is closed (the call or the session ended)", "refused", t0);
-		const program2 = await read(now);
 		let again: ReturnType<typeof doorJobVerdict>;
 		try {
 			again = doorJobVerdict(req, now, { ...(program2 ? { program: program2 } : {}), jobsReady: jobs.ready(req), hasUI: live2.hasUI });
@@ -648,7 +668,7 @@ export class DoorServer {
 			again = { kind: "refuse", why: `pi-guard: ${name}: the door could not check this door job again (${e instanceof Error ? e.message : String(e)})` };
 		}
 		if (again.kind === "refuse") return this.refuse(req, again.why, "refused", t0);
-		if (again.key !== v.key || again.program !== v.program || JSON.stringify(again.argv) !== JSON.stringify(v.argv) || !program || !program2 || !sameProgram(program, program2))
+		if (again.key !== v.key || again.program !== v.program || JSON.stringify(again.argv) !== JSON.stringify(v.argv) || !program || !program2 || !sameProgram(program, program2) || program2.real !== again.program)
 			return this.refuse(req, `pi-guard: ${name}: the program changed while the card was open (or a path it names, or the session's folders); nothing started; run it again to ask again`, "refused", t0);
 		const dirWhy = this.workDirWhy(now);
 		if (dirWhy) return this.refuse(req, `pi-guard: ${name}: the door's empty folder is not as it must be (${dirWhy}); nothing started`, "refused", t0);
@@ -685,6 +705,19 @@ export class DoorServer {
 			return this.refuse(req, `pi-guard: ${name}: the door job could not start (${e instanceof Error ? e.message : String(e)})`, "refused", t0);
 		}
 		const t1 = performance.now();
+		const exited = () => child.exitCode !== null || child.signalCode !== null;
+		const stop = () => {
+			try {
+				if (child.pid && !exited()) process.kill(-child.pid, "SIGKILL");
+			} catch {}
+		};
+		// D10: exit 71 within 1 s with sandbox_apply in its log: a program that puts itself in a sandbox. Listening before
+		// any await (Gemini review #2).
+		child.once("exit", (code) => {
+			if (code !== 71 || performance.now() - t1 > 1_000) return;
+			if (!readJobLog(place.log)?.includes("sandbox_apply")) return;
+			jobs.failed(place.id, `pi-guard: ${name} cannot run under the allow-all profile (it puts itself in a sandbox); refused as a job`);
+		});
 		const ok = await new Promise<boolean>((resolve) => {
 			child.once("spawn", () => resolve(true));
 			child.once("error", () => resolve(false));
@@ -698,13 +731,13 @@ export class DoorServer {
 			return this.refuse(req, `pi-guard: ${name}: the door job could not start (sandbox-exec did not run)`, "refused", t0);
 		}
 		child.unref();
-		// D10: exit 71 within 1 s with sandbox_apply in its log: a program that puts itself in a sandbox.
-		child.once("exit", (code) => {
-			if (code !== 71 || performance.now() - t1 > 1_000) return;
-			if (!readJobLog(place.log)?.includes("sandbox_apply")) return;
-			jobs.failed(place.id, `pi-guard: ${name} cannot run under the allow-all profile (it puts itself in a sandbox); refused as a job`);
-		});
-		jobs.started(req, { id: place.id, pid: child.pid, program: v.program, argv: [...v.argv], marker: f.marker, control: f.control, log: place.log });
+		const kept = !this.stopped && jobs.started(req, { id: place.id, pid: child.pid, program: v.program, argv: [...v.argv], marker: f.marker, control: f.control, log: place.log, alive: () => !exited(), stop });
+		if (!kept) {
+			// Gemini review #3: the session ended (or the doors stopped) while it started: nothing may run unlisted.
+			stop();
+			undo();
+			return this.refuse(req, `pi-guard: ${name}: the session ended while it started; it was stopped`, "aborted", t0);
+		}
 		this.write(`${req.id} s\n`);
 		this.send(req.id, "o", `pi-guard: door job ${place.id} started (pid ${child.pid}); output: ${place.log}. /guard jobs lists it; it stops when the session ends.\n`);
 		this.exit(req.id, 0);
