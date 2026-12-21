@@ -608,3 +608,41 @@ describe.if(!!compiler)("a boxed call that leaves a job (T24 Task 5, D6, D7; rea
 		console.log(`note: a boxed job that echoes every second, after its call returned: ${alive.length ? `${alive.length} of its processes still run after its next writes` : "gone: it died on its next write to the closed pipe (SIGPIPE)"}`);
 	}, 60_000);
 });
+
+describe("T24 D5 (3), review G1 F2.3: a call decided as a job never runs without its markers", () => {
+	test("jobs off since the decision, or a probe that cannot be made: the run fails and leaves no marker", async () => {
+		const top = fs.realpathSync(fs.mkdtempSync("/private/tmp/pgjf-"));
+		try {
+			const home = path.join(top, "home");
+			const root = path.join(home, "proj");
+			fs.mkdirSync(root, { recursive: true });
+			const vol = path.join(top, "vol");
+			fs.mkdirSync(vol);
+			const places = doorPlaces({ home }, "sess");
+			const backend: BoxBackend = { name: "seatbelt", available: () => true, wrap: (command) => ({ command, cleanup: () => {}, mode: "in-place" }), walls: () => [], selfTest: async () => ({ ok: true, detail: "" }) };
+			const run = (jobs: (() => { places: typeof places } | undefined) | undefined, job?: string) => {
+				const state = new BoxState();
+				state.enabled = true;
+				state.ready = Promise.resolve(true);
+				state.scratch = { mount: vol, dev: fs.statSync(vol).dev, writable: vol, tmp: vol, cache: vol, bin: vol };
+				const base = path.join(home, ".pi/agent/pi-guard/checkpoints");
+				const deps = { backend, store: new CheckpointStore(base, { home }), lockBase: base, boxDir: path.join(top, "box"), state, ...(jobs ? { jobs } : {}) };
+				return startBox(deps, { d: { decision: "allow", stage: "builtin", subjects: [], ...(job ? { job } : {}) } as never, command: "sleep 9 &", cwd: root, env: { root, home, cdpath: false }, toolCallId: "call_j", follows: false, roots: [] });
+			};
+			const off = await run(() => undefined, "starts a background job");
+			expect(off.ok).toBe(false);
+			expect(!off.ok && off.why).toContain("cannot track jobs right now");
+			expect(fs.existsSync(places.markers)).toBe(false);
+			// The session marker's folder is a file: no probe can be made.
+			fs.mkdirSync(places.markers, { recursive: true });
+			fs.writeFileSync(path.join(places.markers, ".job"), "x");
+			const noProbe = await run(() => ({ places }), "starts a background job");
+			expect(noProbe.ok).toBe(false);
+			expect(fs.readdirSync(places.markers)).toEqual([".job"]);
+			// The same call with no job decided runs as before (no jobs places, no job).
+			expect((await run(() => undefined)).ok).toBe(true);
+		} finally {
+			fs.rmSync(top, { recursive: true, force: true });
+		}
+	});
+});

@@ -443,6 +443,12 @@ export async function startBox(
 	}
 	let keepMarker = false;
 	const dropMarker = () => !keepMarker && markerDir && fs.rmSync(markerDir, { recursive: true, force: true });
+	// T24 (D5 (3), review G1 F2.3): a call decided as a job runs only with its markers, so it is found, listed and stopped.
+	// Jobs off since the decision, or a marker that could not be made: the run fails (never a job nobody can see).
+	if (a.d.job !== undefined && !policy.jobs) {
+		dropMarker();
+		return fail("this call would leave a job running, and the sandbox cannot track jobs right now; run it in the foreground, without & or nohup");
+	}
 	let w: BoxedRun["wrappedRun"];
 	try {
 		w = backend.wrap(a.command, a.cwd, policy, { shell: state.shell.path, runId });
