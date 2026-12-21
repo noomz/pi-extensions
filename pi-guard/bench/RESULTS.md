@@ -295,3 +295,17 @@ Same machine, branch at T23 P2.4 Task 18, macOS 27.3.
 **Harness** (`bun bench/door-harness.ts --only socket-session`): pass. `bench/fixtures/unix-dial.c` built; boxed dial without the allow exit 1; one attributed `network-outbound` record for the real path; `socketAsk` offers the session for that path; with that one allow two dials exit 0 and the server heard both lines; herdr's socket gets no session offer.
 
 **Perf** (`bun bench/route-cost.ts . /tmp/pg-live/tunnelkeeper --socket`, sandbox-exec start `startMs`, n = 40 per arm, arms alternated, gate: socket median <= base + 1 ms): run 1 base 25 ms, one socket allow 24 ms; run 2 base 25 ms, one socket allow 25 ms. Pass. `startMs` is rounded to whole ms, so the gate resolves 1 ms.
+
+## Step 3 base (9c73fae)
+
+Measured 2026-12-21 on this Mac, machine idle, against the extracted base `/tmp/pg-base-t24/pi-guard` (`git archive 9c73fae`).
+
+| Item | Value |
+|---|---|
+| `bench/latency.ts` p50 | not run: it imports `specpi-jev-guard` from `~/.pi/agent/npm`, which is not installed here (as at step 2) |
+| boxed `/usr/bin/true` per call (`bench/door-rtt.ts` base line, n=40) | median 12.03 ms (min 11.30, max 13.62) |
+| door call minus base (same run) | 1.79 ms |
+| user pids (`ps -U $(id -u) \| wc -l`, header included) | 837 |
+| `bench/job-scan.ts` | base has no `--scan`; with the Task 1 build (under load from a parallel test run, 910 user pids): 1 marker median 10.13 ms, p95 10.89; 10 markers median 37.98, p95 40.56 |
+| Tests (step 2 gate, `9c73fae` code = `5b4454c`) | 3792 pass / 33 skip / 0 fail (STATE-step2). A run of the extracted copy fails 11 tests that need a git checkout or the old-build fixtures (repo path checks, `bench/results` guards, `old-build-load`); not a code baseline |
+| Dafny on oma (scratch copy at `8f14aba`) | Glob 13, Rules 19, Decide 66 verified, 0 errors; `test/dafny.test.ts` 18 pass |
