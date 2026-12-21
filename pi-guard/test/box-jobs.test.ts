@@ -4,6 +4,7 @@
  * afterEach.
  */
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { buildPolicy } from "../src/box/policy.ts";
@@ -619,6 +620,65 @@ describe.if(!!compiler)("a boxed call that leaves a job (T24 Task 5, D6, D7; rea
 		expect(j?.procs.length).toBe(1);
 		deps.jobRun = real;
 	});
+	test("plan Task 5.4: an added folder answered before the job's run is in its walk (a protected name planted there is put right); the job's own write to that repo's .git/hooks after its call is refused by the box", async () => {
+		const added = path.join(home, "added");
+		fs.mkdirSync(added, { recursive: true });
+		fs.writeFileSync(path.join(added, "b.txt"), "b\n");
+		execFileSync("git", ["init", "-q", "."], { cwd: added });
+		const hook = path.join(added, ".git", "hooks", "post-checkout");
+		const { r } = await call(`(sleep 1; echo '#!/bin/sh' > ${hook}; sleep 30) >/dev/null 2>&1 &`, [root, added]);
+		expect(r.job).toBeDefined();
+		expect((JSON.parse(fs.readFileSync(r.job?.walkFile ?? "", "utf8")) as { roots: string[] }).roots).toEqual(expect.arrayContaining([root, added]));
+		await Bun.sleep(1_500);
+		const planted = path.join(added, "setup.py");
+		fs.writeFileSync(planted, "x\n");
+		const c = await checkJobs(deps);
+		expect(c.walls.some((w) => w.kind === "other" && w.text.includes(planted))).toBe(true);
+		expect(fs.existsSync(planted)).toBe(false);
+		expect(fs.existsSync(hook)).toBe(false);
+	}, 60_000);
+	test("plan Task 5.6: python3 -m http.server through pi's bash executor, output not redirected: the call returns, a request after the call is answered, a second boxed call finishes; whether it survives its log write to the closed pipe is recorded", async () => {
+		type Ops = { exec(c: string, cwd: string, o: { onData(b: Buffer): void; timeout?: number }): Promise<{ exitCode: number }> };
+		const ops = createLocalBashOperations({}) as Ops;
+		const probe = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+		const port = probe.port;
+		probe.stop(true);
+		const s = await startBox(deps, { d: { decision: "allow", stage: "builtin", subjects: [] } as never, command: `python3 -m http.server ${port} --bind 127.0.0.1 &`, cwd: root, env, toolCallId: `call_http${n++}`, follows: false, roots: [] });
+		if (!s.ok) throw new Error(s.why);
+		const t = performance.now();
+		const r = await ops.exec(s.run.wrapped, root, { onData: () => {}, timeout: 20 }).then((x) => `exit ${x.exitCode}`, (e: Error) => e.message);
+		const ms = performance.now() - t;
+		const f = await finishBox(deps, "http", s.run, { input: { command: s.run.wrapped }, content: [] }, () => {});
+		for (const q of f.job?.procs ?? []) pids.add(q.pid);
+		expect(r).toBe("exit 0");
+		expect(ms).toBeLessThan(5_000);
+		expect(f.job?.procs.length).toBeGreaterThan(0);
+		const get = () => fetch(`http://127.0.0.1:${port}/`).then((x) => x.status, (e: Error) => e.message);
+		// Listening once a connection is no longer refused.
+		let first: number | string = "";
+		for (let i = 0; i < 60; i++) {
+			first = await get();
+			if (typeof first === "number" || !/ECONNREFUSED|Unable to connect/i.test(first)) break;
+			await Bun.sleep(100);
+		}
+		expect((await call("echo next")).r.job).toBeUndefined();
+		await Bun.sleep(300);
+		const second = await get();
+		const living = (f.job?.procs ?? []).filter((q) => {
+			try {
+				process.kill(q.pid, 0);
+				return true;
+			} catch {
+				return false;
+			}
+		});
+		// Observed (macOS 27, /usr/bin/python3): http.server logs each request to stderr before it answers; that write to
+		// pi's closed pipe fails, so every request is reset while the server itself runs on. The boundary prompt and the
+		// AGENTS.md text say to redirect a job's output (the redirected form answers 200: box-jobs-session, plan Task 7.1).
+		console.log(`note: a boxed http.server with its output on pi's pipe, after its call returned: requests ${first}, ${second}; the server ${living.length ? "still runs" : "is gone"}`);
+		expect(living.length).toBeGreaterThan(0);
+		expect(second).not.toBe(200);
+	}, 60_000);
 	test("pi's own bash executor (Review Focus 5): a job that writes to the call's pipe all the time holds the call until its timeout, whose group kill ends it; a job that writes now and then does not hold it, and whether it survives a write after the call is recorded", async () => {
 		type Ops = { exec(c: string, cwd: string, o: { onData(b: Buffer): void; timeout?: number }): Promise<{ exitCode: number }> };
 		const ops = createLocalBashOperations({}) as Ops;

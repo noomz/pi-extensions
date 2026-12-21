@@ -634,6 +634,30 @@ describe.if(!!compiler)("T24 Task 6: jobs end with the session (real guard-door 
 		await a.end("quit");
 	}, 120_000);
 
+	test("plan Task 7.1: python3 -m http.server through the extension: /guard boundary and /guard jobs list j1, a request is answered, /guard stop j1 stops it, and nothing answers after", async () => {
+		const probe = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+		const port = probe.port;
+		probe.stop(true);
+		const a = await instance();
+		await a.begin("sess-71");
+		const out = await a.run(`python3 -m http.server ${port} --bind 127.0.0.1 >/dev/null 2>&1 &`, "h71");
+		for (const p of a.jobPids()) pids.add(p);
+		expect(out).toContain("this call left a job running in the sandbox: j1 (");
+		expect(await a.guard("boundary")).toContain("j1");
+		expect(await a.guard("jobs")).toContain(`  j1  python3 -m http.server ${port}`);
+		const get = () => fetch(`http://127.0.0.1:${port}/`).then((x) => x.status, (e: Error) => e.message);
+		let first: number | string = "";
+		for (let i = 0; i < 60 && first !== 200; i++) {
+			first = await get();
+			if (first !== 200) await Bun.sleep(100);
+		}
+		expect(first).toBe(200);
+		expect(await a.guard("stop j1")).toBe("pi-guard: stopped j1");
+		expect(await get()).not.toBe(200);
+		expect(a.jobPids().filter(alive)).toEqual([]);
+		await a.end("quit");
+	}, 120_000);
+
 	test("no scan or stop ever named a marker that did not exist", () => {
 		expect(missing).toEqual([]);
 	});
