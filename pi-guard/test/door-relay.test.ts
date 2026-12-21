@@ -125,6 +125,30 @@ describe.if(!!compiler)("the relay under idle and stalled callers (real build, r
 		for (const h of holders) h.kill("SIGKILL");
 	}, 30_000);
 
+	test("T24 P3.2 Task 11 (D10, review G1 F6.5): guard-door --job prog a b sends job:true with the program as given; a plain call and a link's --job word send none; a raw !run is refused", async () => {
+		const dec = (a: string) => Buffer.from(a, "base64").toString();
+		const sent = (from: number) => lines.slice(from).map((l) => JSON.parse(l) as { argv?: string[]; job?: boolean }).filter((m) => m.argv);
+		let at = lines.length;
+		const p = Bun.spawn(["/usr/bin/sandbox-exec", "-f", sb, bin, "--job", "/bin/echo", "a", "b"], { cwd: root, env: boxedEnv, stdout: "pipe", stderr: "pipe" });
+		const [out, code] = await Promise.all([new Response(p.stdout).text(), p.exited]);
+		expect([code, out]).toEqual([3, "/bin/echo a b"]);
+		expect(sent(at).map((m) => [m.job, m.argv?.map(dec)])).toEqual([[true, ["/bin/echo", "a", "b"]]]);
+		at = lines.length;
+		const r = await member(["--job", "x"]);
+		expect([r.code, r.out]).toEqual([3, "ps --job x"]);
+		expect(sent(at).map((m) => [m.job, m.argv?.map(dec)])).toEqual([[undefined, ["ps", "--job", "x"]]]);
+		// --job with no program, or an option where the program goes: usage, nothing sent.
+		at = lines.length;
+		for (const args of [["--job"], ["--job", "-x"]]) {
+			const u = Bun.spawnSync(["/usr/bin/sandbox-exec", "-f", sb, bin, ...args], { cwd: root, env: boxedEnv, stdout: "pipe", stderr: "pipe" });
+			expect(u.exitCode).toBe(2);
+		}
+		// A request whose run id carries the flag without its space is no run id.
+		const raw = Bun.spawnSync(["/usr/bin/sandbox-exec", "-f", sb, "/bin/bash", "-c", `printf '%s\\n' '!job${RUN} ${b64("ps")}' | /usr/bin/nc -U ${places.socket}`], { cwd: root, env: boxedEnv, stdout: "pipe", stderr: "pipe" });
+		expect(raw.stdout.toString()).toContain(`e ${b64("pi-guard: the door is only for calls pi-guard runs in its sandbox\n")}`);
+		expect(sent(at)).toEqual([]);
+	}, 30_000);
+
 	test("an idle connect is closed within about 2 s, with no line to pi-guard", async () => {
 		const before = lines.length;
 		const s = net.connect(places.socket);

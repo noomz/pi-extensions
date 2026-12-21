@@ -7,6 +7,8 @@
  *           sandboxed, that cannot write <markers>/<run>/probe, or that can write <control> (prototype 1: both tests are
  *           needed). Accepted requests go to pi-guard as one JSON line on stdout:
  *             {"id":N,"run":"<run>","pid":P,"cwd":"<b64>","argv":["<b64>",...]}
+ *           T24 P3.2 (D10): a request line that starts "!job " is a door-job request; the relay strips it and adds
+ *           "job":true (an older relay refuses it: "!" is no run id).
  *           pi-guard's frames come back on stdin as "<id> <o|e|l|s|x> <payload>" and are copied to that connection; a
  *           caller that hangs up is told as {"id":N,"gone":true}. Stdin EOF: the socket is removed and the relay exits.
  *           Sockets are non-blocking: each caller's frames wait in its own queue, and a caller whose queue passes QCAP
@@ -19,6 +21,8 @@
  *           the box, "x <code>" exits with it. Waits at most $PI_GUARD_DOOR_WAIT_MS between frames until "s" (started:
  *           the call was answered and the program runs), then for "x" or a hang-up with no wait of its own.
  *
+ *   guard-door --job <program> <args...>  (client) asks to start <program> as a door job: "!job <run> <b64 argv>...", the
+ *           program as given (a path is kept, not cut to its name). Only this spelling sets job; a link never does.
  *   guard-door --version          prints the build hash.
  *   guard-door --probe            prints the caller check in use: token (sandbox_check_by_audit_token) or pid.
  *   guard-door --check-run <id>   exits 0 when <id> has the shape of a run id.
@@ -315,6 +319,13 @@ static void handle_request(struct conn *c, const char *markers, const char *cont
 	pid_t pid = c->pid;
 	char *line = c->buf, *sp;
 	size_t n = c->len;
+	/* T24 P3.2 (D10, review G1 F6.5): a door-job request; the flag is the relay's own boolean, never caller text. */
+	int job = 0;
+	if (n >= 5 && memcmp(line, "!job ", 5) == 0) {
+		job = 1;
+		line += 5;
+		n -= 5;
+	}
 	/* Review F8d: the pid read at accept still names the process that connected (not a reused number). */
 	if (pid <= 0 || !c->start || start_of(pid) != c->start) return refuse(c, "pi-guard: the door could not tell who called\n");
 	sp = memchr(line, ' ', n);
@@ -347,14 +358,14 @@ static void handle_request(struct conn *c, const char *markers, const char *cont
 	 * empty word is 1 byte in and 3 out. 128 holds the fixed text, the id (20 digits), the pid (11) and "]}\n\0". n is at
 	 * most MAX_REQ and the cwd at most PATH_MAX, so the sum cannot overflow. Every write is checked anyway (putf).
 	 */
-	size_t cap = 128 + runlen + strlen(cwd64) + (n - runlen) + 2 * argc;
+	size_t cap = 128 + 16 + runlen + strlen(cwd64) + (n - runlen) + 2 * argc;
 	char *out = malloc(cap);
 	if (!out) {
 		free(cwd64);
 		return refuse(c, "pi-guard: out of memory\n");
 	}
 	size_t k = 0;
-	int ok = putf(out, cap, &k, "{\"id\":%lu,\"run\":\"%.*s\",\"pid\":%d,\"cwd\":\"%s\",\"argv\":[", c->id, (int)runlen, line, (int)pid, cwd64);
+	int ok = putf(out, cap, &k, "{\"id\":%lu,\"run\":\"%.*s\",\"pid\":%d,\"cwd\":\"%s\",%s\"argv\":[", c->id, (int)runlen, line, (int)pid, cwd64, job ? "\"job\":true," : "");
 	int first = 1;
 	for (size_t i = runlen; ok && i < n;) {
 		size_t j = i + 1;
@@ -734,7 +745,7 @@ static int start_mode(const char *spid) {
 }
 
 /* ---------- client ---------- */
-static int client(const char *prog, int argc, char **argv) {
+static int client(const char *prog, int argc, char **argv, int job) {
 	const char *sock = getenv("PI_GUARD_DOOR"), *run = getenv("PI_GUARD_RUN"), *wait = getenv("PI_GUARD_DOOR_WAIT_MS");
 	if (!sock || !run || !*sock || !*run) {
 		fprintf(stderr, "pi-guard: %s runs on this machine only through pi-guard's door, inside a pi-guard sandbox\n", prog);
@@ -752,12 +763,12 @@ static int client(const char *prog, int argc, char **argv) {
 		return 126;
 	}
 	signal(SIGPIPE, SIG_IGN);
-	size_t cap = strlen(run) + 2, len;
+	size_t cap = strlen(run) + 2 + (job ? 5 : 0), len;
 	for (int i = 0; i < argc; i++) cap += (strlen(i ? argv[i] : prog) + 2) / 3 * 4 + 2;
 	char *req = malloc(cap + 4);
 	if (!req) return 126;
 	len = 0;
-	if (!putf(req, cap + 4, &len, "%s", run)) return 126;
+	if (!putf(req, cap + 4, &len, "%s%s", job ? "!job " : "", run)) return 126;
 	for (int i = 0; i < argc; i++) {
 		const char *s = i ? argv[i] : prog;
 		char *e = b64enc((const unsigned char *)s, strlen(s));
@@ -829,7 +840,7 @@ static int client(const char *prog, int argc, char **argv) {
 int main(int argc, char **argv) {
 	const char *base = strrchr(argv[0], '/');
 	base = base ? base + 1 : argv[0];
-	if (strcmp(base, "guard-door") != 0) return client(base, argc, argv);
+	if (strcmp(base, "guard-door") != 0) return client(base, argc, argv, 0);
 	if (argc >= 2 && strcmp(argv[1], "--version") == 0) {
 		printf("guard-door %s\n", GUARD_DOOR_HASH);
 		return 0;
@@ -852,10 +863,12 @@ int main(int argc, char **argv) {
 	if (argc == 3 && strcmp(argv[1], "--start") == 0) return host_only(), start_mode(argv[2]);
 	/* A sixth word "pid" forces the pid check (tests of the fallback); pi-guard never passes it. */
 	if ((argc == 5 || (argc == 6 && strcmp(argv[5], "pid") == 0)) && strcmp(argv[1], "--relay") == 0) return relay(argv[2], argv[3], argv[4], argc == 6);
+	/* T24 P3.2 (D10, OQ9): a door job, its program as given (an absolute path stays one). */
+	if (argc >= 3 && strcmp(argv[1], "--job") == 0 && argv[2][0] != '-' && argv[2][0]) return client(argv[2], argc - 2, argv + 2, 1);
 	if (argc < 2 || argv[1][0] == '-') {
 		fprintf(stderr, "usage: guard-door <program> [args...]\n");
 		return 2;
 	}
 	const char *p = strrchr(argv[1], '/');
-	return client(p ? p + 1 : argv[1], argc - 1, argv + 1);
+	return client(p ? p + 1 : argv[1], argc - 1, argv + 1, 0);
 }
