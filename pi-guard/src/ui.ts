@@ -1230,9 +1230,12 @@ export function keepLines(items: readonly KeepItem[]): string[] {
  * printable, so a newline or control in a folder name cannot add lines to the prompt.
  */
 /** T24 (D3, V36, Review Focus 5): the boundary prompt's jobs line. */
+/** Review C1 L1: the forms the jobs line offers (each a job by jobFormWhy) and the ones it names as refused (D4, G1 F1). */
+export const JOB_PROMPT_FORMS = ["X &", "nohup X &"] as const;
+export const JOB_PROMPT_REFUSED = ["setsid X", "daemonize X"] as const;
 export function jobsPromptLine(on: boolean, why?: string): string {
 	return on
-		? "Jobs: a command with &, nohup or setsid runs in the sandbox as a job; it is listed and stopped when the session ends. Redirect its output to a file."
+		? `Jobs: a command ending in & (${JOB_PROMPT_FORMS.join(", ")}) runs in the sandbox as a job; it is listed and stopped when the session ends. Redirect its output to a file. ${JOB_PROMPT_REFUSED.join(" and ")} stay refused.`
 		: `Jobs: off (${printable(why ?? "")}): commands that leave a process running are refused.`;
 }
 

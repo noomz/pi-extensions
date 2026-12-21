@@ -148,7 +148,13 @@ async function instance(o: { backend?: BoxBackend } = {}) {
 		await handlers.get("tool_execution_end")?.({ toolCallId: id, toolName: "bash", durationMs: 1 }, ctx);
 	};
 	const gate = async (command: string, id: string, o: { hasUI?: boolean } = {}) => (await handlers.get("tool_call")?.({ type: "tool_call", toolName: "bash", toolCallId: id, input: { command } }, { ...ctx, hasUI: o.hasUI ?? true })) as { block?: boolean; reason?: string } | undefined;
-	return { begin, startRaw, end, run, esc, gate, guard, log, jobPids, notes, entries, status: () => status };
+	/** The prompt guidelines before_agent_start adds, for a ctx with or without UI. */
+	const prompt = async (hasUI = true) => {
+		const promptGuidelines: string[] = [];
+		await handlers.get("before_agent_start")?.({ type: "before_agent_start", systemPromptOptions: { promptGuidelines } }, { ...ctx, hasUI });
+		return promptGuidelines.join("\n");
+	};
+	return { begin, startRaw, end, run, esc, gate, guard, log, jobPids, notes, entries, prompt, status: () => status };
 }
 
 const sDir = path.join(home, ".local/state/pi-guard/s");
@@ -265,6 +271,9 @@ describe.if(!!compiler)("T24 Task 6: jobs end with the session (real guard-door 
 		expect((await a.gate("curl -s https://example.com/x >/dev/null &", "o1"))?.reason).toEndWith("(it would run outside the sandbox)");
 		// No UI: jobs are not ready, so decide() refuses as at aeb7e07 (no "why" suffix).
 		expect((await a.gate("sleep 5 &", "o2", { hasUI: false }))?.reason).toStartWith(aeb);
+		// Review C1 L1: the prompt says so too (V36: the view and the prompt follow what admission does).
+		expect(await a.prompt(true)).toContain("Jobs: a command ending in &");
+		expect(await a.prompt(false)).toContain("Jobs: off (no person in the session to answer a card)");
 		await a.guard("off", true);
 		const off = await a.gate("sleep 5 &", "o3");
 		expect(off?.block).toBe(true);

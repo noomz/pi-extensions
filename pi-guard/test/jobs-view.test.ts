@@ -5,7 +5,9 @@
 import { describe, expect, test } from "bun:test";
 import os from "node:os";
 import { type Boundary, buildBoundary } from "../src/boundary.ts";
-import { boundaryLines, boundaryPrompt, jobsPromptLine, statusText } from "../src/ui.ts";
+import { jobFormWhy } from "../src/admit.ts";
+import { parseCommand } from "../src/parse.ts";
+import { boundaryLines, boundaryPrompt, JOB_PROMPT_FORMS, JOB_PROMPT_REFUSED, jobsPromptLine, statusText } from "../src/ui.ts";
 
 const t = { fg: (_c: string, s: string) => s, bold: (s: string) => s, bg: (_c: string, s: string) => s, inverse: (s: string) => s };
 const c = { auto: 2, asking: 0, blocked: 1 };
@@ -46,11 +48,25 @@ describe("T24 Task 7: boundary view and prompt", () => {
 		expect(boundaryLines(b)).toContain("outside the box: nothing");
 	});
 	test("the prompt's jobs line: on, off with why, and none when the boundary says nothing about jobs", () => {
-		expect(jobsPromptLine(true)).toBe("Jobs: a command with &, nohup or setsid runs in the sandbox as a job; it is listed and stopped when the session ends. Redirect its output to a file.");
+		expect(jobsPromptLine(true)).toBe("Jobs: a command ending in & (X &, nohup X &) runs in the sandbox as a job; it is listed and stopped when the session ends. Redirect its output to a file. setsid X and daemonize X stay refused.");
 		expect(jobsPromptLine(false, "/guard off")).toBe("Jobs: off (/guard off): commands that leave a process running are refused.");
 		expect(boundaryPrompt({ ...b, jobsOn: true })).toContain(jobsPromptLine(true));
 		expect(boundaryPrompt({ ...b, jobsOff: "/guard off" })).toContain(jobsPromptLine(false, "/guard off"));
 		expect(boundaryPrompt(b)).not.toContain("Jobs:");
 		expect(boundaryPrompt({ ...b, jobsOff: "a\nb" })).not.toContain("a\nb");
+	});
+});
+describe("review C1 L1 (item C): the jobs prompt names only forms that run as jobs", () => {
+	test("every form the prompt names is a job (jobFormWhy on macOS); every form it calls refused is not; setsid is never offered as a job", () => {
+		const line = jobsPromptLine(true);
+		for (const f of JOB_PROMPT_FORMS) {
+			expect(line).toContain(f);
+			expect(jobFormWhy(parseCommand(f.replace("X", "sleep 9"), env.root, env))).toBeDefined();
+		}
+		for (const f of JOB_PROMPT_REFUSED) {
+			expect(line).toContain(f);
+			expect(jobFormWhy(parseCommand(f.replace("X", "sleep 9"), env.root, env))).toBeUndefined();
+		}
+		expect(line.slice(0, line.indexOf(" stay refused")).replace(JOB_PROMPT_REFUSED.join(" and "), "")).not.toMatch(/setsid|daemonize/);
 	});
 });

@@ -404,7 +404,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	const jobsOn = () => boxDeps.backend?.name === "seatbelt" && box.configured && box.enabled && !paused && doorsReady() && jobAt !== undefined && jobRunner !== undefined && piStart !== undefined && jobRecordOk;
 	const jobsReady = (ctx: { hasUI: boolean }) => jobsOn() && ctx.hasUI;
 	/** T24 (D3, V36): why jobs are off this session, for the view and the prompt; undefined: on. */
-	const jobsOffWhy = (): string | undefined => {
+	const jobsOffWhy = (ctx?: { hasUI: boolean }): string | undefined => {
+		// Review C1 L1: admission needs a person in the session (jobsReady); the view and the prompt say so too (V36).
+		if (ctx && !ctx.hasUI) return "no person in the session to answer a card";
 		if (boxDeps.backend?.name !== "seatbelt") return boxDeps.backend ? "no Seatbelt sandbox here (Linux until T27)" : "no sandbox this session";
 		if (paused) return "/guard off";
 		if (!box.configured || !box.enabled) return box.note ?? "the sandbox is off";
@@ -414,8 +416,8 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		return undefined;
 	};
 	/** The boundary value with the session's jobs and whether jobs are on (V36: the view and the prompt read only this). */
-	const withJobs = (b: Boundary): Boundary => {
-		const why = jobsOffWhy();
+	const withJobs = (b: Boundary, ctx?: { hasUI: boolean }): Boundary => {
+		const why = jobsOffWhy(ctx);
 		const { jobsOn: _on, jobsOff: _off, ...rest } = b;
 		return { ...rest, jobs: box.jobs.viewLines(), doorJobs: b.doorJobs ?? [], ...(why !== undefined ? { jobsOff: why } : { jobsOn: true as const }) };
 	};
@@ -1516,7 +1518,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		if (!Array.isArray(guidelines)) return;
 		// I.boundary: the boundary goes into the prompt also when paused, so the prompt never hides that the guard is off.
 		const held = heldBoundary();
-		const boundaryText = held && boundaryPrompt(withJobs(held));
+		const boundaryText = held && boundaryPrompt(withJobs(held, ctx));
 		if (boundaryText && !guidelines.includes(boundaryText)) guidelines.push(boundaryText);
 		if (paused) return;
 		const { store: st } = setup(ctx);
