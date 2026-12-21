@@ -136,4 +136,25 @@ describe("previous builds load with standing.json and answer entries present (I.
 			expect(strip(withNew.list)).toEqual(without.list);
 		}, 60_000);
 	}
+	// T24 review G1 test 14: the step 3 base (9c73fae) and aeb7e07 load with P3.1's state present (an owner record with a
+	// start time, a .jobs record, job marker folders and probes, a walk with an owner, job and jobs-end log entries, a
+	// box-result with jobScan and jobWalls) and nothing they show changes.
+	for (const sha of ["aeb7e07", "9c73fae"]) {
+		test(`${sha}: P3.1's job state is ignored: logEntries, /guard list and warnings are as without it`, () => {
+			const dir = path.join(top, `jobs-${sha}`);
+			fs.mkdirSync(dir, { recursive: true });
+			execFileSync("sh", ["-c", 'git -C "$1" archive "$2" pi-guard | tar -x -C "$3"', "sh", repo, sha, dir]);
+			const tree = path.join(dir, "pi-guard");
+			fs.symlinkSync(modules, path.join(tree, "node_modules"));
+			const run = (mode: string) => JSON.parse(execFileSync("bun", [script, tree, mode], { encoding: "utf8", maxBuffer: 16 << 20 }).trim().split("\n").at(-1) as string);
+			const without = run("without");
+			const jobs = run("jobs");
+			expect(jobs.error).toBeUndefined();
+			expect(jobs.started).toBe(true);
+			expect(jobs.logEntries).toEqual(without.logEntries);
+			expect(jobs.logEntries.length).toBe(1);
+			expect(jobs.list).toEqual(without.list);
+			expect(jobs.warnings).toEqual(without.warnings);
+		}, 60_000);
+	}
 });
