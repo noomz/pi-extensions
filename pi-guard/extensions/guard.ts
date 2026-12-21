@@ -560,7 +560,9 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				failed = true;
 			}
 		}
-		const c = live.length && !failed ? await checkJobs(boxDeps, { sessions }) : { ended: [] as Job[] };
+		// Review C1 H7: the walks run whatever the stop or the scan did; a scan that fails ends nothing and the end is not clean.
+		const c = live.length ? await checkJobs(boxDeps, { sessions }) : { ended: [] as Job[] };
+		if ("failed" in c && c.failed) failed = true;
 		for (const j of c.ended) logJob("stopped", j);
 		const still = box.jobs.live();
 		for (const j of still) logJob("left", j, failed ? "the stop or the scan after it failed" : undefined);
@@ -1733,8 +1735,10 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			doorServer?.abortRun(run.runId);
 			// Ended without a tool_result (Esc). T24 (review G1 F5.3): a job it forked is scanned before its files go, and listed.
 			box.boxed.delete(event.toolCallId);
+			// Review C1 H6: a session that started during the scan logs and saves nothing of the old one's call.
+			const generation = box.generation;
 			const job = await abortBox(boxDeps, run, (m) => uiCtx?.hasUI && uiCtx.ui.notify(m, "warning"));
-			if (job) {
+			if (job && box.generation === generation) {
 				logJob("start", job, "the call was stopped (Esc) after it started the job");
 				saveJobRecord();
 				if (uiCtx) refreshStatus(uiCtx);

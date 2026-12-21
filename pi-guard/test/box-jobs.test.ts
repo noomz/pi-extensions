@@ -555,6 +555,48 @@ describe.if(!!compiler)("a boxed call that leaves a job (T24 Task 5, D6, D7; rea
 		expect(deps.state.jobs.get(j?.id ?? "")).toBeDefined();
 		expect(fs.existsSync(s.run.jobs?.marker ?? "")).toBe(true);
 	});
+	test("review C1 H7: a scan that fails ends no job but still runs every job's walk (a link written while the job runs is removed)", async () => {
+		const { r } = await call("sleep 32 >/dev/null 2>&1 &", [root]);
+		expect(r.job).toBeDefined();
+		const real = deps.jobRun as JobRun;
+		deps.jobRun = async (args) => (args[0] === "--scan" ? { code: 4, stdout: "" } : real(args));
+		const link = path.join(root, "out-h7");
+		fs.symlinkSync(vol, link);
+		const warned: string[] = [];
+		const c = await checkJobs(deps, { warn: (m) => warned.push(m) });
+		deps.jobRun = real;
+		expect(c.failed).toBe(true);
+		expect(c.ended).toEqual([]);
+		expect(warned.join("")).toContain("could not check the sandbox's jobs");
+		expect(c.walls.some((w) => w.kind === "other" && w.text.includes(link))).toBe(true);
+		expect(fs.lstatSync(link, { throwIfNoEntry: false })).toBeUndefined();
+	}, 60_000);
+	test("review C1 H6: a scan that returns after a session reset adds no job to the new session's table", async () => {
+		const s = await startBox(deps, { d: { decision: "allow", stage: "builtin", subjects: [] } as never, command: "sleep 31 >/dev/null 2>&1 &", cwd: root, env, toolCallId: "call_h6", follows: false, roots: [] });
+		if (!s.ok) throw new Error(s.why);
+		await Bun.spawn(["/bin/bash", "-c", s.run.wrapped], { cwd: root, env: { PATH: "/usr/bin:/bin", HOME: home }, stdout: "ignore", stderr: "ignore" }).exited;
+		const real = deps.jobRun as JobRun;
+		const marker = s.run.jobs?.marker ?? "";
+		for (const q of (await scanJobs(real, places.control, [marker])).get(marker) ?? []) pids.add(q.pid);
+		const before = deps.state.jobs.live().map((j) => j.id);
+		deps.jobRun = async (args) => {
+			if (args[0] === "--scan") deps.state.generation++;
+			return real(args);
+		};
+		const j = await abortBox(deps, s.run, () => {});
+		deps.jobRun = real;
+		expect(j).toBeUndefined();
+		expect(deps.state.jobs.live().map((x) => x.id)).toEqual(before);
+	});
+	test("review C1 M8: Esc after a call that left no job: its walk settles and closes (never left to an owner that still runs)", async () => {
+		const s = await startBox(deps, { d: { decision: "allow", stage: "builtin", subjects: [] } as never, command: "true", cwd: root, env, toolCallId: "call_m8", follows: false, roots: [root] });
+		if (!s.ok) throw new Error(s.why);
+		const walk = path.join(deps.boxDir, `${s.run.runId}.walk`);
+		expect(fs.existsSync(walk)).toBe(true);
+		await Bun.spawn(["/bin/bash", "-c", s.run.wrapped], { cwd: root, env: { PATH: "/usr/bin:/bin", HOME: home }, stdout: "ignore", stderr: "ignore" }).exited;
+		expect(await abortBox(deps, s.run, () => {})).toBeUndefined();
+		expect(fs.existsSync(walk)).toBe(false);
+	});
 	test("a scan failure warns, keeps the marker, lists the run unconfirmed; a later checkJobs finds the job", async () => {
 		const real = deps.jobRun;
 		let fail = true;
