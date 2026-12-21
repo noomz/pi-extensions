@@ -394,12 +394,14 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 	let adoptedPlaces: NamedPlaces[] = [];
 	/** D9: other starts' jobs found at this session's start. */
 	let leftoverList: Leftover[] = [];
+	/** Review C1 H4: this start's job record was written at setup; jobs stay off without it. */
+	let jobRecordOk = false;
 	/** D9, review G1 F4.5: adoption, leftovers and the sweep, done once the door is built; the pending walks wait for it. */
 	let jobsPrep: Promise<void> = Promise.resolve();
 	/** The session's ctx, for notices from handlers that get none (tool_execution_end). */
 	let uiCtx: ExtensionContext | undefined;
 	/** D3: jobs on, apart from the person being there (the call's ctx adds that). */
-	const jobsOn = () => boxDeps.backend?.name === "seatbelt" && box.configured && box.enabled && !paused && doorsReady() && jobAt !== undefined && jobRunner !== undefined && piStart !== undefined;
+	const jobsOn = () => boxDeps.backend?.name === "seatbelt" && box.configured && box.enabled && !paused && doorsReady() && jobAt !== undefined && jobRunner !== undefined && piStart !== undefined && jobRecordOk;
 	const jobsReady = (ctx: { hasUI: boolean }) => jobsOn() && ctx.hasUI;
 	/** T24 (D3, V36): why jobs are off this session, for the view and the prompt; undefined: on. */
 	const jobsOffWhy = (): string | undefined => {
@@ -408,6 +410,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		if (!box.configured || !box.enabled) return box.note ?? "the sandbox is off";
 		if (!doorsReady()) return doorView.find((d) => d.startsWith("off")) ?? "the door is not ready";
 		if (!jobAt || !jobRunner || !piStart) return "guard-door cannot scan for jobs";
+		if (!jobRecordOk) return "the job record cannot be written";
 		return undefined;
 	};
 	/** The boundary value with the session's jobs and whether jobs are on (V36: the view and the prompt read only this). */
@@ -498,11 +501,15 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		} catch {}
 	}
 	/** D9: the job record beside the owner record, rewritten after each change of the table. */
-	function saveJobRecord(): void {
-		if (!jobAt || !piStart || jobSessionId === undefined) return;
+	function saveJobRecord(): boolean {
+		if (!jobAt || !piStart || jobSessionId === undefined) return false;
 		try {
+			fs.mkdirSync(path.dirname(jobAt.socket), { recursive: true, mode: 0o700 });
 			writeJobRecord(jobRecordOf(jobAt), { session: jobSessionId, name: path.basename(jobAt.shims), owner: { pid: process.pid, start: piStart }, markers: jobAt.markers, control: jobAt.control, sessionMarkers: sessionMarkers(), jobs: box.jobs.live(), at: new Date().toISOString() });
-		} catch {}
+			return true;
+		} catch {
+			return false;
+		}
 	}
 	/** Nothing runs under the session's markers any more: its markers folders and records go (those of adopted starts too). */
 	function dropJobPlaces(): void {
@@ -523,6 +530,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		piStart = undefined;
 		adoptedPlaces = [];
 		leftoverList = [];
+		jobRecordOk = false;
 		delete boxDeps.jobRun;
 		box.jobs.clear();
 	}
@@ -839,6 +847,35 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 		const recs = names.filter((n) => n !== mine).map((name) => ({ name, file: path.join(sDir, `${name}.jobs`), rec: readJobRecord(path.join(sDir, `${name}.jobs`), places, boxDir) }));
 		const keep = new Set<string>();
 		const found: Leftover[] = [];
+		// D8: every record of this session in this pi (pid and start time) is an earlier load of it: a reload. All of them are
+		// adopted, newest first (review C1 M2: A, B, then C takes both A's and B's places; a job is adopted once, by id, and
+		// only while its marker is there: a job that ended took its marker with it).
+		const reloads = start ? recs.filter((x) => x.rec && x.rec.session === sessionId && x.rec.owner.pid === process.pid && x.rec.owner.start === start).sort((p, q) => ((q.rec?.at ?? "") > (p.rec?.at ?? "") ? 1 : -1)) : [];
+		for (const x of reloads) {
+			for (const j of x.rec?.jobs ?? []) {
+				if (box.jobs.get(j.id) || !fs.existsSync(j.marker)) continue;
+				box.jobs.adopt(j);
+				logJob("adopted", j);
+			}
+			// Review C1 H3: its places are derived from its checked name, never taken from the record.
+			const np = namedPlaces(places, x.name);
+			if (np) adoptedPlaces.push(np);
+			keep.add(x.name);
+		}
+		// Review C1 H4, H5: this start's record (its adopted starts' session markers, their jobs) is written before any call
+		// can start a job and before an old record is marked adopted. A record that cannot be written: jobs stay off.
+		jobRecordOk = saveJobRecord();
+		if (jobRecordOk)
+			for (const x of reloads)
+				try {
+					if (x.rec) writeJobRecord(x.file, { ...x.rec, adoptedBy: mine });
+				} catch {}
+		/** Review C1 H5: an adoption counts only when the adopter's record is there, checked, and names the adopted start. */
+		const adopter = (r: { adoptedBy?: string; name: string }) => {
+			const by = r.adoptedBy === undefined ? undefined : recs.find((y) => y.name === r.adoptedBy)?.rec;
+			const np = namedPlaces(places, r.name);
+			return by && np && by.sessionMarkers.includes(np.sessionMarker) ? by.name : undefined;
+		};
 		for (const x of recs) {
 			const r = x.rec;
 			// A record that cannot be read proves nothing: its places stay (fail closed).
@@ -846,22 +883,7 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 				keep.add(x.name);
 				continue;
 			}
-			if (r.adoptedBy !== undefined) continue;
-			// D8: this session in this pi (pid and start time): a reload. Its jobs are this start's now.
-			if (start && r.session === sessionId && r.owner.pid === process.pid && r.owner.start === start) {
-				for (const j of r.jobs) {
-					box.jobs.adopt(j);
-					logJob("adopted", j);
-				}
-				// Review C1 H3: its places are derived from its checked name, never taken from the record.
-				const np = namedPlaces(places, x.name);
-				if (np) adoptedPlaces.push(np);
-				try {
-					writeJobRecord(x.file, { ...r, adoptedBy: mine });
-				} catch {}
-				keep.add(x.name);
-				continue;
-			}
+			if (reloads.includes(x) || adopter(r) !== undefined) continue;
 			const owner = await ownerAlive(run, r.owner);
 			const markers = presentMarkers(r.jobs.map((j) => j.marker), r.sessionMarkers);
 			let procs: JobProc[] = [];
@@ -885,11 +907,19 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			if (owner !== "gone" || !ok || procs.length) keep.add(x.name);
 			if (r.jobs.length || procs.length || stopped) found.push({ name: x.name, pid: r.owner.pid, owner: ok ? owner : "unknown", jobs: r.jobs, procs, stopped });
 		}
-		// An adopted start's places stay as long as the start that adopted them does.
-		for (const x of recs) if (x.rec?.adoptedBy !== undefined && (x.rec.adoptedBy === mine || keep.has(x.rec.adoptedBy))) keep.add(x.name);
+		// An adopted start's places stay as long as the start that adopted them does (to a fixed point: review C1 M2).
+		for (let grew = true; grew; ) {
+			grew = false;
+			for (const x of recs) {
+				const by = x.rec && adopter(x.rec);
+				if (by !== undefined && !keep.has(x.name) && (by === mine || keep.has(by))) {
+					keep.add(x.name);
+					grew = true;
+				}
+			}
+		}
 		if (box.generation !== generation) return;
 		leftoverList = found;
-		if (box.jobs.count()) saveJobRecord();
 		refreshStatus(ctx);
 		await sweepStale(places, { keep: (n) => keep.has(n) }).catch(() => []);
 		if (!ctx.hasUI) return;
