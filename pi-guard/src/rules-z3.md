@@ -59,6 +59,16 @@ served by a door, a key refused this session, a marked session, an answer in sco
 asked or run; a run has an answer and an unmarked session; a run not in flight is refused) and replays generated fact
 combinations: the TS verdict equals the SMT verdict.
 
+## The door-job verdict (SPEC-boundary I.job, I.keep, V23, T24 P3.2)
+
+`DOOR_JOB_SMT` in `test/z3/encode.ts` encodes `doorJobFromFacts()` (`src/door/job.ts`) on top of `DOOR_SMT`: the door
+call's facts and the door job's own (the run in flight, setuid or setgid, self-sandboxing, `tart run`, `tartOk` for
+`TART_RUN_JOB`, a door-job key refused this session, jobs ready, a person present) are Bools and `doorJob` an Int (0
+refuse, 1 card; there is no run). The I.job test checks closed formulas (a plain-door refusal, a setuid, self-sandboxing or
+unprobed tart program, the helper, no person, jobs off, a refused key or a run not in flight never gets a card; a card
+exists with an answer in scope and with the mark, so neither decides it) and replays generated fact sets: the TS verdict
+equals the SMT verdict.
+
 ## Bounds
 
 The surveys allow at most the longest `argv` + 2 positionals, 3 flags and 1 touched path. These bounds lose no counterexamples, because each flag and path condition is per element: a counterexample to "every flag (or path) passes" needs one witness, and "every element passes" over one element is the same condition. More touched variables make Z3's string solver answer `unknown`. Each query has a 20 s timeout. After several thousand queries one Z3 context starts answering `unknown` to easy queries, so on `unknown` the test replaces the context and asks again. A second `unknown` fails the test.

@@ -1463,6 +1463,40 @@ describe("SPEC-boundary V19, V20, V27 (T23 P2.2): the built-in door verdict over
 	}, 120_000);
 });
 
+describe("SPEC-boundary I.job, I.keep, V23 (T24 P3.2): the door-job verdict over generated argv and program facts", () => {
+	test("door job: no generated fact set gives a run; any plain-door refusal is a door-job refusal; setuid, self-sandboxing and unprobed tart run are refused", async () => {
+		const { doorVerdict } = await import("../src/door/verdict.ts");
+		const { doorJobVerdict, doorJobKey } = await import("../src/door/job.ts");
+		const { crossingKey } = await import("../src/boundary.ts");
+		const RUN = "toolu_dj-00000000";
+		const word = fc.oneof(fc.stringMatching(/^[a-z][a-z0-9:-]{0,10}$/), fc.constantFrom("run", "list", "-x", "--dir", "./rel", "/etc/hosts", "~/x", `a${String.fromCodePoint(0x202e)}b`, "/", "x".repeat(5000)));
+		const bins: Record<string, string> = { tart: "/opt/homebrew/bin/tart", TART: "/opt/homebrew/bin/tart", ls: "/bin/ls", ps: "/bin/ps", x9: "/usr/local/bin/x9", bash: "/bin/bash", git: "/usr/bin/git", herdr: "/opt/homebrew/bin/herdr" };
+		const argvs = fc.tuple(fc.constantFrom(...Object.keys(bins)), fc.array(word, { maxLength: 5 })).map(([p, ws]) => [p, ...ws]);
+		const program = fc.record({ mode: fc.constantFrom(0o100755, 0o104755, 0o102755), appSandbox: fc.constantFrom(false, true, "unknown" as const), read: fc.boolean() });
+		const seen = new Set<string>();
+		await fc.assert(
+			fc.asyncProperty(argvs, program, fc.boolean(), fc.boolean(), fc.boolean(), fc.boolean(), fc.boolean(), fc.boolean(), async (argv, pr, marked, answered, refusedPlain, refusedJob, jobsReady, hasUI) => {
+				const real = bins[argv[0]];
+				const plainKey = crossingKey({ kind: "door", program: real, args: argv.slice(1) });
+				const jobKey = doorJobKey(real, argv.slice(1));
+				const answers = new Map<string, "once" | "session">(answered ? [[plainKey, "session"], [jobKey, "session"]] : []);
+				const ctx = { env, boundary: { folders: [{ path: env.root, undo: true, from: "start" as const }] }, rules: [], marked, answers, refused: new Set([...(refusedPlain ? [plainKey] : []), ...(refusedJob ? [jobKey] : [])]), inflight: new Set([RUN]), resolve: (p: string) => bins[p], exists: () => false };
+				const call = { run: RUN, pid: 1, cwd: env.root, argv };
+				const facts = pr.read ? { real, dev: 1, ino: 2, size: 3, mtimeMs: 4, mode: pr.mode, sha256: "a", appSandbox: pr.appSandbox } : undefined;
+				const v = doorJobVerdict(call, ctx, { ...(facts ? { program: facts } : {}), jobsReady, hasUI });
+				seen.add(v.kind);
+				expect(["refuse", "card"]).toContain(v.kind);
+				if (doorVerdict(call, ctx).kind === "refuse") expect(v.kind).toBe("refuse");
+				if (!facts || (facts.mode & 0o6000) !== 0 || facts.appSandbox !== false) expect(v.kind).toBe("refuse");
+				if (argv[0].toLowerCase() === "tart" && argv.slice(1).find((a) => !a.startsWith("-")) === "run") expect(v.kind).toBe("refuse");
+				if (!jobsReady || !hasUI || refusedJob || argv[0] === "ps") expect(v.kind).toBe("refuse");
+			}),
+			{ numRuns: Math.max(200, runs) },
+		);
+		expect([...seen].sort()).toEqual(["card", "refuse"]);
+	}, TIMEOUT);
+});
+
 describe("SPEC-decidable I.budget, SPEC-boundary V33, I.keep (T23 P2.3): the plain door verdict over generated argv", () => {
 	test("no over-budget call gets card or run; a refused key is not asked again; a plain call never runs on an answer", async () => {
 		const { doorVerdict } = await import("../src/door/verdict.ts");

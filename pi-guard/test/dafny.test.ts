@@ -541,6 +541,32 @@ test("SPEC-boundary I.door, V19 (T23): door/verdict.ts doorFromFacts gives the v
 	expect([...seen].sort()).toEqual(["card", "refuse", "run"]);
 }, TIMEOUT);
 
+test("SPEC-boundary I.job, I.keep, V23 (T24 P3.2): door/job.ts doorJobFromFacts gives the verdict Decide.DoorJobOf gives for every combination of facts", async () => {
+	const { DOOR_FACTS } = await import("../src/door/verdict.ts");
+	const { DOOR_JOB_FACTS, doorJobFromFacts } = await import("../src/door/job.ts");
+	// Every combination: 2^16 door facts × 2^7 door-job facts × tartOk (2^24).
+	const seen = new Set<string>();
+	let n = 0;
+	for (let bits = 0; bits < 1 << DOOR_FACTS.length; bits++) {
+		const door = Object.fromEntries(DOOR_FACTS.map((k, i) => [k, ((bits >> i) & 1) === 1])) as Record<(typeof DOOR_FACTS)[number], boolean>;
+		for (let jb = 0; jb < 1 << (DOOR_JOB_FACTS.length + 1); jb++) {
+			const f = { door, ...Object.fromEntries(DOOR_JOB_FACTS.map((k, i) => [k, ((jb >> i) & 1) === 1])) } as Parameters<typeof doorJobFromFacts>[0];
+			const tartOk = ((jb >> DOOR_JOB_FACTS.length) & 1) === 1;
+			const ts = doorJobFromFacts(f, tartOk);
+			const model = M.doorJob(f, tartOk);
+			seen.add(ts);
+			n++;
+			if (ts !== model) {
+				tally("doorJob", ts, false);
+				throw new Error("ts " + ts + ", model " + model + "\n  facts " + JSON.stringify({ ...f, tartOk }));
+			}
+		}
+	}
+	tally("doorJob", "all", true);
+	expect(n).toBe(1 << 24);
+	expect([...seen].sort()).toEqual(["card", "refuse"]);
+}, TIMEOUT);
+
 test("SPEC-boundary I.door, V19, V20, V27 (T23 P2.2): door/builtin.ts builtinFromFacts gives the kind Decide.BuiltinVerdictOf gives for every combination of facts", async () => {
 	const { BUILTIN_FACTS, builtinFromFacts } = await import("../src/door/builtin.ts");
 	// Every combination (2^19): drawn at random, a call passes all eleven refusing facts once in 2048 draws.
