@@ -498,7 +498,18 @@ export class KeptLog {
  * Kept: write and network-outbound denial lines (the walls' evidence), and every line that carries a pi-guard run mark
  * or is a refused setuid exec (logged only, T21). Other apps' records never enter.
  */
-export function watchSandboxLog(readyMs = READY_MS, spawnLog: () => ReturnType<typeof spawn> = () => spawn("/usr/bin/log", ["stream", "--style", "ndjson", "--predicate", 'sender == "Sandbox"'], { stdio: ["ignore", "pipe", "pipe"] })): Promise<DenialWatch | undefined> {
+/**
+ * Review C1 D: runs argv as a child that ends when pi does. A watch's cap timer dies with pi, and `log stream` only notices a
+ * closed stdout when it next writes, so without this a pi that dies mid-call leaves it running for good. A shell in a new
+ * process group keeps pi's end of a pipe as a background reader's stdin and execs argv (same pid, stdin /dev/null); when the
+ * pipe closes (pi ends the watch, or exits however it dies) the reader kills its own group: argv and itself, nothing else.
+ */
+export const TIED_SH = '( read _ ; kill -KILL 0 ) <&0 >/dev/null 2>&1 & exec "$@" </dev/null';
+export function spawnTied(argv: readonly string[]): ReturnType<typeof spawn> {
+	return spawn("/bin/sh", ["-c", TIED_SH, "sh", ...argv], { stdio: ["pipe", "pipe", "pipe"], detached: true, env: { PATH: "/usr/bin:/bin" } });
+}
+
+export function watchSandboxLog(readyMs = READY_MS, spawnLog: () => ReturnType<typeof spawn> = () => spawnTied(["/usr/bin/log", "stream", "--style", "ndjson", "--predicate", 'sender == "Sandbox"'])): Promise<DenialWatch | undefined> {
 	return new Promise((resolve) => {
 		let child: ReturnType<typeof spawn>;
 		try {
@@ -524,6 +535,8 @@ export function watchSandboxLog(readyMs = READY_MS, spawnLog: () => ReturnType<t
 			clearTimeout(timer);
 			clearTimeout(cap);
 			child.kill("SIGKILL");
+			// Review C1 D: the tied reader (spawnTied) sees its pipe close and ends its group.
+			child.stdin?.end();
 		};
 		const watch: DenialWatch = {
 			stop,
