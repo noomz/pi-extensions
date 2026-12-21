@@ -41,7 +41,7 @@ import { filterReaderOutput, grepHits, type HiddenLists, NO_MATCH, READER_TOOLS,
 import { gitPreflight } from "../src/box/git-preflight.ts";
 import { runRoots } from "../src/box/roots.ts";
 import { abortBox, blockedLine, type BoxDeps, checkJobs, describeWalls, finishBox, type PendingWall, planBox, reboxable, recordWall, type RouteCtx, routeOf, startBox } from "../src/box/run.ts";
-import { type Job, type JobProc, type JobRun, jobLine, jobRunOf, type Leftover, type NamedPlaces, namedPlaces, ownerAlive, presentMarkers, procsText, readJobRecord, scanJobs, startOf, stopJobs, writeJobRecord } from "../src/box/jobs.ts";
+import { type Job, type JobProc, type JobRun, jobLine, jobRunOf, jobPathsOk, type Leftover, type NamedPlaces, namedPlaces, ownerAlive, presentMarkers, procsText, readJobRecord, scanJobs, startOf, stopJobs, writeJobRecord } from "../src/box/jobs.ts";
 import { ownerFile, pidAlive, sweepStale } from "../src/door/sweep.ts";
 import { measureBoxCost, PROBE_EVERY } from "../src/box/cost.ts";
 import { pickBackend } from "../src/box/select.ts";
@@ -451,30 +451,44 @@ export function createGuard(pi: ExtensionAPI, opts: GuardOptions = {}) {
 			const j = l?.jobs.find((x) => x.id === lo[2]);
 			if (!l || !j) return `pi-guard: no such job: ${printable(id)}`;
 			if (l.owner !== "gone") return `pi-guard: ${printable(id)} belongs to a session that may still run (pi ${l.pid}); it stops when that session ends`;
-			const rec = jobAt && readJobRecord(path.join(path.dirname(jobAt.socket), `${l.name}.jobs`), jobAt, boxDir);
-			const markers = presentMarkers([j.marker], rec?.sessionMarkers ?? []);
-			if (!markers.length) return `pi-guard: ${printable(id)} has nothing left to stop`;
+			// Review C1 H1: only this job's own run marker (checked when its record was read). A session marker flags every job
+			// of that session, so it never singles one out.
+			const markers = jobPathsOk(j, boxDir) ? presentMarkers([j.marker]) : [];
+			if (!markers.length) return `pi-guard: ${printable(id)} cannot be stopped by itself (its marker is gone)`;
+			let left: JobProc[];
 			try {
-				l.procs = await stopJobs(run, j.control, markers);
+				left = await stopJobs(run, j.control, markers);
 			} catch (e) {
 				return `pi-guard: could not stop ${printable(id)} (${e instanceof Error ? e.message : String(e)})`;
 			}
-			logJob(l.procs.length ? "left" : "stopped", { ...j, id });
-			return l.procs.length ? `pi-guard: ${printable(id)} still runs after the stop: ${procsText(l.procs)}` : `pi-guard: stopped ${printable(id)}`;
+			logJob(left.length ? "left" : "stopped", { ...j, id, procs: left.length ? left : j.procs });
+			if (!left.length) l.jobs = l.jobs.filter((x) => x !== j);
+			// What still runs under the leftover's markers, for the view; a failed scan keeps what was known.
+			const rec = jobAt && readJobRecord(path.join(path.dirname(jobAt.socket), `${l.name}.jobs`), jobAt, boxDir);
+			if (rec) {
+				try {
+					l.procs = [...(await scanJobs(run, rec.control, presentMarkers(rec.jobs.map((x) => x.marker), rec.sessionMarkers))).values()].flat();
+				} catch {}
+			}
+			return left.length ? `pi-guard: ${printable(id)} still runs after the stop: ${procsText(left)}` : `pi-guard: stopped ${printable(id)}`;
 		}
 		const j = box.jobs.get(id);
 		if (!j) return `pi-guard: no such job: ${printable(id)}`;
+		// Review C1 M7: with its marker gone nothing singles this job out; it is never reported stopped.
 		const markers = presentMarkers([j.marker]);
+		if (!markers.length) return `pi-guard: ${j.id} cannot be stopped by itself (its marker is gone); it stops when the session ends`;
 		let left: JobProc[] = [];
 		try {
-			left = markers.length ? await stopJobs(run, j.control, markers) : [];
+			left = await stopJobs(run, j.control, markers);
 		} catch (e) {
 			return `pi-guard: could not stop ${j.id} (${e instanceof Error ? e.message : String(e)})`;
 		}
 		const c = await checkJobs(boxDeps, { sessions: sessionMarkers() });
 		for (const x of c.ended) logJob(x.id === j.id ? "stopped" : "end", x);
 		saveJobRecord();
-		return left.length ? `pi-guard: ${j.id} still runs after the stop: ${procsText(left)}` : `pi-guard: stopped ${j.id}`;
+		const still = box.jobs.get(j.id);
+		if (left.length || still) return `pi-guard: ${j.id} still runs after the stop: ${procsText(left.length ? left : (still?.procs ?? []))}`;
+		return `pi-guard: stopped ${j.id}`;
 	}
 	/** The session markers a scan or stop names: this start's and those of the starts it adopted. */
 	const sessionMarkers = () => (jobAt ? [jobMarkerOf(jobAt), ...adoptedPlaces.map((a) => a.sessionMarker)] : []);
