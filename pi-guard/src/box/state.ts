@@ -8,11 +8,20 @@ import type { Checkpoint } from "../checkpoint/store.ts";
 import type { Env } from "../effects.ts";
 import type { SimpleCommand } from "../parse.ts";
 import { unitKeys } from "./related.ts";
+import { type Job, JobTable } from "./jobs.ts";
 import type { Stamp } from "./links.ts";
 import type { Scratch } from "./scratch.ts";
 import { type BoxPolicy, type BoxShell, DEFAULT_SHELL, type DenialWatch, type Wall, type Wrapped } from "./types.ts";
 
 export interface BoxedRun {
+	/** T24 (I.job): the run's marker and the control its job scans use, when jobs are on. */
+	jobs?: { marker: string; control: string };
+	/** T24: keep the run's marker past cleanup (it left a job). */
+	keepMarker?: () => void;
+	/** T24: the job this run left running. */
+	job?: Job;
+	/** T24 (review G1 F5.4): the scan at the call's end failed. */
+	jobScan?: "failed";
 	/** The command the agent wrote. */
 	original: string;
 	/** Its parsed commands, for the related-call keys (related.ts). */
@@ -100,6 +109,8 @@ export const waitedMarker = (runId: string) => `${WAITED} (run ${runId})`;
 const sq = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
 
 export class BoxState {
+	/** SPEC-boundary I.job (T24): the session's jobs. reset() leaves them: they end with endJobs (extensions/guard.ts). */
+	readonly jobs = new JobTable();
 	/** The self-test result for this session. */
 	ready: Promise<boolean> = Promise.resolve(false);
 	/** macOS: the scratch volume this session attached or found (scratch.ts); set before ready resolves true. */
