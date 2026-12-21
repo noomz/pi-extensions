@@ -463,7 +463,7 @@ test("V34 (SPEC-boundary): a call Z3 finds inside an allow rule is never routed 
 					if ((await run(`(reset)${ROUTE_SMT}(assert (= verdict 0))${pin}(check-sat)`)) !== "sat") throw new Error("facts unsat");
 					const got = await run("(get-value (route))");
 					const smt = ROUTES[Number(got.match(/route (\d)/)?.[1])];
-					const ts = bashRoute({ decision: "allow", stage: d.stage, forcedAsk: !!d.forcedAsk, hasUI: true, approved: false, outside: out, walled: false, backend: "seatbelt", paused: false, configured: true, enabled: true });
+					const ts = bashRoute({ decision: "allow", stage: d.stage, forcedAsk: !!d.forcedAsk, hasUI: true, approved: false, outside: out, walled: false, backend: "seatbelt", paused: false, configured: true, enabled: true, job: false });
 					if (ts !== smt) failures.push(`${JSON.stringify(call.input)}: ts ${ts}, smt ${smt}`);
 					if (ts !== "box" && out === undefined) failures.push(`${JSON.stringify(call.input)}: allowed, no outside reason, routed ${ts}`);
 				}

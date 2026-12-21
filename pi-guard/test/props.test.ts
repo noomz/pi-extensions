@@ -384,7 +384,7 @@ describe("sandbox (box) invariants", () => {
 
 	describe("T22 route (SPEC-boundary V34, SPEC-decidable V17)", () => {
 		const route = (d: Decision, prep: ReturnType<typeof prepare>, o: Partial<RouteInput> = {}) =>
-			bashRoute({ decision: d.decision, stage: d.stage, forcedAsk: !!d.forcedAsk, hasUI: true, approved: false, outside: outsideReason(d, prep, env, env.root), walled: false, backend: "seatbelt", paused: false, configured: true, enabled: true, ...o });
+			bashRoute({ decision: d.decision, stage: d.stage, forcedAsk: !!d.forcedAsk, hasUI: true, approved: false, outside: outsideReason(d, prep, env, env.root), walled: false, backend: "seatbelt", paused: false, configured: true, enabled: true, job: !!d.job, ...o } as RouteInput);
 		const ruled = fc.constantFrom<"none" | "allow" | "ask" | "deny">("none", "allow", "ask", "deny");
 		const rulesOf = (cmd: string, kind: "none" | "allow" | "ask" | "deny") => (kind === "none" ? [] : kind === "allow" ? rulesFor(cmd, "args") : rulesWith(cmd, kind));
 

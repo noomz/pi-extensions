@@ -271,6 +271,42 @@ export function outlivesWhy(parsed: ParseResult): string | undefined {
 
 type Prep = { parsed?: ParseResult; remotes?: readonly { host: string; parsed: ParseResult }[] };
 
+/**
+ * SPEC-boundary I.job (T24, D4): the service starts whose process stays in the sandbox. Review G1 F1: setsid and daemonize
+ * are not parsed wrappers (src/parse.ts PLAIN_WRAPPERS), so their inner command would go unchecked; they stay refused.
+ */
+export const IN_BOX_STARTS: ReadonlySet<string> = new Set(["disown"]);
+
+/** Programs refused as jobs because the parse cannot see the command they run (review G1 F1): the refusal names the way that works. */
+const HIDDEN_STARTS: ReadonlySet<string> = new Set(["setsid", "daemonize"]);
+
+/**
+ * SPEC-boundary I.job (T24, D4): the outlivesWhy text when every lifetime reason in this parse is a form whose processes
+ * stay in the box: a background job (`&`, `sudo -b`, a process substitution), a coprocess, nohup (a parsed wrapper), or
+ * disown. Undefined when the parse has none, or has any other start (a service, scheduler or terminal server).
+ */
+export function jobFormWhy(parsed: ParseResult): string | undefined {
+	const why = outlivesWhy(parsed);
+	if (!why) return undefined;
+	for (const c of parsed.commands) if (serviceKind(c) === "start" && !IN_BOX_STARTS.has(c.program)) return undefined;
+	return why;
+}
+
+/** outlivesWhy over the remote scripts of a call (a plain ssh call): such a job never runs in the box (V23). */
+export function remoteLifetimeWhy(prep: Prep): string | undefined {
+	for (const r of prep.remotes ?? []) {
+		const why = outlivesWhy(r.parsed);
+		if (why) return `on ${r.host}: ${why}`;
+	}
+	return undefined;
+}
+
+/** V38: with jobs on, the way to run what setsid or daemonize would have run as a job. */
+export function hiddenStartHint(parsed: ParseResult | undefined): string | undefined {
+	const c = parsed?.commands.find((x) => HIDDEN_STARTS.has(x.program));
+	return c ? `${c.program} hides the command it runs from pi-guard; run it as \`X &\` or \`nohup X &\` instead, and it runs in the sandbox as a job` : undefined;
+}
+
 /** Why a person must decide this call on a card: a service, session or scheduler verb pi-guard does not classify. */
 export function serviceCardWhy(prep: Prep): string | undefined {
 	for (const [where, p] of [["", prep.parsed], ...(prep.remotes ?? []).map((r) => [`on ${r.host}: `, r.parsed] as const)] as const) {
@@ -283,11 +319,5 @@ export function serviceCardWhy(prep: Prep): string | undefined {
 /** outlivesWhy over the call and every remote script it runs (a plain ssh call). */
 export function lifetimeWhy(prep: Prep): string | undefined {
 	if (!prep.parsed) return undefined;
-	const local = outlivesWhy(prep.parsed);
-	if (local) return local;
-	for (const r of prep.remotes ?? []) {
-		const why = outlivesWhy(r.parsed);
-		if (why) return `on ${r.host}: ${why}`;
-	}
-	return undefined;
+	return outlivesWhy(prep.parsed) ?? remoteLifetimeWhy(prep);
 }
