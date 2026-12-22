@@ -171,16 +171,27 @@ const sbStr = (s: string) => `"${s.replace(/[\\"]/g, (c) => `\\${c}`)}"`;
 /**
  * D10, review G1: allow default; deny every write under the marker root (every session's markers and the shared control,
  * its own control among them), with a message naming the job; then file-write-data on its own marker only.
+ * Owner 2026-12-22: also deny every write under the never-written list (policy.ts neverWrittenPaths: pi-guard's own state
+ * with the compiled guard-door and job records, startup files, the paths pi loads code from), as the box does (V37).
  */
-export function doorJobProfile(markerRoot: string, mark: string, id: string): string {
-	// Gemini review #4: each folder above the marker root as a literal, so none can be renamed or removed (files in them can still be made).
-	const above: string[] = [];
-	for (let d = path.dirname(markerRoot); d !== path.dirname(d); d = path.dirname(d)) above.push(d);
+export function doorJobProfile(markerRoot: string, mark: string, id: string, never: readonly string[]): string {
+	// Gemini review #4: each folder above the marker root (and above each never entry) as a literal, so none can be renamed
+	// or removed (files in them can still be made).
+	const aboveOf = (p: string) => {
+		const out: string[] = [];
+		for (let d = path.dirname(p); d !== path.dirname(d); d = path.dirname(d)) out.push(d);
+		return out;
+	};
+	const above = aboveOf(markerRoot);
+	const neverAbove = [...new Set(never.flatMap(aboveOf))].filter((d) => !above.includes(d) && !never.includes(d));
+	const deny = (kind: "subpath" | "literal", p: string) => `(deny file-write* (${kind} ${sbStr(p)}) (with message ${sbStr(`PG-${id}`)}))`;
 	return [
 		"(version 1)",
 		"(allow default)",
-		`(deny file-write* (subpath ${sbStr(markerRoot)}) (with message ${sbStr(`PG-${id}`)}))`,
-		...above.map((d) => `(deny file-write* (literal ${sbStr(d)}) (with message ${sbStr(`PG-${id}`)}))`),
+		deny("subpath", markerRoot),
+		...above.map((d) => deny("literal", d)),
+		...[...new Set(never)].map((p) => deny("subpath", p)),
+		...neverAbove.map((d) => deny("literal", d)),
 		`(allow file-write-data (literal ${sbStr(mark)}))`,
 		"",
 	].join("\n");

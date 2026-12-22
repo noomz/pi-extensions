@@ -68,7 +68,7 @@ try {
 		fs.mkdirSync(dj.dir);
 		fs.writeFileSync(dj.marker, "", { mode: 0o400 });
 		fs.writeFileSync(dj.control, "");
-		fs.writeFileSync(dj.profile, doorJobProfile(root, dj.marker, "d1"));
+		fs.writeFileSync(dj.profile, doorJobProfile(root, dj.marker, "d1", []));
 		const boxSb = path.join(top, "box.sb");
 		fs.writeFileSync(boxSb, `(version 1)\n(allow default)\n(deny file-write* (subpath "${root}"))\n(allow file-write-data (literal "${runMarker}"))\n(allow file-write-data (literal "${session}"))\n`);
 		for (const sb of [dj.profile, boxSb]) spawnSync("/usr/bin/sandbox-exec", ["-f", sb, forker, "60"], { stdio: "ignore" });

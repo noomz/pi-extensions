@@ -12,6 +12,7 @@ import { crossingKey, KEEP } from "../src/boundary.ts";
 import { scanJobs, jobRunOf, stopJobs } from "../src/box/jobs.ts";
 import { buildDoor, execRunner, findCompiler } from "../src/door/build.ts";
 import { appSandboxOf, DOOR_JOB_FACTS, doorJobFacts, doorJobFiles, doorJobFromFacts, doorJobKey, doorJobProfile, doorJobVerdict, type ProgramFacts, programFacts, sameProgram, TART_RUN_JOB, TART_RUN_WHY, tartRunOf } from "../src/door/job.ts";
+import { neverWrittenPaths } from "../src/box/policy.ts";
 import { doorJobDir, doorPlaces, jobMarkerOf } from "../src/door/places.ts";
 import { type DoorAnswer, type DoorCard, DoorServer, readJobLog, type RelayProc } from "../src/door/server.ts";
 import { type DoorCall, type DoorCtx, doorVerdict } from "../src/door/verdict.ts";
@@ -188,6 +189,8 @@ describe("program facts (V40)", () => {
 
 describe.if(!!compiler)("the allow-all profile under real sandbox-exec (D10, review G1)", () => {
 	const places = doorPlaces({ home: path.join(top, "h2") }, "door-job-profile");
+	// Owner 2026-12-22: a door job is refused writes to the never-written list (pi-guard's own state, startup files, pi's code).
+	const never = neverWrittenPaths({ home: path.join(top, "h2") } as Env);
 	const markerRoot = path.dirname(places.markers);
 	const sessionControl = places.control;
 	const sessionMarker = jobMarkerOf(places);
@@ -197,7 +200,7 @@ describe.if(!!compiler)("the allow-all profile under real sandbox-exec (D10, rev
 		fs.mkdirSync(f.dir, { recursive: true, mode: 0o700 });
 		fs.writeFileSync(f.marker, "", { mode: 0o600 });
 		fs.writeFileSync(f.control, "", { mode: 0o600 });
-		fs.writeFileSync(f.profile, doorJobProfile(markerRoot, f.marker, `d${n}`));
+		fs.writeFileSync(f.profile, doorJobProfile(markerRoot, f.marker, `d${n}`, never));
 		return f;
 	};
 	beforeAll(async () => {
@@ -213,7 +216,31 @@ describe.if(!!compiler)("the allow-all profile under real sandbox-exec (D10, rev
 		// Gemini review #4: each folder above the marker root, up to and without /, as a literal deny.
 		const above: string[] = [];
 		for (let d = path.dirname(markerRoot); d !== "/"; d = path.dirname(d)) above.push(`(deny file-write* (literal "${d}") (with message "PG-d7"))\n`);
-		expect(doorJobProfile(markerRoot, f.marker, "d7")).toBe(`(version 1)\n(allow default)\n(deny file-write* (subpath "${markerRoot}") (with message "PG-d7"))\n${above.join("")}(allow file-write-data (literal "${f.marker}"))\n`);
+		expect(doorJobProfile(markerRoot, f.marker, "d7", [])).toBe(`(version 1)\n(allow default)\n(deny file-write* (subpath "${markerRoot}") (with message "PG-d7"))\n${above.join("")}(allow file-write-data (literal "${f.marker}"))\n`);
+	});
+	test("6a (owner 2026-12-22): the profile text with a never list: a subpath deny per entry, a literal deny per folder above it not already denied", () => {
+		const f = doorJobFiles(doorJobDir(places, 8));
+		const text = doorJobProfile(markerRoot, f.marker, "d8", ["/n/a/b", "/n/a/b", "/n/c"]);
+		expect(text).toContain('(deny file-write* (subpath "/n/a/b") (with message "PG-d8"))\n(deny file-write* (subpath "/n/c") (with message "PG-d8"))\n(deny file-write* (literal "/n/a") (with message "PG-d8"))\n(deny file-write* (literal "/n") (with message "PG-d8"))\n(allow file-write-data');
+		expect(text.split('(subpath "/n/a/b")').length).toBe(2);
+	});
+	test("6b (owner 2026-12-22): under it the never-written list cannot be written, created, removed or renamed away; files elsewhere in home still can", () => {
+		const home = path.join(top, "h2");
+		const state = path.join(home, ".local/state/pi-guard");
+		fs.mkdirSync(path.join(state, "bin"), { recursive: true });
+		fs.writeFileSync(path.join(state, "bin", "guard-door"), "orig");
+		fs.writeFileSync(path.join(home, ".zshrc"), "orig");
+		const f = mkPlace(3);
+		const sh = (cmd: string) => Bun.spawnSync(["/usr/bin/sandbox-exec", "-f", f.profile, "/bin/sh", "-c", cmd], { stdout: "pipe", stderr: "pipe" }).exitCode;
+		expect(sh(`printf x > '${path.join(state, "bin", "guard-door")}'`)).not.toBe(0);
+		expect(sh(`printf x > '${path.join(state, "new")}'`)).not.toBe(0);
+		expect(sh(`rm -f '${path.join(state, "bin", "guard-door")}'`)).not.toBe(0);
+		expect(sh(`mv '${state}' '${state}.x'`)).not.toBe(0);
+		expect(sh(`mv '${path.join(home, ".local")}' '${path.join(home, ".local.x")}'`)).not.toBe(0);
+		expect(sh(`printf x >> '${path.join(home, ".zshrc")}'`)).not.toBe(0);
+		expect(fs.readFileSync(path.join(state, "bin", "guard-door"), "utf8")).toBe("orig");
+		expect(fs.readFileSync(path.join(home, ".zshrc"), "utf8")).toBe("orig");
+		expect(sh(`printf x > '${path.join(home, "ok.txt")}'`)).toBe(0);
 	});
 	test("6: under it /bin/ps (setuid) fails, a nested sandbox-exec exits 71, the session and own controls and other markers cannot be written, the own marker can, elsewhere can, and the own marker cannot be removed", () => {
 		const f = mkPlace(1);
@@ -353,7 +380,7 @@ describe.if(!!compiler)("door jobs at the door server (Task 11: card every time,
 		expect(asked.map((c) => [c.door, c.argv, c.program])).toEqual([["door-job", [forker, "30"], forker]]);
 		expect(started.map((s) => [s.id, s.runId])).toEqual([["d1", RUN]]);
 		expect(r.text(1)).toContain(`pi-guard: door job d1 started (pid ${started[0].pid}); output: ${started[0].log}. /guard jobs lists it; it stops when the session ends.`);
-		expect(fs.readFileSync(path.join(path.dirname(started[0].marker), "profile.sb"), "utf8")).toBe(doorJobProfile(markerRoot, started[0].marker, "d1"));
+		expect(fs.readFileSync(path.join(path.dirname(started[0].marker), "profile.sb"), "utf8")).toBe(doorJobProfile(markerRoot, started[0].marker, "d1", neverWrittenPaths(env)));
 		const live = await grandchild(started[0].marker, started[0].control);
 		expect(live.length).toBe(1);
 		// The call ends: its door calls are aborted, the door job is not.
@@ -602,7 +629,7 @@ describe.if(!!compiler)("Gemini review of P3.2 (door job): fixes", () => {
 		fs.mkdirSync(f.dir, { recursive: true });
 		fs.writeFileSync(f.marker, "", { mode: 0o400 });
 		fs.writeFileSync(f.control, "");
-		fs.writeFileSync(f.profile, doorJobProfile(markerRoot, f.marker, "d1"));
+		fs.writeFileSync(f.profile, doorJobProfile(markerRoot, f.marker, "d1", neverWrittenPaths({ ...env, home: h5 })));
 		const sh = (cmd: string) => Bun.spawnSync(["/usr/bin/sandbox-exec", "-f", f.profile, "/bin/sh", "-c", cmd], { stdout: "pipe", stderr: "pipe" }).exitCode;
 		const state = path.dirname(markerRoot);
 		expect(sh(`mv '${state}' '${state}.bak'`)).not.toBe(0);
