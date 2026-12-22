@@ -48,12 +48,17 @@ const vmState = (): string | undefined => {
 		return undefined;
 	}
 };
-const vmProcs = (): number[] =>
-	spawnSync("/bin/ps", ["-axo", "pid=,command="], { encoding: "utf8" })
+// -ww: without it ps cuts the command at its width, and the VM's path (.../XPCServices/com.apple.Virtualization.VirtualMachine.xpc/...) is longer.
+const vmProcLines = (): { pid: number; ppid: number; command: string }[] =>
+	spawnSync("/bin/ps", ["-axww", "-o", "pid=,ppid=,command="], { encoding: "utf8" })
 		.stdout.split("\n")
-		.filter((l) => l.includes("Virtualization.VirtualMachine"))
-		.map((l) => Number(l.trim().split(/\s+/)[0]))
-		.filter((p) => Number.isInteger(p) && p > 0);
+		.filter((l) => l.includes("com.apple.Virtualization"))
+		.map((l) => {
+			const [pid, ppid, ...rest] = l.trim().split(/\s+/);
+			return { pid: Number(pid), ppid: Number(ppid), command: rest.join(" ") };
+		})
+		.filter((p) => Number.isInteger(p.pid) && p.pid > 0);
+const vmProcs = (): number[] => vmProcLines().map((p) => p.pid);
 const alive = (pid: number) => {
 	try {
 		process.kill(pid, 0);
@@ -110,7 +115,9 @@ try {
 	const facts: TartProbeFacts = { ipSeen, vmPids: [], flaggedPids: [], leftAfterStop: [], vmStopped: false, vmGone: false };
 	if (exited !== undefined) facts.exitedEarly = exited;
 	else {
-		facts.vmPids = vmProcs().filter((p) => !before.has(p));
+		const fresh = vmProcLines().filter((p) => !before.has(p.pid));
+		facts.vmPids = fresh.map((p) => p.pid);
+		for (const p of fresh) say(`new VM process ${p.pid} (parent ${p.ppid}): ${p.command.slice(0, 160)}`);
 		const run = jobRunOf(built.path);
 		const flagged = (await scanJobs(run, f.control, [f.marker])).get(f.marker) ?? [];
 		facts.flaggedPids = flagged.map((p) => p.pid);
