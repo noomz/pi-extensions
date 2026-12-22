@@ -59,11 +59,16 @@ Person hands work to agent and can check the guard (owner, 2026-12-16): worst ca
   - macOS box cannot tell its own local server from another program on the same port; "any local port" for a session reaches every service listening on this machine.
   - `edit` / `write` stay in pi with a path check before the write; a running job widens the check → write gap.
   - Linux behind: bubblewrap has no denial log, stages writes per call, blocks every unix socket.
+  - Job that writes to its call's pipe holds the call until pi's timeout, which kills it; unredirected server job loses every request (logs to a closed pipe) → redirect output (`T24`).
+  - Exact grant made after a job started joins its window; job deleting that file → reported, `⊥` restored (`T24`).
+  - Wall card shown → waiting calls released before the answer; job checks for that result run after the release (`T24`).
+  - `~/.pi/agent/AGENTS.md` shared by Mac and oma: background-work text defers to the session's boundary line; oma refuses jobs until `T27` [B34].
+  - Door job = host execution under an allow-all profile; profile denies writes under the marker root (own marker aside) and under the never-written list, `~/.local/state/pi-guard` incl. (owner 2026-12-22); everything else writable.
 - Open, settle by prototype before the citing task starts:
   - Card timing. Settled 2026-12-17, measured on pi 1.5.2 and on the live pi 1.10.0 (`.planning/research/redesign/P2-card-timing.md`): a card from the `tool_result` handler draws and the changed result reaches the model; a card started by a timer or a socket message draws and is answered while a bash call runs, and the call goes on. A card holds nothing by itself: the hold comes from the boxed process waiting at the door or proxy. A card the extension waits on needs a timeout or an abort signal (in rpc mode an unanswered `tool_result` card stops the turn). Not run: two cards at once, a real boxed command, Linux (`T22`, `T23`, `T25`).
   - Sandbox-log record attributed to this run. Settled 2026-12-17 (`.planning/research/redesign/P2-attribution-doorjob.md`): a per-run message on every deny rule, read back from the kernel record, attributed 100 of 100 records, also from children that had exited; a pid check left 66 of 100 unknown; matching by time window (today, `src/box/walls.ts:98-107`) gave every record to both runs. A record counts only from the kernel's Sandbox sender; a refused setuid exec carries no message → never a grant target (`T21` records, `T22` grants). Stricter than the design note.
   - `tart run` / `tart ip` / `tart exec` in the box with `~/.tart` writable; else door calls (`T22`, `T24`).
-  - Door job under an allow-all profile. Partly settled 2026-12-17 (same report): a daemon that double-forks is found by the scan and stopped; each door job needs its own marker; setuid programs and programs that apply their own sandbox fail under it. Open: `tart run`, whose VM process may not be a child of `tart` (`T24`).
+  - Door job under an allow-all profile. Partly settled 2026-12-17 (same report): a daemon that double-forks is found by the scan and stopped; each door job needs its own marker; setuid programs and programs that apply their own sandbox fail under it. Open: `tart run`, whose VM process may not be a child of `tart`: owner-run probe on `mac_jr`; `T24` built with `TART_RUN_JOB` off → `tart run` refused as a job, says so (`V38`).
   - Closed home with real builds. Trial 2026-12-17, partial (`.planning/research/redesign/P2-closed-home.md`): tsc, bun test, go, cargo and git pass with toolchains, package caches and the git config with its includes readable and ancestor folders stat-able; git fails loud without its config; cargo's first use writes `~/.cargo/registry/src`. Not run: git hooks and ignore file, cargo config, npm, uv (`T25`).
   - Proxy with real tools. Settled 2026-12-17 for cargo, npm, bun, git over HTTPS, curl, and ssh through `nc`, which needs an `HTTP/1.0 200` answer (`.planning/research/redesign/P2-proxy-tools.md`); a Seatbelt profile cannot allow one remote address (measured). Open: how ssh resolved a name inside the box; git over ssh, pip / uv, go modules not run (`T25`).
   - Everything on Linux (`T27`).
@@ -125,8 +130,8 @@ Person hands work to agent and can check the guard (owner, 2026-12-16): worst ca
 - Session's jobs are listed (boundary view, report). While a job runs: after-run checks after every call, covering added folders.
 - Session end: stop the jobs, scan every process for box membership, run the after-run checks, then write the report.
 - Door job (program that cannot run in the box, e.g. `tart run`): started under a profile that allows everything, so the same scan finds what it started (not tried); cannot run under it → refused as a job. Asks every time.
-- pi dies → leftovers named in the status line of any later session; stopped only when the session that owned them is gone.
-- The person can stop any listed job at any time (command named at build).
+- pi dies → leftovers named in the status line of any later session; pi-guard stops a leftover only when its owning session is gone (`guard-door --alive`: pid + kernel start time; unknown → `⊥` stop) [B31].
+- Person stops a job with `/guard stop <id>`: any job of this session, or a leftover of a gone session (`<name>:jN`); a live session's job only from that session [B31].
 - `job_run` refused by name (`I.lifetime` absent).
 
 ### `I.keep` (new; `/guard keep`)
@@ -169,7 +174,7 @@ Person hands work to agent and can check the guard (owner, 2026-12-16): worst ca
 
 ## §T
 
-Order (measure → folders → doors+tools → jobs → hosts+reads → report+proof → remove; the one order across both files is in `SPEC-decidable.md` `§T`; `T13` runs meanwhile, `T23` needs its budget numbers, `T14` after `T23`, `T18` last): T21, T22, T23, T24, T25, T26, T27
+Order (measure → folders → doors+tools → jobs → hosts+reads → report+proof → remove; the one order across both files is in `SPEC-decidable.md` `§T`; `T13` runs meanwhile, `T23` needs its budget numbers, `T14` after `T23`, `T18` last): T21, T22, T23, T24, T28, T25, T26, T27
 
 | id | status | task | cites |
 |---|---|---|---|
@@ -180,6 +185,7 @@ Order (measure → folders → doors+tools → jobs → hosts+reads → report+p
 | T25 | . | Step 4, hosts + reads. Local proxy holding the host list, box connects to the proxy port only, network commands run in the box (`I.host`); marked session asks per connection, third-party text → standing host or machine asks once more; home folder, other volumes, other programs' temp folders closed for reads after a trial on real builds (fallback: wide reads + fixed lists) | V17,V19,V20,V24,V27,V35,I.host,I.boundary |
 | T26 | . | Step 5, report + proof. `/guard report` and at session end, with keep offers (`I.report`); `/guard prove`: `.audit/` attack scripts + new ones for proxy, doors, never lists, reader tools against the live box, each result printed, passes on the Mac; oma at `T27` (`I.prove`) | V30,V36,V39,I.report,I.prove,I.record |
 | T27 | . | Step 6, Linux + remove. Linux moves onto the box, doors and proxy, incl. `/guard prove` on oma; then, once no platform uses them, delete the host route for bash, `HOST_ONLY`, `herdrKind`, follow-the-box and related-call cards, script pins / `script-changed` / script race with the route (`src/box/related.ts` and `hostOnly` serve both platforms today); decide Jev's future on `T21` data | V17,V26,V33,V34 |
+| T28 | . | Fix `B33`: `.git/hooks` (and other git control paths) of a folder whose `.git` has no `HEAD` stay protected: box denies writes, after-run walk reports them; test: boxed `printf x > .git/hooks/pre-commit` in a no-HEAD folder refused | V34,V37,I.boundary |
 
 ## §B
 
@@ -188,3 +194,7 @@ Live defects found during the design (`B28`, `B29`, fixed by `T21`): `SPEC-decid
 | id | date | cause | fix |
 |---|---|---|---|
 | B30 | 2026-12-20 | `I.door` "existing checks move unchanged" failed: checks built for a person-run host card, not for box-writable inputs. Host git / ssh / scp / rsync at a built-in door read box-written config keys (`credential.helper`, `core.askpass`, `gpg.program`), default hooks, abbreviated options (`--upload-pac`), `ssh -I`, linked upload trees, directory downloads, files changed while the card was open (3 outside reviews: Gemini plan, Gemini code, Codex P2.2) | allowlists for git / ssh options + repo config keys, guard-owned empty hooks path, no system / global git config, re-check before spawn (`6aeb43d`, `b4a4afc`, `dca2c80`, `8b18006`); `scp` / `rsync` off the door (owner 2026-12-20); `V40` |
+| B31 | 2026-12-21 | `I.job` said both "person can stop any listed job at any time" and "stopped only when the owning session is gone" (`T24` plan, OQ7) | `I.job` reworded: pi-guard stops a leftover only when its owner is gone; person stops this session's jobs or a gone session's leftovers by `/guard stop` |
+| B32 | 2026-12-21 | `V23` promised refusal of lifetime forms in a remote script at the ssh door; a script pi-guard cannot read (`ssh h 'ls 2>&1 &'`) gets a card, as at `aeb7e07` (found by the `T24` P3.1 implementer) | `V23` reworded (owner 2026-12-22): forms read from the remote script → refused; unreadable script → card |
+| B33 | 2026-12-21 | folder whose `.git` has no `HEAD` (not a real repo): boxed run writes `.git/hooks/*`, after-run walk misses it; older than `T24` | `T28` |
+| B34 | 2026-12-21 | `~/.pi/agent/AGENTS.md` shared by Mac and oma; new background-work text invites jobs while oma refuses them until `T27` | text defers to the session's boundary line (`pi-guard/docs/agents-background-work.md`); §C known limit |
