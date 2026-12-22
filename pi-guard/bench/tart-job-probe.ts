@@ -52,13 +52,21 @@ const vmState = (): string | undefined => {
 const vmProcLines = (): { pid: number; ppid: number; command: string }[] =>
 	spawnSync("/bin/ps", ["-axww", "-o", "pid=,ppid=,command="], { encoding: "utf8" })
 		.stdout.split("\n")
-		.filter((l) => l.includes("com.apple.Virtualization"))
+		.filter((l) => /com\.apple\.Virtualization|Virtualization\.framework/.test(l))
 		.map((l) => {
 			const [pid, ppid, ...rest] = l.trim().split(/\s+/);
 			return { pid: Number(pid), ppid: Number(ppid), command: rest.join(" ") };
 		})
 		.filter((p) => Number.isInteger(p.pid) && p.pid > 0);
 const vmProcs = (): number[] => vmProcLines().map((p) => p.pid);
+/** Every process, for the report of what appeared while the VM started (the VM's process name is not known here). */
+const allProcs = (): Map<number, string> =>
+	new Map(
+		spawnSync("/bin/ps", ["-axww", "-o", "pid=,ppid=,user=,command="], { encoding: "utf8", maxBuffer: 64 << 20 })
+			.stdout.split("\n")
+			.filter((l) => l.trim())
+			.map((l) => [Number(l.trim().split(/\s+/)[0]), l.trim()] as [number, string]),
+	);
 const alive = (pid: number) => {
 	try {
 		process.kill(pid, 0);
@@ -95,6 +103,7 @@ try {
 	const log = path.join(top, "tart.log");
 	const out = fs.openSync(log, "a");
 	const before = new Set(vmProcs());
+	const beforeAll = allProcs();
 	say(`starting ${tart} run ${vm} --no-graphics under the door-job profile (log ${log})`);
 	let exited: string | undefined;
 	child = spawn("/usr/bin/sandbox-exec", ["-f", f.profile, tart, "run", vm, "--no-graphics"], { detached: true, stdio: ["ignore", out, out] });
@@ -118,6 +127,9 @@ try {
 		const fresh = vmProcLines().filter((p) => !before.has(p.pid));
 		facts.vmPids = fresh.map((p) => p.pid);
 		for (const p of fresh) say(`new VM process ${p.pid} (parent ${p.ppid}): ${p.command.slice(0, 160)}`);
+		const appeared = [...allProcs()].filter(([pid]) => !beforeAll.has(pid)).map(([, line]) => line);
+		say(`processes that appeared since the start (pid ppid user command), ${appeared.length}:`);
+		for (const line of appeared) console.log(`  ${line.slice(0, 220)}`);
 		const run = jobRunOf(built.path);
 		const flagged = (await scanJobs(run, f.control, [f.marker])).get(f.marker) ?? [];
 		facts.flaggedPids = flagged.map((p) => p.pid);
