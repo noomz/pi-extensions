@@ -302,11 +302,13 @@ export function resetSecretScans(): void {
 
 /**
  * The root's own .git when it is not a dir: a linked worktree's .git file (rewriting it points git at another repo's
- * config and hooks), or no .git at all (a git init there would give git a config and hooks the box wrote).
+ * config and hooks), or no .git at all (a git init there would give git a config and hooks the box wrote). T28 (B33):
+ * also a .git dir git rejects (no HEAD, say): gitControlPaths finds nothing in it, yet a HEAD written later would make
+ * git run the hooks and config the box wrote, so the whole dir is read-only.
  */
-function rootGitEntry(root: string): string[] {
+function rootGitEntry(root: string, controlFound: boolean): string[] {
 	const p = path.join(root, ".git");
-	return statOf(p, true)?.isDirectory() ? [] : [p];
+	return statOf(p, true)?.isDirectory() && controlFound ? [] : [p];
 }
 
 /** Spec §8, §12, §14: what a boxed command may touch, from the guard's view of the session. */
@@ -332,7 +334,15 @@ export function buildPolicy(env: Env, opts: { caches: boolean; allowExact?: stri
 	const never = neverWrittenPaths({ ...env, home });
 	// SPEC-boundary I.never, V37 (T22): denied after every allow of the profile (exact grants and session folders too).
 	const neverDenied = uniq([...never, ...exec, ...relativePath]);
-	const readOnly = uniq([...roots.flatMap((r) => [...gitControlPaths(r, env).map(real), ...rootGitEntry(r)]), ...exec, ...relativePath, ...never]);
+	const readOnly = uniq([
+		...roots.flatMap((r) => {
+			const control = gitControlPaths(r, env);
+			return [...control.map(real), ...rootGitEntry(r, control.length > 0)];
+		}),
+		...exec,
+		...relativePath,
+		...never,
+	]);
 
 	const secretParents = SECRET_DIRS.map((d) => path.join(home, d.replace(/^\/|\/$/g, "")));
 	const listed = [

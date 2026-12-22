@@ -566,6 +566,25 @@ describe.if(process.platform === "darwin")("seatbelt real runs", () => {
 		expect((await proc("echo x >> .git")).code).not.toBe(0);
 		expect((await proc("echo x > package.json")).code).not.toBe(0);
 	});
+	test("T28 (B33): a root whose .git is a folder git rejects (no HEAD) keeps all of .git read-only; the rest of the root stays writable", async () => {
+		const g = fixture();
+		const d = fs.realpathSync(fs.mkdtempSync("/private/tmp/sbt-nohead-"));
+		try {
+			fs.mkdirSync(path.join(d, ".git/hooks"), { recursive: true });
+			const env: Env = { root: d, home: g.home, cdpath: false };
+			const q = buildPolicy(env, { caches: false, processEnv: {} });
+			expect(q.readOnly).toContain(path.join(d, ".git"));
+			const proc = (c: string) => run({ ...g, root: d }, c, q);
+			expect((await proc("printf x > .git/hooks/pre-commit")).code).not.toBe(0);
+			expect((await proc("printf 'ref: refs/heads/main' > .git/HEAD")).code).not.toBe(0);
+			expect((await proc("printf '[core]' > .git/config")).code).not.toBe(0);
+			expect((await proc("mv .git .gitx")).code).not.toBe(0);
+			expect(fs.existsSync(path.join(d, ".git/hooks/pre-commit"))).toBe(false);
+			expect((await proc("printf x > ok.txt")).code).toBe(0);
+		} finally {
+			fs.rmSync(d, { recursive: true, force: true });
+		}
+	});
 	test("a root reached through /tmp is matched by its real path", async () => {
 		const d = fs.mkdtempSync("/tmp/sbt-link-");
 		try {
