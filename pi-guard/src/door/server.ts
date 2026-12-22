@@ -15,6 +15,7 @@ import { boxCanWrite, type DoorCall, type DoorCtx, type DoorKind, type DoorVerdi
 import { BUILTIN_PROGRAMS, type BuiltinCtx, type BuiltinOffer, type BuiltinProgram, builtinVerdict } from "./builtin.ts";
 import { doorEnv, hostPath } from "./env.ts";
 import { gitHostArgs, gitHostEnv } from "./git-host.ts";
+import { neverWrittenPaths } from "../box/policy.ts";
 import { doorJobFiles, doorJobProfile, doorJobVerdict, type ProgramFacts, programFacts, sameProgram } from "./job.ts";
 import { type JobProc, jobRunOf, stopJobs } from "../box/jobs.ts";
 import { doorFacts } from "./verdict.ts";
@@ -689,7 +690,7 @@ export class DoorServer {
 			fs.mkdirSync(place.dir, { recursive: false, mode: 0o700 });
 			fs.writeFileSync(f.marker, "", { mode: 0o400, flag: "wx" });
 			fs.writeFileSync(f.control, "", { mode: 0o600, flag: "wx" });
-			fs.writeFileSync(f.profile, doorJobProfile(place.markerRoot, f.marker, place.id), { mode: 0o600, flag: "wx" });
+			fs.writeFileSync(f.profile, doorJobProfile(place.markerRoot, f.marker, place.id, neverWrittenPaths(now.env)), { mode: 0o600, flag: "wx" });
 			fs.mkdirSync(path.dirname(place.log), { recursive: true, mode: 0o700 });
 			fd = fs.openSync(place.log, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | fs.constants.O_NOFOLLOW, 0o600);
 		} catch (e) {
