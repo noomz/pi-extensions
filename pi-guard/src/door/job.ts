@@ -17,7 +17,8 @@ import { crossingKey } from "../boundary.ts";
 import { type DoorCall, type DoorCtx, type DoorFacts, doorFacts, doorFromFacts } from "./verdict.ts";
 
 /** OQ10 (Task 9, owner-run): tart run stays refused as a door job until the owner's probe on mac_jr passes. */
-export const TART_RUN_JOB = false;
+// Owner 2026-12-22: on after bench/tart-job-probe.ts passed on mac_jr (the VM runs in tart, found by the scan, stopped with the job).
+export const TART_RUN_JOB = true;
 export const TART_RUN_WHY = "pi-guard: tart run cannot run as a job yet: its VM may start outside the job (owner probe pending); run it in your own terminal";
 
 /** What a door job's program is on disk, bound at the card and compared right before spawn (V40). */

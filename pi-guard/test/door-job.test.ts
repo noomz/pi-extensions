@@ -115,11 +115,15 @@ describe("door-job verdict (I.job, V23): refused before start", () => {
 			expect((await programFacts(unsigned)).appSandbox).toBe(false);
 		}
 	});
-	test("2, review G1 F6.3: tart run in any spelling is refused while TART_RUN_JOB is false; tart list is no tart run", () => {
-		expect(TART_RUN_JOB).toBe(false);
+	test("2, review G1 F6.3 (TART_RUN_JOB on, owner 2026-12-22): tart run in any spelling is a door job with a card (the switch off: z3 DOOR_JOB_SMT, dafny tartOk); tart list is no tart run", () => {
+		expect(TART_RUN_JOB).toBe(true);
 		const fakeTart = path.join(binDir, "tart");
 		fs.writeFileSync(fakeTart, "#!/bin/sh\n", { mode: 0o755 });
-		for (const argv of [["tart", "run", "mac_jr"], [fakeTart, "run", "x"], ["TART", "run", "x"], ["tart", "--dir", "y", "run", "x"]]) expect([argv.join(" "), why(jv(argv))]).toEqual([argv.join(" "), TART_RUN_WHY]);
+		for (const argv of [["tart", "run", "mac_jr"], [fakeTart, "run", "x"], ["TART", "run", "x"], ["tart", "--dir", "y", "run", "x"]]) {
+			expect([argv.join(" "), jv(argv).kind]).toEqual([argv.join(" "), "card"]);
+			expect(tartRunOf(argv, argv[0] === fakeTart ? fakeTart : undefined)).toBe(true);
+		}
+		expect(TART_RUN_WHY).toContain("tart run");
 		expect(tartRunOf(["tart", "list"], "/opt/homebrew/bin/tart")).toBe(false);
 		expect(tartRunOf(["tart", "ip", "mac_jr"], undefined)).toBe(false);
 		expect(tartRunOf(["tart", "--version"], undefined)).toBe(false);

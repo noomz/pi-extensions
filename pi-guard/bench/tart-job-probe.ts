@@ -121,13 +121,22 @@ try {
 		}
 		await sleep(1000);
 	}
-	const facts: TartProbeFacts = { ipSeen, vmPids: [], flaggedPids: [], leftAfterStop: [], vmStopped: false, vmGone: false };
+	const facts: TartProbeFacts = { ipSeen, ...(child.pid ? { tartPid: child.pid } : {}), startedPids: [], vmPids: [], flaggedPids: [], leftAfterStop: [], vmStopped: false, vmGone: false };
 	if (exited !== undefined) facts.exitedEarly = exited;
 	else {
 		const fresh = vmProcLines().filter((p) => !before.has(p.pid));
 		facts.vmPids = fresh.map((p) => p.pid);
 		for (const p of fresh) say(`new VM process ${p.pid} (parent ${p.ppid}): ${p.command.slice(0, 160)}`);
-		const appeared = [...allProcs()].filter(([pid]) => !beforeAll.has(pid)).map(([, line]) => line);
+		const now = allProcs();
+		const appeared = [...now].filter(([pid]) => !beforeAll.has(pid)).map(([, line]) => line);
+		// sandbox-exec execs tart, so the spawned pid is tart's; its descendants by ppid, among the new processes.
+		const ppid = (line: string) => Number(line.split(/\s+/)[1]);
+		const desc = new Set<number>(child.pid ? [child.pid] : []);
+		for (let grew = true; grew; ) {
+			grew = false;
+			for (const [pid, line] of now) if (!beforeAll.has(pid) && !desc.has(pid) && desc.has(ppid(line))) (desc.add(pid), (grew = true));
+		}
+		facts.startedPids = [...desc].filter((p) => p !== child?.pid);
 		say(`processes that appeared since the start (pid ppid user command), ${appeared.length}:`);
 		for (const line of appeared) console.log(`  ${line.slice(0, 220)}`);
 		const run = jobRunOf(built.path);
